@@ -164,11 +164,13 @@ class Authority:
         return job_load.load(self._core, owner, project_uuid=project_uuid, source=source, jobs=jobs,
                              operation_id=operation_id)
 
-    def revise_work(self, owner, *, work, operation_id, display_name=None, objective=None):
-        """Job 015: append one title/objective revision to a parked Job."""
+    def revise_work(self, owner, *, work, operation_id, display_name=None, objective=None, ended_run=None, scheduled=None):
+        """Job 015: append one title/objective revision to a parked Job (0B6: or one whose Run `ended_run` ended;
+        `scheduled`: an uncaptured Job's current text, `objective_revision.revise`)."""
         from . import objective_revision
         return objective_revision.revise(self._core, owner, work=work, operation_id=operation_id,
-                                         display_name=display_name, objective=objective)
+                                         display_name=display_name, objective=objective, ended_run=ended_run,
+                                         scheduled=scheduled)
 
     def owner_request(self, owner, *, request_id, verb, arguments):
         """Job 05Q: what an owner command's request id already means -- new,
@@ -264,9 +266,12 @@ class Authority:
         runs = self.job_runs(work_id)
         return dict(selected_job_id=runs['selected_job_id'], acting_job_id=runs['acting_job_id'])
 
-    def work_capture(self, work_id):
-        from . import capture
-        return capture.work_capture(self._core, work_id)
+    def work_capture(self, work_id, revision=None):
+        """The capture at its current objective revision, or (0B6) at `revision` (`objective_revision.current`)."""
+        from . import capture, objective_revision
+        if revision is None:
+            return capture.work_capture(self._core, work_id)
+        return objective_revision.current(self._core, capture.captured_receipt(self._core, work_id), revision)
 
     def work_loaded_by(self, work_id):
         """096: the `job load` request that recorded this Work, or None (`capture.loaded_by`)."""

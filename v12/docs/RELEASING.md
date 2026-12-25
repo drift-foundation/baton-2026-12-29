@@ -50,8 +50,9 @@ Building those images is not documented yet; that is a known gap.
 > worker, and (0AD) compares each worker image's Baton files with that `worker-context/`; when any adapter
 > differs from the stored one or any image carries other worker code, the target runtime builds its worker images (`pool
 > install-images`, kept under `<release root>/worker-images/`) and deploy passes `upgrade-runtime
-> --worker-images` the plan moving every provider worker to them at its same CLI build ([Stack
-> guide](STACK.md)). A target without `worker-context/` (a commit from before 04T) is refused
+> --worker-images` the plan moving every provider worker on one of Baton's images to them at its same CLI
+> build; a worker on a team image keeps it and, when stale, is held NOT READY until its team image is rebuilt on
+> the release's reference ([Stack guide](STACK.md), [INSTALL.md](../INSTALL.md)). A target without `worker-context/` (a commit from before 04T) is refused
 > for an instance with provider workers, naming the commands to do it by hand. A release that needs a store conversion
 > is not deployed in place: deploy refuses before stopping anything, and the path across it is `job export` and `job load` (Job 06C; owner ruling 2026-12-17). The clean-install gate (a fresh container installing the archive and completing one Job)
 > is not yet part of `just release`.

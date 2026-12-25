@@ -301,7 +301,7 @@ def render_list(snapshot, *, now, width=100, wall_now=None,
     lines = [_banner(snapshot, now, wall_now=wall_now,
                      stale_seconds=stale_seconds)]
     from baton_v12.job_manager.admission_drain import summary
-    lines.extend(summary(snapshot.document or {}))
+    lines.extend(summary(snapshot.document or {}, jobs_view=True))  # 0B2: creations are said on their Jobs' rows
     # 05J round 9 (A7): open temp-space remainders no selected stage carries.
     lines.extend(job_observation.temp_space_unattached_lines(snapshot.document or {}))
     # 05S: refused recoveries of never-started attempts that still hold a reservation.
@@ -321,6 +321,7 @@ def render_list(snapshot, *, now, width=100, wall_now=None,
         seen = work_views.view(snapshot.document, work)
         front = (seen.get('work_display') + ' ') if seen.get('work_display') else ''
         lines.append('JOB ' + front + seen['job_name'] + ' | ' + seen['project_name'] + ' | ' + seen['team_name'] + '   ' + seen['headline'])
+        lines.extend('  ' + line for line in job_observation.work_row_said(seen))  # 0B2: the model's sentence and fixes
     if not jobs:
         # S5: backlog rows above are Jobs too; then what is absent is any Run.
         noun = "Runs" if backlog else "Jobs"

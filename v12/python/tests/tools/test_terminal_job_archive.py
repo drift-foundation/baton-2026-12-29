@@ -2877,4 +2877,127 @@ class OneRunWordInstalled(JobArchiveCase):
                 self.assertEqual((shown["headline"], shown["reason"]), (row.get("run_word"), row.get("run_reason")))
 
 
+class RunlessJobExits(JobArchiveCase):
+    """0AW (owner 2026-12-25): every refusal about a Job having no Run names `job finish J --message` next to
+    scheduling (`job_words.no_run_exits`, attached by `job_command.no_run_refusal`), and a Run-less conversation Job
+    (labelled `mail`) whose mail is all answered offers that finish in `job decisions J` and `job status J`. Real
+    stores, real Authority mail posts (as `mail receive` records them) and the installed dispatcher; every printed
+    finish is run as printed."""
+
+    stack = HostJobArchive.stack
+    grant = JobFinish.grant
+    closure = JobFinish.closure
+    assert_archived = JobFinish.assert_archived
+    replay = RunCompletion.replay
+
+    def cmd(self, verb, *argv, index=1):
+        return self.stack("job", verb, self.display(index), "--instance", self.selector, *argv)
+
+    def assert_no_run_exits(self, err, index=1):
+        import shlex
+        from baton_v12.job_manager import templates
+        job = self.display(index)
+        self.assertIn("has no Run yet", err)
+        self.assertIn("nothing was done", err)
+        runnable, filled = HostRunEnd.exits(self, err)
+        self.assertEqual(runnable, [])
+        self.assertEqual(filled, [["baton-v12-stack", *templates.schedule_words(job, self.selector)],
+                                  ["baton-v12-stack", "job", "finish", job, "--instance", self.selector, "--message", "<why>"]])
+        self.assertIn(shlex.join(["baton-v12-stack", "job", "finish", job, "--instance", self.selector, "--message", "<why>"]), err.splitlines()[0])
+
+    def test_cancel_mark_done_complete_run_and_rounds_on_a_runless_job_name_schedule_and_finish(self):
+        for argv in (["cancel", "--reason", "not now"], ["mark-done", "--request-id", str(uuid4()), "--reason", "done"],
+                     ["complete-run", "--message", "done"], ["rounds"]):
+            code, out, err = self.cmd(*argv)
+            self.assertEqual((code, out), (2, ""), (argv, err))
+            self.assert_no_run_exits(err)
+        self.assertEqual(self.closure()["status"], "open", "a refusal changed nothing")
+
+    def test_the_printed_finish_of_a_refused_cancel_closes_the_runless_job_and_archives_it(self):
+        self.grant()
+        code, out, err = self.cmd("cancel", "--reason", "not now")
+        self.assertEqual(code, 2, err)
+        [(argv, code, out, said)] = self.replay(err, keep="job finish", why="Answered by mail; nothing to build")
+        self.assertEqual((argv[:2], code), (["job", "finish"], 0), said)
+        closed = self.closure()
+        self.assertEqual((closed["status"], closed["outcome"]), ("closed", "satisfied-elsewhere"))
+        self.assertIn("Answered by mail; nothing to build", closed["rationale"])
+        self.assert_archived()
+
+    def conversation(self, labels):
+        """A third Run-less Job with LABELS (`mail.LABELS`: as `mail receive` captures one) and one incoming question."""
+        from baton_v12 import mail
+        from tests.tools import test_mail_running_job as mailing
+        with Authority.open(self.owned["authority_store"]) as authority:
+            work = authority.capture_work(self.owner, project_uuid=self.creation_project, source=self.source, display_name="C",
+                                          objective="A question from team-b", labels=list(labels), operation_id=str(uuid4()))["work_id"]
+        self.captures.append(dict(work_id=work))
+        question = mailing.message("0aw-q", "Does your API take a cursor?")
+        self.post(work, question, "in")
+        return work, question
+
+    def post(self, work, document, direction):
+        """Recorded as `mail receive` records it (`Posting.record_mail`), by this instance's owner."""
+        from tests.tools import test_mail_running_job as mailing
+        with Authority.open(self.owned["authority_store"]) as authority:
+            mailing.Posting.record_mail(self, authority, work, document, direction, owner=self.owner)
+
+    def offered(self):
+        decided = json.loads(self.cmd("decisions", index=2)[1])
+        code, out, err = self.cmd("status", index=2)
+        self.assertEqual(code, 0, err)
+        return decided, json.loads(out)
+
+    def test_a_runless_mail_conversation_with_all_its_mail_answered_offers_finish_in_decisions_and_status(self):
+        from baton_v12 import mail
+        from baton_v12.job_manager import job_words
+        from tests.tools import test_mail_running_job as mailing
+        self.grant()
+        work, question = self.conversation(mail.LABELS)
+        decided, status = self.offered()
+        self.assertNotIn("exits", decided, "mail new for us: answer it first")
+        self.assertNotIn("exits", status)
+        self.post(work, mailing.message("0aw-a", "Yes, a cursor.", direction="out", replies=[question["message_id"]]), "out")
+        decided, status = self.offered()
+        expected = job_words.no_run_exits(self.display(2), self.selector)
+        self.assertEqual(decided["exits"], expected)
+        self.assertIn("mail conversation with no Run", decided["due"])
+        self.assertEqual(status["exits"], expected)
+        [finish] = [one for one in decided["exits"] if one["label"] == "finish"]
+        argv = [word if word != "<why>" else "Answered: the API takes a cursor" for word in finish["command"]][1:]
+        code, out, err = self.stack(*argv)
+        self.assertEqual(code, 0, err)
+        with Authority.open_readonly(self.owned["authority_store"]) as authority:
+            closed = authority.project_work(work)
+        self.assertEqual((closed["status"], closed["outcome"]), ("closed", "satisfied-elsewhere"))
+        self.assertNotIn("exits", self.offered()[0], "a closed Job offers no finish")
+
+    def test_candidate_of_a_runless_job_names_schedule_and_finish(self):
+        """Review r1 item 1: `job candidate J --diff FILE` on a Job with no Run has the Run-less exits, never a null one."""
+        code, out, err = self.cmd("candidate", "--diff", os.path.join(self.root, "0aw.diff"))
+        self.assertEqual((code, out), (2, ""), err)
+        self.assert_no_run_exits(err)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "0aw.diff")))
+
+    def test_an_answered_conversation_with_a_host_run_offers_nothing_in_decisions_or_status(self):
+        """Review r1 item 2: one Run-less rule (`job_command.runless`) for both views; a MANUAL host Run is a Run."""
+        from baton_v12 import mail
+        from tests.tools import test_mail_running_job as mailing
+        work, question = self.conversation(mail.LABELS)
+        self.post(work, mailing.message("0aw-a", "Yes.", direction="out", replies=[question["message_id"]]), "out")
+        self.assertIn("exits", self.offered()[0])
+        HostJobArchive.host_run(self, index=2)
+        decided, status = self.offered()
+        self.assertNotIn("exits", decided)
+        self.assertNotIn("exits", status)
+
+    def test_an_answered_conversation_without_the_mail_label_offers_nothing(self):
+        from tests.tools import test_mail_running_job as mailing
+        work, question = self.conversation(["backlog"])
+        self.post(work, mailing.message("0aw-a", "Yes.", direction="out", replies=[question["message_id"]]), "out")
+        decided, status = self.offered()
+        self.assertNotIn("exits", decided)
+        self.assertNotIn("exits", status)
+
+
 del JobArchiveCase

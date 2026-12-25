@@ -158,6 +158,12 @@ def main(argv):
         nomination = result["nomination"]
         # 0AK: a `job schedule J --source-base ready` whose first Run waits to take its base (prerequisites, a base).
         scheduled = creation_requests.scheduled_for(jobs, work) if jobs is not None else None
+        # 0AW (owner 2026-12-25): a Run-less conversation Job whose mail is all closed or answered offers finishing it.
+        from tools import item_selector, job_command
+        settled = (work_views.conversation_exits(result["work"], result["discussion"], result["display_id"] or work, args.instance)
+                   if unread is None and job_command.runless(item_selector.job(authority, work), selected, clock=clock) else [])
+        if settled:
+            result["exits"] = settled
         if nomination is not None or current:
             if nomination is not None:
                 job_id = nomination["selection"]["job_id"]

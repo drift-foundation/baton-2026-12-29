@@ -33,7 +33,7 @@ committed record. The retired runtime is KEPT beside the destination, so the
 previous build is still there to read. The destination's justfile is
 rewritten in the spelling the new runtime serves (01L S6e).
 """
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 import datetime
 import hashlib
 import json
@@ -315,15 +315,34 @@ def _held_digest(place):
         return None
 
 
-def _current_images(document, place, distro, read, deployment=None):
+def _current_images(document, place, distro, read, deployment=None, wanted=None, held=()):
     """0AD: EVERY WORKER IMAGE THE UPGRADE LEAVES CONFIGURED CARRIES THE TARGET RUNTIME'S WORKER CODE: its pins
     (`installed_worker.runtime_pins`), or the worker-context unpacked beside `distro`. Without replacement images
     that is the current deployment's; with them (`deployment`, the prepared one) it is the images they select, so a
     plan whose own source is an older release is refused too. Any stale image refuses, before anything changes,
-    carrying the steps that replace it in this upgrade as exits."""
+    carrying the steps that replace it in this upgrade as exits.
+
+    0AS (owner ruling 2026-12-24): BUT A TEAM IMAGE IS HELD, NEVER REFUSED OR MOVED. A worker the upgrade keeps on
+    its image (no `wanted` selection, or a row selecting its own image) whose stale image Baton did not build
+    (`installed_worker.images_of`, the one classification) is returned as a hold on the target's rebuild reference:
+    the upgrade goes on and the worker is NOT READY. `held` (worker ids) are not judged again in the prepared
+    deployment."""
     from baton_v12 import exits
     from tools import installed_worker, pool, worker_image_install, worker_image_upgrade
     context = Path(distro).parent / "worker-context"
+    images = installed_worker.images_of(document["destination"], distro,
+                                        installed_worker.builds_of(wanted["source"] if wanted else None))
+    if wanted is not None and deployment is None and os.path.isfile(document["deployment"]):
+        # Rule 2: NO SELECTION MOVES A TEAM IMAGE ONTO ONE OF BATON'S -- it would lose the team's toolchain.
+        lost = images.lost(pool.read_configuration(document["deployment"]), wanted["workers"])
+        if lost:
+            raise UpgradeRefusal(
+                "the selection (--worker-images) moves " + ", ".join(row["worker"] + " from its team image "
+                                                                    + row["from_image"] + " to Baton's image "
+                                                                    + row["image"] for row in lost)
+                + ", which lacks the team's toolchain; nothing was changed. Select each such worker at its own image "
+                "(image = from_image: held NOT READY until its team image is rebuilt) or at its team image rebuilt "
+                "on the release's reference")
     try:
         source = installed_worker.runtime_pins(distro)
     except worker_image_install.InstallRefusal as refusal:
@@ -331,24 +350,41 @@ def _current_images(document, place, distro, read, deployment=None):
     if source is None and (context / "CONTEXT.json").is_file():
         source = context
     if source is None or (deployment is None and not os.path.isfile(document["deployment"])):
-        return
+        return []
     current = pool.read_configuration(document["deployment"]) if deployment is None else deployment
+    judged = current
+    if deployment is None and wanted is not None:
+        kept = {row["worker"] for row in wanted["workers"] if row["image"] == row["from_image"]}
+        judged = dict(current, workers=[one for one in current["workers"] if one["worker_id"] in kept])
+    elif held:
+        judged = dict(current, workers=[one for one in current["workers"] if one["worker_id"] not in held])
     try:
-        rows = installed_worker.stale(current, source, read=read)
+        rows = installed_worker.stale(judged, source, read=read)
     except installed_worker.Unreadable as failure:
         raise UpgradeRefusal("a worker image cannot be read to compare its worker code with this runtime's ("
                              + str(failure)[:300] + "); nothing was changed. Restore the image, or replace it in "
                              "this upgrade with --worker-images") from failure
+    holds = []
+    if deployment is None:
+        team = [row for row in rows if images.team(row["provider"], row["image"])]
+        try:
+            holds = [images.hold(row, wanted["source"] if wanted else None) for row in team]
+        except installed_worker.Unreadable as failure:
+            raise UpgradeRefusal(str(failure) + "; nothing was changed.") from failure
+        rows = [row for row in rows if row not in team]
     if rows:
         raise exits.attach(UpgradeRefusal(
             ("the selected replacement images" if deployment is not None else "stale worker images") + ": "
             + worker_image_upgrade.stale_named(rows) + " -- each image's worker code is not this runtime's"
             + (", whatever source the selection names" if deployment is not None else
+               ", and the selection (--worker-images) keeps them" if wanted is not None else
                ", and this upgrade selects no replacement images (--worker-images)")
+            + " (an image Baton built moves; a team image alone is kept, NOT READY until rebuilt)"
             + "; nothing was changed. Replace them in this upgrade (the commands below)."),
             worker_image_upgrade.stale_exits(place, current, rows, distro=distro,
                                              installed=pool.read_configuration(document["deployment"])
                                              if deployment is not None else None))
+    return holds
 
 
 def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now, worker_images=None, prior_reader=None,
@@ -366,8 +402,11 @@ def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now, w
     from tools.fresh_attempt_ports import DeploymentBinding
 
     wanted = policy.selection(worker_images) if worker_images is not None else None
-    guard = DeploymentBinding(Path(places["destination"]))._publishing(runtime_upgrade=True) if wanted else nullcontext()
-    with stack.admission(Path(document["state"])), guard:
+    with stack.admission(Path(document["state"])), ExitStack() as guards:
+        def publishing():
+            guards.enter_context(DeploymentBinding(Path(places["destination"]))._publishing(runtime_upgrade=True))
+        if wanted:
+            publishing()
         if intent_place.exists():
             intent = json.loads(intent_place.read_text())
             if intent.get("schema") != SCHEMA \
@@ -389,6 +428,9 @@ def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now, w
             _running_is(distro)
             _stopped(Path(document["state"]))
             batch = intent.get("workers")
+            if intent.get("kept_all") and wanted is None:
+                wanted = batch["request"]
+                publishing()
             if (batch or {}).get("request") != wanted:
                 raise UpgradeRefusal("retry the pending runtime upgrade with the original worker image selection")
             if batch:
@@ -397,6 +439,7 @@ def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now, w
                 policy.validate(document, batch, reader)
             else:
                 _quiet(document, reader)
+            holds = intent.get("holds") or []
             print("resuming   the recorded upgrade "
                   + intent["from"]["runtime"]["digest"][:16] + " -> "
                   + intent["to"]["runtime"]["digest"][:16], file=stream)
@@ -426,15 +469,34 @@ def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now, w
             except bootstrap.BootstrapRefusal as refusal:
                 raise UpgradeRefusal(str(refusal)) from refusal
             _stopped(Path(document["state"]))
-            if not wanted:
-                _current_images(document, place, distro, image_reader)
-            batch = policy.prepare(document, place, wanted, prior_reader=prior_reader) if wanted else None
+            # 0AS: a kept team image whose worker code is stale is held (NOT READY), never refused or moved.
+            holds = _current_images(document, place, distro, image_reader, wanted=wanted)
+            held = sorted(one["worker"] for one in holds)
+            batch = policy.prepare(document, place, wanted, prior_reader=prior_reader, held=held) if wanted else None
             if batch:
-                _current_images(document, place, distro, image_reader, deployment=batch["after"][1])
+                _current_images(document, place, distro, image_reader, deployment=batch["after"][1], held=held)
+            kept_all = False
             if batch:
                 policy.validate(document, batch, reader)
             else:
-                _quiet(document, reader)
+                try:
+                    _quiet(document, reader)
+                except UpgradeRefusal as refusal:
+                    # 0AS round 3 rule 3: A HOLD NEVER MAKES THE MOVE REFUSE. Changed instructions refuse a stored
+                    # adapter; with a held worker and no --worker-images, every worker is kept at its image and its
+                    # adapter recomposed (the held one unqualified), else the original refusal stands.
+                    if not holds or wanted is not None:
+                        raise
+                    from tools import installed_worker, pool as configured
+                    kept = policy.kept(configured.read_configuration(document["deployment"]),
+                                       installed_worker.images_of(document["destination"], distro).context())
+                    try:
+                        batch = policy.prepare(document, place, kept, prior_reader=prior_reader, held=held)
+                        policy.validate(document, batch, reader)
+                    except UpgradeRefusal:
+                        raise refusal from None
+                    wanted, kept_all = kept, True
+                    publishing()
             names = _names(places["destination"], installed, source["digest"])
             if os.path.lexists(names["retired"]):
                 raise UpgradeRefusal(
@@ -474,6 +536,10 @@ def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now, w
             if batch:
                 intent["workers"] = batch
                 intent["workers_digest"] = policy.file_identity(batch)
+            if holds:
+                intent["holds"] = holds
+            if kept_all:
+                intent["kept_all"] = True
             intent["upgrade_id"] = _upgrade_id(intent)
             instance.publish(intent_place, intent)
             print("intent     " + str(intent_place), file=stream)
@@ -506,6 +572,15 @@ def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now, w
                 + " is kept for the next attempt.")
         if batch:
             policy.publish(document, batch)
+        # 0AS: THE HOLDS, recorded before the pool generation is re-derived below, so the generation the next start
+        # activates carries them (`stage_execution._pool_with`) and no stage is bound to a held worker.
+        from tools import installed_worker, worker_image_upgrade
+        # 0AS round 3: Baton's images are recorded, so the next upgrade classifies them as this one did.
+        installed_worker.images_of(places["destination"], places["distro"],
+                                   installed_worker.builds_of(wanted["source"] if wanted else None)).remember()
+        installed_worker.keep_holds(places["destination"], holds)
+        for one in holds:
+            print(worker_image_upgrade.hold_finding(place, one, places["command"]), file=stream)
         # 05C review R1: THE POOL GENERATION IS RE-DERIVED BY THE RUNTIME NOW
         # INSTALLED (this one): a worker's identity and cost tier are frozen
         # in its pool generation from the model catalog, so a new runtime may
@@ -560,7 +635,19 @@ def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now, w
         os.unlink(intent_place)
         print("upgraded   runtime " + old[:16] + " -> " + new[:16]
               + "; retired runtime kept at " + intent["retired"], file=stream)
-        if batch:
+        held = ", ".join(one["worker"] for one in holds) + " held on " + (
+            "its team image" if len(holds) == 1 else "their team images") + " (NOT READY, above)"
+        if intent.get("kept_all"):
+            print("upgraded   every worker's policy, every image kept, " + held + "; start the stack with the new "
+                  "runtime", file=stream)
+        elif batch and holds:
+            # Review r1: never "all upgraded" while a worker waits on its team image.
+            print("upgraded   the selected worker policies and images, " + held + "; start the stack with the new "
+                  "runtime", file=stream)
+        elif holds:
+            print("stores, Jobs and Runs unchanged, " + held + "; start the stack to serve them with the new runtime",
+                  file=stream)
+        elif batch:
             print("upgraded   all selected worker policies and images; start the stack with the new runtime", file=stream)
         else:
             print("stores, Jobs, Runs and configuration unchanged; start the stack "

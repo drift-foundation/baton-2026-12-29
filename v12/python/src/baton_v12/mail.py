@@ -386,16 +386,18 @@ def turn(rows, owed=True):
     `for_us` the incoming messages no later outgoing record answers, `waiting` the outgoing ones no incoming record
     answers, `closed` when the last record closes the thread, `reopened_by` the message after the last closing one.
     092 M4, THE ONE OUTSTANDING POLICY: on a Job that does not owe its mail (`owed` False: a closed Job, whose thread
-    continues on a new Job holding a copy of its history) nothing is for us or waiting; every view reads it here."""
-    if not owed:
-        return dict(turn(rows), for_us=[], waiting=[])
+    continues on a new Job holding a copy of its history) nothing is for us or waiting; every view reads it here.
+    0B0 (MAIL.md): nor on a closed thread, whichever side closed it; a later message reopens it and its counts return."""
+    shut = [number for number, row in enumerate(rows) if row["closes"]]
+    closed = bool(rows) and rows[-1]["closes"]
+    state = dict(for_us=[], waiting=[], closed=closed,
+                 reopened_by=rows[shut[-1] + 1]["message_id"] if shut and shut[-1] + 1 < len(rows) else None)
+    if not owed or closed:
+        return state
     side = {row["message_id"]: row["dir"] for row in rows}
     answered = {one for row in rows for one in row["in_reply_to"] if side.get(one, row["dir"]) != row["dir"]}
-    shut = [number for number, row in enumerate(rows) if row["closes"]]
-    return dict(for_us=[row["message_id"] for row in rows if row["dir"] == "in" and row["message_id"] not in answered],
-                waiting=[row["message_id"] for row in rows if row["dir"] == "out" and row["message_id"] not in answered],
-                closed=bool(rows) and rows[-1]["closes"],
-                reopened_by=rows[shut[-1] + 1]["message_id"] if shut and shut[-1] + 1 < len(rows) else None)
+    return dict(state, for_us=[row["message_id"] for row in rows if row["dir"] == "in" and row["message_id"] not in answered],
+                waiting=[row["message_id"] for row in rows if row["dir"] == "out" and row["message_id"] not in answered])
 
 
 def recorded(authority, thread_id, message_id, direction):
@@ -427,8 +429,8 @@ def counts(discussion, owed=True):
     """092 M4 (owner 2026-12-23): THE COUNT of one Work's conversation, over its discussion (`records`; a post's
     line 1 is enough): `total` every mail post of its `mail-*` threads, in and out; `new` the incoming messages no
     later outgoing one answers ("for us", `turn`) and `waiting` the outgoing ones no incoming one answers, as message
-    ids in publication order. The Jobs list's MAIL column, the TUI's Messages tab and `status` all read this; `owed`
-    as `turn` says (False for a closed Job)."""
+    ids in publication order, none of a closed thread (`turn`). The Jobs list's MAIL column, the TUI's Messages tab
+    and `status` all read this; `owed` as `turn` says (False for a closed Job)."""
     threads = records(discussion if isinstance(discussion, dict) else {"posts": []}).values()
     turns = [turn(rows, owed) for rows in threads]
     return dict(total=sum(len(rows) for rows in threads), new=[one for held in turns for one in held["for_us"]],

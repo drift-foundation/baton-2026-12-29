@@ -1284,6 +1284,11 @@ def _worker_plan(document, place, target, distro, coming, recorded, *, base, str
     else:
         unpack, new_distro, new_context = None, str(target["directory"] / "distro"), str(context)
     state = layout(base)["images"]
+    # 0AS round 3: THE ONE CLASSIFICATION (`installed_worker.images_of`), over the records upgrade-runtime reads for
+    # this plan's source (`installed_worker.builds_of`): a team image is kept on every path, fallbacks included.
+    from tools import installed_worker
+    images = installed_worker.images_of(document["destination"], distro, state)
+    kept = images.team_workers(deployment)
 
     def by_hand(build, rows, source=new_context):
         return _by_hand(place, unpack, new_distro, source, build, rows,
@@ -1291,9 +1296,10 @@ def _worker_plan(document, place, target, distro, coming, recorded, *, base, str
                         lambda argv: spoken(coming, argv))
 
     def rows(image):
-        return [dict(worker=w["worker_id"], from_image=w["deployment"]["image_digest"],
-                     image=image(w["deployment"]["provider_contract"]["selection"]["provider"]),
-                     cli_build=w["deployment"]["provider_contract"]["selection"]["cli_build"]) for w in workers]
+        # 0AS: a worker on a team image (`kept`) is selected at its own image (`policy.kept`), never Baton's.
+        providers = {w["worker_id"]: w["deployment"]["provider_contract"]["selection"]["provider"] for w in workers}
+        return [row if row["worker"] in kept else dict(row, image=image(providers[row["worker"]]))
+                for row in policy.kept(deployment, "")["workers"]]
     if not (context / "CONTEXT.json").is_file():
         commit = target["commit"]
         build = ["in <that checkout> of " + commit + ", in v12/: " + " && ".join(
@@ -1326,7 +1332,7 @@ def _worker_plan(document, place, target, distro, coming, recorded, *, base, str
     # every adapter unchanged, and the instances kept the previous release's images under the new host. Each worker image's Baton
     # files are judged against the target's worker-context (`installed_worker.stale`: release and team images
     # alike, by their files); a stale one is replaced exactly as a changed adapter is.
-    from tools import installed_worker, worker_image_upgrade
+    from tools import worker_image_upgrade
     try:
         stale = installed_worker.stale(deployment, context, read=read_image)
     except installed_worker.Unreadable as failure:
@@ -1344,11 +1350,17 @@ def _worker_plan(document, place, target, distro, coming, recorded, *, base, str
     if stale:
         print("stale worker images under " + target["label"] + ": " + worker_image_upgrade.stale_named(stale),
               file=stream)
-    print("building " + target["label"] + "'s worker images for " + ", ".join(moved) + "; every provider worker ("
-          + ", ".join(w["worker_id"] for w in workers) + ") moves to them, a worker on a team image too (rebuild "
-          "that image on the new reference and switch back with pool upgrade-image)", file=stream)
+    # 0AS (owner ruling 2026-12-24): A TEAM IMAGE IS NEVER MOVED to a plain one -- it lacks the team's toolchain. A
+    # worker whose image Baton did not build keeps its image; stale, it is held NOT READY
+    # (`runtime_upgrade._current_images` records the hold) with its rebuild and switch printed filled in. Round 3:
+    # classified by `installed_worker.images_of` from the plan's own source, exactly as upgrade-runtime classifies.
     identity = worker_image_context.digest(context / "CONTEXT.json")
     state = state / identity[:16]
+    team = [row for row in stale if row["worker_id"] in kept]
+    print("building " + target["label"] + "'s worker images for " + ", ".join(moved) + "; every provider worker on "
+          "one of Baton's images (" + (", ".join(w["worker_id"] for w in workers if w["worker_id"] not in kept)
+                                       or "none") + ") moves to them"
+          + ("; a worker on a team image keeps it (" + ", ".join(sorted(kept)) + ")" if kept else ""), file=stream)
     install = [str(Path(distro) / COMMAND), "pool", worker_image_install.VERB, "--request-id", "<new-uuid>",
                "--state", str(state), "--context", str(context)]
     shown = _shown([new_distro + "/" + COMMAND, *install[1:-1], new_context])
@@ -1361,8 +1373,15 @@ def _worker_plan(document, place, target, distro, coming, recorded, *, base, str
         record = worker_image_install.read(state / worker_image_install.RECORD) if done.returncode == 0 else None
         if record is None:
             raise worker_image_install.InstallRefusal((done.stderr or done.stdout)[-600:].strip())
-        selected = policy.plan(deployment, record, context)
-    except (worker_image_install.InstallRefusal, policy.UpgradeRefusal) as failure:
+        # 0AS: a worker on a team image is selected at its own image and CLI build, never the release's.
+        moving = policy.plan(dict(deployment, workers=[w for w in deployment["workers"] if w["worker_id"] not in kept]),
+                             record, context)["workers"]
+        rows_of = {row["worker"]: row for row in moving}
+        selected = policy.kept(deployment, _kept_context(context, state))
+        selected["workers"] = [rows_of.get(row["worker"]) or row for row in selected["workers"]]
+        holds = [images.hold(one, selected["source"]) for one in team]
+    except (worker_image_install.InstallRefusal, policy.UpgradeRefusal, worker_image_context.ContextRefusal,
+            installed_worker.Unreadable, OSError) as failure:
         raise ReleaseRefusal(
             "building " + target["label"] + "'s worker images for " + ", ".join(moved) + " failed (" + str(failure)
             + "); nothing was stopped. Its build logs are " + str(state) + "/<provider>.log. Retry with "
@@ -1372,7 +1391,8 @@ def _worker_plan(document, place, target, distro, coming, recorded, *, base, str
     # it: a missing (pruned) image, another installed tree, another CLI build
     # or another in-image adapter refuses here, with the stack still serving.
     try:
-        policy.qualify_plan(deployment, selected, {w["worker_id"]: realize(policy.probe_operand(w)) for w in workers})
+        policy.qualify_plan(deployment, selected, {w["worker_id"]: realize(policy.probe_operand(w)) for w in workers},
+                            held={row["worker_id"] for row in team})
     except (policy.UpgradeRefusal, pool.PoolRefusal, installed_worker.Unreadable, OSError, ValueError) as failure:
         raise ReleaseRefusal(
             "the worker images built for " + target["label"] + " do not qualify (" + str(failure)[:600]
@@ -1383,7 +1403,23 @@ def _worker_plan(document, place, target, distro, coming, recorded, *, base, str
     _write_json(plan_place, selected)
     print("worker images " + ", ".join(sorted({r["image"][:19] for r in selected["workers"]}))
           + " for " + str(len(selected["workers"])) + " workers", file=stream)
+    for one in holds:
+        print(worker_image_upgrade.hold_finding(place, one, document["command"]), file=stream)
     return plan_place
+
+
+def _kept_context(context, state):
+    """0AS (review r1 item 1): the release's worker-context, kept beside the images built from it (`state`), so a held
+    worker's printed `pool upgrade-image --source` still exists after this deploy removes what it unpacked."""
+    kept = Path(state) / WORKER_CONTEXT
+    if not (kept / "CONTEXT.json").is_file():
+        copying = Path(tempfile.mkdtemp(prefix=".worker-context-", dir=state))
+        shutil.copytree(context, copying / WORKER_CONTEXT, ignore=shutil.ignore_patterns("__pycache__"))
+        from baton_v12 import durable
+        durable.move(copying / WORKER_CONTEXT, kept)  # one rename onto an absent name: whole or not at all
+        shutil.rmtree(copying, ignore_errors=True)
+    worker_image_context.verify(kept)
+    return kept
 
 
 def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None, read_image=None):

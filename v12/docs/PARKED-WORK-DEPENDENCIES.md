@@ -185,6 +185,12 @@ the edge or the late addition refuses. After selection only removals are allowed
 while the dependent is waiting to begin execution. This preserves the owner's
 explicit removal power without adding new prerequisites to running work.
 
+Superseded 2026-12-25 (owner, PushCoin, Job 0B7; DESIGN "Edges MAY be added"):
+a nominated dependent with no allocation also accepts an addition while another
+unmet edge still holds it, checked in the Authority transaction that inserts the
+edge; otherwise the addition refuses, naming that it could start at any moment.
+Moving a gate to a successor is add B->A2, then remove B->A.
+
 For B→A reject B=A and any active path A→…→B. Traverse the active graph, including
 selected Works, inside the same Authority transaction as insertion. Return the
 cycle path. Concurrent opposite edges must yield at most one success. Any exposed

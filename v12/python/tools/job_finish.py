@@ -336,7 +336,7 @@ def complete_run(pin, rest, *, authority, selector, clock=None):
                     + ", message " + json.dumps(replayed.get("comment")) + "); rerun with a new --request-id, or omit it; nothing was done")
     run = job_command.current_run(pin, selector, clock=clock, verb=("job", "complete-run"), explicit=args.run, authority=authority)
     if run is None:
-        _refuse("Job " + job + " has no Run, so there is nothing to complete; nothing was done")
+        raise job_command.no_run_refusal(job, "there is nothing to complete", place)
     if run in runs["host"]:
         job_command._host_run_refusal(pin, [run], ("job", "complete-run"), selector, authority=authority)
     answer = dict(job=job, work_id=pin.work_id, run=run, message=args.message, request_id=request, request_id_generated=generated)
@@ -1113,6 +1113,14 @@ def decisions(pin, rest, *, authority, selector, clock=None):
                                                         "--commit", "<commit>", "--repository", "<repository>"])
                                  + "` (add `--reference refs/heads/main` when main moved past the candidate's base), which closes "
                                  "and archives the Job (0A8)")
+    from baton_v12.job_manager import work_views
+    settled = (work_views.conversation_exits(authority.project_work(pin.work_id), authority.work_discussion(pin.work_id), job,
+                                             selector["path"]) if job_command.runless(pin, selector, runs=runs) else [])
+    if settled:
+        # 0AW (owner 2026-12-25): a Run-less conversation Job whose mail is all closed or answered offers finishing it.
+        answer["due"] = ("Job " + job + " is a mail conversation with no Run, and none of its mail is new for us: finish it "
+                         "with a message, or schedule a Run if the conversation asked for work")
+        answer["exits"] = settled
     print(json.dumps(answer, indent=2, sort_keys=True))
     return 0
 
@@ -1287,6 +1295,9 @@ def _candidate(pin, selector, args, directory, held_directory, clock):
               "shows " + INTEGRATE + " once the review accepts a candidate; rerun this command then")
     runs = job_command.runs_of(pin, selector, clock=clock)
     run = pin.selected_run or (runs["stage"][0] if len(runs["stage"]) == 1 else None)
+    if job_command.runless(pin, selector, runs=runs):
+        # 0AW (review r1): a Job with no Run at all refuses with a Run-less Job's exits, never a null one.
+        raise job_command.no_run_refusal(job, "it has no Baton candidate", selector["path"])
     if run is None or run not in runs["stage"]:
         raise _candidate_refusal("Job " + job + " has no selected scheduled Run (" + str(len(runs["stage"])) + " scheduled Runs), so it has "
                                  "no Baton candidate", [("None", None, "no command produces a candidate for a Job without a selected "

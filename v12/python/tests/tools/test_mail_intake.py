@@ -211,13 +211,37 @@ class Routing(IntakeCase):
         shut = self.arrive(body="Done here", thread=first["thread_id"], closes=True)
         self.receive()
         (work,) = self.mail_jobs()
-        self.assertTrue(mail.turn(self.rows(work, first["thread_id"]))["closed"])
+        state = mail.turn(self.rows(work, first["thread_id"]))
+        # 0B0: closed by them, nothing is for us; their closing message is no question to answer.
+        self.assertEqual((state["closed"], state["for_us"], state["waiting"]), (True, [], []))
+        self.assertEqual(self.snapshot_mail()[work], dict(total=2, new=0, waiting=0))
         reopened = self.arrive(body="Sorry, one more", thread=first["thread_id"])
         self.receive()
         self.assertEqual(self.where(reopened), [work], "an open holder takes it after `closes`")
         state = mail.turn(self.rows(work, first["thread_id"]))
         self.assertEqual((state["closed"], state["reopened_by"]), (False, reopened["message_id"]))
-        self.assertIn(shut["message_id"], state["for_us"])
+        # A later message reopens it and its counts return.
+        self.assertEqual(state["for_us"], [first["message_id"], shut["message_id"], reopened["message_id"]])
+        self.assertEqual(self.snapshot_mail()[work], dict(total=3, new=3, waiting=0))
+
+    def test_our_closing_reply_leaves_nothing_waiting_until_a_later_message_reopens(self):
+        """0B0 (defect 2026-12-24): replies sent with `mail send --closes` kept `waiting` 1 on each Job."""
+        first = self.arrive()
+        self.receive()
+        (work,) = self.mail_jobs()
+        request, _ = self.send("--body", "Version 3; closing", "--job", work, "--reply-to", first["message_id"], "--closes")
+        closing = derived(request, "mail")
+        state = mail.turn(self.rows(work, first["thread_id"]))
+        self.assertEqual((state["closed"], state["for_us"], state["waiting"]), (True, [], []))
+        self.assertEqual(self.snapshot_mail()[work], dict(total=2, new=0, waiting=0))
+        # We reopen it ourselves: our new message waits again.
+        request, _ = self.send("--body", "One more thing", "--job", work, "--reply-to", first["message_id"],
+                               at="2026-12-23T10:05:00.000Z")
+        state = mail.turn(self.rows(work, first["thread_id"]))
+        self.assertEqual((state["closed"], state["reopened_by"], state["for_us"]),
+                         (False, derived(request, "mail"), []))
+        self.assertEqual(state["waiting"], [closing, derived(request, "mail")])
+        self.assertEqual(self.snapshot_mail()[work], dict(total=3, new=0, waiting=2))
 
     def test_five_questions_and_one_reply_covering_four(self):
         first = self.arrive(subject="Five questions", body="Q1")
@@ -420,8 +444,10 @@ class Routing(IntakeCase):
         shown = json.loads(self.run_mail("show", "--job", work))
         self.assertEqual(shown["work_id"], work)
         (thread,) = shown["threads"]
-        self.assertEqual((thread["thread_id"], thread["team"], thread["closed"], thread["for_us"], len(thread["waiting"])),
-                         (first["thread_id"], "other", True, [later["message_id"]], 1))
+        # 0B0: their message closed the thread, so nothing is for us or waiting.
+        self.assertEqual((thread["thread_id"], thread["team"], thread["closed"], thread["for_us"], thread["waiting"]),
+                         (first["thread_id"], "other", True, [], []))
+        self.assertEqual(thread["messages"][-1]["record"]["message_id"], later["message_id"])
         self.assertEqual([one["record"]["dir"] for one in thread["messages"]], ["in", "out", "in"])
         self.assertEqual(thread["messages"][0]["body"], "Q1")
         # Review r2: one outstanding policy -- a closed Job owes nothing (`mail.owes`), here as in every view.

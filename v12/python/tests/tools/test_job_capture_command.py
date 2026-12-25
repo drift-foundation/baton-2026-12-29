@@ -802,9 +802,12 @@ class ParkedCreateAndRevise(test_connected_creation.ConnectedCreationCase):
         with Authority.open_readonly(self.owned['authority_store']) as authority:
             selection = authority.work_selection(work)['selection']
         self.assertEqual((selection['objective_revision'], selection['objective']), (2, 'Revised before scheduling'))
-        with self.assertRaisesRegex(Refusal, 'nominated Run executing objective revision 2, and a Job is revised only while parked'
-                                    '.*run thread ruling ' + self.job + " --instance '<instance.json>'.*job create.*job close"):
+        # 0B6: a live Run refuses the revision, naming the working exits in order: cancel, revise, replace-run.
+        with self.assertRaisesRegex(Refusal, 'Run ' + self.job + ' is live: .*a Job is revised only once its Run has ended'
+                                    '.*cancel Run ' + self.job) as refused:
             self.revise(work, '--objective', 'Too late', '--request-id', request_id())
+        self.assertEqual([one['label'] for one in refused.exception.exits], ['cancel', 'revise', 'replace'])
+        self.assertEqual(refused.exception.exits[0]['command'][1:5], ['job', 'cancel', self.captures[1]['display_id'], '--run'])
         self.assertEqual(self.capture(work)[0]['objective'], 'Revised before scheduling')
         self.assertEqual(self.start(), receipt, 'exact schedule replay keeps the original Run')
 
@@ -996,10 +999,10 @@ class TheInstalledCommand(test_connected_creation.ConnectedCreationCase):
         _, err = self.stack('job', 'revise', shown, '--instance', self.selector, '--objective', 'Too late',
                             '--request-id', request_id(), expected=1)
         said = ' '.join(err.split())
-        self.assertIn('a Job is revised only while parked', said)
-        self.assertIn('run thread ruling ' + self.job, said)
-        self.assertIn('job create', said)
-        self.assertIn('job close ' + shown, said)
+        self.assertIn('a Job is revised only once its Run has ended', said)
+        self.assertIn('job cancel ' + shown + ' --run ' + self.job, said)
+        self.assertIn('job revise ' + shown, said)
+        self.assertIn('job replace-run ' + shown, said)
         self.assertEqual(self.capture(work)[0]['objective'], 'Final text')
 
     def test_07U_job_schedule_names_its_template_and_a_bare_one_carries_the_served_ones(self):

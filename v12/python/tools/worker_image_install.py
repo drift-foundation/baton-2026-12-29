@@ -84,9 +84,18 @@ def reference(provider, identity):
     return f'{REPOSITORY}:{provider}-{identity[:16]}'
 
 
+DOCKER_BUILD = ['docker', 'build']    # THE one spelling of a worker image build (04T)
+
+
 def build_argv(dockerfile, iid, tag):
     """THE one `docker build` argv for a worker image; the context is the cwd."""
-    return ['docker', 'build', '-f', dockerfile, '--iidfile', str(iid), '-t', tag, '.']
+    return [*DOCKER_BUILD, '-f', dockerfile, '--iidfile', str(iid), '-t', tag, '.']
+
+
+def team_build_argv(base, tag, directory):
+    """0AS: a team's own image rebuilt on BASE (INSTALL.md, A team's own worker image) -- printed for the team to run,
+    never run by Baton."""
+    return [*DOCKER_BUILD, '--build-arg', 'BASE=' + base, '-t', tag, directory]
 
 
 def cli_build(text, recipe='recipe'):

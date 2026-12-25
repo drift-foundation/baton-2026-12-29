@@ -2140,6 +2140,13 @@ def admit_replacement(store, binding):
     derived = _snapshot_derived(store, prior['job_id'])
     if derived is None:
         _refuse('replacement predecessor has no exact input snapshot')
+    # 0B6: a successor of a Job revised after its predecessor ended freezes its own revision -- task, manifest and
+    # input identity in its snapshot, objective and revision in its binding (the reservation's `task`,
+    # `tools.job_task.restated`); every other Run inherits its predecessor's.
+    task = reserved.get('task')
+    task_document = prior['task_document'] if task is None else task['task_document']
+    if task is not None:
+        derived = dict(derived, **{key: task[key] for key in ('task_document', 'input_manifest', 'input_digest')})
     _task_agrees(resolution, derived, recorded=True)
     derived = dict(derived, project_source=reserved['source'])
     prior_binding = project_binding_of(store, prior['job_id'])
@@ -2147,6 +2154,11 @@ def admit_replacement(store, binding):
                    operation_id=binding['selection']['operation_id'], **reserved['source'])
     # This is a new admission snapshot, not a rewrite of the first selection.
     project['replacement'] = binding
+    if reserved.get('text') is not None:
+        # 0B6 (owner 2026-12-25): every replacement's binding records the Job's CURRENT objective and revision (the
+        # reservation's `text`), for a captured Job and one created with its first Run alike -- never only what the
+        # predecessor's binding happened to hold.
+        project.update(objective=reserved['text']['objective'], objective_revision=reserved['text']['objective_revision'])
     signature = job_signature('run-replacement.admitted', binding)
     def perform(connection):
         if run_replacement.receipt(store, binding['operation_id'], run_replacement.BIND) != binding:
@@ -2160,7 +2172,7 @@ def admit_replacement(store, binding):
         connection.execute('INSERT INTO template_jobs (job_id,work_id,submission_id,template_version,state,request,request_digest,resolution_digest,resolution,task_document,submission_signature,intended_at,created_at,incarnation) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
             (reserved['job_id'],reserved['work_id'],reserved['submission_id'],resolution['template']['version'],'created',
              json.dumps(operands, sort_keys=True), reserved['request_digest'], templates.resolution_digest(resolution),
-             json.dumps(resolution, sort_keys=True), prior['task_document'], job_signature('submission.record', document), at, at, store.incarnation))
+             json.dumps(resolution, sort_keys=True), task_document, job_signature('submission.record', document), at, at, store.incarnation))
         store.journal_within(connection, f'{SOURCE_SNAPSHOT}:{reserved["job_id"]}', SOURCE_SNAPSHOT,
             job_signature(SOURCE_SNAPSHOT, operands), dict(derived=json.dumps(derived), resolution=json.dumps(resolution)))
         store.journal_within(connection, f'{PROJECT_BIND_KIND}:{reserved["job_id"]}', PROJECT_BIND_KIND,

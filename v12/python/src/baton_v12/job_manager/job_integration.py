@@ -32,7 +32,7 @@ def operation_of(job_id):
 
 def accepted_candidate(store, job_id, operations, control, *, mail=True):
     """This Job's phases and its retained, importable accepted candidate, or a refusal. 092 M3 (plan 3.3): NO FALSE
-    READY -- a cross-team message the Run never handled holds the candidate (`mail_delivery.require_handled`, the
+    INTEGRATE -- a cross-team message the Run never handled holds the candidate (`mail_delivery.require_handled`, the
     rule status reads), with its exits; only declining the candidate (`mail=False`) is not held by it."""
     from . import owner_phase_start, run_replacement
     run_replacement.require_unfenced(store._connection, job_id)

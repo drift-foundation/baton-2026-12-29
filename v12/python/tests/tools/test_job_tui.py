@@ -2090,7 +2090,8 @@ class ParkedVisibility(test_connected_creation.ConnectedCreationCase):
         fed.next = self.snapshot_document()
         read(session)
         self.assertEqual(session.state.job_id, target)
-        self.assertIn('admission incomplete', '\n'.join(session.frame(24, 200).lines))
+        # 0B2: the interrupted creation is its Job's fact: recorded, not yet performed, and how it completes.
+        self.assertIn('QUEUED — its creation request is recorded and not yet performed', '\n'.join(session.frame(24, 200).lines))
         self.start()
         fed.next = self.snapshot_document()
         read(session)
@@ -3575,9 +3576,14 @@ class CompactWorkerHeader(Case):
         detail = summary(doc)
         self.assertEqual(detail[2:6], [f"worker-{index}: IDLE; outstanding bindings: 0" for index in range(4)])
         self.assertTrue(detail[1].startswith("Safe to stop:"))
+        self.assertIn("creation-one: source-unavailable", detail)
+        # 0B2 (owner 2026-12-25): the TUI header says nothing of pending creations (no line, no count); the
+        # admission summary above still counts and lists them.
+        shown = summary(doc, jobs_view=True)
         _, painted = self.header(doc)
-        self.assertEqual(list(painted.lines[5:8]), detail[6:])
-        self.assertIn("pending: 3", painted.lines[3])
+        self.assertEqual(list(painted.lines[5:7]), shown[6:])
+        self.assertNotIn("creation-one", "\n".join(painted.lines))
+        self.assertIn("pending: 2", painted.lines[3])
 
     def test_absent_and_unavailable_admission_do_not_invent_counts(self):
         for admission in (None, dict(unavailable="simulated read failure")):
@@ -5658,10 +5664,10 @@ class ProgressStatusAndLabels(Case):
                                                            and title.startswith(shown[:-1])), (shown, block))
                         self.assertNotEqual(shown, "…")
                     host = next(block for block, (key, _, _) in zip(blocks, session.view.jobs) if key == "host-noted-run")
-                    self.assertEqual(len(host), 2, host)
                     self.assertTrue(host[0].rstrip().endswith(" M HOST"), host)
                     self.assertNotIn("Halfway", host[0])
-                    self.assertEqual(host[1], job_tui.fit_cells(" " * (2 + prefix + 1) + job_observation.index_reason(session.view.job("host-noted-run")[1]), columns))
+                    # 0B2 (owner: never truncate a fact): the sub-row wraps, indented, when it does not fit.
+                    self.assertEqual(host[1:], job_tui._authored(" " * (2 + prefix + 1) + job_observation.index_reason(session.view.job("host-noted-run")[1]), columns))
                     joined = " ".join(" ".join(host).split())
                     if labelled:
                         self.assertTrue("rc.10 pushcoin" in joined or "rc.10 +1" in joined or "+2" in joined, joined)

@@ -66,7 +66,7 @@ def live_reason(jobs, control, authority, *, work_id, run, instance=None):
     # asked by the command before this), never a separate check here.
     # 092 M3 (plan 3.3): A COMPLETED RUN HELD ONLY BY CROSS-TEAM MAIL it never handled (status's `mail.unhandled`,
     # read by the one rule `mail_delivery.unhandled`) is replaced too -- the exit that hold prints; its candidate was
-    # never READY. Its integration is the replacement barrier's own rule (`run_replacement.acceptance`).
+    # never INTEGRATE. Its integration is the replacement barrier's own rule (`run_replacement.acceptance`).
     held_by_mail = bool((job.get("mail") or {}).get("unhandled"))
     if job.get("cancellation") is None and not held_by_mail and not any(stage["state"] in _ENDED_STATES
                                                                           for stage in job["stages"]):
@@ -93,6 +93,28 @@ def live_reason(jobs, control, authority, *, work_id, run, instance=None):
                        "and `attempt diagnostics`, then rerun this replace-run with the same --request-id")
         return reason
     return None
+
+
+def require_ended(jobs, control, authority, *, work_id, run, display=None, instance=None, live=None, refused=None):
+    """THE ONE STANDING CHECK that Run `run`, the Job's current Run, has ENDED so the Job may run again (`job
+    replace-run`) or, 0B6, change first (`job revise`): the cleanup guard (07W, with its exits), then the replacement
+    acceptance (`run_replacement.acceptance`) and the Run's liveness (`live_reason`), in that order. The caller says
+    its own refusals (each an exception to raise): `live(reason)` of a live Run, `refused(said)` of a Run that is not
+    replaced; omitted, replace-run's own. Returns the acceptance."""
+    def refuse(said, own):
+        if own is not None:
+            raise own(said)
+        _refuse(said)
+    cancellation.require_cleaned(jobs, run, control)
+    accepted = run_replacement.acceptance(jobs, authority, work_id=work_id, run=run, display=display)
+    if accepted["selection"] is not None:
+        refuse(accepted["selection"], refused)
+    reason = live_reason(jobs, control, authority, work_id=work_id, run=run, instance=instance)
+    if reason is not None:
+        refuse(reason if live is not None else reason + "; replace-run needs an ended Run", live)
+    if accepted["refusals"]:
+        refuse(accepted["refusals"][0], refused)
+    return accepted
 
 
 def retained_input(jobs, control, *, work_id, run, base):
@@ -195,12 +217,42 @@ def _carried(jobs, control, *, work_id, run, base):
     return retained_input(jobs, control, work_id=work_id, run=lineage[1], base=base)
 
 
-def _successor_resolution(original, successor):
+def _successor_resolution(original, successor, task=None):
+    """The successor's resolution: the original's request on a fresh Run; 0B6: with `task` (`_revised_task`), the
+    Job's current objective revision and the input identity of the task that carries it."""
     request = templates._request_of(original)
-    request["task"] = dict(request["task"], job_id=successor, submission_id="replacement-" + successor)
+    request["task"] = dict(request["task"], job_id=successor, submission_id="replacement-" + successor,
+                           **({"statement": task["statement"]} if task is not None else {}))
+    if task is not None and task["delivery"] is not None:
+        request["source"] = dict(request["source"], input_digest=task["delivery"]["input_digest"])
     # 084B2c: a team template's Run is resolved again from the stages its resolution froze (`templates._pinned_file`).
     return templates.resolve(request, configuration=templates._configuration_of(original),
                              installed=templates._pinned_file(original))
+
+
+def _reserved_operands(reserved):
+    """Every operand of an exact replay, back from its reservation (0B6: its revised `task` and the Job's `text` when
+    it recorded them)."""
+    return dict(expect_revision=reserved["expect_revision"], resolution=reserved["resolution"], source=reserved["source"],
+                retained=reserved["retained"], **{key: reserved[key] for key in ("task", "text") if key in reserved})
+
+
+def _revised_task(jobs, *, run, resolution, current):
+    """0B6: the successor's text when the Job was revised after Run `run` ended, else None: `statement`, the Job's
+    current objective (`current`, `work_views.job_text`), and `delivery`, Run `run`'s own task restated with it
+    (`job_task.restated`) -- None for a Run with no own task (a deployment that composes none delivers its installed
+    task)."""
+    previous = resolution["task"]["statement"]
+    if current["objective"] is None or current["objective"] == previous:
+        return None
+    from tools import job_task
+    created = creation._creation_behind(jobs, run)
+    derived = None if created is None else creation._snapshot_derived(jobs, created["job_id"])
+    delivery = None
+    if created is not None and created["task_document"] is not None and derived and "input_manifest" in derived:
+        delivery = job_task.restated(created["task_document"], derived["input_manifest"], previous=previous,
+                                     statement=current["objective"])
+    return dict(statement=current["objective"], delivery=delivery)
 
 
 def _next_action(jobs, control, authority, binding, display):
@@ -302,23 +354,15 @@ def replace(selector_path, *, job, expect_run, request_id, reason, clock, tier=N
             # changed argument is refused by the reservation's own signature.
             if (reserved["work_id"], reserved["predecessor"], reserved["reason"], reserved["instance_id"]) != (work_id, expect_run, reason, selector["destination"]):
                 _refuse("request id " + request_id + " was used with different arguments")
-            operands = dict(expect_revision=reserved["expect_revision"], resolution=reserved["resolution"],
-                            source=reserved["source"], retained=reserved["retained"])
+            operands = _reserved_operands(reserved)
         else:
             # A NEW ACTION (also a bound request that never reserved): the
             # selection checks apply.
             # 05S round 4 (T1): THE STANDING CHECKS ARE `run_replacement.acceptance`,
             # the one function a printed `job replace-run` is asked of before it
             # is printed. Whether the Run has ended is asked between them, as before.
-            cancellation.require_cleaned(jobs, expect_run, control)  # 07W: the one guard first, with its exits
-            accepted = run_replacement.acceptance(jobs, authority, work_id=work_id, run=expect_run, display=display)
-            if accepted["selection"] is not None:
-                _refuse(accepted["selection"])
-            reason_live = live_reason(jobs, control, authority, work_id=work_id, run=expect_run, instance=selector_path)
-            if reason_live is not None:
-                _refuse(reason_live + "; replace-run needs an ended Run")
-            if accepted["refusals"]:
-                _refuse(accepted["refusals"][0])
+            accepted = require_ended(jobs, control, authority, work_id=work_id, run=expect_run, display=display,
+                                     instance=selector_path)
             # 084B2b (review r1 8): THE SUCCESSOR'S BINDING SET, before anything is recorded -- 084T's feasibility
             # function over the instance's pool at the successor's tier, with its fixes as data.
             from baton_v12.exits import exits_of, refusal as refused
@@ -332,8 +376,15 @@ def replace(selector_path, *, job, expect_run, request_id, reason, clock, tier=N
             successor = str(uuid4())
             kept = _retained_input(jobs, control, work_id=work_id, run=expect_run, base=source["revision"])
             dropped = None if kept is None else untrusted(control, kept)
-            operands = dict(expect_revision=runs["revision"], resolution=_successor_resolution(accepted["resolution"], successor),
-                            source=source, retained=None if dropped is not None else kept)
+            # 0B6 (owner 2026-12-25): THE JOB'S CURRENT TEXT, captured or not (`work_views.job_text`), read once: the
+            # successor executes it and its admission binding records it (`text`), for every replacement.
+            from baton_v12.job_manager import work_views
+            current = work_views.job_text(authority, jobs, work_id)
+            revised = _revised_task(jobs, run=expect_run, resolution=accepted["resolution"], current=current)
+            operands = dict(expect_revision=runs["revision"], resolution=_successor_resolution(accepted["resolution"], successor, revised),
+                            source=source, retained=None if dropped is not None else kept,
+                            text=dict(objective=current["objective"], objective_revision=current["objective_revision"]),
+                            **({"task": revised["delivery"]} if revised is not None and revised["delivery"] is not None else {}))
             try:
                 held, created, _ = owner_request.bound(authority, owner, **request, attached=attached)
             except ContractRefusal as refusal:
@@ -342,8 +393,7 @@ def replace(selector_path, *, job, expect_run, request_id, reason, clock, tier=N
             # bound this id while this one was being checked.
             reserved = None if created else run_replacement.receipt(jobs, request_id, run_replacement.RESERVE)
             if reserved is not None:
-                operands = dict(expect_revision=reserved["expect_revision"], resolution=reserved["resolution"],
-                                source=reserved["source"], retained=reserved["retained"])
+                operands = _reserved_operands(reserved)
         if tier is not None:
             # 05C (SCH-3c): THE OWNER'S TIER FOR THE SUCCESSOR, journalled for
             # the Job before the replacement, so the new Run starts at it (an

@@ -3818,7 +3818,7 @@ def record_verdict(store, *, attachment_id, disposition, profile, port, cutoff=N
     signature = manager_signature("review-line.verdict", operands)
     operation_id = "review-line.verdict:" + attachment_id
     # 084D1: AN INTERMEDIATE CHECKPOINT IS NEVER DELIVERED. Its accepted verdict is recorded (the next producer follows
-    # it) and grants no integration eligibility, so nothing can integrate or read READY on it.
+    # it) and grants no integration eligibility, so nothing can integrate or read INTEGRATE on it.
     eligible = disposition == "accepted" and not intermediate_checkpoint(store, checkpoint["checkpoint_id"])
     found, result = store.replay(operation_id, signature,
                                  kind="review-line.verdict")

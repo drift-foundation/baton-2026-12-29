@@ -429,9 +429,11 @@ def revise_main(argv, *, prog='baton-v12-stack job revise', stream=None):
             request = dict(request_id=args.request_id, verb='job revise', flags=REVISE_FLAGS,
                            arguments=dict(job=work_id, title=args.title, objective=args.objective, tier=args.tier, fit=args.fit),
                            earlier=_earlier_revise(jobs, args.request_id))
+            ended, scheduled = None, None
             if textual:
                 act = lambda: authority.revise_work(owner, work=work_id, operation_id=args.request_id,
-                                                    display_name=args.title, objective=args.objective)
+                                                    display_name=args.title, objective=args.objective, ended_run=ended,
+                                                    scheduled=scheduled)
             else:
                 act = lambda: _parked(authority, work_id, selector_path, args.tier)
             held = owner_request.matched(authority, owner, **request)
@@ -439,9 +441,20 @@ def revise_main(argv, *, prog='baton-v12-stack job revise', stream=None):
             if receipt is None:
                 if not textual:
                     _parked(authority, work_id, selector_path, args.tier)
+                else:
+                    ended = _ended_run(authority, jobs, work_id, selector_path)
+                    if authority.work_capture(work_id) is None:
+                        # 0B6: a Job created with its first Run has no capture; its current text is the Job store's.
+                        from baton_v12.job_manager import work_views
+                        scheduled = work_views.job_text(authority, jobs.store, work_id)
                 held, created, receipt = owner_request.bound(authority, owner, **request, attached=_checked(jobs, args, held),
                                                              act=act)
                 receipt = receipt if created else (authority.operation_result(args.request_id) or act() if textual else shown)
+            if textual and receipt.get('home') == 'job-store':
+                # 0B6: an uncaptured Job's revision, decided by the Authority, is journalled beside its Run text (once;
+                # a retry replays it).
+                from baton_v12.job_manager import work_views
+                work_views.record_revision(jobs.ensure(), receipt)
             receipt = dict(receipt, **_recorded(jobs, _asked(held, work_id, args.request_id)))
         except ContractRefusal as refusal:
             raise command_errors.relayed(refusal, refusal.message + '; nothing was recorded') from refusal
@@ -566,6 +579,39 @@ def _parked(authority, work, selector_path, tier=None):
                       'retry a scheduled Job at another tier with '
                       + step('replace_tier', job=shown, instance=selector_path, run=run or '<run>', tier=_or(tier, '<tier>')))
     return dict(work_id=work_id, display_id=authority.work_display_id(work_id))
+
+
+def _ended_run(authority, jobs, work_id, selector_path):
+    """0B6 (owner 2026-12-25): the Job's current Run when it has ENDED (`replace_run.require_ended`, the one standing
+    check `job replace-run` asks), so the Authority revises the Job and the next Run executes the new revision. None
+    when the Job has no Run, or one the Authority refuses on its own (a DONE Run, no Job store). A live Run refuses
+    here naming the working exits (`objective_revision.live_run`: cancel it -- or withdraw a replacement not admitted
+    yet -- revise, replace-run); so does a first Run still waiting to take its base (0AK's refusal)."""
+    from baton_v12.authority import objective_revision
+    from baton_v12.job_manager import job_words
+    runs = authority.job_runs(work_id)
+    if runs['selected_job_id'] is None or jobs.store is None or runs['satisfying_job_id'] is not None:
+        return None
+    run, shown = runs['selected_job_id'], authority.work_display_id(work_id) or work_id
+    if runs['history'] and runs['history'][-1]['disposition'] == 'replacement-pending':
+        # A replacement not admitted yet has no submission to cancel: its exit is the withdrawal.
+        raise objective_revision.live_run(shown, run, instance=selector_path, pending=runs['history'][-1]['predecessor'])
+    from baton_v12.job_manager import creation_requests
+    from tools import start_work
+    scheduled = creation_requests.scheduled_for(jobs.store, work_id)
+    if scheduled is not None and scheduled['job_id'] == run:
+        # A `--source-base ready` first Run still waiting to take its base has nothing to cancel yet (0AK's refusal).
+        raise start_work.waiting_refusal(shown, scheduled, selector_path, 'nothing was revised')
+    from baton_v12.worker_manager import ControlStore
+    from tools import replace_run
+    from tools.job_manager import _utc_clock
+    with ControlStore.open_readonly(jobs.selector['control_store'], incarnation='owner-job-revise', clock=_utc_clock()) as control:
+        replace_run.require_ended(jobs.store, control, authority, work_id=work_id, run=run, display=shown,
+                                  instance=selector_path,
+                                  live=lambda reason: objective_revision.live_run(shown, run, reason, selector_path),
+                                  refused=lambda said: job_words.successor_refusal(said + ', so its Job is not revised',
+                                                                                   shown, selector_path))
+    return run
 
 
 def _tier_fit_text(receipt):

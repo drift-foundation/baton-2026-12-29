@@ -173,7 +173,8 @@ and prints itself to rerun once that is repaired. The manager says it once per r
 
 **Turn state** is derived from a thread's records (`mail.turn`): the messages for us are the incoming ones no later
 outgoing message answers (`in_reply_to`), the ones waiting are the outgoing ones not answered, and the thread is
-closed when its last message closes it. M4 shows it ("Seeing the mail").
+closed when its last message closes it. A closed thread has nothing for us or waiting, whichever side closed it; a
+later message reopens it and its counts return. M4 shows it ("Seeing the mail").
 
 ## Seeing the mail
 
@@ -193,7 +194,7 @@ the TUI list and Messages tab, `mail show --job`) reads this one rule (`mail.owe
   mail message names its message id (what `mail send --reply-to` takes), its thread and its turn (`for us`,
   `waiting for TEAM`, `answered`; none on a closed Job; `closes the thread`, `reopens the thread`) and each attempt it reached: `delivered to N` (at launch), `published to N` (into its exchange
   during its turn; its phase-start page is not its turn), `handled by N` (its catch-up report). A received message the Run never handled says `not handled
-  by this Run (holds READY)`. A Job without a Run says `Mail: 3 messages, 1 new for us` in its information.
+  by this Run (holds INTEGRATE)`. A Job without a Run says `Mail: 3 messages, 1 new for us` in its information.
 - **`mail show --job J`.** The Job's whole mail conversation as JSON, thread by thread: the thread, the other team,
   `for_us`, `waiting`, `closed`, `reopened_by` and every message whole with its record. A read.
 - **`status`.** One line by the counts, when there is mail or a mailbox is set up:
@@ -218,6 +219,8 @@ the TUI list and Messages tab, `mail show --job`) reads this one rule (`mail.owe
 | Received | unchanged | `5/5` blinking; `5 for us in 1 Job` |
 | One reply answering all five | the Job still `5/0`; `1 waiting intake` | `6/0`; `1 waiting for other teams` |
 | The reply received | `6/1` blinking; `1 for us in 1 Job` | unchanged |
+| A reply closing the thread (`--closes`) | `7/0`; nothing waiting | `1 waiting intake` |
+| The closing reply received | unchanged | `7/0`; nothing for us or waiting |
 
 "Waiting intake" counts every entry in the mailbox's `new/`, including one already recorded on a Job whose intake
 stopped before moving it to `done/`. The serving manager receives them, or `mail receive` does while the stack is
@@ -275,7 +278,7 @@ in its turn's prompt. A prompt too long for one provider argument (more than 128
 provider's standard input instead (Claude `--print` with no prompt operand, Codex `exec -`); nothing is refused for
 its length. A turn with no mail is composed exactly as before.
 
-**No false READY.** Holding the mailbox's intake lock (the one `mail receive` and the serving manager's intake take,
+**No false INTEGRATE.** Holding the mailbox's intake lock (the one `mail receive` and the serving manager's intake take,
 so no message is received in between) from just before the delivery review's verdict is recorded until it is,
 every post the Job holds is published to the Run and the Authority position is recorded with the verdict as the
 cutoff, once; status, integration and a recovery compare each message's Authority position with that recorded
@@ -289,7 +292,7 @@ does later, goes to the Job's next Run. While held, status shows DECISION and th
 (`job finish`, integration recording) with exits: `mail settle` per message, and `job replace-run W --expect-run R …`
 only while that command would admit the Run (the Run is the current selection; the new Run gets the messages at
 launch). While a replacement is in progress the Run stays held and DECISION, names the replacement Run, and offers
-only `mail settle`; settling the last message does not make it READY while the replacement is pending (integration
+only `mail settle`; settling the last message does not make it INTEGRATE while the replacement is pending (integration
 still refuses it): it stays DECISION and offers `job withdraw-replacement` until the replacement is admitted. Once
 the replacement supersedes it, the Run owes nothing:
 

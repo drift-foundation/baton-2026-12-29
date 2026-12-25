@@ -862,7 +862,7 @@ def materialized(store, stages=None, *, job_ids=None, holders=()):
                 "stage": stage, "episode": live, "manual_phase": selections.get(stage["job_id"]),
                 # 084B3: whether this stage is a review by its frozen kind, the one predicate a response
                 # dependency reads (`native_handoffs.response_satisfies_dependency`); 084B2c: and whether it is the
-                # Job's delivery review, the one answer READY is read from (`job["delivery_review"]`).
+                # Job's delivery review, the one answer INTEGRATE is read from (`job["delivery_review"]`).
                 **roles,
                 "recovery_gate": execution_gate(store, stage["job_id"]),
                 "same_job_recovery": same_job_recovery.current(store, stage["job_id"]),
@@ -2134,7 +2134,7 @@ def _status(store, operations, *, observed_at, job_ids=None, holders=()):
             elif done:
                 job['design_approval'] = {'epoch': 0, 'receipt': None, 'opened': None, 'launched': None, 'design': done, **named}
         # 084B2c (review r1 3): the key of the review whose verdict delivers this Job (`native_handoffs.review_roles`,
-        # by its frozen records; None when it has none), so a reader takes READY from that stage whatever its key.
+        # by its frozen records; None when it has none), so a reader takes INTEGRATE from that stage whatever its key.
         job["delivery_review"] = delivered.get(job['job_id'])
         # 092 M3: the Run's cross-team mail holds -- a launch held on a conversation too long for one phase input,
         # and (plan 3.3) the messages a Run with an accepted delivery verdict never handled -- with their exits.
@@ -2264,10 +2264,10 @@ def _mail_facts(store, operations, job):
     """092 M3: `{held (with its `reason`), unhandled, exits}` for one Run, each member only when it applies; {} for a Run with neither.
     `held` only while the held attempt is a current attempt of a stage (the phase was not started again);
     `unhandled` is asked (`mail_delivery.unhandled`, through the operations' control read) only of a Run whose
-    delivery review recorded an accepted, importable verdict -- the one READY would otherwise be read from. A
+    delivery review recorded an accepted, importable verdict -- the one INTEGRATE would otherwise be read from. A
     superseded or cancelled Run owes neither. WHILE ITS REPLACEMENT IS IN PROGRESS (09T: `run_replacement.pending`,
     the one predicate integration refuses on) an accepted Run keeps its DECISION independently of mail -- settling
-    its last message does not make it READY -- and `replacement` names that Run with its own exits
+    its last message does not make it INTEGRATE -- and `replacement` names that Run with its own exits
     (`mail_delivery.replacement_exits`); the replacement exit, already taken, is not offered again. `exits` are the
     standing ones; the replacement is added where it would be accepted (`mail_delivery.exits_now`, with the Authority)."""
     from . import mail_delivery, run_replacement

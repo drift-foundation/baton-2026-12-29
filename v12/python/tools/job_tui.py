@@ -30,8 +30,10 @@ import threading
 import shlex
 import textwrap
 import time
+import weakref
 
 from baton_v12.fault_detail import sentence as fault_sentence
+from baton_v12.status_words import INTEGRATE  # 0AQ: the one spelling of the status word a mail hold holds back
 from tools import job_observation, job_viewer
 from baton_v12.job_manager import project_views, work_views, job_archive
 
@@ -1178,7 +1180,7 @@ def _row_name(seen, record):
     return name if isinstance(name, str) and name.strip() else seen["job_name"]
 
 
-def _row_status(record, seen):
+def _row_status(record, seen, spelled=True):
     """0AF (owner 2026-12-24, a view change only): `(status, detail)` of a Jobs-list row, from the model's separate
     fields, never re-split: the status is the model's index headline (`job_observation.index_status`, whole --
     compound statuses as the model composes them -- in `tui_job_headline`'s spelling on a Run's row) asked without
@@ -1186,9 +1188,13 @@ def _row_status(record, seen):
     reason (`index_reason`, the host note among them), "" when the model gives neither."""
     run = seen.get("kind") != "work"
     closed = (seen if seen.get("closed_settled") else {}) if run else job_observation.closed_row(record, {})
-    headline = job_observation.index_status(record if run else dict(record, delivery_evidence=None), dict(seen, closed_evidence=None))[0]
-    said = [closed.get("closed_evidence"), job_observation.index_reason(seen) if run else ""]
-    return (job_observation.tui_job_headline(headline) if run else headline), " · ".join(one for one in said if one)
+    headline, reason = job_observation.index_status(record if run else dict(record, delivery_evidence=None), dict(seen, closed_evidence=None))
+    # 0B2: a Job row's own reason (a pending creation request's sentence) is its sub-row too.
+    said = [closed.get("closed_evidence"), job_observation.index_reason(seen) if run else reason]
+    # 0B2: a held base's exact fix follows its sentence, each command whole on its own line (`fix_lines`).
+    detail = "\n".join(one for one in [" · ".join(one for one in said if one)] + ([] if run else job_observation.fix_lines(seen.get("fix"))) if one)
+    # 0AX: `spelled=False` (`status --until-change`) keeps the model's own word, without the TUI's spelling.
+    return (job_observation.tui_job_headline(headline) if run and spelled else headline), detail
 
 
 def _list_columns(view, columns, prefix_width):
@@ -1402,7 +1408,13 @@ def _list_rows(state, view, columns):
             pulse = [one for one in pulse if one[0] != line_at or one[2] <= len(block[0])]
         own.append(len(block))
         if detail:
-            block.append(fit_cells(" " * len(mark) + detail, columns))
+            # 0B2 (owner: never truncate a fact): the sub-row wraps, indented, when it does not fit.
+            for line in detail.split("\n"):
+                if job_observation.is_command_fact(line):
+                    # 0B2 r3: a held base's fix is a command -- never wrapped as prose (`command_lines`, as other exits).
+                    block.extend(command_lines(*job_observation.split_command_fact(line), columns, indent=len(mark)))
+                else:
+                    block.extend(_authored(" " * len(mark) + line, columns))
         blocks.append(block)
         line_at += len(block)
     return blocks, selected, highlights, pulse, own
@@ -1521,23 +1533,39 @@ STEP_TITLES = ("#", "PHASE", "WORKER", "STARTED", "TOOK", "STATUS", "OUTCOME")
 STEP_WIDTHS = (3, 28, 22, 11, 10, 32)     # each column's most cells; OUTCOME takes the rest of the row
 
 
-_MADE = {}       # 09R: `_kept`'s answers, by what they were made from
+_MADE = {}       # 09R: `_kept`'s answers, by what they were made from: key -> (reading, answer), least recently used first
+_MADE_MOST = 8192
+_READING = [lambda: None]   # 0B4: (a weak reference to) the snapshot whose reading `_kept` holds answers of
 
 
 def _kept(name, reading, make, *also):
     """09R: THE one cache of the Details: `make()` made once per READING (the objects a refresh replaces, compared
     by identity; `()` for none) and `also` (hashable values: a width, an id, a content digest, `_content`), then
     kept. What is formatted (a phase's summary and pane, a list row, a message) is keyed by its CONTENT, so an
-    unchanged refresh formats nothing again; only cheap composition is keyed by the reading."""
+    unchanged refresh formats nothing again; only cheap composition is keyed by the reading. 0B4: bounded: answers
+    of a reading go when the next reading arrives (`_new_reading`), and past `_MADE_MOST` answers the least
+    recently used goes, so content shown again after another tab is still kept."""
     key = (name, tuple(map(id, reading))) + also
-    made = _MADE.get(key)
+    made = _MADE.pop(key, None)
     if made is not None and all(one is other for one, other in zip(made[0], reading)):
+        _MADE[key] = made
         return made[1]
-    if len(_MADE) >= 8192:
-        _MADE.clear()
     answer = make()
     _MADE[key] = (reading, answer)
+    while len(_MADE) > _MADE_MOST:
+        del _MADE[next(iter(_MADE))]
     return answer
+
+
+def _new_reading(snapshot):
+    """0B4: `snapshot` is the reading now shown (adopted by `Session.poll`, painted by `frame`). On a new one,
+    `_kept` drops every answer made from a reading: a refresh replaces its objects, so none is asked for again,
+    and keeping one would keep its whole superseded snapshot alive. Content answers stay (`_MADE_MOST`)."""
+    if _READING[0]() is snapshot:
+        return
+    _READING[0] = weakref.ref(snapshot)
+    for key in [key for key, made in _MADE.items() if made[0]]:
+        del _MADE[key]
 
 
 def _content(*values):
@@ -1930,7 +1958,7 @@ def _message_items_of(view, held):
             if parts:
                 what += states.get(parts[0]["message_id"], "")
             if parts and parts[0]["message_id"] in unhandled:
-                what += " · not handled by this Run (holds READY)"
+                what += " · not handled by this Run (holds " + INTEGRATE + ")"
             items.append(dict(id=parts[0]["message_id"] if parts else post.get("operation_id"), at=str(post.get("recorded_at") or ""),
                               who=str(post.get("author") or "unknown"), what=what, body=parts[1] + "\n\n" + parts[2] if parts else body))
     return sorted(items, key=lambda one: one["at"]), notes
@@ -2230,7 +2258,9 @@ def _work_details(view, held, columns):
     (`step`) and the paint (`frame`) both read this one list."""
     seen = held[1]
     status = _status_lines(held[2], _row_labels(seen, held[2]), view.observed_at, columns)
-    return _detail_lines(seen['details'][:2], columns) + status + _detail_lines(seen['details'][2:], columns)
+    # 0B2: a pending creation's fix commands, whole (`work_row_said`; its sentence is the Reason line).
+    fixes = job_observation.work_row_said(dict(seen, headline_reason=''))
+    return _detail_lines(seen['details'][:2], columns) + status + _detail_lines(seen['details'][2:] + fixes, columns)
 
 
 def _information(view, held, columns):
@@ -2461,6 +2491,7 @@ def _worker_lines(document, columns):
 
 def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=()):
     """The whole screen (`_frame`), its current view's tab marked (083)."""
+    _new_reading(snapshot)
     return _with_tab(_frame(state, snapshot, now, wall_now, rows, columns, view=view, blink=blink))
 
 
@@ -2540,7 +2571,7 @@ def _frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=()
                 *saying, _cut(project_views.filter_label(snapshot.document or {}, state.project) + "; Jobs: " + state.archive, columns)]
         head[-1] = _cut(head[-1] + '; ' + work_views.availability(snapshot.document or {}), columns)
         from baton_v12.job_manager.admission_drain import summary
-        admission = job_observation.admission_header(snapshot.document or {}, summary(snapshot.document or {}))
+        admission = job_observation.admission_header(snapshot.document or {}, summary(snapshot.document or {}, jobs_view=True))
         head.extend(_cut(line, columns) for line in admission)
         notices_at = len(head)      # 05S: where the temp-space notices go, once the rest of the head is known
         filter_at = notices_at - 1 - len(admission)
@@ -2849,6 +2880,7 @@ class Session:
         if self._closed or self._reader is None or self._reader.is_alive():
             return False
         self._display = self._results.get_nowait()
+        _new_reading(self.snapshot)
         self._reader = None
         self.read_at = self.clock()
         self._observe_headlines()

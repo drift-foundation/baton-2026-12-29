@@ -85,9 +85,7 @@ def require_ready(store, job_id):
         raise ContractRefusal('refused', 'precondition', held['state'])
 
 
-def evaluate(store, authority, work_id):
-    from .projection import _observing_outside_a_boundary
-    _observing_outside_a_boundary(store, "Work prerequisite evaluation")
+def _evaluated(store, authority, work_id):
     graph = authority.prerequisites(work_id)
     details = []
     for edge in graph['edges']:
@@ -108,16 +106,86 @@ def evaluate(store, authority, work_id):
             selected = authority.work_selection(edge['requires'])
             bound = creation.project_binding_of(store, job_id)
             if runs['revision'] <= 1 and selected and selected['activation'] and bound == selected['selection'] and submission.stages_of(store, job_id) and all(row['work_id'] == edge['requires'] for row in submission.stages_of(store, job_id)):
-                # Read legacy completion without mutating a read-only Authority.
-                # refresh imports the satisfying reference through its owner.
-                done = successful_done.receipt_of(store, job_id)
-                reason = 'DONE' if done else 'not DONE'
+                # A Job-store DONE not yet copied to Authority is not DONE here;
+                # refresh copies it through its owner (`record_satisfying`).
+                reason = 'DONE, awaiting its Authority record' if successful_done.receipt_of(store, job_id) else 'not DONE'
             else:
-                reason = 'not DONE' if bound and 'replacement' in bound else 'Job association unavailable or admission incomplete'
-        details.append(dict(edge_id=edge['edge_id'], work_id=edge['requires'], job_id=job_id, done=done, reason=reason))
+                reason = ('not DONE' if bound and 'replacement' in bound
+                          else _not_started(store, authority, edge['requires']) or 'Job association unavailable or admission incomplete')
+        else:
+            # 0B2 review r1: scheduled `--source-base ready` while a manager serves -- recorded, not yet nominated.
+            reason = _not_started(store, authority, edge['requires']) or reason
+        details.append(dict(edge_id=edge['edge_id'], work_id=edge['requires'], display_id=shown_id(authority, edge['requires']),
+                            job_id=job_id, done=done, reason=reason))
+    return graph, details
+
+
+def evaluate(store, authority, work_id):
+    from .projection import _observing_outside_a_boundary
+    _observing_outside_a_boundary(store, "Work prerequisite evaluation")
+    # 0B7 (owner 2026-12-25): DONE is Authority's satisfying record only (`successful_done.record_satisfying`'s copy),
+    # read with the edges in ONE Authority snapshot -- the facts `prerequisites.add` decides on, so a Job is never
+    # ready on a graph an addition has already grown. A Job-store receipt alone waits for its copy.
+    # Authority's own read transaction (each nested reader joins it), as `record_satisfying` reaches its owner.
+    graph, details = authority._core._store.read_snapshot(lambda: _evaluated(store, authority, work_id))
     blocked = [one for one in details if one['done'] is None]
     return dict(graph=graph, prerequisites=details, ready=not blocked,
-                reason='; '.join(one['work_id'] + ': ' + one['reason'] for one in blocked) or 'prerequisites complete')
+                reason='; '.join(one['display_id'] + ': ' + one['reason'] for one in blocked) or 'prerequisites complete')
+
+
+# 0B2 (owner 2026-12-25): a prerequisite whose own first Run is a pending `--source-base ready` request (nominated,
+# not yet created) is not started yet -- never "admission incomplete", which stays for the truly unavailable case.
+NOT_STARTED = 'not started yet (waits on its own prerequisites)'
+NOT_STARTED_BASE = 'not started yet (waits to take its declared base)'
+NOT_STARTED_PENDING = 'not started yet (its creation request is pending)'
+_NOT_STARTED = (NOT_STARTED, NOT_STARTED_BASE, NOT_STARTED_PENDING)
+
+
+def shown_id(authority, work_id):
+    """0B2: how a Job is named to the team: its display id; one that has none says so (never the raw Work id as if
+    it were its name)."""
+    return authority.work_display_id(work_id) or 'Job ' + work_id[-8:] + ' (no display id)'
+
+
+def _not_started(store, authority, work_id):
+    """0B2: why prerequisite WORK_ID, whose first Run is a pending creation request, has not started -- a `--source-base
+    ready` one's own prerequisites (read the same way, never cyclic: the graph refuses cycles) or its base; any other
+    one's pending request -- else None."""
+    from . import creation_requests
+    held = creation_requests.pending_for(store, work_id)
+    if held is None:
+        return None
+    if 'source_base' not in held['request']:
+        return NOT_STARTED_PENDING
+    return NOT_STARTED_BASE if evaluate(store, authority, work_id)['ready'] else NOT_STARTED
+
+
+def waits_on(evaluated):
+    """0B2: THE phrase naming what a Job waits on, by display id: "waits on 00O", "waits on 00P not started yet
+    (waits on its own prerequisites)", "waits on 00Q (has no nominated Job)", comma-separated."""
+    def one(held):
+        if held['reason'] == 'not DONE':
+            return held['display_id']
+        if held['reason'] in _NOT_STARTED:
+            return held['display_id'] + ' ' + held['reason']
+        return held['display_id'] + ' (' + held['reason'] + ')'
+    return 'waits on ' + ', '.join(one(held) for held in evaluated['prerequisites'] if held['done'] is None)
+
+
+# 0B2: how a `--source-base ready` Job's waiting is said -- composed here once; the hold (`ProjectAdmission.ready_source`)
+# and the Job's row (`creation_requests.job_fact`) both use it.
+MET = 'its prerequisites are met but '
+
+
+def base_held(hold):
+    """0B2: whether a `--source-base ready` hold is about its base (prerequisites met), whatever release wrote it
+    (an older one began "Job 00B's prerequisites are met but")."""
+    return MET[len('its '):] in str((hold or {}).get('message') or '')
+
+
+def waiting_sentence(evaluated):
+    """0B2: "waits on 00O; its first Run starts from the declared base when they are met"."""
+    return waits_on(evaluated) + '; its first Run starts from the declared base when they are met'
 
 
 def refresh(store, authority):
@@ -125,8 +193,12 @@ def refresh(store, authority):
     _observing_outside_a_boundary(store, "Work prerequisite refresh")
     # Resume only requests already authenticated and reserved by the owner.
     from ..authority.catalog import _Owner
-    for job in submission.job_rows(store):
+    # 0B7: every Job-store DONE is copied to Authority BEFORE any Job is evaluated, so readiness (Authority's
+    # record only) follows a DONE in the same pass; a cut between the two writes is redone here.
+    jobs = submission.job_rows(store)
+    for job in jobs:
         successful_done.record_satisfying(store, authority, job['job_id'])
+    for job in jobs:
         for intent in pending(store, job['job_id']):
             try:
                 remove(store, authority, _Owner(**intent['owner']), edge_id=intent['edge_id'], operation_id=intent['request_id'])

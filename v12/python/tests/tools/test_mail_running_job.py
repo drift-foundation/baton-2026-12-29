@@ -688,7 +688,7 @@ class LaunchDelivery(Posting, composed_fixture.HandoffJobCase):
 
 
 class ReadyHold(Posting, traversal.ComposedOneJobCase):
-    """Plan 3.3 end to end: an accepted Run with an unhandled message is not READY; `mail settle` clears it. The
+    """Plan 3.3 end to end: an accepted Run with an unhandled message is not INTEGRATE; `mail settle` clears it. The
     composed one-Job fixture with its Job's own implementation and review only (no managed integration stage), so
     an accepted Run reads INTEGRATE."""
 
@@ -766,7 +766,7 @@ class ReadyHold(Posting, traversal.ComposedOneJobCase):
     def test_rule_c_mail_before_the_acceptance_commits_is_this_runs_and_after_it_the_next_runs(self):
         """RULE C, ONE TABLE: which mail belongs to this Run is decided once, by the review's acceptance itself (09T:
         the cutoff is recorded in the verdict's own transaction). A message recorded before it -- before the ending,
-        as the ending begins, as the verdict is being recorded -- belongs to this Run and holds READY; one recorded
+        as the ending begins, as the verdict is being recorded -- belongs to this Run and holds INTEGRATE; one recorded
         after it -- right after the acceptance commits (where the cutoff used to be read), during the ending's
         cleanup, or before a recovery re-enters the ending -- belongs to the Job's next Run."""
         from baton_v12.authority import Authority
@@ -919,7 +919,7 @@ class EveryOfferedExitRuns(Posting, TestCase):
         view = self.view(case.job)
         self.assertNotEqual(view["headline"], job_observation.READY_FOR_INTEGRATION, view["headline_reason"])
         self.assertEqual(view["headline"], "DECISION", view["headline_reason"])
-        # 09T (C-c): SETTLING THE LAST MESSAGE DOES NOT MAKE IT READY while the replacement is pending: integration
+        # 09T (C-c): SETTLING THE LAST MESSAGE DOES NOT MAKE IT INTEGRATE while the replacement is pending: integration
         # still refuses it (`run_replacement.pending`, the one predicate both read), so status stays DECISION, names
         # the replacement and offers its withdrawal.
         self.run_exit(run["mail"]["exits"][0])

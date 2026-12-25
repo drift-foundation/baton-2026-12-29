@@ -1734,6 +1734,128 @@ class ReplaceRunCommand(TestCase):
         answer = self.command(case)
         self.launched(case, held, first, answer, failed)
 
+    def revise(self, case, objective):
+        """The installed `job revise` (0B6): a new objective revision of the fixture's captured Job."""
+        import json
+        from tools import job_capture_command
+        out = io.StringIO()
+        code = job_capture_command.revise_main(['--work', case.captures[1]['work_id'], '--instance', case.selector,
+                                                '--objective', objective, '--request-id', str(uuid4()), '--json'], stream=out)
+        self.assertEqual(code, 0)
+        return json.loads(out.getvalue())
+
+    def test_0B6_cancel_then_revise_then_replace_run_executes_the_new_revision(self):
+        """0B6 (owner 2026-12-25, PushCoin 01S): once the Job's Run is cancelled, `job revise` is allowed, and the
+        next Run (`job replace-run`) executes revision 2 and launches; the cancelled Run keeps the revision it ran."""
+        import json
+        from baton_v12.job_manager import creation
+        case, held, first, failed = self.cancelled_run()
+        work, authority = first['work_id'], held['composed'].authority
+        ran = authority.work_capture(work)['objective']
+        self.assertEqual(self.revise(case, 'Revised after the cancelled Run')['revision'], 2)
+        # Review r2 (5): an exact replay of the original schedule is the request it was: its original answer.
+        self.assertEqual(case.start(), first)
+        answer = self.command(case, reason='Run the revised objective')
+        reserved = run_replacement.reservations(held['jobs']._connection)[-1]
+        self.assertEqual((reserved['job_id'], reserved['resolution']['task']['statement']),
+                         (answer['run_id'], 'Revised after the cancelled Run'))
+        self.assertEqual(authority.work_selection(work)['selection']['objective_revision'], 1)
+        self.assertEqual(creation.resolution_of(held['jobs'], case.job)['task']['statement'], ran)
+        self.assertEqual(json.loads(creation.job_task_of(held['jobs'], case.job))['instructions'].split('\n')[0], ran)
+        # Review r1 (1, 2, C-a): the successor's OWN task, manifest and input identity carry revision 2, and the
+        # worker is delivered that task before its turn.
+        new = case.driven(held, answer['run_id'])
+        delivered = case.delivered_task(held, new['attempt_id'])
+        self.assertTrue(json.loads(delivered)['instructions'].startswith('Revised after the cancelled Run\n\n'), delivered)
+        self.assertNotIn(ran, delivered)
+        # Review r2 (2): the successor's snapshot and binding freeze revision 2 consistently with its delivery.
+        snapshot = creation._snapshot_derived(held['jobs'], answer['run_id'])
+        self.assertEqual((snapshot['task_document'], snapshot['input_digest']), (reserved['task']['task_document'], reserved['task']['input_digest']))
+        bound = creation.project_binding_of(held['jobs'], answer['run_id'])
+        self.assertEqual((bound['objective'], bound['objective_revision']), ('Revised after the cancelled Run', 2))
+        self.assertEqual(creation.project_binding_of(held['jobs'], case.job)['objective_revision'], 1)
+        self.assertEqual(case.turn(held, 'implementation', new['attempt_id'], answer['run_id']), 0)
+
+    def test_0B6_a_job_created_with_its_first_run_is_revised_once_that_run_ended(self):
+        """Round 3 ruling (r2 3): the rule is every Job's, however it was created. A Job created with its first Run
+        (`job create --schedule`: no capture) whose Run was cancelled is revised (recorded beside its Run text in the
+        Job store, read by `work_views.job_text`), and `job replace-run` delivers revision 2."""
+        import json
+        from baton_v12.job_manager import cancellation, work_views
+        from tests.tools.test_parked_work_nomination import JoinedNomination
+        from tools import job_manager, single_worker
+        case = JoinedNomination('runTest')
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        held = case.deployment()
+        case.capture_pair()  # the instance selector and owner; the captured Jobs stay parked
+        said = io.StringIO()
+        self.assertEqual(job_manager.main(case.argv(task='direct', statement='Direct objective'), stream=said), 0, said.getvalue())
+        created = json.loads(said.getvalue())
+        run, work = created['job_id'], created['work_id']
+        authority = held['composed'].authority
+        self.assertIsNone(authority.work_capture(work))
+        case.adopted(held)
+        actual = single_worker.layout_delivery
+        def refuse_implementation(given, group):
+            if given.get('launch_role') == 'implementation':
+                raise ContractRefusal('policy', 'denied', 'fixture credential registry mode refusal')
+            return actual(given, group)
+        with mock.patch.object(single_worker, 'layout_delivery', side_effect=refuse_implementation):
+            case.driven(held, run, want='exceptional')
+        cancellation.request(held['jobs'], job_id=run, reason='Owner cancels the direct Run')
+        case.ticked(held, rounds=3)
+        from tools import job_capture_command
+        out = io.StringIO()
+        self.assertEqual(job_capture_command.revise_main(['--work', work, '--instance', case.selector, '--objective',
+                                                          'Direct objective, revised', '--request-id', str(uuid4()), '--json'],
+                                                         stream=out), 0)
+        receipt = json.loads(out.getvalue())
+        self.assertEqual((receipt['revision'], receipt['home']), (2, 'job-store'))
+        self.assertEqual(work_views.job_text(held['composed'].authority, held['jobs'], work)['objective'], 'Direct objective, revised')
+        # SIMULATED source boundary: this fixture's ordinary creation records the installed declared base, a commit
+        # its registered source never holds, so only the replacement's source lookup is answered here.
+        with mock.patch.object(run_replacement, '_verify_source'):
+            answer = self.command(case, job=work, expect_run=run, reason='Run the revised objective')
+        reserved = run_replacement.reservations(held['jobs']._connection)[-1]
+        self.assertEqual(reserved['resolution']['task']['statement'], 'Direct objective, revised')
+        # Admitted by the serving manager: the successor's own task -- what its worker is delivered -- is revision 2.
+        # (This fixture's ordinary Run is not launched past admission, revised or not: its declared base is simulated.)
+        case.ticked(held, rounds=3)
+        from baton_v12.job_manager import creation
+        own = json.loads(creation.job_task_of(held['jobs'], answer['run_id']))
+        self.assertTrue(own['instructions'].startswith('Direct objective, revised\n\n'), own)
+        bound = creation.project_binding_of(held['jobs'], answer['run_id'])
+        self.assertEqual(bound['replacement']['job_id'], answer['run_id'])
+        # Round 4 (owner 2026-12-25): the binding carries the Job's current objective and revision, though the
+        # predecessor's (an ordinary creation's) never held either.
+        self.assertNotIn('objective_revision', creation.project_binding_of(held['jobs'], run))
+        self.assertEqual((bound['objective'], bound['objective_revision']), ('Direct objective, revised', 2))
+
+    def test_0B6_revise_with_a_live_run_refuses_naming_cancel_first(self):
+        """0B6: while the Run is live the revision refuses, nothing is recorded, and its exits are the working path in
+        order: cancel that Run, revise the Job, replace the Run."""
+        from tests.tools.test_parked_work_nomination import JoinedNomination
+        case = JoinedNomination('runTest')
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        held = case.deployment()
+        case.capture_pair()
+        first = case.start()
+        case.adopted(held)
+        case.driven(held, case.job)
+        before = held['composed'].authority.work_objective_history(first['work_id'])
+        with self.assertRaises(Refusal) as caught:
+            self.revise(case, 'Too early')
+        said = str(caught.exception)
+        self.assertIn('Run ' + case.job + ' is live: phase implementation is', said)
+        self.assertIn('a Job is revised only once its Run has ended (cancelled, failed or refused): cancel Run ' + case.job, said)
+        self.assertEqual([one['label'] for one in caught.exception.exits], ['cancel', 'revise', 'replace'])
+        shown = held['composed'].authority.work_display_id(first['work_id'])
+        self.assertEqual(caught.exception.exits[0]['command'][1:6], ['job', 'cancel', shown, '--run', case.job])
+        self.assertEqual(caught.exception.exits[2]['command'][1:3], ['job', 'replace-run'])
+        self.assertEqual(held['composed'].authority.work_objective_history(first['work_id']), before)
+
     def test_live_run_is_refused_with_its_reason(self):
         from tests.tools.test_parked_work_nomination import JoinedNomination
         case = JoinedNomination('runTest')

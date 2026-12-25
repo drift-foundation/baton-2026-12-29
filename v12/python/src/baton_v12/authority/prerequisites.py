@@ -44,13 +44,19 @@ def add(core, owner, *, work_id, requires, operation_id):
             raise Refusal('prerequisites require captured Jobs in the same Authority, project and team')
         select_project(core, owner, left['project_uuid'], left['source'])
         select_project(core, owner, right['project_uuid'], right['source'])
-        if work_selection(core, work_id):
-            raise Refusal('cannot add a prerequisite after nomination')
-        _eligible(core, work_id, 'parked')
         edges = core._store.all('SELECT dependent, prerequisite, receipt FROM work_prerequisite WHERE removal IS NULL')
         existing = next((json.loads(e['receipt']) for e in edges if e['dependent'] == work_id and e['prerequisite'] == requires), None)
         if existing:
             return existing
+        if work_selection(core, work_id):
+            # 0B7 (owner 2026-12-25): a nominated Job takes a new edge only while another unmet edge still holds it, read
+            # in THIS transaction: an unmet edge keeps every Run of it unallocated, and its DONE lands in this store.
+            from .run_selection import read as runs_of
+            if not any(e['dependent'] == work_id and runs_of(core, e['prerequisite'])['satisfying_job_id'] is None for e in edges):
+                raise Refusal('Job ' + _shown(core, work_id) + ' could start at any moment; add a prerequisite while it '
+                              'is still gated (or before scheduling)')
+        else:
+            _eligible(core, work_id, 'parked')
         paths = [(requires, [work_id, requires])]
         visited = set()
         while paths:
@@ -67,6 +73,11 @@ def add(core, owner, *, work_id, requires, operation_id):
         core._store.run('INSERT INTO work_prerequisite VALUES (?, ?, ?, ?, NULL)', operation_id, work_id, requires, json.dumps(receipt, sort_keys=True))
         return receipt
     return core._store.replay(operation_id, signature_of('prerequisite.add', dict(work_id=work_id, requires=requires, actor=actor)), act, at=at)
+
+
+def _shown(core, work_id):
+    from . import display
+    return display.display_of(core, work_id) or work_id
 
 
 def edge(core, edge_id):

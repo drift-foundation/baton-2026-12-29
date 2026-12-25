@@ -10604,9 +10604,25 @@ def _tier_map(given):
     return pool_apply.tier_map_of(destination) if destination else None
 
 
+def _image_holds(given):
+    """0AS: {worker id: reason} of each worker an upgrade held on its stale team image (`installed_worker.holds_of`
+    the instance this configuration belongs to); {} for a configuration that names no instance."""
+    from baton_v12.job_manager import model_catalog
+    from tools import installed_worker
+    destination = model_catalog.destination_of(given)
+    if not destination:
+        return {}
+    try:
+        held = installed_worker.holds_of(destination, given["workers"])
+    except installed_worker.Unreadable as failure:
+        raise ContractRefusal("refused", "precondition", str(failure)) from None
+    return {worker: installed_worker.hold_reason(one) for worker, one in held.items()}
+
+
 def _pool_with(given, resolved, catalog):
     from baton_v12.job_manager import model_catalog
     workers = []
+    holds = _image_holds(given)
     for one in given["workers"]:
         deployment = one["deployment"]
         workers.append({**({"provider": deployment["provider_contract"]["selection"]["provider"]} if deployment.get("provider_contract") else {}),
@@ -10617,6 +10633,8 @@ def _pool_with(given, resolved, catalog):
                            if deployment.get("provider_contract") else {}),
                         # 05Q: and its reasoning level with its basis.
                         **({"reasoning_level": level} if (level := worker_reasoning_level(one, catalog)) else {}),
+                        # 0AS: a worker held on its stale team image: frozen here, so no stage is bound to it.
+                        **({"image_hold": holds[one["worker_id"]]} if one["worker_id"] in holds else {}),
                         "worker_id": one["worker_id"],
                         # W385695: AND A PUBLICATION WORKER IS IN THE
                         # PUBLICATION LANE, explicitly. It fell through to

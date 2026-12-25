@@ -986,7 +986,8 @@ def _create(taken, clock, stream):
             # so both spellings of one selection are one request and every
             # durable receipt carries the canonical identity.
             taken.work = authority.resolve_work(taken.work)
-            capture = authority.work_capture(taken.work)
+            from tools import start_work
+            capture = start_work.bound_capture(authority, taken.work)  # 0B6: the revision this schedule binds
         if capture is None or (taken.project is not None and taken.project != capture["project_uuid"]):
             raise ContractRefusal("refused", "precondition", "`job schedule` requires the captured project")
         request.update(schema=creation.START_REQUEST_SCHEMA, capture=capture, project_uuid=capture["project_uuid"])

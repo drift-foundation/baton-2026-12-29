@@ -13,7 +13,7 @@ THREE GUARANTEES, each read from records that already exist, never from a worker
   (`provider_policy.conversation.placed`); a prompt too long for one provider argument travels on stdin.
 * DURING A TURN: a message posted while an attempt runs is an inbox entry of kind `mail.message`
   (`worker_inbox._work_posts`), and the harness's same-session catch-up resumes the turn with it inline.
-* NO FALSE READY (`unhandled`): an incoming message recorded on the Job before the delivery verdict committed --
+* NO FALSE INTEGRATE (`unhandled`): an incoming message recorded on the Job before the delivery verdict committed --
   at or below the Authority position the verdict records in its own transaction (`at_verdict`, `cutoff`, sampled
   under the intake lock) -- holds the Run before
   INTEGRATE until it is handled, and only BY NAME: delivered at a launch of the Run (`conversation.message_ids` of
@@ -215,7 +215,7 @@ def at_verdict(store, authority, job_id, attempt_id):
     is at or below it and holds this Run until handled; one recorded after it is above it and goes to the Job's next
     Run. Every post held now is also published into the Run's inbox journal (`worker_inbox.read`), each with its
     Authority position. Without mail set up nothing can be received: no lock is taken and the Run owes no mail hold
-    (`mailbox` False). Every later reader -- status, the READY guard, integration, a recovery re-entering the ending
+    (`mailbox` False). Every later reader -- status, the INTEGRATE guard, integration, a recovery re-entering the ending
     -- reads the recorded cutoff (`cutoff`), never samples again."""
     from .worker_inbox import read
     box = mailbox(store)

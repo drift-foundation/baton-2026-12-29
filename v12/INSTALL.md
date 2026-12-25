@@ -745,6 +745,32 @@ stopped (`"$baton" pool upgrade-image --instance "$selector" --worker-id <worker
 --from-image <current image ID> --image <new image ID> --cli-build <build>
 --source "$release_dir/worker-context"`, which the finding prints filled in).
 
+**An upgrade never moves a team image.** When a deploy brings new worker
+code, every worker on one of Baton's own
+images (an image a Baton worker-images record names: the runtime's, the
+`--images` directory the workers were added from, any deploy's build; every
+upgrade also keeps them in `config/baton-images.json`) moves to the release's
+image automatically. Deploy and `pool upgrade-image` decide this one way, and no plan -- automatic, hand-written or printed after a
+refusal -- moves a team-image worker onto one of Baton's images. A worker on any other image is on a team image:
+it keeps it. If that image's worker code is stale, the upgrade still completes
+and the instance runs, but the worker is NOT READY and no stage is bound to it:
+deploy and `pool check` say `team image needs
+rebuild on <new reference>` and print the two steps filled in -- rebuild the
+team image on that reference (the `docker build` above, a new `team_tag`), then,
+with the instance stopped, `"$baton" pool upgrade-image --instance "$selector"
+--worker-id <worker> --from-image <current> --image <rebuilt> --cli-build
+<build> --source <release>/worker-context`. Once it runs the rebuilt image the
+hold no longer applies: the next start schedules it again. The switch is
+refused unless the rebuilt image carries the release's worker code and is not
+one of Baton's plain images. When new worker instructions change the stored
+adapters, a held worker's adapter follows them on its kept image, so a hold
+never makes the upgrade refuse. A stage is
+never run on a held worker: a Run whose tier map lets another worker take the
+stage is rebound to it; otherwise it waits as an owner decision naming `pool
+check`, reassignment or cancellation. A deploy keeps the release's
+`worker-context` beside the images it built (`<base>/worker-images/<id>/`), so
+the printed `--source` stays valid after it finishes.
+
 A plan an earlier release's block recorded under `$team_dir/team-images/` is
 not one `pool check` reads. If one of its switches is still pending, finish it
 with that block first. Then paste this block with the same `team_tag` (the tag
@@ -1048,6 +1074,46 @@ them (`job mark-done J --run R ...`, or for a Job with host Runs only the
 dependent's `job prerequisite remove`). A waiting Job whose instance declares no base, or a
 base the project source does not hold, says so in `job status J` with the
 `instance repository update` command that fixes it.
+
+## Waiting for changes (copilots)
+
+A copilot that waits for something to happen uses this, not a watcher of its
+own that reads the status text:
+
+```sh
+"$baton" status --instance "$selector" --until-change --timeout 1800
+```
+
+It reads the snapshot the publisher writes (the stores only when no publisher
+runs, as the TUI does), then waits until mail for us appears or rises, a Job
+appears or disappears, or a Job's status word, phase or route changes. A change
+in a Job's detail alone (a PARKED Job's reason) is not one. Each change is one
+line, such as `0AB: QUEUED -> IN PROGRESS`, `0AC: mail new 0 -> 1` or
+`for us 0 -> 2`; `--json` prints them as `{"changes": [...]}`. `--project`,
+`--archive` and `--for-us` choose the Jobs as for `status`; `--snapshot` reads
+only the publisher's file.
+
+- Exit 0: something changed (printed).
+- Exit 3: `--timeout` seconds passed with no change (`--timeout` alone also
+  waits). Without `--timeout` it waits until a change.
+- Exit 2: the snapshot could not be read; plain `status` says why.
+
+Read the details with `status`, `job status J` or the TUI, then wait again.
+
+A waiting Job's gate can move to a successor. If a's work moves to a new Job
+a2 while b still waits on a, add b's edge on a2 first, then remove its edge on
+a; b then waits on a2 alone:
+
+```sh
+"$baton" job prerequisite add "$b" --requires "$a2" --instance "$selector" --request-id "$(uuidgen -r)"
+"$baton" job prerequisites "$b" --instance "$selector"   # shows the edge ID of b's edge on a
+"$baton" job prerequisite remove "$b" --edge "$a_edge" --instance "$selector" --request-id "$(uuidgen -r)"
+```
+
+A scheduled Job takes a new prerequisite only while another unmet one still
+holds it, so add before you remove. A scheduled Job whose prerequisites are all
+met could start at any moment, and the addition is refused; add edges before
+scheduling. A cycle is always refused.
 
 ## Move to a later release
 

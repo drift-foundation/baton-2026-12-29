@@ -86,6 +86,15 @@ baton-v12-stack job status J --instance I
 baton-v12-stack job prerequisite add J --instance I --request-id K --requires J2
 ```
 
+Add edges before scheduling J. A scheduled J takes a new prerequisite only
+while another unmet one still holds it, so to move its gate from J1 to a
+successor J2, add first and then remove the old edge:
+
+```sh
+baton-v12-stack job prerequisite add J --instance I --request-id K --requires J2
+baton-v12-stack job prerequisite remove J --instance I --request-id K2 --edge EDGE_OF_J1
+```
+
 Discussion alone does not move anything. Posting "please look at this" in a
 thread is not a prerequisite, a decision or a resume.
 

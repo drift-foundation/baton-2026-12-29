@@ -1157,8 +1157,11 @@ def _selector_in(instance_id):
     return candidate if os.path.isfile(candidate) else None
 
 
-def summary(document):
-    """Shared compact read-only presentation; no safety inference in viewers."""
+def summary(document, jobs_view=False):
+    """Shared compact read-only presentation; no safety inference in viewers.
+
+    0B2 (owner 2026-12-25): `jobs_view` -- the TUI header and the human Jobs list -- says NOTHING of pending creation
+    requests (no line, no count): each is its Job's fact, on its row. The admission output counts and lists them."""
     held = document.get("admission_control")
     if held is None:
         return []
@@ -1166,7 +1169,8 @@ def summary(document):
         return ["Admission control: unknown (owner evidence unavailable)"]
     drain = held["drain"]["open"]
     stop = held["stop"]["open"]
-    pending = len(held["requests"]) + len(held["creation_requests"]) + len(held["recovery_requests"])
+    creations = [] if jobs_view else held["creation_requests"]
+    pending = len(held["requests"]) + len(creations) + len(held["recovery_requests"])
     lines = ["Admission: " + ("drained epoch " + str(drain["epoch"]) if drain else "open")
              + "; execution: " + ("stopped epoch " + str(stop["epoch"]) if stop else "open") + "; pending: " + str(pending),
              "Safe to stop: " + ("yes" if held["safety"]["safe_to_stop"] else "no/unknown")
@@ -1189,7 +1193,7 @@ def summary(document):
                      + ("; resume: " + one["resume"] if one.get("resume") else ""))
     for request in held["requests"]:
         lines.append(request["request_id"] + ": " + request["state"])
-    for request in held["creation_requests"]:
+    for request in creations:
         lines.append(request["request_id"] + ": " + ((request.get("hold") or {}).get("code") or request["state"]))
     for request in held["recovery_requests"]:
         lines.append(request["operation_id"] + ": " + ((request.get("status") or {}).get("state") or "accepted"))

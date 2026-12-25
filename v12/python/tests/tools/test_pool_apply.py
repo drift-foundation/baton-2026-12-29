@@ -1528,6 +1528,40 @@ class RemoveAndCheck(InstalledPoolCase):
         self.assertIn("NOT READY worker review-1's image " + current["review-1"] + " cannot be read to compare its "
                       "worker code (docker image inspect exited 1: Error: No such image: ", said)
 
+    def test_0AS_check_names_a_worker_held_on_its_team_image_until_it_is_switched(self):
+        """0AS (owner ruling 2026-12-24): an upgrade that kept a worker on its stale team image recorded a hold
+        (`installed_worker.keep_holds`); `pool check` says NOT READY `team image needs rebuild on <reference>` with
+        the rebuild and the worker's `pool upgrade-image` filled in, while the worker pins that image -- the hold the
+        pool generation carries to scheduling. A worker that moved on (a rebuilt image) is ready again."""
+        from tools import installed_worker
+        self.pair()
+        current = {one["worker_id"]: one["deployment"]["image_digest"] for one in self.configuration()["workers"]}
+        hold = {"worker": "review-1", "provider": "claude", "image": current["review-1"],
+                "reference": "baton-v12-worker:claude-0123456789abcdef", "cli_build": "2.1.9",
+                "source": "/releases/next/worker-context", "problems": ["claude_agent.py differs from worker/claude_agent.py"]}
+        installed_worker.keep_holds(self.state, [hold])
+        with mock.patch.object(installed_worker, "installed", side_effect=AssertionError("no pins: nothing is read")):
+            code, said = self.pool("check", "--instance", self.selector)
+        self.assertEqual(code, 1, said)
+        lines = said.splitlines()
+        at = next(n for n, one in enumerate(lines) if one.startswith("NOT READY team image needs rebuild on "))
+        self.assertEqual(lines[at], "NOT READY team image needs rebuild on baton-v12-worker:claude-0123456789abcdef: "
+                         "worker review-1 stays on its team image " + current["review-1"] + " (claude_agent.py differs "
+                         "from worker/claude_agent.py) and is NOT READY: no stage is bound to it until it runs a team "
+                         "image rebuilt on that reference; fix:")
+        self.assertTrue(lines[at + 1].startswith("Rebuild: rebuild the team image of worker review-1 on "
+                                                 "baton-v12-worker:claude-0123456789abcdef"), lines[at + 1])
+        self.assertTrue(lines[at + 4].endswith(" pool upgrade-image --instance " + shlex.quote(self.selector)
+                                               + " --worker-id review-1 --from-image " + current["review-1"]
+                                               + " --image '<rebuilt>' --cli-build 2.1.9 --source "
+                                               "/releases/next/worker-context"), lines[at + 4])
+        self.assertEqual(len([one for one in lines if one.startswith("NOT READY team image")]), 1, said)
+        # Switched to a rebuilt image, the hold no longer applies.
+        installed_worker.keep_holds(self.state, [dict(hold, image="sha256:" + "8" * 64)])
+        code, said = self.pool("check", "--instance", self.selector)
+        self.assertNotIn("team image needs rebuild", said)
+        self.assertEqual(code, 0, said)
+
 
 class SetVerification(InstalledPoolCase):
     """07Y (Drift P8): `pool set-verification` changes the instance's default verification for Jobs created

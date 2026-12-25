@@ -1,6 +1,7 @@
 """W71877 -- durable pooled implementation and review scheduling."""
 
 import json
+import re
 import threading
 import unittest
 from types import SimpleNamespace
@@ -519,6 +520,63 @@ class StageWorkers(PoolCase):
         scheduler.release(self.jobs, design["assignment_id"], "completed")
         built = reserve(self.jobs, planned(self.jobs, self.attempting(self.jobs, "one/implementation")))
         self.assertEqual(built["worker_id"], design["worker_id"])
+
+
+class ATeamImageHoldIsNeverBound(PoolCase):
+    """0AS (owner ruling 2026-12-24): a worker an upgrade held on its stale team image carries `image_hold` in its
+    pool generation (`stage_execution._pool_with`) and is NOT READY: no stage is bound to it, a stage only it could
+    take is an owner decision naming `pool check` (its rebuild and switch), and a Run bound to it says why. Switched
+    to a rebuilt image, the next generation carries no hold and it is bound again."""
+
+    REASON = "team image needs rebuild on baton-v12-worker:claude-0123456789abcdef"
+
+    def held(self, *ids):
+        return pool(workers=[dict(worker(one, None, "baton." + one, None), **(
+            {"image_hold": self.REASON} if one in ids else {})) for one in ("any-a", "any-b")])
+
+    def chain(self, job_id, kinds=("implementation",)):
+        from .fixtures import planned
+        submit(self.jobs, submission("sub-" + job_id, jobs=[job(job_id, stages=[
+            stage(k, "work:" + job_id, depends_on=[{"job_id": job_id, "kind": before} for before in kinds[:at][-1:]])
+            for at, k in enumerate(kinds)])]))
+        return lambda kind: planned(self.jobs, self.attempting(self.jobs, job_id + "/" + kind))
+
+    def test_the_generation_carries_the_hold_and_a_held_worker_is_never_bound(self):
+        self.assertEqual(scheduler.own_pool(self.held("any-a"))["workers"][0]["image_hold"], self.REASON)
+        first = self.activate(self.held("any-a"))
+        self.assertEqual(scheduler.image_holds(scheduler.active_pool_document(self.jobs)), {"any-a": self.REASON})
+        one = self.chain("one")
+        self.assertEqual(reserve(self.jobs, one("implementation"))["worker_id"], "any-b")
+        # Rebuilt and switched: the next generation carries no hold, and the worker is bound again.
+        self.assertEqual(self.activate(self.held())["generation"], first["generation"] + 1)
+        self.assertEqual(scheduler.image_holds(scheduler.active_pool_document(self.jobs)), {})
+        self.assertEqual(reserve(self.jobs, self.chain("two")("implementation"))["worker_id"], "any-a")
+
+    def test_a_stage_only_held_workers_serve_is_an_owner_decision_naming_pool_check(self):
+        self.activate(self.held("any-a", "any-b"))
+        stage_row = self.chain("one")("implementation")
+        with self.assertRaises(ContractRefusal):
+            reserve(self.jobs, stage_row)
+        decision = scheduler.admission_impossible(self.jobs, stage_row)
+        self.assertEqual((decision["state"], decision["filter"]), ("DECISION", "image-hold"))
+        self.assertRegex(decision["cause"], r"^every implementation worker carrying its frozen profile \([^)]+\) "
+                         r"is NOT READY: any-a: " + re.escape(self.REASON + "; any-b: " + self.REASON) + "$")
+        self.assertEqual(decision["fixes"], [scheduler.HOLD_FIX, scheduler.CANCEL_FIX])
+
+    def test_a_run_bound_to_a_held_worker_is_not_moved_and_says_why(self):
+        self.activate(pool(workers=[worker("any-a", None, "baton.any-a", None)]))
+        one = self.chain("one", ("design", "implementation"))
+        design = reserve(self.jobs, one("design"))
+        self.assertEqual(design["worker_id"], "any-a")
+        scheduler.release(self.jobs, design["assignment_id"], "completed")
+        self.activate(self.held("any-a"))
+        implementation = one("implementation")
+        with self.assertRaises(ContractRefusal):
+            reserve(self.jobs, implementation)
+        decision = scheduler.admission_impossible(self.jobs, implementation)
+        self.assertEqual(decision["filter"], "bound-worker")
+        self.assertIn("bound to worker any-a, which is NOT READY: " + self.REASON, decision["cause"])
+        self.assertEqual(decision["fixes"][0], scheduler.HOLD_FIX)
 
 
 class Capacity(PoolCase):

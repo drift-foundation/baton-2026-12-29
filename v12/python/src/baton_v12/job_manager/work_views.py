@@ -53,13 +53,40 @@ def scheduled_text(authority, store, work_id):
     return task.get('task_id'), task.get('statement')
 
 
+# 0B6: a revision of a Job with no capture (`job create --schedule`), journalled in the Job store beside the Run text
+# it revises; decided by the Authority's one revision rule (`objective_revision.revise`, its `home` "job-store").
+REVISED = 'work-text.revised'
+
+
+def record_revision(store, receipt):
+    """0B6: journal one decided revision of an uncaptured Job, once per request (an exact retry replays it)."""
+    from .store import job_signature
+    return store.transact(REVISED + ':' + receipt['operation_id'], REVISED, job_signature(REVISED, receipt),
+                          lambda connection: receipt)
+
+
+def scheduled_revisions(store, work_id):
+    """0B6: an uncaptured Job's revisions, oldest first ([] before any, or with no Job store)."""
+    import json
+    from ..records import read_rows
+    if store is None:
+        return []
+    found = [json.loads(row[0]) for row in read_rows(store._connection, 'operations', columns=('result',),
+                                                    equal=(('kind', REVISED), ('state', 'committed')), order=('rowid',))]
+    return sorted((one for one in found if one['work_id'] == work_id), key=lambda one: one['revision'])
+
+
 def job_text(authority, store, work_id):
     """08B: THE reading of a Job's title and FULL current objective, for every Job: its capture at the
-    current revision, else its scheduled Run's text (`scheduled_text`, revision None)."""
+    current revision, else (0B6) its latest Job-store revision, else its scheduled Run's text (`scheduled_text`,
+    revision None)."""
     captured = authority.work_capture(work_id)
     if captured is not None:
         return dict(title=captured['display_name'], objective=captured['objective'],
                     objective_revision=captured['objective_revision'])
+    later = scheduled_revisions(store, work_id)
+    if later:
+        return dict(title=later[-1]['display_name'], objective=later[-1]['objective'], objective_revision=later[-1]['revision'])
     title, objective = scheduled_text(authority, store, work_id)
     return dict(title=title, objective=objective, objective_revision=None)
 
@@ -123,6 +150,23 @@ def mail_of(work):
     return held if isinstance(held, dict) and isinstance(held.get('total'), int) and held['total'] > 0 else None
 
 
+def conversation_settled(work, held):
+    """0AW (owner 2026-12-25): a Run-less conversation Job -- open, labelled `mail` (`mail.LABELS`) -- whose mail threads are all closed or answered (`held`, its `mail.summary`: new 0). Its exits are a Run-less
+    Job's (`job_words.no_run_exits`), finishing it with a message among them."""
+    return (isinstance(work, dict) and work.get('status') == 'open' and 'mail' in (work.get('labels') or ())
+            and isinstance(held, dict) and (held.get('total') or 0) > 0 and not held.get('new'))
+
+
+def conversation_exits(work, discussion, job, selector):
+    """0AW: the exits `job decisions J` and `job status J` offer a Run-less (the caller's `job_command.runless`)
+    settled conversation Job (`conversation_settled`), from the Job record and discussion the caller read and shows,
+    its mail counted by the one count `mail.summary`, as the status snapshot counts it; else []."""
+    from .. import mail
+    from .job_words import no_run_exits
+    held = mail.summary(discussion, owed=mail.owes(work))
+    return no_run_exits(job, selector) if conversation_settled(work, held) else []
+
+
 def mail_cell(held):
     """092 M4 (owner 2026-12-23): THE MAIL cell of a Job, `total/new` (e.g. 3/1); blank without mail."""
     return '%d/%d' % (held['total'], held.get('new') or 0) if held else ''
@@ -149,7 +193,7 @@ def mail_member(document, mailbox=None):
     """092 M4: THE instance `mail` member of a status document, composed once by the shared status read
     (`reading.read_status`) before any filter: `{team, waiting_intake, bad, unconfirmed, for_us, jobs, waiting,
     held_unhandled}` -- `for_us` the new messages, `jobs` the Jobs holding them, `waiting` ours no other team has
-    answered yet, `held_unhandled` the Runs held before READY by mail they never handled, beside this instance's
+    answered yet, `held_unhandled` the Runs held before INTEGRATE by mail they never handled, beside this instance's
     `mailbox` (`tools/mail_command.mailbox_state`: None when mail is not set up, else its `team` and entry counts).
     When either cannot be read -- the mailbox (`unavailable` in it) or the Jobs (no Job snapshot) -- the member is
     `{team?, unavailable}` with the reason and NO count: nothing is shown that was not read. None when there is no
@@ -218,13 +262,18 @@ def view(document, work):
         state += ' — ' + (('prerequisites complete; not nominated' if not work.get('job_id') else 'prerequisites complete') if dependencies['ready'] else dependencies['reason'])
     elif not elsewhere and work.get('prerequisites', {}).get('edges'):
         state += ' — prerequisite observation unavailable'
+    # 0B2 (owner 2026-12-25): a Job whose Run is a pending creation request says the model's word and its one
+    # sentence (`creation_requests.job_fact`); the request id is in its Details.
+    fact = None if elsewhere else work.get('creation_request')
+    if fact:
+        state = fact['word']
     if work.get('archived'):
         state += ' · ARCHIVED'
     # The compact operator-facing Work ID leads the detail, before every other
     # fact; the full canonical identity stays beside it on its own line.
     display = work.get('display_id')
     details = ['Job ID: ' + str(display or 'none (written by an earlier producer)'),
-               'Name: ' + str(work.get('display_name')), 'Reason: ' + state,
+               'Name: ' + str(work.get('display_name')), 'Reason: ' + state + (' — ' + fact['sentence'] if fact else ''),
                'Prerequisites: ' + str(dependencies or work.get('prerequisites')), 'Authority: ' + work['authority_uuid'], 'Full Job ID: ' + work['work_id'],
                'Project: ' + str((work.get('project_binding') or {}).get('project_id')),
                'Team: ' + str((work.get('project_binding') or {}).get('team_id')),
@@ -233,12 +282,15 @@ def view(document, work):
                'Status: ' + str(work.get('status')), 'Phase: ' + str(work.get('phase')),
                'Association: ' + str(work.get('project_binding')), 'Nomination: ' + str(work.get('nomination')),
                'Run: ' + str(work.get('job_id') or 'none'), 'Gate: ' + str(work.get('gate'))]
+    if fact:
+        details.append('Creation request: ' + fact['request_id'] + ' (recorded ' + str(fact['recorded_at']) + ')')
     if mail_of(work):
         details.append('Mail: ' + mail_words(mail_of(work)))
     if elsewhere:
         details += ["Outcome: satisfied-elsewhere", "Delivery evidence: " + str(work.get("delivery_evidence")),
                     "Rationale: " + str(work.get("rationale"))]
-    return dict(labels, kind='work', work_display=display, headline=state, labelled_headline=state, headline_reason='', phases=[], details=details)
+    return dict(labels, kind='work', work_display=display, headline=state, labelled_headline=state,
+                headline_reason=fact['sentence'] if fact else '', exits=fact['exits'] if fact else [], fix=fact['fix'] if fact else [], phases=[], details=details)
 
 
 def validate(document):

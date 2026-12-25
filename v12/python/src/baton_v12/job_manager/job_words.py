@@ -51,6 +51,16 @@ def word_exit(label, words, text):
     return _exit(label, command_line.argv(words), text, command_line.fill_of(words))
 
 
+def no_run_exits(job, selector):
+    """0AW (owner 2026-12-25): the exits of a Job with no Run -- schedule its first Run (`templates.schedule_words`), or
+    finish it without one (`job finish J --message`: closed satisfied-elsewhere and archived). Words to replace are
+    `<placeholder>`s, declared as `fill`."""
+    from . import templates
+    return [word_exit("schedule", templates.schedule_words(job, selector), "schedule its first Run"),
+            word_exit("finish", finish(job, selector, message="<why>"),
+                      "or finish it without a Run: it closes satisfied-elsewhere with this message and is archived")]
+
+
 def successor_exits(job, selector, run=None):
     """The exits that redo Job `job`'s work: with `run` (its CURRENT Run) the same-text rerun first, then creating
     the Job that supersedes it and finishing this one naming it. Words to replace are `<placeholder>`s, declared as `fill`."""

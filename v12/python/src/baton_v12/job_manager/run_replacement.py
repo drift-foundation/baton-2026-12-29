@@ -268,13 +268,17 @@ def _original(store, prior):
 
 
 def replace_run(store, authority, owner, *, operation_id, instance_id, work_id, expect_run,
-                expect_revision, reason, resolution, source, retained=None):
+                expect_revision, reason, resolution, source, retained=None, task=None, text=None):
     """Accept a resolved successor while Scheduler is stopped or draining.
 
     `resolution` is the existing template owner's complete frozen contract;
     `source` is the exact project/source/revision selected by the trusted host.
     Retained provenance (head, tree, producing attempt) is input attribution,
     not custody, writer exclusion, approval or permission to materialize it.
+    0B6: `task` (`tools.job_task.restated`) is the successor's own task and manifest when the Job was revised after
+    the predecessor ended; admission records it in place of the predecessor's (`creation.admit_replacement`).
+    `text`: the Job's current objective and its revision (`work_views.job_text`), which the successor's admission
+    binding records, whatever the predecessor's binding held.
     """
     core = authority._core
     actor = _owner(core, owner)
@@ -306,6 +310,18 @@ def replace_run(store, authority, owner, *, operation_id, instance_id, work_id, 
                     work_id=work_id, predecessor=expect_run, expect_revision=expect_revision,
                     job_id=job_id, submission_id=document['submission_id'], reason=reason,
                     resolution=resolution, source=source, retained=retained)
+    if task is not None:
+        # Present only when given, so every reservation recorded before 0B6 keeps its signature.
+        task = boundaries.document(task, 'revised successor task', required=('task_document', 'input_manifest', 'input_digest'))
+        if task['input_digest'] != document['jobs'][0]['input_digest']:
+            _refuse('the revised successor task is not the input its submission names')
+        operands['task'] = task
+    if text is not None:
+        # Present only when given, like `task`: a reservation recorded before it keeps its signature.
+        text = boundaries.document(text, "the Job's current text", required=('objective', 'objective_revision'))
+        if text['objective'] is not None and text['objective'] != resolution['task']['statement']:
+            _refuse("the successor's statement is not the Job's current objective")
+        operands['text'] = text
     signature = job_signature(RESERVE, operands)
     found, reserved = store.replay(RESERVE + ':' + operation_id, signature, kind=RESERVE)
     if not found:
@@ -314,7 +330,11 @@ def replace_run(store, authority, owner, *, operation_id, instance_id, work_id, 
         templates.submission_for_admission(resolution)
         _verify_source(source)
         original, base = _original(store, expect_run)
-        if (original['task']['statement'] != resolution['task']['statement']
+        # 0B6 (owner 2026-12-25): the successor executes the Job's CURRENT objective revision. A captured Job's is
+        # compared by `run_selection.validate` (above); an uncaptured Job's is its Job-store text (`work_views.job_text`).
+        from ..authority.capture import work_capture
+        from .work_views import job_text
+        if ((work_capture(core, work_id) is None and job_text(authority, store, work_id)['objective'] != resolution['task']['statement'])
                 or any(original[key] != resolution[key] for key in ('acceptance', 'scope'))):
             _refuse('changed objective, acceptance or scope requires a successor Job: ' + job_words.SUCCESSOR)
         _commit(base, 'original review base')

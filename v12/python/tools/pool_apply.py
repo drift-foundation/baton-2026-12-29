@@ -1389,7 +1389,8 @@ def check_instance(selector, *, stream, read_image=None):
                                                  instance.places["deployment"]))
     # 0AD: a worker whose image carries other worker code than this runtime's is NOT READY, naming its steps.
     faults.extend(worker_image_upgrade.stale_images(instance.selector, instance.places["distro"],
-                                                    instance.places["deployment"], read=read_image))
+                                                    instance.places["deployment"], read=read_image,
+                                                    destination=instance.destination))
     from tools import pool
     for worker in workers:
         print(pool.worker_line(worker, _identity_text(worker, instance, faults)), file=stream)

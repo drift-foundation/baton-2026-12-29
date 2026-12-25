@@ -1270,12 +1270,12 @@ class TeamTemplateDelivery(NineWorkerCase):
         self.assertEqual([one['key'] for one in stage_roles.job_stages(held.job, self.job_id)], keys)
         for key in keys[:-1]:
             self.run_to(held, [key])
-            # No checkpoint is integration-eligible before the delivery review accepts, nor published READY.
+            # No checkpoint is integration-eligible before the delivery review accepts, nor published INTEGRATE.
             self.assertFalse(self.eligible(held))
             self.assertNotEqual(self.status_view()['headline'], job_observation.READY_FOR_INTEGRATION)
         delivery = keys[-1]
         self.run_to(held, [delivery])
-        # Review r1 C-b: the published Run status reads READY once its delivery review accepts, whatever its key.
+        # Review r1 C-b: the published Run status reads INTEGRATE once its delivery review accepts, whatever its key.
         self.assertEqual(self.status_view()['headline'], job_observation.READY_FOR_INTEGRATION)
         verdict = review_verdicts.matching(held.control, attempt_id=self.attempts[delivery],
                                            generation=self.deployment_of(held).generation_of(self.attempts[delivery]))
@@ -1323,7 +1323,7 @@ class TeamWordTemplateDelivery(TeamTemplateDelivery):
 class SmallLimitTemplateDelivery(TeamTemplateDelivery):
     """084B2d (084B2c r1 C-a; owner: any worker serves any stage): a team template whose review writes its findings
     at 4 KiB -- an output declaration no worker of the pool makes (each declares its built-in's, 1 MiB) -- is
-    created and dispatched all the same, reaching READY (the inherited case), and THE STAGE'S FROZEN LIMIT GOVERNS:
+    created and dispatched all the same, reaching INTEGRATE (the inherited case), and THE STAGE'S FROZEN LIMIT GOVERNS:
     the Run's own manifest, which every worker is served and its result is sealed against, and the review's
     assignment declare 4 KiB, never the worker's limit."""
     spec = (('writer', 'produce', {}), ('audit', 'review', {}))
@@ -1352,7 +1352,7 @@ class SharedOutputLimitDelivery(TeamTemplateDelivery):
     4 KiB, `recheck` at the file's default 1 MiB, so the Run's manifest declares `findings` at 1 MiB -- and the HOST
     seals each assignment at its own stage's limit (`stage_roles.assigned_outputs`): 4,096 bytes of findings pass the
     4 KiB review and 4,097 are refused there (`integrity`/`limit`), while the 1 MiB review takes 4,097. The inherited
-    case reaches READY."""
+    case reaches INTEGRATE."""
     spec = (('writer', 'produce', {}),
             ('audit', 'review', {'produces': [{'output': 'findings', 'max_bytes': 4096}, {'output': 'logs'},
                                               {'output': 'response'}]}),

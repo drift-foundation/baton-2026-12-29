@@ -448,10 +448,9 @@ class WhatIsNotIdentifiedIsNotReplaced(Fixture):
         self.assertEqual(instance.manifest(self.places["distro"])["digest"], self.old["digest"])
 
 
-class AStaleWorkerImageNeedsReplacementImages(Fixture):
-    """0AD (field defect 2026-12-24): an upgrade without --worker-images keeps every worker image, so each must carry
-    the target's worker code. Here the target has no pins of its own (a runtime from before 0AD) and the
-    worker-context unpacked beside it is compared; the image is read by a labelled stand-in (no engine)."""
+class StaleImageFixture(Fixture):
+    """0AD: a target with no pins of its own (a runtime from before 0AD), the worker-context unpacked beside it,
+    and one claude worker; each image is read by a labelled stand-in (no engine)."""
 
     IMAGE = "sha256:" + "5" * 64
 
@@ -469,6 +468,9 @@ class AStaleWorkerImageNeedsReplacementImages(Fixture):
             {"worker_id": "claude-1", "role": "implementation",
              "deployment": {"image_digest": self.IMAGE, "provider_contract": contract}}]}))
         self.read = []
+        # 0AS: IMAGE is Baton's own (the record of the images the worker was added from); any other is a team image.
+        from tests.tools import release_fixture
+        release_fixture.own_images(self.destination, {"claude": (self.IMAGE, "2.1.0")})
 
     def image(self, **files):
         def read(image):
@@ -485,6 +487,12 @@ class AStaleWorkerImageNeedsReplacementImages(Fixture):
         place = self.root / "written-plan.json"
         subprocess.run([str(place) if word == "<plan.json>" else word for word in writer], check=True)
         return json.loads(place.read_text())
+
+
+class AStaleWorkerImageNeedsReplacementImages(StaleImageFixture):
+    """0AD (field defect 2026-12-24): an upgrade without --worker-images keeps every worker image, so each must carry
+    the target's worker code. Here the target has no pins of its own (a runtime from before 0AD) and the
+    worker-context unpacked beside it is compared; the image is read by a labelled stand-in (no engine)."""
 
     def test_a_long_plan_travels_whole_whatever_the_number_of_workers(self):
         # Review r2: ten workers and one stale image made a plan longer than a bounded prose line, so it was cut
@@ -559,6 +567,176 @@ class AStaleWorkerImageNeedsReplacementImages(Fixture):
         self.assertEqual(code, 0, said_out)
         self.assertEqual(self.read, [self.IMAGE])
         self.assertEqual(instance.manifest(self.places["distro"])["digest"], self.new["digest"])
+
+
+class ATeamImageIsHeldNotMoved(StaleImageFixture):
+    """0AS (owner ruling 2026-12-24): a worker whose image no Baton worker-images record names is on a team image (a
+    toolchain layer); an upgrade never moves it to a plain image. Stale, it is HELD: the upgrade completes, the hold
+    is recorded and printed with its rebuild and switch filled in, and the pool generation carries it."""
+
+    TEAM = "sha256:" + "7" * 64
+    PREVIOUS = {"claude_agent.py": b"the adapter of the previous release\n"}
+
+    def setUp(self):
+        super().setUp()
+        place = Path(instance.read(self.places["instance"])["deployment"])
+        self.document = json.loads(place.read_text())
+        team = copy.deepcopy(self.document["workers"][0])
+        team["worker_id"] = "claude-team"
+        team["deployment"]["image_digest"] = self.TEAM
+        team["deployment"]["provider_contract"]["runtime_profile"]["image_digest"] = self.TEAM
+        self.document["workers"].append(team)
+        place.write_text(json.dumps(self.document))
+        # The target's worker-images record names the release image a team image is rebuilt on.
+        from tools import worker_image_install
+        (self.source / worker_image_install.RECORD).write_text(json.dumps({
+            "schema": worker_image_install.SCHEMA, "context_sha256": "f" * 64, "providers": {"claude": {
+                "reference": "baton-v12-worker:claude-ffffffffffffffff", "digest": "sha256:" + "9" * 64,
+                "cli_build": "2.1.9", "marker": None}}}))
+        self.new = instance.manifest(self.source)
+
+    def stale(self, *images):
+        def read(image):
+            self.read.append(image)
+            return ({"Id": image, "Config": {"Entrypoint": ["python3", "/opt/baton/dogfood_entry.py"]}},
+                    dict(self.code, **(self.PREVIOUS if image in images else {})))
+        return read
+
+    def test_a_stale_team_image_is_held_and_the_upgrade_completes(self):
+        from tools import installed_worker, stage_execution
+        code, said_out = self.upgrade(image_reader=self.stale(self.TEAM))
+        self.assertEqual(code, 0, said_out)
+        self.assertEqual(instance.manifest(self.places["distro"])["digest"], self.new["digest"])
+        lines = said_out.splitlines()
+        at = next(n for n, line in enumerate(lines) if line.startswith("team image needs rebuild on "))
+        self.assertEqual(lines[at], "team image needs rebuild on baton-v12-worker:claude-ffffffffffffffff: worker "
+                         "claude-team stays on its team image " + self.TEAM + " (claude_agent.py differs from "
+                         "worker/claude_agent.py) and is NOT READY: no stage is bound to it until it runs a team "
+                         "image rebuilt on that reference; fix:")
+        self.assertIn("docker build --build-arg BASE=baton-v12-worker:claude-ffffffffffffffff -t '<new team image tag>' "
+                      "'<team image directory>'", lines[at + 2])
+        self.assertTrue(lines[at + 4].endswith(
+            " pool upgrade-image --instance " + self.places["instance"] + " --worker-id claude-team --from-image "
+            + self.TEAM + " --image '<rebuilt>' --cli-build 2.1.9 --source " + str(self.source.parent / "worker-context")),
+            lines[at + 4])
+        self.assertTrue(lines[at + 4].startswith("Template, not runnable as shown; first replace <rebuilt>: "
+                                                 + self.places["command"] + " "), lines[at + 4])
+        # Recorded, applying while claude-team pins the team image, never to claude-1 (Baton's image, current).
+        holds = installed_worker.holds_of(self.destination, self.document["workers"])
+        self.assertEqual(list(holds), ["claude-team"])
+        # The pool generation carries it (`scheduler.image_holds` keeps the worker unbound) ...
+        given = dict(self.document, state_root=self.places["state"])
+        self.assertEqual(stage_execution._image_holds(given),
+                         {"claude-team": "team image needs rebuild on baton-v12-worker:claude-ffffffffffffffff"})
+        # ... until it is switched to a rebuilt image.
+        switched = copy.deepcopy(self.document)
+        switched["workers"][1]["deployment"]["image_digest"] = "sha256:" + "8" * 64
+        self.assertEqual(stage_execution._image_holds(dict(switched, state_root=self.places["state"])), {})
+
+    def test_a_mixed_pool_refuses_the_stale_baton_image_and_its_plan_keeps_the_team_image(self):
+        with self.assertRaises(runtime_upgrade.UpgradeRefusal) as raised:
+            self.upgrade(image_reader=self.stale(self.IMAGE, self.TEAM))
+        self.assertUnchanged()
+        self.assertIn("stale worker images: claude-1 (image " + self.IMAGE, str(raised.exception))
+        self.assertNotIn("claude-team (image", str(raised.exception))
+        self.assertEqual(self.written(raised.exception)["workers"], [
+            {"worker": "claude-1", "from_image": self.IMAGE, "image": "<new image ID>", "cli_build": "<its CLI build>"},
+            {"worker": "claude-team", "from_image": self.TEAM, "image": self.TEAM, "cli_build": "2.1.0"}])
+        from tools import installed_worker
+        self.assertFalse((Path(self.destination) / installed_worker.HOLDS).exists())
+
+    def test_a_selection_keeping_a_team_image_holds_it_and_prepares_only_the_others(self):
+        from tools import adapter_policy_upgrade as policy
+        plan = self.root / "plan.json"
+        plan.write_text(json.dumps({"source": str(self.source.parent / "worker-context"), "workers": [
+            {"worker": "claude-1", "from_image": self.IMAGE, "image": "sha256:" + "9" * 64, "cli_build": "2.1.9"},
+            {"worker": "claude-team", "from_image": self.TEAM, "image": self.TEAM, "cli_build": "2.1.0"}]}))
+        with mock.patch.object(policy, "prepare", side_effect=runtime_upgrade.UpgradeRefusal("stop")) as prepared, \
+                self.assertRaises(runtime_upgrade.UpgradeRefusal):
+            self.upgrade(image_reader=self.stale(self.TEAM), worker_images=plan)
+        # Only the kept image was judged before preparing; the moved one is judged in the prepared deployment.
+        self.assertEqual(self.read, [self.TEAM])
+        self.assertEqual(prepared.call_args.kwargs["held"], ["claude-team"])
+        self.assertUnchanged()
+
+    def test_0AS_round_3_every_upgrade_runtime_path_classifies_and_acts_alike(self):
+        """Round 3 (copilot ruling): ONE classification (`installed_worker.images_of`) on every path. A table of
+        upgrade-runtime paths x (plain, team): the classification the path uses and its outcome. Deploy's paths are
+        `test_deploy.AnAdapterChangeDeploysTheReleaseImages.test_0AS_round_3_every_deploy_path_classifies_and_acts_alike`."""
+        from tools import adapter_policy_upgrade as policy, installed_worker
+        context = str(self.source.parent / "worker-context")
+        moved = "sha256:" + "9" * 64
+        def plan(team_image):
+            place = self.root / "plan.json"
+            place.write_text(json.dumps({"source": context, "workers": [
+                {"worker": "claude-1", "from_image": self.IMAGE, "image": moved, "cli_build": "2.1.9"},
+                {"worker": "claude-team", "from_image": self.TEAM, "image": team_image, "cli_build": "2.1.0"}]}))
+            return place
+        # (path, worker, stale images, plan) -> outcome: "held" (kept, NOT READY, completes), "refused" (stale Baton
+        # image with nothing replacing it), "moves" (prepared to move), "lost" (team onto Baton's image: refused).
+        # The one row that completes the upgrade runs last.
+        table = [
+            ("automatic", "claude-1", (self.IMAGE,), None, "refused"),
+            ("manual plan", "claude-1", (), lambda: plan(self.TEAM), "moves"),
+            ("manual plan", "claude-team", (self.TEAM,), lambda: plan(self.TEAM), "held"),
+            ("manual plan", "claude-team", (), lambda: plan(self.IMAGE), "lost"),
+            ("automatic", "claude-team", (self.TEAM,), None, "held"),
+        ]
+        expected_kind = {"claude-1": False, "claude-team": True}
+        for path, worker, stale, planned, outcome in table:
+            with self.subTest(path=path, worker=worker, outcome=outcome):
+                images = installed_worker.images_of(self.destination, self.source, installed_worker.builds_of(
+                    context if planned else None))
+                pinned = {one["worker_id"]: one["deployment"]["image_digest"] for one in self.document["workers"]}
+                self.assertEqual(images.team("claude", pinned[worker]), expected_kind[worker])
+                self.read.clear()
+                prepared = mock.patch.object(policy, "prepare", side_effect=runtime_upgrade.UpgradeRefusal("prepared"))
+                code = None
+                with prepared as called:
+                    try:
+                        code, said_out = self.upgrade(image_reader=self.stale(*stale),
+                                                      **({"worker_images": planned()} if planned else {}))
+                        refusal = None
+                    except runtime_upgrade.UpgradeRefusal as raised:
+                        refusal, said_out = str(raised), ""
+                if outcome == "held":
+                    if planned:
+                        self.assertEqual((refusal, called.call_args.kwargs["held"]), ("prepared", [worker]))
+                    else:
+                        self.assertEqual(code, 0, said_out)
+                        self.assertEqual(list(installed_worker.holds_of(self.destination, self.document["workers"])),
+                                         [worker])
+                elif outcome == "moves":
+                    self.assertEqual((refusal, called.call_args.kwargs["held"]), ("prepared", []))
+                elif outcome == "lost":
+                    self.assertIn("moves " + worker + " from its team image", refusal)
+                    called.assert_not_called()
+                else:
+                    self.assertIn("stale worker images: " + worker + " (image", refusal)
+                    called.assert_not_called()
+                if outcome != "held" or planned:
+                    self.assertFalse((Path(self.destination) / installed_worker.HOLDS).exists())
+                if refusal is not None:
+                    self.assertUnchanged()
+
+    def test_a_selection_moving_a_team_image_onto_baton_s_image_is_refused(self):
+        # Review r1 item 3: a hand-written or fallback plan never trades the team's toolchain for a plain image.
+        plan = self.root / "plan.json"
+        plan.write_text(json.dumps({"source": str(self.source.parent / "worker-context"), "workers": [
+            {"worker": "claude-1", "from_image": self.IMAGE, "image": self.IMAGE, "cli_build": "2.1.0"},
+            {"worker": "claude-team", "from_image": self.TEAM, "image": self.IMAGE, "cli_build": "2.1.0"}]}))
+        with self.assertRaisesRegex(runtime_upgrade.UpgradeRefusal, "moves claude-team from its team image "
+                                    + self.TEAM + " to Baton's image " + self.IMAGE + ", which lacks"):
+            self.upgrade(image_reader=self.stale(), worker_images=plan)
+        self.assertUnchanged()
+        self.assertEqual(self.read, [])
+
+    def test_a_current_team_image_is_neither_held_nor_refused(self):
+        code, said_out = self.upgrade(image_reader=self.stale())
+        self.assertEqual(code, 0, said_out)
+        self.assertNotIn("team image", said_out)
+        from tools import installed_worker
+        self.assertFalse((Path(self.destination) / installed_worker.HOLDS).exists())
 
 
 class AnInterruptedUpgradeIsFinishedByTheNextOne(Fixture):
@@ -948,7 +1126,7 @@ class AdapterPolicyCutover(unittest.TestCase):
         manifest = instance.manifest(self.places["distro"])
         instance.publish(self.places["instance"], dict(selector, runtime={k: manifest[k] for k in ("files", "digest")}))
 
-    def upgrade(self):
+    def upgrade(self, worker_images=True):
         from tools import worker_image_upgrade as images
         # Route image executions to each scripted engine through the actual
         # qualifier; the image fixtures contain the same two adapter binaries.
@@ -963,8 +1141,9 @@ class AdapterPolicyCutover(unittest.TestCase):
             runner = self.engines.get(next((a for a in args if a in self.engines), ""), next(iter(self.engines.values())))
             return runner(program, *args)
         with mock.patch.object(images.installed_worker, "_docker", side_effect=engine):
-            return runtime_upgrade.upgrade(self.places["instance"], str(self.source), stream=io.StringIO(),
-                                           worker_images=self.request, identity_of=said)
+            self.said = io.StringIO()
+            return runtime_upgrade.upgrade(self.places["instance"], str(self.source), stream=self.said,
+                                           worker_images=self.request if worker_images else None, identity_of=said)
 
     def test_interrupted_batch_replays_and_only_future_turns_use_new_policy(self):
         from baton_v12 import provider_policy
@@ -1070,6 +1249,100 @@ class AdapterPolicyCutover(unittest.TestCase):
             self.upgrade()
         self.assertEqual(before, [Path(self.places[k]).read_bytes() for k in ("instance", "install_inputs", "deployment")])
         self.assertFalse((self.root / runtime_upgrade.INTENT).exists())
+
+    def codex_hold(self):
+        """0AS: the codex worker kept at its image in the selection and held -- `_current_images`' judgement of its
+        team image is simulated (labelled stand-in: the fixture images are not built by any record here)."""
+        request = json.loads(self.request.read_bytes())
+        codex = request["workers"][1]
+        deployment = json.loads(Path(self.places["deployment"]).read_bytes())
+        build = next(one for one in deployment["workers"] if one["worker_id"] == codex["worker"])[
+            "deployment"]["provider_contract"]["selection"]["cli_build"]
+        codex.update(image=codex["from_image"], cli_build=build)
+        self.request.write_text(json.dumps(request))
+        return dict(worker=codex["worker"], provider="codex", image=codex["from_image"], cli_build=build,
+                    reference="baton-v12-worker:codex-simulated", source=request["source"],
+                    problems=["codex_agent.py differs (simulated)"])
+
+    def test_0AS_a_held_worker_keeps_its_image_gains_the_new_policy_and_is_not_qualified(self):
+        # Review r1 item 2 / C-e: real `prepare` -- the held worker is re-composed on its own image, so the new
+        # runtime reads the configuration, but its image is not qualified against the new worker code.
+        from baton_v12 import provider_policy
+        from tools import adapter_policy_upgrade, installed_worker, worker_image_upgrade as images
+        hold = self.codex_hold()
+        real, qualified = runtime_upgrade._current_images, []
+        def judged(*args, **options):
+            found = real(*args, **options)
+            return found + [hold] if options.get("deployment") is None else found
+        original = adapter_policy_upgrade.qualify
+        def qualify(worker, *rest):
+            qualified.append(worker["worker_id"])
+            return original(worker, *rest)
+        with mock.patch.object(runtime_upgrade, "_current_images", side_effect=judged), \
+                mock.patch.object(adapter_policy_upgrade, "qualify", side_effect=qualify):
+            self.assertEqual(self.upgrade(), 0)
+        self.assertNotIn(hold["worker"], qualified)
+        self.assertTrue(qualified)
+        installed = json.loads(Path(self.places["deployment"]).read_bytes())
+        deployment = images.worker_in(installed, hold["worker"])["deployment"]
+        self.assertEqual(deployment["image_digest"], hold["image"])
+        self.assertEqual(provider_policy.managed_payloads(deployment["provider_contract"]["adapter"])[0][1],
+                         self.new_bytes)
+        self.assertEqual(list(installed_worker.holds_of(self.places["destination"], installed["workers"])),
+                         [hold["worker"]])
+        return hold
+
+    def test_0AS_round_3_without_worker_images_held_workers_follow_changed_instructions(self):
+        # Rule 3: changed instructions refuse the stored adapters; with every provider worker held on its team image
+        # (`_current_images`' judgement simulated: labelled stand-in) and no --worker-images, the upgrade keeps each
+        # image, recomposes each adapter with the new policy, qualifies none, and completes.
+        from baton_v12 import provider_policy
+        from tools import adapter_policy_upgrade, installed_worker, worker_image_upgrade as images
+        before = json.loads(Path(self.places["deployment"]).read_bytes())
+        holds = [dict(worker=w["worker_id"], provider=w["deployment"]["provider_contract"]["selection"]["provider"],
+                      image=w["deployment"]["image_digest"], reference="baton-v12-worker:simulated", cli_build="1.0.0",
+                      source=str(self.root), problems=["simulated"])
+                 for w in installed_worker.provider_workers(before)]
+        real = runtime_upgrade._current_images
+        with mock.patch.object(runtime_upgrade, "_current_images", side_effect=lambda *a, **o: real(*a, **o) + (
+                holds if o.get("deployment") is None else [])), \
+                mock.patch.object(adapter_policy_upgrade, "qualify") as qualified:
+            self.assertEqual(self.upgrade(worker_images=False), 0)
+        qualified.assert_not_called()
+        self.assertIn("upgraded   every worker's policy, every image kept, ", self.said.getvalue())
+        installed = json.loads(Path(self.places["deployment"]).read_bytes())
+        for hold in holds:
+            deployment = images.worker_in(installed, hold["worker"])["deployment"]
+            self.assertEqual(deployment["image_digest"], hold["image"])
+            self.assertEqual(provider_policy.managed_payloads(deployment["provider_contract"]["adapter"])[0][1],
+                             self.new_bytes)
+        self.assertEqual(sorted(installed_worker.holds_of(self.places["destination"], installed["workers"])),
+                         sorted(one["worker"] for one in holds))
+
+    def test_0AS_a_held_worker_switches_only_to_an_image_carrying_the_runtime_s_worker_code(self):
+        # Review C-d / r1 item 4: `pool upgrade-image` executed as printed; a stale image keeps the hold, the
+        # rebuilt one clears it.
+        from tools import installed_worker, pool
+        hold = self.test_0AS_a_held_worker_keeps_its_image_gains_the_new_policy_and_is_not_qualified()
+        argv, engine, image, build = self.case.image_upgrade_engine(self.places, json.loads(
+            Path(self.places["deployment"]).read_bytes()), "codex")
+        stale = [dict(worker_id=hold["worker"], image=image, problems=["codex_agent.py differs (simulated)"])]
+        with mock.patch.object(installed_worker, "stale", return_value=stale):
+            self.case.assert_upgrade_refused(self.places, argv, engine, "team image needs rebuild on ",
+                                             "does not carry this runtime's worker code", "Switch " + hold["worker"])
+        workers = json.loads(Path(self.places["deployment"]).read_bytes())["workers"]
+        self.assertEqual(list(installed_worker.holds_of(self.places["destination"], workers)), [hold["worker"]])
+        # Rule 2: one of Baton's plain images (recorded by an earlier upgrade) never clears a team image's hold.
+        ledger = Path(self.places["destination"]) / installed_worker.BATON_IMAGES
+        ledger.write_text(json.dumps({"schema": installed_worker.BATON_IMAGES_SCHEMA, "providers": {"codex": [image]}}))
+        self.case.assert_upgrade_refused(self.places, argv, engine, "is one of Baton's plain images")
+        ledger.unlink()
+        self.assertEqual(list(installed_worker.holds_of(self.places["destination"], workers)), [hold["worker"]])
+        stream = io.StringIO()
+        with mock.patch.object(installed_worker, "_docker", side_effect=engine):
+            self.assertEqual(pool.main(argv, stream=stream), 0, stream.getvalue())
+        workers = json.loads(Path(self.places["deployment"]).read_bytes())["workers"]
+        self.assertEqual(installed_worker.holds_of(self.places["destination"], workers), {})
 
 
 def schema_10_store(path, authority_uuid):

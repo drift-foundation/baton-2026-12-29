@@ -111,7 +111,8 @@ def own_pool(document):
     owned = []
     for entry in workers:
         worker = boundaries.document(entry, "a configured worker",
-                                     required=WORKER_MEMBERS, optional=("provider", "identity", "cost_tier", "reasoning_level"))
+                                     required=WORKER_MEMBERS, optional=("provider", "identity", "cost_tier", "reasoning_level",
+                                                                       "image_hold"))
         worker_id = boundaries.identity(worker["worker_id"], "a worker id")
         lane = worker["lane"]
         kinds = worker["eligible_kinds"]
@@ -157,6 +158,9 @@ def own_pool(document):
                       **({"cost_tier": _cost_tier(worker["cost_tier"], worker_id)} if "cost_tier" in worker else {}),
                       **({"reasoning_level": _reasoning_level(worker["reasoning_level"], worker_id)}
                          if "reasoning_level" in worker else {}),
+                      # 0AS: why an upgrade held this worker on its team image (`image_holds`): no stage is bound to it.
+                      **({"image_hold": boundaries.text(worker["image_hold"], "a worker image hold")}
+                         if "image_hold" in worker else {}),
                       "worker_id": worker_id, "lane": lane,
                       "participant": participant,
                       "profile_name": profile_name,
@@ -453,6 +457,13 @@ def lane_workers(connection, generation, record):
     worker id."""
     return [dict(row) for row in read_rows(connection, "pool_workers", equal=(("generation", generation),),
                                            order=("worker_id",)) if worker_serves(row, record)]
+
+
+def image_holds(pool):
+    """0AS (owner ruling 2026-12-24): {worker id: reason} of the workers POOL (a generation's document) holds on a
+    stale team image (`stage_execution._pool_with`): NOT READY, so no stage is bound to one (`_eligible_workers`)
+    until it is switched to a rebuilt image, which mints a generation without the hold."""
+    return {one["worker_id"]: one["image_hold"] for one in pool.get("workers", ()) if one.get("image_hold")}
 
 
 def upgrade_allows(change, worker_id, name, digest):
@@ -905,9 +916,13 @@ def _eligible_workers(store, stage, excluded=None, *, before_tier=False, slot_on
     # stage worker (no lane) any, whatever kinds it was composed for or whether a tier map is frozen
     # (`worker_serves`); an operation keeps the workers configured for it.
     record = stage_record(store, stage)
-    workers = [row for row in lane_workers(connection, generation, record)
+    profiled = [row for row in lane_workers(connection, generation, record)
         if upgrade_allows(change, row["worker_id"], row["profile_name"], row["profile_digest"])
         and profile_choices.matches(required, row["profile_name"], row["profile_digest"])]
+    # 0AS: A WORKER HELD ON ITS STALE TEAM IMAGE IS NOT READY: never a candidate, whatever its binding (after the
+    # profile, review r1: a held worker carrying the profile is named as held, never as a missing profile).
+    held = image_holds(pool)
+    workers = [row for row in profiled if row["worker_id"] not in held]
     excluded_workers, excluded_participants, excluded_principals = \
         _exclusions(connection, stage, excluded)
     eligible = [worker for worker in workers
@@ -916,7 +931,7 @@ def _eligible_workers(store, stage, excluded=None, *, before_tier=False, slot_on
                 and worker["canonical_principal"] not in excluded_principals]
     # 05B: EACH FILTER'S SURVIVORS, in the order they run, so an empty set
     # can say which frozen fact emptied it (`admission_impossible`).
-    survivors = [("profile", list(workers)), ("independence", list(eligible))]
+    survivors = [("profile", profiled), ("image-hold", list(workers)), ("independence", list(eligible))]
     if slot_only:
         return eligible
     from . import owner_phase_start, manual_direction
@@ -1042,6 +1057,10 @@ CORRECTED_RUN_ADVICE = ("cancel this Run, then create the work again with a revi
 SET_TIER_FIX = model_catalog.set_tier_text()
 WITHDRAW_START_FIX = ("run withdraw-start <run> --instance <instance> --start-operation <start-request-id> "
                       "--reason <reason> --request-id <new-uuid>")
+
+
+# 0AS: a worker held on a stale team image: `pool check` prints its rebuild and its `pool upgrade-image`, filled in.
+HOLD_FIX = "pool check --instance <instance>"
 
 
 def _reopen_fix(worker_id):
@@ -1173,7 +1192,15 @@ def _emptied(store, stage, lane, generation, survivors, chosen, tiering=None):
     emptied = survivors[at][0] if at is not None else "provider-diversity"
     before = survivors[at - 1][1] if at else survivors[-1][1]
     held_exits = None
-    if emptied == "profile":
+    if emptied == "image-hold":
+        # 0AS: every worker carrying its profile waits for its team image to be rebuilt; `pool check` names each one's
+        # steps. `before` is the profile filter's survivors, each held.
+        holds = image_holds(active_pool_document(store))
+        cause = (f"every {lane} worker carrying its frozen profile ({profiles}) is NOT READY: " + "; ".join(
+            f"{row['worker_id']}: {holds[row['worker_id']]}" for row in before))
+        fixes, advice = [HOLD_FIX, CANCEL_FIX], ("rebuild each team image on its reference and switch the worker to "
+                                                 "it with pool upgrade-image (pool check prints both filled in), or cancel")
+    elif emptied == "profile":
         pooled = lane_workers(store._connection, generation, stage_record(store, stage))
         cause = (f"no {lane} worker in the active pool carries its frozen profile ({profiles})" if pooled
                  else f"the active pool has no {lane} worker that serves {kind}")
@@ -1269,9 +1296,12 @@ def admission_impossible(store, stage, excluded=None):
             return _locked_decision(store, stage, lane, [binding["worker_id"]], locks, bound=binding["worker_id"],
                                     excluded=excluded)
         state = admission_drain.worker_state(store, binding["worker_id"])
-        why = ("was retired" if state["retired"] else "is no longer an eligible worker in the active pool")
+        hold = image_holds(active_pool_document(store)).get(binding["worker_id"])
+        why = ("was retired" if state["retired"] else f"is NOT READY: {hold}" if hold
+               else "is no longer an eligible worker in the active pool")
         cause = f"this Run's {kind} role is bound to worker {binding['worker_id']}, which {why}"
-        fixes = [_reassign_fix(kind, binding["worker_id"]), CANCEL_FIX]
+        # 0AS: a held worker comes back once its team image is rebuilt and switched (`pool check` names the steps).
+        fixes = ([HOLD_FIX] if hold else []) + [_reassign_fix(kind, binding["worker_id"]), CANCEL_FIX]
         filter_name, advice = "bound-worker", None
     else:
         states = {w["worker_id"]: admission_drain.worker_state(store, w["worker_id"]) for w in eligible}

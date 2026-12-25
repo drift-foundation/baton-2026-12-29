@@ -66,6 +66,13 @@ def catalog(document, path, authority_uuid, jobs=None, control=None, authority=N
                 if not work.get("capture") and jobs is not None:
                     # 08B: a Job created with its first Run has no capture; its objective is that Run's.
                     work["objective"] = work_views.scheduled_text(authority, jobs, work["work_id"])[1]
+            if jobs is not None:
+                # 0B2: a Job whose Run is a pending creation request carries it (`creation_requests.jobs_facts`).
+                from . import creation_requests
+                facts = creation_requests.jobs_facts(jobs, work_snapshot["works"])
+                for work in work_snapshot["works"]:
+                    if work["work_id"] in facts:
+                        work["creation_request"] = facts[work["work_id"]]
             projects = authority.catalog_projects()
             teams = {row["team_uuid"]: row["display_name"] for row in authority.catalog_teams()}
         from . import work_views

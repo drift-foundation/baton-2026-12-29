@@ -556,6 +556,8 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
     # a pseudo-terminal this module allocates itself; case-owned temporary
     # files, no engine, provider, network or shared resource.
     "tests.tools.test_job_tui",
+    # 0AX: `status --until-change` over fed documents, a test clock and case-owned temporary files; no engine.
+    "tests.tools.test_status_wait",
     # 094: the rounds composer, the TUI Details over it and `job rounds`, over fed documents,
     # mocked instance reads and case-owned temporary files; no engine, provider, network or shared resource.
     "tests.tools.test_job_rounds",

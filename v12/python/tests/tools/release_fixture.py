@@ -107,6 +107,23 @@ def write_runtime(distro, which):
     os.symlink("lib.so", distro / "_internal" / "lib-link.so")
 
 
+def own_images(destination, images):
+    """0AS: record `images` ({provider: (image ID, CLI build)}) as the images Baton built for the instance at
+    `destination`, as an install leaves them: the worker-images record of the state directory its pool settings
+    name (`pool add-worker --images`). Any other image a worker pins is a team image."""
+    from tools import pool_apply, worker_image_install
+    destination = Path(destination)
+    state = destination.parent / "added-images"
+    state.mkdir(exist_ok=True)
+    (state / worker_image_install.RECORD).write_text(json.dumps({
+        "schema": worker_image_install.SCHEMA, "context_sha256": "e" * 64, "providers": {
+            provider: {"reference": "baton-v12-worker:" + provider + "-earlier", "digest": image, "cli_build": build,
+                       "marker": None} for provider, (image, build) in images.items()}}))
+    (destination / "config").mkdir(exist_ok=True)
+    (destination / "config" / pool_apply.SETTINGS).write_text(json.dumps(
+        {"schema": pool_apply.SETTINGS_SCHEMA, "images": str(state)}))
+
+
 def unlock(directory):
     for place in [Path(directory)] + list(Path(directory).rglob("*")):
         if place.exists() and not place.is_symlink():
@@ -281,8 +298,9 @@ class Runner:
             # deployment in test_runtime_upgrade.AdapterPolicyCutover; here it
             # is a labelled stand-in that carries the request it was given.
             batch = mock.patch.multiple(
-                policy, prepare=lambda document, place, wanted, prior_reader=None: dict(
-                    request=wanted, before=["before"] * 2, after=[{}, {"workers": []}], qualification={}, previous_adapters={}),
+                policy, prepare=lambda document, place, wanted, prior_reader=None, held=(): dict(
+                    request=wanted, before=["before"] * 2, after=[{}, {"workers": []}], qualification={}, previous_adapters={},
+                    held=list(held)),
                 validate=lambda *_: None, publish=lambda *_: None, receipt=lambda batch: dict(request=batch["request"]))
             try:
                 with mock.patch.object(Authority, "upgrade_store_in_place",

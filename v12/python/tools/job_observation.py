@@ -485,7 +485,7 @@ def decision_actions(job, phases):
                     "launch)"), mail.get("exits")))
         elif _mapping(mail.get("replacement")):
             # 09T: A REPLACEMENT IN PROGRESS HOLDS AN ACCEPTED RUN by itself (`run_replacement.pending`, the predicate
-            # integration refuses on): its mail settled, it is still not READY until the replacement supersedes it.
+            # integration refuses on): its mail settled, it is still not INTEGRATE until the replacement supersedes it.
             pending = _mapping(mail["replacement"])
             sets.append(("replacement", "replacement Run " + _status_text(pending.get("run_id")) + " is "
                          + _status_text(pending.get("state")) + "; integration refuses this Run while its replacement "
@@ -2596,6 +2596,17 @@ def command_fact(command, fill=None):
     return (template_label(fill) if fill else COMMAND_FACT) + command
 
 
+def work_row_said(seen):
+    """0B2: what a Job row with no Run says under its status word, as the model gives it (`work_views.view`): its
+    sentence, then each exit it carries (`exit_facts`), whole. Status, monitor and the TUI Details print these."""
+    return ([seen["headline_reason"]] if seen.get("headline_reason") else []) + exit_facts(shown_exits(seen.get("exits")))
+
+
+def fix_lines(exits):
+    """0B2: the command line of each exit a row carries (`command_fact`, verbatim) -- a held base's fix on its sub-row."""
+    return [command_fact(one["command"], one.get("fill")) for one in shown_exits(exits) if one["command"]]
+
+
 def exit_facts(shown):
     """What a reader prints for `shown_exits`: each exit's prose, then its command VERBATIM on its own line."""
     facts = []
@@ -3788,6 +3799,9 @@ def index_status(record, observed):
         # 03H: an archived Job says so, like its Runs.
         words, reason = index_status(dict(record, archived=False), observed)
         return words + " ARCHIVED", reason
+    if observed.get("kind") == "work" and record.get("creation_request"):
+        # 0B2 (owner 2026-12-25): a Run that is a pending creation request -- the model's word and its one sentence.
+        return record["creation_request"]["word"], record["creation_request"]["sentence"]
     if observed.get("kind") == "work" and record.get("phase") == "parked":
         return "PARKED", ""
     if observed.get("kind") == "work":

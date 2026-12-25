@@ -15,6 +15,15 @@ def waiting(selector, work_id):
         return None if jobs is None else creation_requests.scheduled_for(jobs, work_id)
 
 
+def bound_capture(authority, work):
+    """0B6: THE capture a `job schedule` of Job WORK is made with: at the revision its first Run was nominated with,
+    so an exact replay of that schedule is the request it was (its original answer), never compared with a revision
+    made after that Run ended (`job revise`, run by `job replace-run` under a new request id); the current revision
+    for a Job with no Run yet. None for a Job with no capture."""
+    first = authority.job_runs(work)["first_selection"] or {}
+    return authority.work_capture(work, revision=first.get("objective_revision"))
+
+
 def status_exit(job, selector_path):
     """0AK: the `job status J` exit that reads a waiting schedule (`creation_requests` hold: reason and fix) -- the
     command table's `view` step (`job_archive.STEPS`), as `job_words.word_exit` makes every such exit."""
@@ -88,7 +97,7 @@ def main(argv, *, clock=None, stream=None):
         # once; the retained request and every downstream receipt carry the
         # full canonical identity, so exact replay is unchanged by spelling.
         work = authority.resolve_work(args.work)
-        capture = authority.work_capture(work)
+        capture = bound_capture(authority, work)
         runs = authority.job_runs(work)
         display = authority.work_display_id(work) or work
     scheduled = waiting(selector, work) if capture is not None and runs["selected_job_id"] is not None else None

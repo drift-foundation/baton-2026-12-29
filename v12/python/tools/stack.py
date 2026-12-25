@@ -1303,6 +1303,8 @@ def _print_job_outcomes(published, stream):
         seen = work_views.view(published["document"], work)
         print("Job " + (seen["work_display"] + " " if seen.get("work_display") else "") + seen["job_name"] + " | "
               + seen["project_name"] + " | " + seen["team_name"] + ": " + seen["headline"], file=stream)
+        for line in job_observation.work_row_said(seen):  # 0B2: the model's sentence and its fix commands
+            print("  " + line, file=stream)
         if work_views.mail_of(work):
             print("  Mail: " + work_views.mail_words(work_views.mail_of(work)), file=stream)
     if not jobs and not parked and published["document"].get("mail_filter"):
@@ -1445,6 +1447,23 @@ def status(root, *, stream=sys.stdout, environ=None, now=None, reader=None, as_j
         print("configuration unconfigured: " + answer["configuration"]["detail"],
               file=stream)
     return 0
+
+
+def _until_change(root, taken, environ, stream):
+    """0AX: `status --until-change [--timeout S]` over the source the TUI reads (`job_status.source`: the published
+    snapshot, a live read only when no publisher runs; with --snapshot or without an instance configuration, the snapshot
+    file). `--timeout` alone implies the wait; `--for-us` watches only the Jobs with new mail for us."""
+    from tools import job_status, job_viewer, status_wait
+    if not taken.snapshot and any(environ.get(name) for name in REQUIRED):
+        source = job_status.source(configured(environ), published=snapshot_path(root), publisher=lambda: publisher_may_run(root))
+    else:
+        source = job_viewer._source_from(snapshot_path(root))
+    try:
+        return status_wait.wait(source, timeout=taken.timeout, as_json=taken.json, project=taken.project, archive=taken.archive,
+                                for_us=taken.for_us, stream=stream)
+    except status_wait.Unreadable as exc:
+        raise StackRefusal("the status snapshot is unreadable, so no change can be told: " + str(exc) + "; "
+                           + _lifecycle("status", root) + " says why (" + _lifecycle("start", root) + " if the publisher is not running)") from exc
 
 
 # -- the publisher ------------------------------------------------------------
@@ -2466,6 +2485,13 @@ def main(argv=None, *, stream=sys.stdout, environ=None, prog="stack", dispatched
     reading.add_argument("--snapshot", action="store_true", help="explicitly read the publisher file for diagnostics/replay")
     reading.add_argument("--for-us", action="store_true",
                          help="only the Jobs with new mail for us (messages from other teams not answered yet), whatever their labels")
+    # 0AX (Drift 2026-12-25): the one supported wait for change (`status_wait`); never scrape the status text.
+    reading.add_argument("--until-change", action="store_true",
+                         help="wait until mail for us appears or rises, a Job appears or disappears, or a Job's status word, "
+                              "phase or route changes; print each change (exit 0), 3 on --timeout, 2 when unreadable")
+    from tools import status_wait
+    reading.add_argument("--timeout", type=status_wait.seconds, default=None, metavar="S",
+                         help="give up waiting after S seconds (exit 3; implies --until-change); omitted, wait without limit")
     showing = commands.add_parser("repository", help="show this instance's repositories and declared bases (read-only)")
     # 07S (owner ruling 2026-12-19): the one owner-run way an installed instance takes a new project commit.
     updating = showing.add_subparsers(dest="repository_step", required=False).add_parser(
@@ -2648,6 +2674,8 @@ def main(argv=None, *, stream=sys.stdout, environ=None, prog="stack", dispatched
             return stop(root, stream=stream)
         if taken.command == "status":
             from tools import job_status
+            if taken.until_change or taken.timeout is not None:
+                return _until_change(root, taken, environ, stream)
             reader = None
             if not taken.snapshot and any(environ.get(name) for name in REQUIRED):
                 settings = configured(environ)

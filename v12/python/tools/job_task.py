@@ -67,7 +67,8 @@ __all__ = ["CONTRACT_MEDIA_TYPE", "MAX_INSTRUCTIONS", "SELECTION_MEMBERS",
            "SELECTION_OPTIONAL", "OPTIONAL_SUBSTITUTED",
            "CALLER_SELECTION", "SUBSTITUTED", "compose_task",
            "delivered_bytes",
-           "instructions_for", "manifest_for", "per_job_delivery", "served_cap", "serving_outputs", "with_outputs"]
+           "instructions_for", "manifest_for", "per_job_delivery", "restated", "served_cap", "serving_outputs",
+           "with_outputs"]
 
 # The members a caller's request owns. CLOSED, and deliberately short. The
 # first two are every created Job's; `verification` is substituted ONLY when
@@ -412,6 +413,26 @@ def manifest_on_work(manifest, work_id):
     held["work_ref"] = dict(manifest["work_ref"], work_id=work_id)
     from baton_v12.authority.capture import JOB_WORK_MANIFEST
     return _identified(held, JOB_WORK_MANIFEST)
+
+
+def restated(task, manifest, *, previous, statement):
+    """0B6 (owner 2026-12-25): a Run's own task and the manifest naming it, with the Job's revised objective in place
+    of `previous` -- the successor of a Run that ended before `job revise`. `instructions_for` renders the statement
+    FIRST, then a blank line, so only that leading statement is replaced; every other member (task id, verification,
+    declared base, acceptance and scope, the cap and outputs the manifest declares) travels as the predecessor froze
+    it. Composed (`compose_task`) and identified (`manifest_for`) by the one composer, with the Job input identity
+    that names it. `task` is the predecessor's own task document, `manifest` its frozen input manifest."""
+    from baton_v12.contracts.manifest import job_input_identity
+    held = json.loads(task)
+    instructions = held.get("instructions")
+    if type(instructions) is not str or not instructions.startswith(previous + "\n\n"):
+        _refuse("the predecessor's task does not begin with the objective its Run executed, so the revised objective "
+                "cannot take its place", category="refused", code="precondition")
+    composed = compose_task(delivered_bytes(task), task_id=held["task_id"],
+                            instructions=statement + instructions[len(previous):])
+    named = manifest_for(manifest, composed)
+    return {"task_document": composed, "input_manifest": named,
+            "input_digest": job_input_identity(named, what="a revised Run's own input")}
 
 
 def served_cap(role, cap):

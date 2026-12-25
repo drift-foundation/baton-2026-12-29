@@ -6,8 +6,14 @@ immutable row here, numbered from 2. Readers see the CURRENT revision through
 `current`, which `capture.work_capture` applies, so status, TUI, viewer and
 nomination all agree; `history` keeps every earlier text.
 
-A revision refuses once the Job is terminal or has a nominated Run: that Run
-executes the revision bound at nomination, and replacement Runs keep it.
+A revision refuses once the Job is terminal, and while its current Run has not
+ended: that Run executes the revision bound when it was selected. 0B6 (owner
+2026-12-25): once the Run has ended (cancelled, failed, refused), the Job is
+revised and the next Run (`job replace-run`) executes the new revision; the
+ended Run's records keep the revision it ran. The rule is every Job's, however
+it was created: a Job created with its first Run (`job create --schedule`) has no
+capture, so its text is that Run's and its revisions are recorded beside it in the
+Job store (`work_views.record_revision`); this module decides them all.
 """
 import json
 
@@ -78,15 +84,16 @@ def revisions(core, work_id):
                                                              equal=(('work_id', work_id),), order=('revision',))]
 
 
-def current(core, receipt):
-    """The capture receipt as of its latest revision.
+def current(core, receipt, revision=None):
+    """The capture receipt as of its latest revision, or (0B6) as of `revision`: the capture a schedule bound, so its
+    exact replay is the request it was.
 
-    An unrevised Job returns the capture receipt itself, byte-identical, so
+    An unrevised Job (and revision 1) returns the capture receipt itself, byte-identical, so
     every historical comparison and digest is unchanged.
     """
     if receipt is None:
         return None
-    later = revisions(core, receipt['work_id'])
+    later = [one for one in revisions(core, receipt['work_id']) if revision is None or one['revision'] <= revision]
     if not later:
         return receipt
     last = later[-1]
@@ -114,7 +121,42 @@ def history(core, receipt):
     return every
 
 
-def revise(core, owner, *, work, operation_id, display_name=None, objective=None):
+def live_run(job, run, reason=None, instance=None, pending=None):
+    """0B6: THE refusal of a revision while Job `job`'s current Run `run` has not ended -- never a dead end: its exits
+    (`job_words`, the one argv builders) cancel that Run, then revise the Job, then run the revision on a new Run.
+    `pending`: the predecessor of a replacement Run `run` not admitted yet (nothing to cancel): its exits withdraw
+    that replacement instead, then revise and replace the predecessor again."""
+    from .. import command_line
+    from ..exits import attach
+    from ..job_manager import job_words
+    selector = command_line.instance(instance)
+    if pending is not None:
+        from ..job_manager.job_archive import STEPS
+        said = ('Job ' + job + ': its replacement Run ' + run + ' of Run ' + pending + ' is not admitted yet, and a Job is '
+                'revised only once its Run has ended: withdraw that replacement, then revise the Job and replace Run '
+                + pending + ' again (the commands below, in order)')
+        first = job_words.word_exit('withdraw', command_line.filled(STEPS['withdraw_replacement'], job=job, run=pending,
+                                                                    instance=selector), 'withdraw the pending replacement first')
+        run = pending
+    else:
+        said = ('Job ' + job + ': ' + (reason or 'its Run ' + run + ' has not ended')
+                + ', and a Job is revised only once its Run has ended (cancelled, failed or refused): cancel Run ' + run
+                + ', then revise the Job and run the revision on a new Run (the commands below, in order)')
+        first = job_words.word_exit('cancel', job_words.cancel_run(job, run, selector, reason='<reason>'), 'cancel Run ' + run + ' first')
+    return attach(Refusal(said), [
+        first,
+        job_words.word_exit('revise', words('revise', job=job, instance=selector, request_id='<new-uuid>'),
+                            'once that is complete, revise the Job'),
+        job_words.word_exit('replace', job_words.replace_run(job, run, selector, request='<new-uuid>', reason='<reason>'),
+                            'then run the revised objective on a new Run')])
+
+
+def revise(core, owner, *, work, operation_id, display_name=None, objective=None, ended_run=None, scheduled=None):
+    """One title/objective revision. `ended_run`: the trusted composition's proof (`tools.replace_run.require_ended`)
+    that the Job's current Run has ended; `scheduled`: for a Job with no capture, its current text as the Job store
+    holds it (`work_views.job_text`: title, objective, objective_revision). Both are current-state witnesses, never
+    operands of the request. An uncaptured Job's receipt (`home` "job-store") is recorded by the caller in the Job
+    store (`work_views.record_revision`); a captured Job's here."""
     from .capture import work_capture
     from .display import display_of, resolve
     actor = _owner(core, owner)
@@ -133,8 +175,11 @@ def revise(core, owner, *, work, operation_id, display_name=None, objective=None
     def act():
         shown = display_of(core, work_id) or work_id
         captured = work_capture(core, work_id)
+        if captured is None and (scheduled or {}).get('objective') is not None:
+            captured = dict(display_name=scheduled['title'], objective=scheduled['objective'],
+                            objective_revision=scheduled.get('objective_revision') or 1)
         if captured is None:
-            raise Refusal('Job ' + shown + ' was not captured as a parked Job, so it has no revisable objective; '
+            raise Refusal('Job ' + shown + ' has no recorded objective to revise; '
                           'record the new text as a new Job with ' + step('create'))
         row = core._work(work_id)
         from . import job_archive
@@ -142,16 +187,25 @@ def revise(core, owner, *, work, operation_id, display_name=None, objective=None
         if row['status'] != 'open' or archived:
             raise Refusal('Job ' + shown + ' is ' + ('archived' if archived else 'closed') + '; a terminal Job keeps its text. '
                           'Record the new text as a new Job with ' + step('create'))
-        from .nomination import work_selection
-        selected = work_selection(core, work_id)
-        if selected is not None or row['phase'] != 'parked':
-            # Owner ruling 2026-12-15 (a): revise only while parked. Two exits.
-            chosen = (selected or {}).get('selection', {})
-            bound = chosen.get('objective_revision', captured['objective_revision'])
-            run = chosen.get('job_id') or 'RUN'
-            raise Refusal('Job ' + shown + ' already has a nominated Run executing objective revision ' + str(bound)
-                          + ', and a Job is revised only while parked. To redirect that Run, post an owner ruling: '
-                          + step('ruling', run=run) + '; to change the Job itself, create a successor with ' + step('create')
+        from . import run_selection
+        runs = run_selection.read(core, work_id)
+        if runs['selected_job_id'] is not None:
+            # 0B6 (owner 2026-12-25, superseding 2026-12-15 (a) "revise only while parked"): a Job whose current Run
+            # has ended is revised, however it was created; a DONE Run's Job is redone as a successor Job; a live
+            # Run is cancelled first.
+            if runs['satisfying_job_id'] is not None:
+                from .. import command_line
+                from ..job_manager import job_words
+                raise job_words.successor_refusal('Job ' + shown + ' was satisfied by Run ' + runs['satisfying_job_id']
+                                                  + ', so its text is not revised', shown, command_line.instance())
+            pending = runs['history'][-1] if runs['history'] and runs['history'][-1]['disposition'] == 'replacement-pending' else None
+            if pending is not None:
+                raise live_run(shown, runs['selected_job_id'], pending=pending['predecessor'])
+            if ended_run is None or ended_run != runs['selected_job_id']:
+                raise live_run(shown, runs['selected_job_id'])
+        elif row['phase'] != 'parked':
+            raise Refusal('Job ' + shown + ' is ' + row['phase'] + ' with no Run selected, and a Job is revised only while '
+                          'parked or once its Run has ended; to change it, create a successor with ' + step('create')
                           + ' and close this Job with ' + step('close', job=shown))
         title = captured['display_name'] if display_name is None else display_name
         text = captured['objective'] if objective is None else objective
@@ -164,6 +218,9 @@ def revise(core, owner, *, work, operation_id, display_name=None, objective=None
                        display_name=title, objective=text,
                        changed=[name for name, value in (('title', display_name), ('objective', objective)) if value is not None],
                        operation_id=operation_id, actor=actor, at=at)
+        if work_capture(core, work_id) is None:
+            receipt['home'] = 'job-store'
+            return receipt
         core._store.run('INSERT INTO ' + TABLE + ' VALUES (?, ?, ?, ?)', work_id, revision, operation_id,
                         json.dumps(receipt, sort_keys=True))
         return receipt

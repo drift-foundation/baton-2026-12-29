@@ -1278,8 +1278,9 @@ class ProjectAdmission:
         ready = work_dependencies.evaluate(store, self.authority, work_id)
         if not ready["ready"]:
             raise SourceBaseHeld(
-                "Job " + shown + " waits on its prerequisites (" + ready["reason"] + "); its first Run takes the "
-                "project's declared base when they are met", [exits.exit(
+                # 0B2 (owner 2026-12-25): the sentence the Job's own row shows, unchanged (no "Job <id>": it is
+                # that Job's row); prerequisites by display id (`work_dependencies.waits_on`).
+                work_dependencies.waiting_sentence(ready), [exits.exit(
                     "See its prerequisites", command_errors.installed_argv(["job", "prerequisites", shown, "--instance", selector]),
                     "lists each prerequisite and whether it is met")])
         update = ["instance", "repository", "update", "--instance", selector]
@@ -1287,7 +1288,7 @@ class ProjectAdmission:
             revision = binding.source_binding(self.project_uuid, self.source)["revision"]
         except BindingRefusal as exc:
             raise SourceBaseHeld(
-                "Job " + shown + "'s prerequisites are met but this instance declares no base to take (" + str(exc) + ")",
+                work_dependencies.MET + "this instance declares no base to take (" + str(exc) + ")",
                 [exits.exit("Declare a base", command_errors.installed_argv(update),
                             "fetches the project's HEAD and makes it the declared base the Run takes")]) from exc
         try:
@@ -1297,7 +1298,7 @@ class ProjectAdmission:
             # refuses; declare one the source holds (its HEAD, or a named commit) instead.
             named = update[:3] + ["--commit", "<commit>"] + update[3:]
             raise SourceBaseHeld(
-                "Job " + shown + "'s prerequisites are met but the declared base " + revision + " cannot be taken ("
+                work_dependencies.MET + "the declared base " + revision + " cannot be taken ("
                 + str(exc) + "); declare a base the project source holds",
                 [exits.exit("Declare its HEAD", command_errors.installed_argv(update),
                             "fetches the project's HEAD and makes it the declared base the Run takes"),

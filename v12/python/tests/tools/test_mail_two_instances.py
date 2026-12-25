@@ -344,6 +344,23 @@ class Exchange(Instances):
         self.assertEqual(sum("mail from alpha · message " in line and " · answered" in line for line in shown), 5, shown)
         self.assertEqual(sum("mail to alpha · message " + reply + " · thread " + thread + " · waiting for alpha" in line
                              for line in shown), 1)
+        # 0B0, A CLOSING REPLY (MAIL.md "What each side sees"): alpha answers and closes; a closed thread has nothing
+        # waiting and nothing for us on either side.
+        _, closing, _ = self.alpha.send("beta", "Five questions", "Thanks, all clear", "--job", ours, "--reply-to", reply,
+                                        "--closes", at="2026-12-24T12:00:00.000Z")
+        seen = self.display(self.alpha)
+        self.assertEqual((seen.member, seen.mail_of(ours)), (member("alpha"), dict(total=7, new=0, waiting=0)))
+        self.assertEqual(seen.line(), "team alpha; 0 for us in 0 Jobs; 0 waiting for other teams")
+        self.assertEqual(seen.rows(), {"Five questions": ("7/0", False)})
+        self.assertEqual(self.display(self.beta).member, member("beta", waiting_intake=1, waiting=1))
+        self.assertIn("  recorded  from alpha on Job ", self.beta.receive())
+        seen = self.display(self.beta)
+        self.assertEqual((seen.member, seen.mail_of(theirs)), (member("beta"), dict(total=7, new=0, waiting=0)))
+        self.assertEqual(seen.line(), "team beta; 0 for us in 0 Jobs; 0 waiting for other teams")
+        self.assertEqual((seen.rows(), seen.for_us()), ({"Five questions": ("7/0", False)}, []))
+        self.assertTrue(all(mail.turn(side.records(work, thread))["closed"]
+                            for side, work in ((self.alpha, ours), (self.beta, theirs))))
+        self.assertEqual(self.alpha.records(ours, thread)[-1]["message_id"], closing)
 
     def test_an_idle_team_is_registered_when_its_manager_starts_serving_and_then_receives(self):
         place = os.path.join(self.config_root, "mail", "registry")

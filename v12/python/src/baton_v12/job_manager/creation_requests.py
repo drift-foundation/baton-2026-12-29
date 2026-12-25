@@ -23,7 +23,7 @@ from . import creation
 from .schema import CREATION_REQUEST_STATES
 from .store import job_signature
 
-__all__ = ["ANSWER_KIND", "REQUEST_KIND", "REQUEST_SCHEMA", "attempt_status", "has_pending", "pending", "record", "request_id", "scheduled_for", "settle", "status"]
+__all__ = ["ANSWER_KIND", "REQUEST_KIND", "REQUEST_SCHEMA", "attempt_status", "has_pending", "job_fact", "jobs_facts", "pending", "pending_for", "record", "request_id", "scheduled_for", "settle", "status"]
 
 REQUEST_KIND = "template_job.request"
 ANSWER_KIND = "template_job.request-answer"
@@ -211,11 +211,58 @@ def pending(store):
     return [dict(_current(store, row), **json.loads(row["document"])) for row in read_rows(store._connection, 'creation_requests', equal=(('state', 'pending'),), order=('recorded_at', 'request_id'))]
 
 
+def pending_for(store, work_id):
+    """0B2: the pending creation request of captured Work WORK_ID (its first Run not created yet), or None. A reader."""
+    return next((held for held in pending(store) if (held["request"].get("capture") or {}).get("work_id") == work_id), None)
+
+
 def scheduled_for(store, work_id):
     """0AK: the pending `job schedule J --source-base ready` request of captured Work WORK_ID (its first Run not
     created yet, its hold saying why), or None. A reader."""
-    return next((held for held in pending(store) if "source_base" in held["request"]
-                 and (held["request"].get("capture") or {}).get("work_id") == work_id), None)
+    held = pending_for(store, work_id)
+    return held if held is not None and "source_base" in held["request"] else None
+
+
+# 0B2 (owner 2026-12-25): a pending creation request is a fact of its JOB, never a line of admission machinery.
+READY_QUEUED = "its prerequisites are met; its first Run is created from the declared base at the serving manager's next pass"
+PLAIN_QUEUED = "its creation request is recorded and not yet performed: a serving manager performs it, or repeat the schedule command"
+
+
+def job_fact(held, evaluated=None):
+    """0B2: THE fact a Job's row shows while its Run is a pending creation request: the status word, the one
+    sentence, its fix commands as data (`exits`, all of them, for its Details; `fix`, those its row carries -- a held
+    base's) and the request id (the Job's Details and the JSON status). A `--source-base ready` request is read LIVE:
+    unmet prerequisites (EVALUATED, `work_dependencies.evaluate`) are said by display id (`waiting_sentence`),
+    whatever an older hold said; met ones with a held base say the hold; else the next pass takes it. Any other
+    request says its hold, else that it is recorded and not yet performed."""
+    from . import work_dependencies
+    hold = held.get("hold") or {}
+    ready_base = "source_base" in held["request"]
+    fix = []
+    if ready_base and evaluated is not None and not evaluated["ready"]:
+        word, sentence = "WAITING", work_dependencies.waiting_sentence(evaluated)
+        exits = [] if work_dependencies.base_held(hold) else hold.get("exits") or []
+    elif hold and (not ready_base or work_dependencies.base_held(hold)):
+        word, sentence, exits = "WAITING", hold.get("message"), hold.get("exits") or []
+        fix = exits
+    else:
+        word, sentence, exits = "QUEUED", READY_QUEUED if ready_base else PLAIN_QUEUED, []
+    return dict(request_id=held["request_id"], job_id=held["job_id"], recorded_at=held["recorded_at"],
+                source_base=held["request"].get("source_base"), word=word, sentence=sentence, exits=exits, fix=fix)
+
+
+def jobs_facts(store, works):
+    """0B2: {work_id: `job_fact`} for each Work (Authority snapshot rows, `dependency_view` beside a captured one)
+    whose Run -- its captured Work, its nomination, or its selected Run -- is a pending creation request. A reader."""
+    facts = {}
+    for held in pending(store):
+        capture = (held["request"].get("capture") or {}).get("work_id")
+        for work in works:
+            runs = {((work.get("nomination") or {}).get("selection") or {}).get("job_id"),
+                    (work.get("run_history") or {}).get("selected_job_id")}
+            if work["work_id"] not in facts and (work["work_id"] == capture or held["job_id"] in runs):
+                facts[work["work_id"]] = job_fact(held, work.get("dependency_view"))
+    return facts
 
 
 def has_pending(store):

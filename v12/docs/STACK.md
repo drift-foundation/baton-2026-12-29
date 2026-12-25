@@ -1963,16 +1963,23 @@ that is set but not exported reaches neither step, and both use the default.
    release's `worker-context/`. When any differs, or any adapter changes, it
    builds the release's worker images (`pool install-images`) and passes
    `instance upgrade-runtime --worker-images` the plan moving every provider
-   worker to them; it prints `stale worker images under <version>: ...`. An
-   `instance upgrade-runtime` run by hand without `--worker-images` over a
-   stale image is refused before anything changes, naming the steps:
+   worker on one of Baton's images to them; it prints `stale worker images
+   under <version>: ...`. An `instance upgrade-runtime` run by hand without
+   `--worker-images` over a stale image Baton built is refused before anything
+   changes, naming the steps:
    `<distro>/baton-v12-stack pool install-images --request-id <new-uuid>
    --state <new state directory> --context <release>/worker-context`, a team
    image rebuilt on the new `reference`, then the `<plan.json>` and
    `<distro>/baton-v12-stack instance upgrade-runtime --instance <instance.json>
-   --distro <distro> --worker-images <plan.json>`. A deploy moves a worker on a
-   team image to the release's image; rebuild the team image on it and switch
-   back with `pool upgrade-image`. `pool check` names every worker whose image
+   --distro <distro> --worker-images <plan.json>`. A worker on a team image (an
+   image no Baton worker-images record names, nor `config/baton-images.json`,
+   where every upgrade keeps Baton's images; `installed_worker.images_of`, the
+   one classification; Job 0AS, owner ruling 2026-12-24) is never moved: it keeps its image and, stale, is held NOT READY
+   (`config/image-holds.json`, frozen into the pool generation, so no stage is
+   bound to it) as `team image needs rebuild on <new reference>`, with its
+   rebuild and `pool upgrade-image` printed filled in by deploy, the upgrade and
+   `pool check`; switched to a rebuilt image, it is ready. The deploy still
+   completes. `pool check` names every worker whose image
    still carries other worker code than the installed runtime's
    (`stale worker image`) with its exact `pool upgrade-image`.
 

@@ -84,8 +84,7 @@ def main(pin, rest, *, authority, selector, stream=None):
         from tools import start_work
         raise start_work.waiting_refusal(job, held, selector["path"], "it has no rounds yet")
     if run is None:
-        job_command._refuse("Job " + job + " has no Run yet, so it has no rounds; schedule its first Run with "
-                            + job_command._schedule_line(job, selector["path"]))
+        raise job_command.no_run_refusal(job, "it has no rounds", selector["path"])
     rounds = dict(rounds_of(selector, run, job), source=source_of(selector, run))
     if args.json:
         print(json.dumps(rounds, indent=2, sort_keys=True), file=stream)

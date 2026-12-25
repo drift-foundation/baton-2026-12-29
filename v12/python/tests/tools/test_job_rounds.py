@@ -462,6 +462,9 @@ class Command(unittest.TestCase):
             job_rounds.main(mock.Mock(display_id="0AB", work_id="w"), [], authority=None, selector={"path": "/i/instance.json"})
         self.assertIn("has no Run yet", str(refused.exception))
         self.assertIn("job schedule 0AB", str(refused.exception))
+        # 0AW: and finishing it with a message, both as exits (`job_words.no_run_exits`).
+        self.assertIn("job finish 0AB --instance /i/instance.json --message '<why>'", str(refused.exception))
+        self.assertEqual([one["label"] for one in refused.exception.exits], ["schedule", "finish"])
 
 
 
@@ -564,7 +567,7 @@ class DetailsTabs(tui.Case):
         session = self.opened(*conversation(), exchange=exchange, shaped=shaped)
         session.key("tab-2")
         flat = " ".join(" ".join(session.frame(40, 160).lines).split())
-        self.assertIn("mail from Drift · message " + ASKED_ID + " · thread " + THREAD_ID + " · for us · not handled by this Run (holds READY) — between phases", flat)
+        self.assertIn("mail from Drift · message " + ASKED_ID + " · thread " + THREAD_ID + " · for us · not handled by this Run (holds " + job_observation.INTEGRATE + ") — between phases", flat)
         self.assertEqual(flat.count("not handled by this Run"), 1)
         session = self.opened(*conversation())
         session.key("tab-2")
@@ -854,6 +857,17 @@ class DetailsTabs(tui.Case):
         self.assertEqual(listed.call_count, 1, "the new reading's messages are listed once")
         self.assertEqual(refreshed.lines, frame.lines)
         self.assertEqual((split.call_count, classified.call_count, tagged.call_count, formatted.call_count), (0, 0, 0, 0))
+        # 0B4 (review r1): refreshes painted on another tab keep the messages' content; back on Messages nothing is formatted again.
+        session.key("tab-1")
+        for _ in range(5):
+            tui.read(session)
+            session.frame(24, 100)
+        session.key("tab-2")
+        with mock.patch.object(mail, "post_parts", wraps=mail.post_parts) as split, \
+                mock.patch.object(job_tui, "_authored", wraps=job_tui._authored) as formatted:
+            back = session.frame(24, 100)
+        self.assertEqual(back.lines, frame.lines)
+        self.assertEqual((split.call_count, formatted.call_count), (0, 0), "content shown again after another tab is kept")
 
     def test_an_execution_ends_at_its_invocation_end_or_else_its_terminal_record(self):
         later = {"seq": 9, "thread": "main", "author": "baton.slaw", "body": "Long after.", "recorded_at": "2026-11-26T11:01:00.000Z"}
@@ -1079,16 +1093,28 @@ def many_rounds(count):
     return job, exchange
 
 
+def _documents():
+    """0B4: how many status documents (`tui.document`'s, or a reading's copy of one) are alive."""
+    import gc
+    gc.collect()
+    return sum(1 for one in gc.get_objects() if type(one) is dict and one.get("incarnation") == "publisher" and "jobs" in one)
+
+
 class OnlyTheShownPhase(tui.Case):
-    def test_details_of_a_run_with_many_rounds_lay_out_only_the_selected_phase(self):
-        job, exchange = many_rounds(40)
+    def opened(self, job, exchange, others=()):
+        """The plain Details of `job` (the last of `others` and it), its recorded `exchange` read beside it."""
         self.clocks = tui.Clocks()
-        fed = Source(tui.document(job), exchange)
-        session = job_tui.Session(fed, clock=lambda: self.clocks.now, wall=lambda: self.clocks.wall)
+        self.fed = Source(tui.document(*others, job), exchange)
+        session = job_tui.Session(self.fed, clock=lambda: self.clocks.now, wall=lambda: self.clocks.wall)
         session.state = dataclasses.replace(session.state, diagnostics=False)
         tui.read(session)
+        session.key("end")
         session.key("open")
         tui.read(session)
+        return session
+
+    def test_details_of_a_run_with_many_rounds_lay_out_only_the_selected_phase(self):
+        session = self.opened(*many_rounds(40))
         held = session.view.job(session.state.job_id)
         self.assertEqual(len(job_tui._steps(session.view, held)[0]), 80, "one list row per attempt")
 
@@ -1134,18 +1160,55 @@ class OnlyTheShownPhase(tui.Case):
         self.assertEqual(reparsed.call_count, 0, "no finding is parsed again")
         self.assertEqual([one.call_count for one in (outcomes, summaries, blocks, sections, parsed, formatted)], [0] * 6)
 
+    def test_0B4_the_cache_keeps_no_superseded_reading_however_many_refreshes(self):
+        """0B4: each refresh brings new document objects (as the publisher's reads do); the Details' cache keeps
+        none of an earlier reading, so the live documents and the cache's size stay the same over many refreshes,
+        while an unchanged refresh still formats nothing again."""
+        session = self.opened(*many_rounds(10), others=[tui.running_job("job-%02d" % index) for index in range(19)])
+
+        def refreshes(count):
+            for index in range(count):
+                self.clocks.advance(1)
+                tui.read(session)
+                session.frame(30, 120)
+                session.key("down" if index % 2 else "up")
+            return _documents(), len(job_tui._MADE)
+        early = refreshes(10)
+        self.assertLessEqual(early[0], 3, "the source's document, the current reading and at most one being adopted")
+        self.assertEqual(refreshes(40), early, "nothing grows with the number of refreshes")
+        earlier = session.view
+        self.clocks.advance(1)
+        tui.read(session)
+        session.frame(30, 120)
+        kept = [one for made in job_tui._MADE.values() for one in made[0]]
+        self.assertFalse([one for one in (earlier.document, earlier.rounds) if one is not None and any(one is other for other in kept)],
+                         "no answer of an earlier reading is kept")
+        with mock.patch.object(job_tui, "_step_blocks", wraps=job_tui._step_blocks) as blocks, \
+                mock.patch.object(job_tui, "_step_line", wraps=job_tui._step_line) as formatted:
+            tui.read(session)
+            session.frame(30, 120)
+        self.assertEqual((blocks.call_count, formatted.call_count), (0, 0), "an unchanged refresh formats nothing again")
+
+    def test_0B4_frames_painted_directly_keep_no_superseded_reading(self):
+        """0B4 (review r1): `frame` itself, not only `Session.poll`, lets the cache go of a superseded reading."""
+        job, exchange = many_rounds(10)
+        session = self.opened(job, exchange)
+
+        def painted(count):
+            for _ in range(count):
+                snapshot = tui.job_viewer.Snapshot(tui.document(job), received_at=self.clocks.now)
+                view = dataclasses.replace(job_tui.view_of(snapshot), rounds=copy.deepcopy(exchange))
+                job_tui.frame(session.state, snapshot, self.clocks.now, self.clocks.wall, 30, 120, view=view)
+            return _documents(), len(job_tui._MADE)
+        self.assertEqual(painted(40), painted(10), "nothing grows with the number of snapshots painted")
+
     def test_advancing_only_the_observation_clock_recomputes_no_summary(self):
         # 09U: a summary is kept by its rendered cells; `timing.observed_at` (and the Run's age) alone changes no cell.
         import datetime
         job, exchange = many_rounds(40)
         job["created_at"] = "2026-11-26T09:00:00.000Z"      # so `timing.job_age` ticks with the clock
-        self.clocks = tui.Clocks()
-        fed = Source(tui.document(job), exchange)
-        session = job_tui.Session(fed, clock=lambda: self.clocks.now, wall=lambda: self.clocks.wall)
-        session.state = dataclasses.replace(session.state, diagnostics=False)
-        tui.read(session)
-        session.key("open")
-        tui.read(session)
+        session = self.opened(job, exchange)
+        fed = self.fed
         first = session.frame(30, 120)
         held = session.view.job(session.state.job_id)
         self.assertEqual(len(job_tui._steps(session.view, held)[0]), 80)

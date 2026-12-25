@@ -2591,7 +2591,7 @@ class AnInstanceViewReadsThePublishersFile(unittest.TestCase):
         return mock.patch.object(job_status, "read", read)
 
     def publish(self, *, age=0.0):
-        """A published READY document with one archived Job, through the
+        """A published INTEGRATE document with one archived Job, through the
         publisher's own writer (live document plus archive beside it)."""
         from baton_v12.job_manager import job_archive
         document = self.document(integrated=False)

@@ -341,8 +341,12 @@ def retry_words(selector, selected):
 
 def stale_named(rows):
     """0AD: `W (image I: what differs)` of each `installed_worker.stale` row, for a finding or refusal."""
-    return "; ".join(row["worker_id"] + " (image " + row["image"] + ": " + ", ".join(row["problems"][:3])
-                     + (", ..." if len(row["problems"]) > 3 else "") + ")" for row in rows)
+    return "; ".join(row["worker_id"] + " (image " + row["image"] + ": " + problems(row) + ")" for row in rows)
+
+
+def problems(row):
+    """0AS (review r1 C-f): every recorded difference of a stale image, each said (a view never drops a fact)."""
+    return ", ".join(row["problems"])
 
 
 def stale_exits(selector, deployment, rows, *, distro=None, installed=None):
@@ -402,27 +406,65 @@ def stale_exits(selector, deployment, rows, *, distro=None, installed=None):
     return found
 
 
-def stale_images(selector, distro, deployment, *, read=None):
+def hold_exits(selector, one, command=None):
+    """0AS: THE exits of one hold (`installed_worker.hold`): rebuild the team image on the new reference (INSTALL.md's
+    build), then, with the instance stopped, switch the worker to it -- `pool upgrade-image` filled in but the rebuilt
+    image's ID. `command` is the instance's installed executable when the printer is another (deploy, an upgrade)."""
+    from baton_v12 import command_line, exits
+    from tools import worker_image_install
+    build = worker_image_install.team_build_argv(one["reference"], "<new team image tag>", "<team image directory>")
+    argv = pool.template(switch_words(selector, one))[0]
+    argv = argv if command is None else [str(command), *argv[1:]]
+    return [exits.exit("Rebuild", build, "rebuild the team image of worker " + one["worker"] + " on " + one["reference"]
+                       + " with the team's own Dockerfile (INSTALL.md, A team's own worker image), under a new tag",
+                       command_line.fill_of(build)),
+            exits.exit("Switch " + one["worker"], argv, "with the instance stopped, switch " + one["worker"] + " to the "
+                       "rebuilt image (<rebuilt>: docker image inspect --format '{{.Id}}' <new team image tag>)",
+                       command_line.fill_of(argv))]
+
+
+def switch_words(selector, one):
+    """0AS: the `pool upgrade-image` words switching a held worker (`installed_worker.hold`) to its rebuilt image."""
+    return retry_words(selector, dict(worker=one["worker"], from_image=one["image"], image="<rebuilt>",
+                                      cli_build=one["cli_build"], source=one["source"]))
+
+
+def hold_finding(selector, one, command=None):
+    """0AS: THE ONE TEXT of a hold, with its exit lines: deploy, `instance upgrade-runtime` and `pool check` say it."""
+    from types import SimpleNamespace
+    from baton_v12 import exits
+    held = exits.attach(SimpleNamespace(), hold_exits(selector, one, command))
+    return "\n".join([installed_worker.hold_reason(one) + ": worker " + one["worker"] + " stays on its team image "
+                      + one["image"] + " (" + problems(one) + ") and is NOT READY: no "
+                      "stage is bound to it until it runs a team image rebuilt on that reference; fix:"]
+                     + command_errors.exit_lines(held))
+
+
+def stale_images(selector, distro, deployment, *, read=None, destination=None):
     """0AD: `pool check`'s finding for each worker whose image's worker code is not the installed runtime's
     (`installed_worker.runtime_pins` of `distro`, judged by `installed_worker.stale`), each with its exit lines;
     an image that cannot be read is its own finding and the others are still judged. A runtime that carries no
-    pins (built before 0AD) has nothing to compare with: no finding."""
+    pins (built before 0AD) has nothing to compare with: no finding. 0AS: a worker an upgrade held on its team
+    image (`installed_worker.holds_of` the instance at `destination`) is named by its hold, as scheduling holds it."""
     from baton_v12 import exits
     from types import SimpleNamespace
     from tools import worker_image_install
-    unreadable = []
+    unreadable, holds = [], {}
     try:
+        document = pool.read_configuration(deployment) if os.path.isfile(deployment) else None
+        if document is not None and destination is not None:
+            holds = installed_worker.holds_of(destination, document["workers"])
         pins = installed_worker.runtime_pins(distro)
-        if pins is None or not os.path.isfile(deployment):
-            return []
-        document = pool.read_configuration(deployment)
-        rows = installed_worker.stale(document, pins, read=read, unreadable=unreadable)
+        rows = [] if pins is None or document is None else [
+            row for row in installed_worker.stale(document, pins, read=read, unreadable=unreadable)
+            if row["worker_id"] not in holds]
     except (installed_worker.Unreadable, worker_image_install.InstallRefusal, pool.PoolRefusal, OSError,
             ValueError, KeyError, TypeError) as failure:
         return ["the worker images cannot be compared with this runtime's worker code (" + type(failure).__name__
                 + ": " + str(failure)[:300] + ")"]
-    found = ["worker " + one["worker_id"] + "'s image " + one["image"] + " cannot be read to compare its worker code ("
-             + one["reason"][:300] + "); restore it or switch the worker with pool upgrade-image" for one in unreadable]
+    found = [hold_finding(selector, one) for one in holds.values()]
+    found += ["worker " + one["worker_id"] + "'s image " + one["image"] + " cannot be read to compare its worker code ("
+              + one["reason"][:300] + "); restore it or switch the worker with pool upgrade-image" for one in unreadable]
     for row in rows:
         held = exits.attach(SimpleNamespace(), stale_exits(selector, document, [row]))
         found.append("\n".join(["stale worker image: worker " + row["worker_id"] + "'s image does not carry this "
@@ -478,7 +520,31 @@ def run(args, stream):
     except (pool.PoolRefusal, runtime_upgrade.UpgradeRefusal, instance.InstanceRefusal, stack.StackRefusal,
             installed_worker.Unreadable, ContractRefusal, OSError, ValueError) as error:
         command_errors.diagnostic("refused: " + str(error), file=stream)
+        command_errors.print_exits(error, stream)
         return 2
+
+
+def rebuilt_on(selector, destination, hold, worker):
+    """0AS (review r1 item 4): a worker held on its team image is switched only to an image carrying the installed
+    runtime's worker code (`installed_worker.runtime_pins`, else the hold's worker-context), whatever --source names:
+    otherwise the switch would clear the hold onto another stale image. Refused with the hold's own exits."""
+    from baton_v12 import exits
+    distro = instance.layout(destination)["distro"]
+    image = worker["deployment"]["image_digest"]
+    if not installed_worker.images_of(destination, distro).team(hold["provider"], image):
+        # 0AS round 3 rule 2: a team image is never replaced by one of Baton's plain images.
+        raise exits.attach(pool.PoolRefusal(
+            installed_worker.hold_reason(hold) + ": worker " + hold["worker"] + " is held on its team image, and "
+            + image + " is one of Baton's plain images, which lacks the team's toolchain; rebuild the team image on "
+            + hold["reference"] + " and switch to that. Nothing was changed."), hold_exits(selector, hold))
+    source = installed_worker.runtime_pins(distro) or hold["source"]
+    rows = installed_worker.stale({"workers": [worker]}, source)
+    if rows:
+        raise exits.attach(pool.PoolRefusal(
+            installed_worker.hold_reason(hold) + ": worker " + hold["worker"] + " is held on its team image, and "
+            + rows[0]["image"] + " does not carry this runtime's worker code either (" + problems(rows[0]) + "); "
+            "rebuild the team image on " + hold["reference"] + " and switch to that. Nothing was changed."),
+            hold_exits(selector, hold))
 
 
 def upgrade(args, stream):
@@ -533,6 +599,9 @@ def upgrade(args, stream):
                 return
             new_inputs, new_deployment = prepare(deployment, inputs, upgrade_stages(selector, status), selected)
             evidence = qualify(worker_in(new_deployment, args.worker_id), args.source, args.cli_build)
+            hold = installed_worker.holds_of(root, deployment["workers"]).get(args.worker_id)
+            if hold is not None:
+                rebuilt_on(args.instance, root, hold, worker_in(new_deployment, args.worker_id))
             intent = dict(selection=selected, qualification=evidence, before=[file_identity(inputs), file_identity(deployment)],
                           after=[new_inputs, new_deployment])
             intent["content_digest"] = file_identity(intent)

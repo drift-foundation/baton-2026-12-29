@@ -248,6 +248,178 @@ def stale(deployment, source, *, read=None, unreadable=None):
     return found
 
 
+# 0AS (owner ruling 2026-12-24): A TEAM IMAGE IS HELD, NEVER MOVED. A worker whose image is not one Baton built for
+# its provider (`images_of`) is a team image (a toolchain layer on a release image): an upgrade leaves it there,
+# and when its worker code is stale (`stale`) the upgrade records a HOLD here. A hold applies while the worker still
+# pins the held image (`holds_of`); its pool generation carries it (`stage_execution._pool_with`), so no stage is
+# bound to the worker (`scheduler._eligible_workers`), and `pool check` names it NOT READY with its steps.
+HOLDS = "config/image-holds.json"
+HOLDS_SCHEMA = "baton.v12.image-holds/1"
+# 0AS review r2 #8: every image Baton built or installed for this instance, kept across upgrades, so the next deploy
+# reads an earlier deploy's local builds as Baton's whatever directory they were built in.
+BATON_IMAGES = "config/baton-images.json"
+BATON_IMAGES_SCHEMA = "baton.v12.baton-images/1"
+
+
+def images_of(destination, distro, builds=None):
+    """0AS round 3: THE ONE CLASSIFICATION of worker images, for deploy planning, upgrade-runtime (plan, apply,
+    --no-images, manual plans) and upgrade-image alike: an `Images` over every worker-images record Baton wrote for
+    the instance at `destination` -- its installed runtime's, the state its workers were added from (`pool add-worker
+    --images`), the images earlier upgrades recorded (`BATON_IMAGES`) -- the target runtime's at `distro`, and every
+    build state under `builds` (`builds_of`: a deploy's images directory, this deploy's and every earlier deploy's
+    local builds). Never by an image's name."""
+    from tools import instance, pool, pool_apply, worker_image_install
+    try:
+        added = pool_apply.settings_of(destination).get("images")
+    except pool.PoolRefusal:
+        added = None
+    records = [Path(instance.layout(destination)["distro"]) / worker_image_install.RECORD,
+               *([Path(added) / worker_image_install.RECORD] if added else []),
+               Path(distro) / worker_image_install.RECORD,
+               *(sorted(Path(builds).glob("*/" + worker_image_install.RECORD)) if builds else [])]
+    found = {}
+    for place in records:
+        try:
+            held = worker_image_install.read(place)
+        except (worker_image_install.InstallRefusal, OSError, ValueError):
+            held = None
+        for provider, entry in ((held or {}).get("providers") or {}).items():
+            if type(entry) is dict and entry.get("digest"):
+                found.setdefault(provider, set()).add(entry["digest"])
+    try:
+        kept = json.loads((Path(destination) / BATON_IMAGES).read_bytes())
+    except (OSError, ValueError):
+        kept = None
+    if type(kept) is dict and kept.get("schema") == BATON_IMAGES_SCHEMA and type(kept.get("providers")) is dict:
+        for provider, digests in kept["providers"].items():
+            found.setdefault(provider, set()).update(one for one in digests if type(one) is str)
+    return Images(destination, distro, found)
+
+
+def builds_of(source):
+    """The images directory of a plan's worker-context `source`: a deploy keeps the context it builds from in
+    `<images>/<id>/worker-context` (`release._kept_context`) beside that build's record."""
+    return Path(source).parent.parent if source else None
+
+
+class Images:
+    """0AS round 3: Baton's images by provider (`images_of`) and the target runtime's rebuild reference."""
+
+    def __init__(self, destination, distro, own):
+        self.destination, self.distro, self.own = destination, Path(distro), own
+
+    def team(self, provider, image):
+        """True when `image` is a team image for `provider`: not one Baton built or recorded."""
+        return image not in self.own.get(provider, ())
+
+    def team_workers(self, deployment):
+        """The ids of `deployment`'s provider workers pinning a team image."""
+        return {w["worker_id"] for w in provider_workers(deployment) if self.team(
+            w["deployment"]["provider_contract"]["selection"]["provider"], w["deployment"]["image_digest"])}
+
+    def lost(self, deployment, rows):
+        """Rule 2: the selection `rows` ({worker, from_image, image}) moving a team-image worker of `deployment` to one
+        of Baton's images -- it would lose the team's toolchain."""
+        providers = {w["worker_id"]: w["deployment"]["provider_contract"]["selection"]["provider"]
+                     for w in provider_workers(deployment)}
+        team = self.team_workers(deployment)
+        return [row for row in rows if row["worker"] in team and row["image"] != row["from_image"]
+                and not self.team(providers[row["worker"]], row["image"])]
+
+    def context(self, source=None):
+        """The target's worker-context a held worker's switch names: `source` (a plan's; a deploy keeps its copy)
+        when it holds the target's context, else the one unpacked beside the target runtime, else `source`."""
+        beside = self.distro.parent / "worker-context"
+        if not (beside / "CONTEXT.json").is_file():
+            return Path(source) if source else beside
+        if source and (Path(source) / "CONTEXT.json").is_file() and (Path(source) / "CONTEXT.json").read_bytes() \
+                == (beside / "CONTEXT.json").read_bytes():
+            return Path(source)
+        return beside
+
+    def target(self, provider, source=None):
+        """THE ONE rebuild target of a `provider` team image: {reference, cli_build} of the target runtime's own
+        image -- the tag `worker_image_install.install` gives the worker-context unpacked beside it, else its
+        worker-images record's, else (a deploy's unpacked runtime carries neither) the tag of a plan's context
+        `source`. Unreadable when none names one: never a placeholder."""
+        from tools import worker_image_context, worker_image_install
+
+        def tagged(context):
+            if not (Path(context) / "CONTEXT.json").is_file():
+                return None
+            try:
+                facts = worker_image_install.facts(context, worker_image_context.verify(context)).get(provider)
+            except (worker_image_context.ContextRefusal, OSError, ValueError):
+                return None
+            return facts and {"reference": worker_image_install.reference(
+                provider, worker_image_context.digest(Path(context) / "CONTEXT.json")), "cli_build": facts["cli_build"]}
+        found = tagged(self.distro.parent / "worker-context")
+        if found:
+            return found
+        try:
+            entry = ((worker_image_install.read(self.distro / worker_image_install.RECORD) or {}).get("providers")
+                     or {}).get(provider) or {}
+        except worker_image_install.InstallRefusal:
+            entry = {}
+        if entry.get("reference") and entry.get("cli_build"):
+            return {"reference": entry["reference"], "cli_build": entry["cli_build"]}
+        found = tagged(source) if source else None
+        if found:
+            return found
+        raise Unreadable("the target runtime " + str(self.distro) + " names no " + provider + " image to rebuild a "
+                         "team image on: unpack its worker-context beside it")
+
+    def hold(self, row, source=None):
+        """The hold of one stale team-image row (`stale`), on the target's rebuild reference."""
+        return {"worker": row["worker_id"], "provider": row["provider"], "image": row["image"],
+                **self.target(row["provider"], source), "source": str(self.context(source)),
+                "problems": list(row["problems"])}
+
+    def remember(self):
+        """Record Baton's images (`BATON_IMAGES`), so a later upgrade classifies them whichever records remain."""
+        from tools import instance
+        place = Path(self.destination) / BATON_IMAGES
+        if not self.own:
+            return
+        place.parent.mkdir(parents=True, exist_ok=True)
+        instance.publish(str(place), {"schema": BATON_IMAGES_SCHEMA,
+                                      "providers": {p: sorted(d) for p, d in sorted(self.own.items())}})
+
+
+def hold_reason(one):
+    """0AS: THE ONE WORDING of a hold, as every view and the pool generation say it."""
+    return "team image needs rebuild on " + one["reference"]
+
+
+def holds_of(destination, workers):
+    """0AS: {worker_id: hold} of each recorded hold (`HOLDS` under the instance at `destination`) that applies: its
+    worker (of `workers`, configured workers) still pins the held image. {} without a record."""
+    place = Path(destination) / HOLDS
+    try:
+        held = json.loads(place.read_bytes())
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as failure:
+        held = failure
+    if type(held) is not dict or held.get("schema") != HOLDS_SCHEMA or type(held.get("holds")) is not list:
+        raise Unreadable(str(place) + " is not a " + HOLDS_SCHEMA + " record. Rename it aside: the workers it held are then scheduled again although their team "
+                         "images may be stale, and pool check names each stale worker image with its switch")
+    pinned = {one.get("worker_id"): (one.get("deployment") or {}).get("image_digest") for one in workers}
+    return {one["worker"]: one for one in held["holds"] if pinned.get(one["worker"]) == one["image"]}
+
+
+def keep_holds(destination, holds):
+    """0AS: record this upgrade's holds (replacing any earlier record), or remove the record when there are none."""
+    from tools import instance
+    place = Path(destination) / HOLDS
+    if not holds:
+        if place.exists():
+            place.unlink()
+        return
+    place.parent.mkdir(parents=True, exist_ok=True)
+    instance.publish(str(place), {"schema": HOLDS_SCHEMA, "holds": holds})
+
+
 def main(argv=None, *, stream=None):
     stream = stream or sys.stdout
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0], allow_abbrev=False)

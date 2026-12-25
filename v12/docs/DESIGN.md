@@ -157,7 +157,7 @@ Jobs, and containment does not imply an execution dependency.
 | --- | --- |
 | Job (formerly Work) | Durable item; retain its full existing Work ID and stable display ID, such as `00H`. |
 | Run (formerly Job) | One execution contract and history; retain its existing Job UUID. |
-| Job specification | Objective and acceptance that remain unchanged across replacement runs. |
+| Job specification | Objective and acceptance that remain unchanged across replacement runs, except an objective revised after a Run ended, which the next Run executes (Job 0B6). |
 | Run specification | Frozen source, exact input revision, execution plan, limits and result policy selected for this run of the Job. |
 | Execution specification | Provider, role, immutable runtime/profile/image and settings for an attempt within a Run. |
 | Attempt | One admitted phase execution, with its own lifecycle, assignment, token and attributed results. |
@@ -185,7 +185,8 @@ nomination state or an implicit second nomination.
 
 **JR-2. Replace-run acceptance.** `job replace-run JOB --expect-run RUN_UUID`
 requires a durable client operation ID, a fresh proposed Run UUID, reason,
-unchanged Job objective/acceptance, exact source selection and resolved execution
+unchanged Job acceptance, the Job's current objective revision (a Job revised
+after its Run ended runs the new text, Job 0B6), exact source selection and resolved execution
 operands. Atomically compare the expected Run and current selection revision
 at the Job authority, record one replacement winner and advance the selection
 revision. Two distinct replacements expecting the same Run cannot both win.
@@ -489,6 +490,15 @@ nominated Run (that Run executes the bound revision); each refusal names the
 fix (`job create` a successor and close the old Job). Nothing else in this
 section changes: Job, project, team and labels stay as captured.
 
+Owner decision 2026-12-25 (Job 0B6) supersedes "on a Job with a nominated
+Run" above: a Job is revised while it is parked with no Run, or once its
+current Run has ended (cancelled, failed or refused), judged by the same
+standing check `job replace-run` asks. The next Run (`job replace-run`)
+executes the Job's current revision; the ended Run's records keep the revision
+it ran. While the current Run is live the revision refuses and names the
+working exits in order: cancel that Run, revise the Job, replace the Run. A Job
+whose Run was DONE is redone as a successor Job.
+
 Owner ruling 2026-12-20 (Job 08B): a Job's objective is its whole brief, so
 filing work needs no project commit and no temporary file. Capture, revise,
 `job create` and every schedule or request file admit an objective
@@ -558,7 +568,9 @@ Owner rulings 2026-12-15 (Job 015 review), refining the decision above:
 - Revise only while parked. Once a Run is nominated the Job's text is the
   text that Run executes; a revision refuses and names both exits: redirect
   that Run with an owner ruling (`run thread ruling R`), or create a successor
-  Job (`job create`) and close this one (`job close J`).
+  Job (`job create`) and close this one (`job close J`). Superseded 2026-12-25
+  (Job 0B6, "Parked Job nomination"): a Job is also revised once its current
+  Run has ended, and a live Run's refusal names cancel, revise, replace-run.
 - A schedule request composed before a revision is refused at reservation and
   stays refused on exact retry, because its request identity is bound to the
   older text. The refusal says to re-read the Job (`job status J`) and retry
@@ -626,8 +638,13 @@ not satisfy it. Owner marking retains the entire original execution history,
 requires settled runtime and cleanup, and fences further execution. It does not
 fabricate integration or review evidence.
 
-Edges MAY be added only while B is parked and unselected. Graph mutation and
-nomination serialize in Authority; self and transitive cycles MUST refuse.
+Edges MAY be added while B is parked, or while B is nominated, has no allocation
+and is still held by another unmet prerequisite (owner, PushCoin 2026-12-25, Job
+0B7: moving a gate to a successor A' is add B->A' first, then remove B->A). The
+addition checks that unmet edge in the same Authority transaction that inserts
+the new edge, so B cannot start in between; a nominated B with no unmet edge
+refuses, naming that it could start at any moment. Graph mutation and nomination
+serialize in Authority; self and transitive cycles MUST refuse.
 The owner MAY remove an exact edge while B is parked or nominated but before
 its first allocation. A durable removal intent serializes with allocation;
 restart resumes that same intent and retains removal history. Removing B→A
@@ -638,6 +655,8 @@ are satisfied or removed. Nominated blocked Job reserves no worker, role,
 offer or runtime. Level-triggered evaluation reads durable selections and DONE
 facts outside write transactions and retains observation provenance. Projection
 and allocation both gate on readiness; missing new-feature coverage fails closed.
+Readiness reads DONE from Authority: a prerequisite counts as met only once its
+satisfying record is in Authority, read with the edges in one snapshot (0B7).
 Historical bindings retain explicit no-edge compatibility. Existing cancellation,
 deadline, stage and review gates still apply. Races and replay MUST converge on
 one initial execution, and read-only status MUST never schedule or mutate Job.
@@ -5214,14 +5233,14 @@ messages. [MAIL.md](MAIL.md) is the reference. The format has one owner, `baton_
     (`conversation.placed`). A prompt longer than one provider argument, mail or not, travels on the provider's stdin
     (`conversation.carried`), never refused; a context-served turn's bound argv digest and a selected turn's
     attribution record name the vector actually executed (prompt on stdin). A launch without mail is unchanged.
-  - **No false READY.** The cutoff is part of the acceptance itself. Incoming mail is recorded only by intake under the
+  - **No false INTEGRATE.** The cutoff is part of the acceptance itself. Incoming mail is recorded only by intake under the
     mailbox's one intake lock (`mail.locked`); right before the delivery verdict's Control transaction opens (DB-1)
     the acceptance takes the same lock (blocking, when mail is set up), publishes the Job's posts and samples the
     Authority position (the highest post `seq` on the Run's Works), records it IN the verdict's transaction
     (`review_driver.end_review_from_result(on_verdict=)`, `review_cycles.record_verdict(cutoff=)`), and releases the
     lock once that transaction ended, so no message is recorded between the sample and the commit. Mail set up but
     unusable refuses the acceptance with `mail setup` (never read as absent); with no mail set up no lock is taken
-    and the Run owes no mail hold. Status, the READY guard, integration and recovery compare each message's Authority
+    and the Run owes no mail hold. Status, the INTEGRATE guard, integration and recovery compare each message's Authority
     position with that recorded position, never sample again (09T): mail recorded
     before the acceptance is this Run's, mail recorded after it belongs to the Job's next Run. An incoming message up
     to it holds the accepted candidate until settled BY NAME only: delivered at a launch of the Run

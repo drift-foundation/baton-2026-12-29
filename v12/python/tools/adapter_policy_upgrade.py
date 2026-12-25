@@ -84,6 +84,15 @@ def changed_adapters(deployment, realize):
             if realize(probe_operand(w)) != w["deployment"]["adapter_digest"]]
 
 
+def kept(deployment, source):
+    """0AS round 3: the complete selection keeping every provider worker at its own image and CLI build -- a team
+    image's selection (`release._worker_plan`), and the plan an upgrade without --worker-images applies when a held
+    worker's adapter must follow changed instructions (`runtime_upgrade.upgrade`)."""
+    return dict(source=str(source), workers=[dict(
+        worker=w["worker_id"], from_image=w["deployment"]["image_digest"], image=w["deployment"]["image_digest"],
+        cli_build=w["deployment"]["provider_contract"]["selection"]["cli_build"]) for w in provider_workers(deployment)])
+
+
 def plan(deployment, record, source):
     """04X: the complete `--worker-images` selection moving every provider worker from its
     current pin to the image `record` (a worker-images record) holds, at the same CLI build."""
@@ -103,8 +112,9 @@ def plan(deployment, record, source):
     return dict(source=str(source), workers=rows)
 
 
-def qualify_plan(deployment, selected, adapters):
-    """04X: every planned row qualified before any stop, exactly as `prepare` qualifies it after.
+def qualify_plan(deployment, selected, adapters, held=()):
+    """04X: every planned row qualified before any stop, exactly as `prepare` qualifies it after. 0AS: but a worker
+    `held` on its stale team image, which keeps its image and is not qualified against the new worker code.
 
     The worker as the plan will configure it -- `replacement`'s identity for
     the planned image and CLI build (image, content-named profile, input
@@ -116,6 +126,8 @@ def qualify_plan(deployment, selected, adapters):
     """
     from copy import deepcopy
     for row in selected["workers"]:
+        if row["worker"] in held:
+            continue
         worker = deepcopy(images.worker_in(deployment, row["worker"]))
         dep = worker["deployment"]
         dep.update(images.replacement(worker, row["image"], row["cli_build"]), adapter_digest=adapters[row["worker"]])
@@ -135,7 +147,11 @@ def qualify(worker, source, build):
     return dict(evidence, adapter_digest=dep["adapter_digest"])
 
 
-def prepare(document, place, wanted, *, prior_reader=None):
+def prepare(document, place, wanted, *, prior_reader=None, held=()):
+    """0AS: a worker `held` on its stale team image (`runtime_upgrade._current_images`) keeps it: it is re-composed
+    on that same image (review r1 item 2: its stored adapter is this build's realization, so the new runtime reads
+    the configuration) but not qualified -- the image's own adapter is stale until it is rebuilt, and the worker is
+    NOT READY until then -- and `publish` retires nothing of it."""
     if any(p.is_symlink() for p in paths(document)):
         raise UpgradeRefusal("worker configuration must be local regular files")
     inputs, deployment = [pool.read_configuration(p) for p in paths(document)]
@@ -149,12 +165,12 @@ def prepare(document, place, wanted, *, prior_reader=None):
     check_settled(status, wanted)
     after = images.prepare_workers(deployment, inputs, images.upgrade_stages(document, status), wanted["workers"])
     evidence = {}
-    for row in wanted["workers"]:
+    for row in (row for row in wanted["workers"] if row["worker"] not in held):
         worker = images.worker_in(after[1], row["worker"])
         evidence[row["worker"]] = qualify(worker, wanted["source"], row["cli_build"])
         images.stale_layout(worker["deployment"], row["from_image"])
     return dict(request=wanted, before=[file_identity(d) for d in (inputs, deployment)],
-                after=after, qualification=evidence,
+                after=after, qualification=evidence, **({"held": sorted(held)} if held else {}),
                 previous_adapters={w["worker_id"]: w["deployment"]["adapter_digest"] for w in deployment["workers"] if w["worker_id"] in workers})
 
 
@@ -183,6 +199,8 @@ def publish(document, batch):
         if pool.read_configuration(path) != new:
             instance.publish(path, new)
     for row in batch["request"]["workers"]:
+        if row["worker"] in batch.get("held", ()):
+            continue
         worker = images.worker_in(batch["after"][1], row["worker"])
         images.retire_stale_layout(worker["deployment"], row["from_image"])
 

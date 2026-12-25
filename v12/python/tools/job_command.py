@@ -163,8 +163,8 @@ def _run(row, rest):
                 _host_run_refusal(pin, runs["open_host"], row.new, selector, others=runs["stage"], authority=authority)
             selected = current_run(pin, selector, verb=row.new, explicit=explicit, authority=authority)
             if selected is None:
-                _refuse("Job " + (pin.display_id or pin.work_id) + " has no Run yet, so `" + said + "` has nothing to act on; "
-                        "schedule its first Run with " + _schedule_line(pin.display_id or pin.work_id, "<instance.json>"))
+                raise no_run_refusal(pin.display_id or pin.work_id, "`" + said + "` has nothing to act on",
+                                     selector["path"] if selector is not None else "<instance.json>")
             if selected in runs["host"]:
                 _host_run_refusal(pin, [selected], row.new, selector, others=runs["stage"], authority=authority)
             argv = words + rest + ["--job", selected]
@@ -212,6 +212,19 @@ def _schedule_line(job, selector):
     """080 (review r1 C-e): `job schedule J`, built once (`templates.schedule_words`, its template included)."""
     from baton_v12.job_manager import templates
     return command_errors.shown(templates.schedule_words(job, selector))
+
+
+def no_run_refusal(job, why, place):
+    """0AW (owner 2026-12-25): THE refusal of an act on Job `job`, which has no Run (`why`: what that leaves undone):
+    its exits (`job_words.no_run_exits`: schedule its first Run, or finish it with a message) as data, each named
+    in the prose by the one renderer (`command_line.named`)."""
+    from baton_v12 import command_line
+    from baton_v12.job_manager import job_words
+    ways = job_words.no_run_exits(job, place)
+    refusal = command_errors.CommandRefusal("Job " + job + " has no Run yet, so " + why + "; nothing was done. "
+                                            + "; ".join(one["text"][0].upper() + one["text"][1:] + ": " + command_line.named(one["command"], one.get("fill"))
+                                                        for one in ways))
+    return exits.attach(refusal, ways)
 
 
 def required_template(said, again, place):
@@ -390,6 +403,14 @@ def runs_of(pin, selector, *, clock=None):
         closed = host_phases._all(jobs, host_phases.CLOSE)
         open_host = [run for run in host if not closed.get(run)]
     return dict(stage=stage, host=host, open_host=open_host)
+
+
+def runless(pin, selector, *, runs=None, clock=None):
+    """0AW: whether Job `pin` has no Run at all -- no selected Run, no scheduled Run, no host Run (open or ended;
+    `runs_of`) and no `--source-base ready` first Run waiting to be created (`start_work.waiting`)."""
+    from tools import start_work
+    runs = runs_of(pin, selector, clock=clock) if runs is None else runs
+    return not (pin.selected_run or runs["stage"] or runs["host"] or start_work.waiting(selector, pin.work_id))
 
 
 def _run_choices(pin, verb, runs):
