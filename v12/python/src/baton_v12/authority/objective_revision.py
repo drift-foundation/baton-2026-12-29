@@ -121,11 +121,12 @@ def history(core, receipt):
     return every
 
 
-def live_run(job, run, reason=None, instance=None, pending=None):
+def live_run(job, run, reason=None, instance=None, pending=None, cancelled=False):
     """0B6: THE refusal of a revision while Job `job`'s current Run `run` has not ended -- never a dead end: its exits
     (`job_words`, the one argv builders) cancel that Run, then revise the Job, then run the revision on a new Run.
     `pending`: the predecessor of a replacement Run `run` not admitted yet (nothing to cancel): its exits withdraw
-    that replacement instead, then revise and replace the predecessor again."""
+    that replacement instead, then revise and replace the predecessor again. `cancelled` (0BF): Run `run` is already
+    cancelled, so its first exit follows that cancellation (`job_words.ending_exit`) instead of cancelling again."""
     from .. import command_line
     from ..exits import attach
     from ..job_manager import job_words
@@ -140,9 +141,11 @@ def live_run(job, run, reason=None, instance=None, pending=None):
         run = pending
     else:
         said = ('Job ' + job + ': ' + (reason or 'its Run ' + run + ' has not ended')
-                + ', and a Job is revised only once its Run has ended (cancelled, failed or refused): cancel Run ' + run
+                + ', and a Job is revised only once its Run has ended (cancelled, failed or refused): '
+                + ('Run ' + run + ' is cancelled, so follow that cancellation until its cleanup is complete' if cancelled
+                   else 'cancel Run ' + run)
                 + ', then revise the Job and run the revision on a new Run (the commands below, in order)')
-        first = job_words.word_exit('cancel', job_words.cancel_run(job, run, selector, reason='<reason>'), 'cancel Run ' + run + ' first')
+        first = job_words.ending_exit(job, run, selector, cancelled=cancelled)
     return attach(Refusal(said), [
         first,
         job_words.word_exit('revise', words('revise', job=job, instance=selector, request_id='<new-uuid>'),

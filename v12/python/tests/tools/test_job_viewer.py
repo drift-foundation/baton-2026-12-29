@@ -70,7 +70,8 @@ def mine(listed):
     """
     held = []
     for one in listed:
-        if one.startswith("  ") and one.endswith("/implementation") and not held:
+        # 0BI: a Run's reason is whole now and may end with the stage id; the stage row has its activity column.
+        if one.startswith("  ") and one.endswith("/implementation") and " activity " in one and not held:
             held.append(one)
         elif held and one.startswith("      "):
             held.append(one)
@@ -752,15 +753,30 @@ class EachPhaseNamesItsWorker(ViewerCase):
         stage = document["jobs"][0]["stages"][0]
         self.assertNotIn("worker_identity", stage)
         self.assertEqual((stage["served_by"]["provider"], stage["served_by"]["model"]), ("claude", "claude-opus-5-5@medium"))
-        self.assertIn("  Workers: implementation (role) claude claude-opus-5-5@medium",
+        self.assertIn("  Workers: implementation (role) claude claude-opus-5-5@medium (profile reference)",
                       render_detail(self.snapshot(document), "job-a", now=self.now))
 
     def test_the_detail_names_the_reserved_workers_provider_and_model_at_level(self):
         self.reserved()
         detail = render_detail(self.snapshot(), "job-a", now=self.now)
-        self.assertIn("  Workers: implementation (role) claude claude-opus-5-5@medium", detail)
+        self.assertIn("  Workers: implementation (role) claude claude-opus-5-5@medium (profile reference)", detail)
         listed = self.listed()
-        self.assertIn("  Workers: implementation (role) claude claude-opus-5-5@medium", listed.splitlines())
+        self.assertIn("  Workers: implementation (role) claude claude-opus-5-5@medium (profile reference)", listed.splitlines())
+
+    def test_09F_plain_status_names_each_phase_workers_profile(self):
+        """09F: plain `status` (`stack.status` over the live read) names the profile the phase's worker ran -- the
+        NAME --review-profile and the other profile flags take -- as its pool generation froze it."""
+        import io
+        import tempfile
+        from tools import stack
+        self.reserved()
+        document = self.document()
+        self.assertEqual(document["jobs"][0]["stages"][0]["served_by"]["profile"], "reference")
+        stream = io.StringIO()
+        with tempfile.TemporaryDirectory() as root:
+            self.assertEqual(stack.status(root, stream=stream, environ={}, reader=lambda: document), 0)
+        self.assertIn("  Workers: implementation (role) claude claude-opus-5-5@medium (profile reference)",
+                      stream.getvalue().splitlines())
 
 
 class TheViewerPerformsNoAct(ViewerCase):

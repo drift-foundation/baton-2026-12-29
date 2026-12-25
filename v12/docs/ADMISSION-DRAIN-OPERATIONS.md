@@ -37,6 +37,33 @@ receipt binds the epoch, actor, observation time and both store revisions. Exact
 replay returns that historical event; later resume or work makes its observation
 stale. This command never kills or cancels runtimes.
 
+**Before a deploy or upgrade (Job 0BN).** A drain alone is not a stop fence:
+admitted Runs still reserve workers for their next phases, so draining and
+waiting can loop forever. A deploy, `instance upgrade-runtime`, a worker image
+or adapter upgrade, or a store conversion refused for unsettled or running work
+names this order as exits, filled in for the instance's own command:
+
+1. `instance prepare-stop --request-id <request-id> --reason <reason>`: fences
+   every new stage reservation, internal continuations included; running
+   attempts are not cancelled. `scheduler drain-status` shows its stop epoch
+   (a serving manager may answer prepare-stop only `accepted`).
+2. For each running attempt the refusal names (Job, phase, worker): wait for it
+   to end, or move it off with `pool lock <worker>`, whose receipt prints its
+   `run settle-attempt` when it can be moved (unlock the worker after the
+   deploy). A phase whose attempt is held for the owner's decision is never
+   waited out: it is named apart, held for the owner's decision with its
+   reason, with exactly that hold's owner exits (the commands status and `job
+   decisions` show); `upgrade` refuses at once rather than waiting. Any other
+   phase that is not settled but not running (quiescent, ended) is named
+   apart, to settle, with its `run settle-attempt`.
+3. The deploy or upgrade again.
+4. After it, in the new runtime's spelling: `instance resume-execution --epoch
+   <stop epoch>`, and `scheduler resume --epoch <drain epoch>` when a drain is
+   open.
+
+With prepare-stop already open, the refusal says so and names only what still
+runs.
+
 `stack stop` remains supervisor control. Its exit status resolves only the
 supervisor records it owns, and its runtime-boundary report describes what is
 unresolved. It neither creates a stop fence nor produces a lossless receipt.

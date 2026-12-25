@@ -22,6 +22,8 @@ from . import durable
 SCHEMA = "baton.mail/1"
 POST_SCHEMA = "baton.mail-post/1"
 SETTLE_SCHEMA = "baton.mail-settle/1"
+READ_SCHEMA = "baton.mail-read/1"
+MARK_MEMBERS = ("schema", "thread_id", "message_id")
 REGISTRY_SCHEMA = "baton.mail-registry/1"
 CONFIG_SCHEMA = "baton.mail-config/1"
 READS = (SCHEMA,)
@@ -268,12 +270,30 @@ def record(document, direction, team):
     return held
 
 
+SUBJECT = "Subject: "
+# The header's last line: who wrote to whom (team names follow the project-name rule: no spaces).
+FROM_TO = re.compile(r"From (\S+) to (\S+)\Z")
+
+
 def header(document):
     """The human lines after the record: the subject, then who wrote to whom."""
-    text = "Subject: " + document["subject"] + "\nFrom " + document["from"]["team"] + " to " + document["to"]["team"]
+    text = SUBJECT + document["subject"] + "\nFrom " + document["from"]["team"] + " to " + document["to"]["team"]
     if len(text.encode("utf-8")) > MAX_HEADER_BYTES:
         raise MailRefusal("the header is over " + str(MAX_HEADER_BYTES) + " bytes: shorten the subject")
     return text
+
+
+def message_facts(record, header):
+    """0BK: `{sender, receiver, subject}` of one mail post (`post_parts`' record and header): the SENDING and the
+    RECEIVING team and the subject as `header` wrote them. A header that does not say keeps the record's other side
+    (`team`, by `dir`) and None for what is not known. The participant that recorded the post is neither."""
+    lines = header.split("\n") if type(header) is str else []
+    subject = lines[0][len(SUBJECT):] if lines and lines[0].startswith(SUBJECT) else None
+    named = FROM_TO.match(lines[-1]) if lines else None
+    if named:
+        return dict(sender=named.group(1), receiver=named.group(2), subject=subject)
+    incoming = record.get("dir") == "in"
+    return dict(sender=record.get("team") if incoming else None, receiver=None if incoming else record.get("team"), subject=subject)
 
 
 def post_text(document, direction):
@@ -287,9 +307,9 @@ def objective(document):
     return header(document) + "\n\n" + document["body"]
 
 
-def post_record(thread, body):
-    """THE CLASSIFICATION (r2 EDGE): a post is mail only when it is in a `mail-*` thread AND its line 1 is a valid
-    `baton.mail-post/1` record of that thread; then its record, else None. Anything else is ordinary discussion."""
+def _line_one(thread, body, schema, members):
+    """The canonical JSON object on line 1 of a post in a `mail-*` thread with exactly `members` and schema `schema`
+    whose thread_id names that thread, else None (`post_record` and `_mark` read it)."""
     if type(thread) is not str or not thread.startswith(THREAD_PREFIX) or type(body) is not str:
         return None
     line = body.split("\n", 1)[0].encode("utf-8")
@@ -299,19 +319,50 @@ def post_record(thread, body):
         held = loads(line, "a post record")
     except MailRefusal:
         return None
-    if (tuple(sorted(held)) != tuple(sorted(RECORD_MEMBERS)) or held["schema"] != POST_SCHEMA
-            or not is_uuid(held["message_id"]) or not is_uuid(held["thread_id"]) or thread != THREAD_PREFIX + held["thread_id"]
-            or held["dir"] not in DIRECTIONS or type(held["team"]) is not str or type(held["in_reply_to"]) is not list
-            or not all(is_uuid(one) for one in held["in_reply_to"]) or len(held["in_reply_to"]) > MAX_REPLIES
-            or type(held["closes"]) is not bool or type(held["created_at"]) is not str):
+    if (tuple(sorted(held)) != tuple(sorted(members)) or held["schema"] != schema or not is_uuid(held["message_id"])
+            or not is_uuid(held["thread_id"]) or thread != THREAD_PREFIX + held["thread_id"]):
         return None
     from .contracts import ContractRefusal
     try:
-        if canonical(held) != line:
-            return None
+        return held if canonical(held) == line else None
     except ContractRefusal:
         return None
+
+
+def post_record(thread, body):
+    """THE CLASSIFICATION (r2 EDGE): a post is mail only when it is in a `mail-*` thread AND its line 1 is a valid
+    `baton.mail-post/1` record of that thread; then its record, else None. Anything else is ordinary discussion."""
+    held = _line_one(thread, body, POST_SCHEMA, RECORD_MEMBERS)
+    if held is None or (held["dir"] not in DIRECTIONS or type(held["team"]) is not str or type(held["in_reply_to"]) is not list
+                        or not all(is_uuid(one) for one in held["in_reply_to"]) or len(held["in_reply_to"]) > MAX_REPLIES
+                        or type(held["closes"]) is not bool or type(held["created_at"]) is not str):
+        return None
     return held
+
+
+def _mark(thread, body, schema):
+    held = _line_one(thread, body, schema, MARK_MEMBERS)
+    return None if held is None else held["message_id"]
+
+
+def read_record(thread, body):
+    """0BG: the message id a read mark (`read_text`, line 1) marks read in its own thread, else None. A read mark is
+    no mail and no owner guidance: the worker inbox skips it (`worker_inbox._work_posts`)."""
+    return _mark(thread, body, READ_SCHEMA)
+
+
+def read_mark(thread, body):
+    """0BG (owner 2026-12-25): the incoming message id a post marks READ for this team, else None: a read mark
+    (`read_text`, written by `mail show --job` and `mail receive`, `mark_read`) or an owner settlement (`settle_text`;
+    settling also reads, reading never settles)."""
+    return read_record(thread, body) or _mark(thread, body, SETTLE_SCHEMA)
+
+
+def read_text(thread_id, message_id):
+    """0BG: this team's read mark of incoming message `message_id`: line 1 a `baton.mail-read/1` record, then words.
+    Posted in the message's own `mail-<thread>` thread on this instance only; it is no mail post (`post_record`)."""
+    return canonical({"schema": READ_SCHEMA, "thread_id": _uuid(thread_id, "thread_id"),
+                      "message_id": _uuid(message_id, "message_id")}).decode("utf-8") + "\nRead by this team: message " + message_id
 
 
 def post_parts(thread, body):
@@ -381,23 +432,28 @@ def owes(work):
     return not (isinstance(work, dict) and work.get("status") == "closed")
 
 
-def turn(rows, owed=True):
+def turn(rows, owed=True, read=()):
     """THE TURN STATE of one thread (plan 2.3), derived on read from its records in publication order:
-    `for_us` the incoming messages no later outgoing record answers, `waiting` the outgoing ones no incoming record
-    answers, `closed` when the last record closes the thread, `reopened_by` the message after the last closing one.
-    092 M4, THE ONE OUTSTANDING POLICY: on a Job that does not owe its mail (`owed` False: a closed Job, whose thread
-    continues on a new Job holding a copy of its history) nothing is for us or waiting; every view reads it here.
-    0B0 (MAIL.md): nor on a closed thread, whichever side closed it; a later message reopens it and its counts return."""
+    `for_us` the incoming messages we have not read -- no later outgoing record answers them and none is marked read
+    (`read`, the ids `read_marks` found in the thread) -- whether or not the thread is closed; `read` the incoming ones
+    marked read and not answered (0BG: a closing message is new for its receiver until read); `waiting` the outgoing ones no incoming
+    record answers, none while the thread is closed, whichever side closed it (0B0); `closed` when the last record
+    closes the thread, `reopened_by` the message after the last closing one, from which a closed thread's waiting
+    counts again. 092 M4, THE ONE OUTSTANDING POLICY: on a Job that does not owe its mail (`owed` False: a closed
+    Job, whose thread continues on a new Job holding a copy of its history) nothing is for us or waiting; every view
+    reads it here."""
     shut = [number for number, row in enumerate(rows) if row["closes"]]
     closed = bool(rows) and rows[-1]["closes"]
-    state = dict(for_us=[], waiting=[], closed=closed,
+    state = dict(for_us=[], waiting=[], read=[], closed=closed,
                  reopened_by=rows[shut[-1] + 1]["message_id"] if shut and shut[-1] + 1 < len(rows) else None)
-    if not owed or closed:
+    if not owed:
         return state
     side = {row["message_id"]: row["dir"] for row in rows}
     answered = {one for row in rows for one in row["in_reply_to"] if side.get(one, row["dir"]) != row["dir"]}
-    return dict(state, for_us=[row["message_id"] for row in rows if row["dir"] == "in" and row["message_id"] not in answered],
-                waiting=[row["message_id"] for row in rows if row["dir"] == "out" and row["message_id"] not in answered])
+    seen = answered | set(read)
+    return dict(state, for_us=[row["message_id"] for row in rows if row["dir"] == "in" and row["message_id"] not in seen],
+                read=[row["message_id"] for row in rows if row["dir"] == "in" and row["message_id"] in set(read) - answered],
+                waiting=[] if closed else [row["message_id"] for row in rows if row["dir"] == "out" and row["message_id"] not in answered])
 
 
 def recorded(authority, thread_id, message_id, direction):
@@ -425,15 +481,28 @@ def records(discussion):
     return held
 
 
+def read_marks(posts):
+    """0BG: {thread name: {message id, ...}} marked read (`read_mark`) among `posts` (each `{thread, body}`; line 1 is
+    enough), what `turn` takes as `read`."""
+    held = {}
+    for post in posts:
+        one = read_mark(post.get("thread"), post.get("body"))
+        if one is not None:
+            held.setdefault(post["thread"], set()).add(one)
+    return held
+
+
 def counts(discussion, owed=True):
     """092 M4 (owner 2026-12-23): THE COUNT of one Work's conversation, over its discussion (`records`; a post's
     line 1 is enough): `total` every mail post of its `mail-*` threads, in and out; `new` the incoming messages no
-    later outgoing one answers ("for us", `turn`) and `waiting` the outgoing ones no incoming one answers, as message
-    ids in publication order, none of a closed thread (`turn`). The Jobs list's MAIL column, the TUI's Messages tab
-    and `status` all read this; `owed` as `turn` says (False for a closed Job)."""
-    threads = records(discussion if isinstance(discussion, dict) else {"posts": []}).values()
-    turns = [turn(rows, owed) for rows in threads]
-    return dict(total=sum(len(rows) for rows in threads), new=[one for held in turns for one in held["for_us"]],
+    later outgoing one answers and none marks read ("for us": not read yet, closed thread or not, `turn`) and
+    `waiting` the outgoing ones no incoming one answers, none of a closed thread, as message ids in publication
+    order. The Jobs list's MAIL column, the TUI's Messages tab and `status` all read this; `owed` as `turn` says
+    (False for a closed Job)."""
+    discussion = discussion if isinstance(discussion, dict) else {"posts": []}
+    marks, threads = read_marks(discussion["posts"]), records(discussion)
+    turns = [turn(rows, owed, marks.get(name, ())) for name, rows in threads.items()]
+    return dict(total=sum(len(rows) for rows in threads.values()), new=[one for held in turns for one in held["for_us"]],
                 waiting=[one for held in turns for one in held["waiting"]])
 
 
@@ -448,18 +517,43 @@ def threads(discussion, parts_of=None, owed=True):
     closed, reopened_by, for_us, waiting, messages: [{record, header, body}]}` (`turn`, `post_parts`). `mail show
     --job` prints it and the TUI's Messages tab tags each message from it. `parts_of(post)` reads one post's parts
     (default `post_parts`; a caller that already split its posts passes its own); `owed` as `turn` says."""
-    held = {}
-    for post in (discussion or {}).get("posts") or () if isinstance(discussion, dict) else ():
+    held, posts = {}, (discussion or {}).get("posts") or () if isinstance(discussion, dict) else ()
+    for post in posts:
         parts = parts_of(post) if parts_of is not None else post_parts(post.get("thread"), post.get("body"))
         if parts is not None:
             held.setdefault(post["thread"], []).append(parts)
-    result = []
+    marks, result = read_marks(posts), []
     for name, rows in held.items():
-        state = turn([one[0] for one in rows], owed)
+        state = turn([one[0] for one in rows], owed, marks.get(name, ()))
         result.append(dict(thread_id=name[len(THREAD_PREFIX):], team=rows[-1][0]["team"], closed=state["closed"],
-                           reopened_by=state["reopened_by"], for_us=state["for_us"], waiting=state["waiting"],
+                           reopened_by=state["reopened_by"], for_us=state["for_us"], waiting=state["waiting"], read=state["read"],
                            messages=[dict(record=record, header=header, body=body) for record, header, body in rows]))
     return result
+
+
+def received_thread(discussion, message_id):
+    """The `mail-<thread>` name holding received (`in`) message `message_id` in one Work's discussion, else None
+    (`mail settle` and `mark_read` find a message by it)."""
+    return next((name for name, rows in records(discussion).items() for row in rows
+                 if row["message_id"] == message_id and row["dir"] == "in"), None)
+
+
+def mark_read(authority, owner, work_id, message_ids):
+    """0BG (owner 2026-12-25), THE ONE READ: mark READ for this team each of `message_ids` (incoming messages a `mail`
+    command wrote out: `mail show --job`, `mail receive`) that Work `work_id` holds unread -- counted as owed even on
+    a closed Job, so a message read there stays read on the Job its thread continues on (its read marks are copied
+    with its history) -- one read mark post (`read_text`) in its own thread, in this instance's Authority only. Idempotent: its operation id is
+    derived from the Work and the message, so a rerun or a second reader replays. Reading only clears `new`: it
+    settles nothing (no Run's mail hold, no integration, no worker delivery). Returns the ids marked now."""
+    from .authority.identity import derived
+    discussion = authority.work_discussion(work_id)
+    unread = counts(discussion)["new"]
+    marked = [one for one in unread if one in set(message_ids)]
+    for one in marked:
+        name = received_thread(discussion, one)
+        authority.post_work_discussion(owner, work=work_id, thread=name, body=read_text(name[len(THREAD_PREFIX):], one),
+                                       operation_id=derived(work_id, "mail-read", one))
+    return marked
 
 
 # -- the registry and the instance configuration ------------------------------------------------------------------

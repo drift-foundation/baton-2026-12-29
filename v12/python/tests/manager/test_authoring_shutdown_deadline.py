@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 from tools.authoring_shutdown import Shutdown, bounded
 from tests.manager import disk_roots, shutdown_fixture
@@ -91,6 +92,44 @@ class FastContract(unittest.TestCase):
                 calls.append(1)
         self.assertEqual(calls, [])
 
+    def test_the_bound_ends_on_its_own_clock_not_on_the_real_alarm(self):
+        # 0BD: the real-time alarm only wakes the check; while the step's clock stands
+        # short of the deadline it re-arms, and once the clock passes it the step ends.
+        # The clock stands at 100 for the arming read and three alarms, then passes the
+        # deadline: the step ends at exactly the fifth read, however the host schedules it.
+        handler, started, checks = signal.getsignal(signal.SIGALRM), time.monotonic(), []
+        def clock():
+            checks.append(1)
+            return 100.0 if len(checks) <= 4 else 101.0
+        with self.assertRaisesRegex(TimeoutError, 'held step'):
+            with bounded(100.05, 'held step', clock):
+                time.sleep(5)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(len(checks), 5)
+        self.assertEqual(signal.getsignal(signal.SIGALRM), handler)
+        self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0, 0))
+
+    def test_a_slow_progress_write_spends_the_steps_clock_not_a_separate_alarm(self):
+        # 0BD (0B8 EDGEs 2/7/8): the progress write stays inside the step's bound -- a
+        # stalled write never escapes the budget -- and spends exactly what the budget's
+        # clock says it took. On a held clock the step still runs; on real time a write
+        # longer than the step's slice ends the step before it starts.
+        real_write = Path.write_text
+        def slow(path, text, *args, **kwargs):
+            time.sleep(.3)
+            return real_write(path, text, *args, **kwargs)
+        packet = {'run_id': 'one', 'submission': {'job_id': 'job-one'}, 'bounds': {'total_seconds': 100, 'cleanup_seconds': .4}}
+        for clock, ran in ((lambda: 100.0, [1]), (time.monotonic, [])):
+            with self.subTest(held=clock is not time.monotonic), tempfile.TemporaryDirectory() as root:
+                budget, calls = Shutdown(packet, Path(root) / 'request', Path(root) / 'progress', clock=clock), []
+                self.assertLess(budget.until('cleanup') - clock(), .3)
+                with patch.object(Path, 'write_text', slow):
+                    try:
+                        budget.call('cleanup', 'cleanup sweep', lambda: calls.append(1))
+                    except TimeoutError as fault:
+                        self.assertIn('cleanup sweep', str(fault))
+                self.assertEqual(calls, ran)
+
 
 class IntendedScenarioGuard(unittest.TestCase):
     """W384870 C7: a journal that did not reach the mode's scenario cannot pass."""
@@ -103,7 +142,10 @@ class IntendedScenarioGuard(unittest.TestCase):
         rows += [dict(event='fake_engine', argv=['docker', step, 'runtime-single-1']) for step in engine]
         rows += [dict(event='start_refused', refusal=refusal) for refusal in refusals]
         if injections and mode in shutdown_fixture.INJECTIONS:
+            held = mode in shutdown_fixture.HELD_MODES
+            rows += [dict(event='clock_held', at='defer')] if held else []
             rows.append(dict(event=shutdown_fixture.INJECTIONS[mode]))
+            rows += [dict(event='clock_released', by=shutdown_fixture.INJECTIONS[mode], lag=0)] if held else []
         return rows + list(extra)
 
     def test_every_mode_passes_its_own_intended_journal(self):
@@ -140,6 +182,26 @@ class IntendedScenarioGuard(unittest.TestCase):
             journal = self.journal(mode, injections=False, **({'engine': ('ps', 'create', 'ps'), 'refusals': ["x: '" + shutdown_fixture.SCRIPTED_CREATE_REFUSAL + "'"]} if mode in shutdown_fixture.CREATE_REFUSAL_MODES else {'engine': (), 'acquire': False} if mode == 'pre_signal' else {}))
             self.assertIn('selected injection ' + injection + ' never happened', shutdown_fixture.unreached(mode, journal), mode)
 
+    def test_a_held_mode_must_reach_its_stall_under_the_held_clock(self):
+        # 0B8: the stall counts only when the clock was held at defer and released BY it.
+        for mode in shutdown_fixture.HELD_MODES:
+            unheld = [row for row in self.journal(mode) if not row['event'].startswith('clock_')]
+            missing = shutdown_fixture.unreached(mode, unheld)
+            self.assertIn('the manager clock was never held at defer', missing)
+            self.assertIn('the held clock was not released by ' + shutdown_fixture.INJECTIONS[mode], missing)
+            other = [dict(row, by='something else') if row['event'] == 'clock_released' else row for row in self.journal(mode)]
+            missing = shutdown_fixture.unreached(mode, other)
+            self.assertIn('the held clock was not released by ' + shutdown_fixture.INJECTIONS[mode], missing)
+            self.assertNotIn('the manager clock was never held at defer', missing)
+            # A release before the stall, or a hold after it, is named rather than counted.
+            journal = self.journal(mode)
+            stall = next(index for index, row in enumerate(journal) if row['event'] == shutdown_fixture.INJECTIONS[mode])
+            release = [row for row in journal if row['event'] == 'clock_released']
+            released_first = [row for row in journal[:stall] if row['event'] != 'clock_released'] + release + [row for row in journal[stall:] if row['event'] != 'clock_released']
+            held_late = [row for row in journal if row['event'] != 'clock_held'] + [dict(event='clock_held', at='defer')]
+            for reordered in (released_first, held_late):
+                self.assertIn('the hold, ' + shutdown_fixture.INJECTIONS[mode] + ' and the release are out of order', shutdown_fixture.unreached(mode, reordered))
+
     def test_a_pre_invocation_signal_mode_must_invoke_nothing(self):
         invoked = self.journal('pre_signal', engine=('ps', 'create'), acquire=True)
         missing = shutdown_fixture.unreached('pre_signal', invoked)
@@ -150,6 +212,66 @@ class IntendedScenarioGuard(unittest.TestCase):
         modes = ('normal', 'blocked_sweep', 'absent_cleanup', 'delayed_snapshot', 'snapshot_before', 'stuck_snapshot', 'stuck_workload', 'stuck_cleanup', 'stuck_accounting', 'unknown', 'pre_signal')
         self.assertEqual(sorted(modes), sorted(shutdown_fixture.RUNTIME_MODES + shutdown_fixture.CREATE_REFUSAL_MODES + ('pre_signal',)))
         self.assertEqual(shutdown_fixture.unreached('unlisted', self.journal('unlisted')), ['mode unlisted declares no intended scenario'])
+
+
+class HeldClockContract(unittest.TestCase):
+    """0B8: the held clock stands still while the manager works, moves by main-thread sleeps only."""
+    def setUp(self):
+        self.now, self.journal = [100.0], shutdown_fixture.Journal()
+        self.clock = shutdown_fixture.HeldClock(self.journal, real=lambda: self.now[0], sleep=lambda seconds: self.now.__setitem__(0, self.now[0] + seconds))
+
+    def test_unheld_it_is_real_time(self):
+        self.assertEqual(self.clock(), 100.0)
+        self.now[0] = 101.5
+        self.assertEqual(self.clock(), 101.5)
+        self.clock.sleep(1)
+        self.assertEqual(self.clock(), 102.5)
+
+    def test_held_work_costs_nothing_and_deliberate_sleeps_cost_what_they_slept(self):
+        self.clock.hold('defer')
+        self.now[0] += 3                     # the manager working under load
+        self.assertEqual(self.clock(), 100.0)
+        self.clock.sleep(.75)                # the cleanup window's own tick
+        self.assertEqual(self.clock(), 100.75)
+        self.clock.hold('again')             # a second hold does not move it
+        self.now[0] += 1
+        self.clock.release('stall')
+        self.assertEqual(self.clock(), 100.75)
+        self.now[0] += 2
+        self.assertEqual(self.clock(), 102.75)
+        self.assertEqual([(row['event'], row.get('at'), row.get('by'), row.get('lag')) for row in self.journal.rows],
+                         [('clock_held', 'defer', None, None), ('clock_released', None, 'stall', 4.0)])
+
+    def test_another_process_follows_the_holders_published_clock(self):
+        # The controller kills at the requested deadline, so it must read the same held clock.
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'deadline-clock.json'
+            owner = shutdown_fixture.HeldClock(self.journal, path, real=lambda: self.now[0], sleep=lambda seconds: self.now.__setitem__(0, self.now[0] + seconds))
+            reader = shutdown_fixture.HeldClock(shutdown_fixture.Journal(), path, real=lambda: self.now[0])
+            self.assertEqual(reader(), 100.0)
+            owner.hold('defer')
+            self.now[0] += 3
+            owner.sleep(.5)
+            self.assertEqual((owner(), reader()), (100.5, 100.5))
+            reader.sleep(2)                  # the controller's own poll never advances it
+            self.assertEqual((owner(), reader()), (100.5, 100.5))
+            owner.release('stall')
+            self.now[0] += 1
+            self.assertEqual((owner(), reader()), (101.5, 101.5))
+
+    def test_a_sleep_off_the_main_thread_does_not_advance_a_held_clock(self):
+        import threading
+        self.clock.hold('defer')
+        worker = threading.Thread(target=self.clock.sleep, args=(5,))
+        worker.start()
+        worker.join()
+        self.assertEqual(self.clock(), 100.0)
+
+    def test_it_can_be_read_while_the_main_thread_is_inside_it(self):
+        # 0BD: the product's step alarm reads this clock from a signal handler on the main thread.
+        shutdown_fixture.signal_safe(self.clock).hold('defer')
+        with self.clock.lock:
+            self.assertEqual(self.clock(), 100.0)
 
 
 class DeferredInjectionWitness(unittest.TestCase):
@@ -388,7 +510,8 @@ class Composition(unittest.TestCase):
                 results.append(dict(case=mode, code=code, seconds=elapsed, managers_reaped=reaped,
                                     manager_pids_absent=managers, guard_reacquired=True,
                                     outcome_present=outcome, final_snapshot=final,
-                                    controller_ordering=shutdown_fixture.controller_ordering(events) if mode == 'absent_cleanup' else None))
+                                    controller_ordering=shutdown_fixture.controller_ordering(events) if mode == 'absent_cleanup' else None,
+                                    clock_hold_lag=[row['lag'] for row in events if row['event'] == 'clock_released']))
                 (output / 'summary.json').write_text(json.dumps(results, indent=2) + '\n')
 
 

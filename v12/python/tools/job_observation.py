@@ -10,7 +10,7 @@ import baton_v12.command_line as command_line
 
 from baton_v12.episode_endings import CORRECTION_ENDINGS  # 08V: one definition, no manager-package import
 from baton_v12.worker_caps import admitted as _admitted_caps, text as _caps_text  # 09H: 099's caps, dependency-free
-from baton_v12.status_words import INTEGRATE  # 0AM: the one spelling, shared with the manager and owner commands
+from baton_v12.status_words import INTEGRATE, MARK_DONE, cancel_run, removal_commands  # 0AM: the one spelling, shared with the manager and owner commands
 
 UNKNOWN = "unknown"
 TERMINAL_STATES = ("changes-requested", "completed", "exceptional", "cancelled")
@@ -45,6 +45,12 @@ def _status_text(value):
     # Identifiers remain one line even in a damaged publication.
     return json.dumps(value if type(value) is str and value else "unknown",
                       ensure_ascii=True)[1:-1]
+
+
+def _one_line(text):
+    """0BI: a recorded sentence as one line, every non-printable character a space -- whole, never cut to a width
+    (owner 2026-12-24: views never hide or drop information; a view wraps it)."""
+    return "".join(ch if ch.isprintable() else " " for ch in text)
 
 
 COMMAND_FACT = "Run exactly as shown: "
@@ -91,6 +97,16 @@ def argv_text(argv):
     """R144: THE ONE printed line of an exit's argv (`shlex.join`, then `_command_text`'s verbatim rule), or None
     when it is not an argv or not one printable line."""
     return _command_text(shlex.join(argv)) if is_argv(argv) else None
+
+
+# 0BBJ (review r2 C-d): THE notice a reader prints in place of a command that is not one printable line.
+WITHHELD_COMMAND = "(this command is withheld: it is not one printable line)"
+
+
+def shown_command(text):
+    """0BBJ: a printed command line (`exit_command_text`'s, an action's `command`), or the shared withholding notice
+    (`WITHHELD_COMMAND`) when it is None -- never a crash, never an escaped command."""
+    return WITHHELD_COMMAND if text is None else text
 
 
 def exit_command_text(command):
@@ -219,13 +235,13 @@ def provider_session_text(record):
     elif outcome == "requested":
         text = "context resume requested (session " + short(record.get("requested")) + ")"
     elif outcome == "discarded":
-        text = "resume discarded: " + _status_text(record.get("reason") or "the resumed turn failed")[:200] \
+        text = "resume discarded: " + _status_text(record.get("reason") or "the resumed turn failed") \
             + " (session " + short(record.get("requested")) + ")"
     elif type(record.get("warning")) is str:
         # Owner ruling 2026-12-24: a resume was possible but did not happen -- not a routine fresh start.
-        text = "WARNING: " + _status_text(record["warning"])[:40] + ": " + _status_text(record.get("reason") or "unknown")[:200]
+        text = "WARNING: " + _status_text(record["warning"]) + ": " + _status_text(record.get("reason") or "unknown")
     else:
-        text = "context fresh (" + _status_text(record.get("reason") or "unknown")[:200] + ")"
+        text = "context fresh (" + _status_text(record.get("reason") or "unknown") + ")"
     # A record settled before the owner ruling of 2026-12-24 (a session is never copied to another worker) may still
     # name the worker its transcript was carried from; nothing decides a carry any more.
     if outcome != "fresh" and type(record.get("carried_from")) is str:
@@ -297,11 +313,20 @@ def phase_worker_text(stage):
     return _status_text(provider or "unknown provider") + " " + _status_text(identity.get("model") or "unknown model")
 
 
+def phase_worker_profile(stage):
+    """09F: the profile name of the worker that last served one phase -- the NAME --review-profile and the other
+    profile flags take -- as its pool generation froze it (`served_by`), or None when none is recorded."""
+    stage = _mapping(stage)
+    profile = _mapping(stage.get("served_by") or stage.get("worker_identity")).get("profile")
+    return _status_text(profile) if profile else None
+
+
 def phase_workers(phases):
     """083: the Job detail's line naming, per phase (by its shared
     `phase_label`), the worker that served it; None when no phase has had
     one. The one composer the TUI detail, the viewer and `status` print."""
     served = [str(phase.get("phase_label") or phase.get("stage_id")) + " " + phase["served_by"]
+              + (" (profile " + phase["served_profile"] + ")" if phase.get("served_profile") else "")  # 09F
               for phase in phases if isinstance(phase.get("served_by"), str)]
     return ("Workers: " + "; ".join(served)) if served else None
 
@@ -364,8 +389,11 @@ def decision_actions(job, phases):
     common = " " + job_id + " --instance <instance>"
     # 01L S6b: Job-level acts name the Job (J); they pin its current Run.
     cancel = "job cancel " + shlex.quote(str(run_work_id(job) or "<job>")) + " --instance <instance> --reason <reason>"
-    def add(phase, reason, command, verbatim=False, decisive=False, fill=None):
+    def add(phase, reason, command, verbatim=False, decisive=False, fill=None, label=None):
         action = dict(phase=phase, reason=reason, command=command)
+        if label:
+            # 0BB: one of a decision's several exits, under its reason (said once): what this command does.
+            action["label"] = label
         if verbatim:
             # 02Y R2: one complete, concrete command shown on its own line, never wrapped.
             action["verbatim"] = True
@@ -401,12 +429,14 @@ def decision_actions(job, phases):
         # failure still has its independent replacement exit (03P).
         return review_replacement()
 
-    for question in _rows(job.get("owner_questions")):
-        if question.get("state") == "open" and question.get("kind") == "escalation" and question.get("destination"):
-            phase = str(question.get("phase", "unknown"))
-            add(phase, _status_text(question.get("question")), "run thread answer" + common
-                + " --request " + shlex.quote(str(question.get("request_id", "unknown")))
-                + " --phase " + shlex.quote(phase) + " --checkpoint " + shlex.quote(str(question.get("checkpoint_id", "<request-checkpoint>"))) + " --body <answer>")
+    def owner_act(one):
+        # 0BB: one owner act (`escalations`, `held_for_owner`), as `owner_act_actions` makes it.
+        for action in owner_act_actions(one):
+            if action not in actions:
+                actions.append(action)
+
+    for one in escalations(job):
+        owner_act(one)
     # Recovery records are immutable; the projection supplies the latest decision
     # per failure/attempt, so an old hold cannot outlive an approval or denial.
     def flag(name, value):
@@ -554,7 +584,7 @@ def decision_actions(job, phases):
                     "no command is printed; the approval record publishes none")
     for stage, phase in zip(_rows(job.get("stages")), phases):
         identity = phase["stage_id"]
-        kind = shlex.quote(identity.removeprefix(str(job.get("job_id")) + "/") if job.get("mode") == "MANUAL" else str(stage.get("kind", identity)))
+        kind = shlex.quote(_phase_operand(stage, job))
         stop = (phase["live_attempt"] or {}).get("stop")
         settled = _mapping(stage.get("settlement")).get("attempt_id") == stage.get("attempt_id") and bool(stage.get("settlement"))
         if stop == "stopped" and not settled and settled_removal(stage) is None:
@@ -619,22 +649,10 @@ def decision_actions(job, phases):
                 # Each alternative is its own action: never two pasteable acts on one line.
                 add(identity, impossible_reason(impossible) + (f" (alternative {index} of {len(fixes)}; run exactly one)"
                                                                if len(fixes) > 1 else ""), fix, verbatim=True)
-        hold = _owner_hold(stage)
-        failed_provider = hold and _mapping(stage.get("runtime")).get("provider_failure")
-        if failed_provider and phase["live_attempt"] and not _owner_decision(stage, job):
-            # Work 033: a provider failure is no work; Start settles a stopped
-            # runtime as non-work and retries, so it is the one command named.
-            # A runtime not yet stopped offers nothing Start would refuse.
-            if _mapping(stage.get("runtime")).get("execution_runtime") in ("quiescent", "destroyed"):
-                add(identity, hold + "; " + _hold_action(stage, job), "run start-phase" + common + " --phase " + kind + " --request-id <stable-operation-id>")
-        elif hold and phase["live_attempt"] and not _owner_decision(stage, job):
-            add(identity, hold + "; " + _hold_action(stage, job), "run settle-attempt" + common + " --phase " + kind + " --attempt " + shlex.quote(str(stage.get("attempt_id"))) + " --request-id <stable-operation-id>"
-                + (" --accept-unconfirmed-attribution" if _acceptable_hold(stage, job) else ""))
-        elif phase["live_attempt"] and held_ending(stage):
-            # 02K: A HELD ENDING NAMES ITS REASON AND THE OWNER'S ACTION.
-            add(identity, held_ending(stage) + "; " + _held_ending_action(stage),
-                "run settle-attempt" + common + " --phase " + kind + " --attempt " + shlex.quote(str(stage.get("attempt_id"))) + " --request-id <stable-operation-id>"
-                + ("" if _held_code(stage).startswith("cleanup/") else "; run start-phase" + common + " --phase " + kind + " --request-id <stable-operation-id>"))
+        owed = held_for_owner(stage, job, phase["live_attempt"])
+        if owed is not None:
+            # 0BB: THE held-for-owner decision (`held_for_owner`: an owner hold or, 02K, a held ending).
+            owner_act(owed)
         closed = [gate for gate in _rows(stage.get("gates")) if gate.get("open") is False]
         manual = any(gate.get("state") == "manual-control" for gate in closed)
         unselected = (job.get("mode") == "MANUAL" and job.get("lifecycle") == "open"
@@ -803,7 +821,8 @@ def _job_headline(job, phases, display=None, owed=None, recovery=(), exits=None,
     # (M386388); that action stays in the Run's detail.
     owed = list(recovery) + [action for action in actions if action.get("decisive") or not moving]
     if owed and not job.get("owner_closure"):
-        return "DECISION", "; ".join(action["phase"] + ": " + action["reason"] for action in owed)
+        # 0BB: a decision with several exits is said once.
+        return "DECISION", "; ".join(dict.fromkeys(action["phase"] + ": " + action["reason"] for action in owed))
     questions = _rows(job.get("owner_questions"))
     if questions and not moving and not job.get("cancellation") and all(one.get("state") != "open" for one in questions):
         return "ANSWER RECORDED", "; ".join(_status_text(one.get("phase")) + ": " + _status_text(one.get("question")) for one in questions) + "; awaiting delivery"
@@ -1543,6 +1562,7 @@ def _stage_line(stage, observed_at, job=None, *, fault_sentence=None, canonical=
     served = phase_worker_text(stage)
     if served:
         held["served_by"] = served  # 083: `phase_workers` names it under this phase's label
+        held["served_profile"] = phase_worker_profile(stage)  # 09F: and its profile name
     held["position"] = position + "; admission " + held["admission"]
     held["row_position"] = _row_position(position, stage, held, job)
     held["facts"] = _facts(stage, held, observed_at)
@@ -1902,26 +1922,34 @@ def _retired_cancelled_hold(stage, job):
 
 
 def _hold_action(stage, job=None):
-    """Name supported owner operations without treating settlement as acceptance."""
+    """Name supported owner operations without treating settlement as acceptance (`_hold_route`'s sentence)."""
+    return _hold_route(stage, job)[0]
+
+
+def _hold_route(stage, job=None):
+    """0BB: an owner hold's `(sentence, steps)`: what status says the owner does, and the exits that say it as commands
+    (`held_for_owner`), from one decision -- `steps` from "settle", "accept" (settle accepting the unconfirmed
+    attribution) and "start", in order."""
+    # A recovery-required allocation is not settled by Start (`owner_phase_start` refuses it): not stopped for it.
+    stopped = (_mapping(stage.get("runtime")).get("execution_runtime") in ("quiescent", "destroyed")
+               and _mapping(stage.get("allocation")).get("allocation_state") != "recovery-required")
     if _acceptable_hold(stage, job):
         # 02P: name only the action this state accepts; nothing it would refuse.
         return ("owner settle-attempt --accept-unconfirmed-attribution accepts this result with the requested model "
-                "recorded and the actual model unconfirmed")
+                "recorded and the actual model unconfirmed"), ("accept",)
     if _mapping(stage.get("runtime")).get("provider_failure") == "credential":
         # Work 038: the provider rejected its login. The new attempt Start
         # launches re-seeds ONLY the retained home's credential leaf from the
         # current configured source (00H), keeping conversation state.
-        return ("credential fault, not acceptable work; re-login the configured provider source on the host if it is stale, "
-                "then owner start-phase settles the stopped runtime, re-seeds the retained provider credential from the current source and retries the phase"
-                if _mapping(stage.get("runtime")).get("execution_runtime") in ("quiescent", "destroyed")
-                else "credential fault, not acceptable work; the runtime has not stopped, so it is not settled or re-seeded yet")
+        return (("credential fault, not acceptable work; re-login the configured provider source on the host if it is stale, "
+                 "then owner start-phase settles the stopped runtime, re-seeds the retained provider credential from the current source and retries the phase"), ("start",)) if stopped else (
+                "credential fault, not acceptable work; the runtime has not stopped, so it is not settled or re-seeded yet", ())
     if _mapping(stage.get("runtime")).get("provider_failure"):
-        return ("not acceptable work; owner start-phase settles the stopped runtime as non-work and retries the phase"
-                if _mapping(stage.get("runtime")).get("execution_runtime") in ("quiescent", "destroyed")
-                else "not acceptable work; the runtime has not stopped, so it is not settled yet")
+        return (("not acceptable work; owner start-phase settles the stopped runtime as non-work and retries the phase", ("start",)) if stopped
+                else ("not acceptable work; the runtime has not stopped, so it is not settled yet", ()))
     declaration = _mapping(_diagnostic(stage, stage.get("attempt_id")).get("worker_declaration"))
     if _declared_fact(declaration, "disposition") != "unable":
-        return "owner action needed"
+        return "owner action needed", ("settle",)
     allocation = _mapping(stage.get("allocation"))
     settlement = _mapping(stage.get("settlement"))
     if (frozen_kind_is(stage, "review")
@@ -1931,8 +1959,177 @@ def _hold_action(stage, job=None):
             and allocation.get("assignment_id") == stage.get("attempt_id")
             and _mapping(stage.get("runtime")).get("execution_runtime") == "destroyed"
             and allocation.get("allocation_state") == "released"):
-        return "runtime settled; owner start-phase can request a fresh review of the same candidate (admission gates still apply)"
-    return "owner cancel-job retires this result; to retry, settle-attempt then start-phase (admission gates still apply)"
+        return "runtime settled; owner start-phase can request a fresh review of the same candidate (admission gates still apply)", ("decide",)
+    return "owner cancel-job retires this result; to retry, settle-attempt then start-phase (admission gates still apply)", ("decide",)
+
+
+def _phase_operand(stage, job):
+    """The `--phase` word an owner command names STAGE by: a MANUAL Run's stage key, else its kind."""
+    identity = _operand(stage.get("stage_id"))
+    return identity.removeprefix(str(job.get("job_id")) + "/") if job.get("mode") == "MANUAL" else str(stage.get("kind", identity))
+
+
+def _operand(value):
+    """0BBJ (review r1): an identifier as a command OPERAND, raw (a renderer quotes it or withholds a line it cannot
+    print whole); `_status_text` escapes for display only, and an escaped operand names another object."""
+    return value if type(value) is str and value else "unknown"
+
+
+def escalations(job, *, instance="<instance>"):
+    """0BB: each open owner question (escalation) of the Run JOB as an owner act, `dict(phase, reason, exits)` in
+    `held_for_owner`'s shape: the question, and the one exit that answers it (`run thread answer`)."""
+    run = _status_text(_mapping(job).get("job_id", "unknown"))
+    found = []
+    for question in _open_questions(job):
+        phase = _status_text(question.get("phase", "unknown"))
+        words = ["run", "thread", "answer", run, "--instance", instance, "--request", _status_text(question.get("request_id", "unknown")),
+                 "--phase", phase, "--checkpoint", _status_text(question.get("checkpoint_id", "<request-checkpoint>")), "--body", "<answer>"]
+        act = dict(phase=phase, reason=_status_text(question.get("question")),
+                   exits=[("Answer", words, "answer the question; the phase continues with it")])
+        # Recovery precedence (`recovery_first`) holds for a question too: its stage's runtime is inspected first.
+        stage = next((one for one in _rows(_mapping(job).get("stages")) if asked(one, job, [question])), None)
+        if stage is not None and recovery_first(stage):
+            act.update(reason=act["reason"] + "; " + RECOVER_FIRST, exits=[_preview_exit(stage, job, instance), *act["exits"]])
+        found.append(act)
+    return found
+
+
+def _open_questions(job):
+    """The Run JOB's open owner questions (escalations)."""
+    return [question for question in _rows(_mapping(job).get("owner_questions"))
+            if question.get("state") == "open" and question.get("kind") == "escalation" and question.get("destination")]
+
+
+def asked(stage, job, questions=None):
+    """0BB: whether an open owner question (`escalations`) of the Run JOB asks about STAGE: its act is the question's."""
+    names = (stage.get("kind"), _phase_operand(stage, job), stage.get("stage_id"))
+    return any(question.get("phase") in names for question in (_open_questions(job) if questions is None else questions))
+
+
+# 0BB: what an attempt held for the owner's decision says wherever it blocks or is due.
+HELD_FOR_OWNER = "held for the owner's decision"
+
+
+def held_for_owner(stage, job, live, *, instance="<instance>"):
+    """0BB (owner rule: one answer): THE owner decision a live attempt held for the owner owes -- an owner hold (a
+    provider failure, an attribution or image hold) with no recorded owner decision, or (02K) a held ending -- as
+    `dict(phase, reason, exits)`, or None. Every view, `job decisions`, the status JSON (`run_actions`) and the deploy
+    and upgrade refusals read it; nothing else builds these commands.
+
+    `reason` is the hold and the sentence status says beside it; `exits` are its commands as `(label, words, text)`,
+    the words after the installed executable, which each reader makes its exit or line. They come from the same
+    decision as the sentence (`_hold_route`, `_held_ending_route`): settle-attempt and/or start-phase, then cancelling
+    exactly this Run (`status_words.cancel_run`). A Run whose cancellation was requested offers no Start (the
+    cancellation refuses it) and no second cancel; with nothing left to do the owner owes nothing (None). `live` is the
+    stage's current attempt (`_attempts`' `live_attempt`). Status, the TUI and the monitor read it through
+    `decision_actions`; `job decisions` through `owed_actions`, the deploy and upgrade refusals through `owner_holds`."""
+    if not live or (recovering(stage) and stage.get("kind") == "integration"):
+        # An integration being recovered is settled by its own recovery first (the status JSON's integration commands).
+        return None
+    hold = None if _owner_decision(stage, job) else _owner_hold(stage)
+    if hold:
+        sentence, steps = _hold_route(stage, job)
+        reason = hold + "; " + sentence
+    elif held_ending(stage):
+        sentence, steps = _held_ending_route(stage)
+        reason = held_ending(stage) + "; " + sentence
+    else:
+        return None
+    if recovery_first(stage):
+        steps, reason = ("recover", *steps), reason + "; " + RECOVER_FIRST
+    found = act_exits(stage, job, steps, instance=instance)
+    return dict(phase=_status_text(stage.get("stage_id")), reason=reason, exits=found) if found else None
+
+
+# 0BB: what a held attempt whose allocation is held for recovery owes before anything else.
+RECOVER_FIRST = ("its runtime is uncertain or its allocation is held for recovery, so nothing settles it until the owner "
+                 "previews and removes its unsettled runtime (settlement-preview, then settlement-remove with the previewed digest)")
+
+
+def recovering(stage):
+    """0BB: whether STAGE's current attempt needs recovery before anything settles it: a recovery-required allocation
+    or an uncertain runtime."""
+    return (_mapping(stage.get("allocation")).get("allocation_state") == "recovery-required"
+            or _mapping(stage.get("runtime")).get("execution_runtime") == "uncertain")
+
+
+def recovery_first(stage):
+    """0BB (recovery precedence, owner 2026-12-25): whether STAGE's current attempt is `recovering` and the previewed
+    settlement removal recovers it (02U) -- every kind but integration, whose recovery is its own
+    (`owner_settlement._refuse_recovery_required`; `held_for_owner` holds none). Settlement and Start are refused until
+    it is inspected and removed, so a held attempt's exits start with the preview (`held_for_owner`), in decisions,
+    the deploy refusal and the status JSON alike."""
+    return recovering(stage) and stage.get("kind") != "integration"
+
+
+def decision_act(stage, job, *, instance="<instance>"):
+    """0BB: the owner's decision on a worker's ending that `held_for_owner` does not hold (an unable declaration, a
+    phase awaiting the owner's answer), in its shape: the owner's choices (`act_exits`' "decide"). The status JSON
+    offers it (`run_actions`)."""
+    reason = (_declared_ending(stage) or ("worker declared unable" if worker_unable(stage) else "awaiting the owner's answer")) + "; " + DECIDE
+    return dict(phase=_status_text(stage.get("stage_id")), reason=reason, exits=act_exits(stage, job, ("decide",), instance=instance))
+
+
+def act_exits(stage, job, steps, *, instance="<instance>"):
+    """0BB: THE ONE builder of an owner act's exits on STAGE's current attempt, `(label, words, text)` in order, from its
+    STEPS ("recover": the removal preview, `status_words.removal_commands`; "settle", "accept", "start", "decide": settle first when custody is unsettled, answer unless only cleanup is
+    held, mark the Job done), then cancelling exactly this Run. Words come from the shared builders
+    (`status_words.cancel_run`, `MARK_DONE`); a Run whose cancellation was requested gets no Start, answer, mark-done
+    or second cancel."""
+    cancelling = type(job.get("cancellation")) is dict
+    run = _operand(job.get("job_id", "unknown"))
+    common = [run, "--instance", instance, "--phase", _phase_operand(stage, job)]
+    found = []
+    job_id = _operand(run_work_id(job) or "<job>")
+
+    def settle(text, *flags):
+        found.append(("Settle", ["run", "settle-attempt", *common, "--attempt", _operand(stage.get("attempt_id")),
+                                 "--request-id", "<stable-operation-id>", *flags], text))
+    for step in steps:
+        if step == "recover":
+            found.append(_preview_exit(stage, job, instance))
+        elif step == "decide":
+            # The worker's ending decided nothing: settle first when custody is not settled, then answer (unless only
+            # cleanup is held), mark the Job done, or cancel (below).
+            if pending_decision_settlement(stage):
+                settle("settle this attempt's custody first")
+            if not cancelling and not _held_code(stage).startswith("cleanup/"):
+                found.append(("Answer", ["run", "start-phase", *common, "--request-id", "<stable-operation-id>", "--body", "<answer>"],
+                              "answer and re-run the phase"))
+            if not cancelling:
+                found.append(("Mark done", command_line.filled(MARK_DONE, job=job_id, run=run, instance=instance,
+                                                               request_id="<stable-operation-id>", reason="<reason>"),
+                              "record the Job's outcome as done"))
+        elif step == "settle":
+            settle("settle this held attempt")
+        elif step == "accept":
+            settle("settle this held attempt, accepting its unconfirmed attribution", "--accept-unconfirmed-attribution")
+        elif not cancelling:
+            found.append(("Start", ["run", "start-phase", *common, "--request-id", "<stable-operation-id>"],
+                          "start the phase again (a stopped runtime is settled first)"))
+    if not cancelling:
+        found.append(("Cancel", cancel_run(job_id, run, instance, reason="<reason>"), "cancel this Run"))
+    return found
+
+
+def _preview_exit(stage, job, instance):
+    """0BB: the recovery-first exit (`recovery_first`): preview removing STAGE's attempt's unsettled runtime
+    (`status_words.removal_commands`)."""
+    return ("Preview", removal_commands(_operand(job.get("job_id", "unknown")), _operand(stage.get("attempt_id")), instance)["command"],
+            "preview removing this attempt's unsettled runtime; then settlement-remove with the previewed digest, then the next step")
+
+
+def owner_holds(document, job, *, instance="<instance>"):
+    """0BB: every attempt of the Run JOB (in a status DOCUMENT) held for the owner's decision (`held_for_owner`)."""
+    held = (owner_hold(document, job, stage, instance=instance) for stage in _rows(_mapping(job).get("stages")))
+    return [one for one in held if one is not None]
+
+
+def owner_hold(document, job, stage, *, instance="<instance>"):
+    """0BBJ: `held_for_owner` of the one STAGE of the Run JOB (in a status DOCUMENT), or None -- read per stage, so a
+    reader never matches a hold back to its stage by its (escaped) display `phase`."""
+    canonical = _mapping(document).get("canonical") is True
+    return held_for_owner(stage, job, _attempts(stage, job, canonical=canonical)["live_attempt"], instance=instance)
 
 
 def review_report_sentence(observation):
@@ -1948,7 +2145,7 @@ def review_report_sentence(observation):
     sentence = "Review held: " + wording[state]
     diagnostic = observation.get("diagnostic")
     if isinstance(diagnostic, str) and diagnostic:
-        sentence += " (" + "".join(ch if ch.isprintable() else " " for ch in diagnostic[:512]) + ")"
+        sentence += " (" + _one_line(diagnostic) + ")"
     return sentence
 
 
@@ -2448,15 +2645,55 @@ def _held_code(stage):
 def _held_ending_action(stage):
     """02K (owner rule 012): a held ending is an owner DECISION. The ending is
     retried on every tick; what the owner chooses is named, and nothing is
-    closed, failed or relabelled automatically."""
+    closed, failed or relabelled automatically (`_held_ending_route`'s sentence)."""
+    return _held_ending_route(stage)[0]
+
+
+def _held_ending_route(stage):
+    """0BB: a held ending's `(sentence, steps)`, as `_hold_route`."""
     code = _held_code(stage)
     if code.startswith("cleanup/"):
-        return "owner settle-attempt settles the runtime; the ending then completes with its verdict"
+        return "owner settle-attempt settles the runtime; the ending then completes with its verdict", ("decide",)
     if code.startswith("verdict/"):
         return ("reviewer verdict " + code.split("/", 1)[1] + " is recorded; owner decides: settle-attempt then start-phase "
-                "re-runs the phase, or cancel-job closes the Run")
+                "re-runs the phase, or cancel-job closes the Run"), ("decide",)
     return ("owner investigates; the ending is retried each tick; settle-attempt then start-phase re-runs the phase "
-            "(admission gates still apply), or cancel-job closes the Run")
+            "(admission gates still apply), or cancel-job closes the Run"), ("decide",)
+
+
+def worker_unable(stage):
+    """0BB: whether STAGE's current attempt declared it unable and nothing recovers it first (a provider or verification
+    fault, a recovery-required allocation, an uncertain runtime have their own recovery) -- an owner decision."""
+    declaration = _mapping(_diagnostic(stage, stage.get("attempt_id")).get(_DECLARATION_MEMBER))
+    ending = _declared_fact(declaration, "declared_ending")
+    runtime = _mapping(stage.get("runtime"))
+    return (_declared_fact(declaration, "disposition") == "unable" and ending != "verification-failed"
+            and not runtime.get("provider_failure") and (ending != "provider-failed" or _declared_fact(declaration, "failure_cause") is not None)
+            and _mapping(stage.get("allocation")).get("allocation_state") != "recovery-required"
+            and runtime.get("execution_runtime") != "uncertain")
+
+
+# 0BB: what an owner decision on a worker's ending offers, after any settlement it needs first.
+DECIDE = "owner decides: answer to re-run the phase, mark the Job done, or cancel the Run"
+# 0BB: the JSON status's word for each owner exit (`choice`): what an owner reader keys on.
+CHOICES = {"Settle": "settle", "Answer": "answer", "Start": "answer", "Mark done": "success", "Cancel": "failed"}
+
+
+def owner_act_actions(act):
+    """0BB: THE actions of one owner act (`held_for_owner`, `escalations`): its reason once, each exit its own verbatim
+    action -- the installed command's argv with its placeholders named (`fill`), its label and its `choice`."""
+    found = []
+    for label, words, text in act["exits"]:
+        # 0BBJ (review r2 C-d): the raw argv is kept (`argv`); `command` is its printed line, None when withheld.
+        argv = command_line.argv(words)
+        action = dict(phase=act["phase"], reason=act["reason"], command=argv_text(argv), argv=argv, verbatim=True)
+        action["label"] = label + ": " + text
+        if command_line.fill_of(words):
+            action["fill"] = command_line.fill_of(words)
+        if label in CHOICES:
+            action["choice"] = CHOICES[label]
+        found.append(action)
+    return found
 
 
 def held_ending(stage):
@@ -2520,7 +2757,7 @@ def outstanding_refusals(stage):
         if provider:
             sentences.append(provider)
             continue
-        text = "".join(ch if ch.isprintable() else " " for ch in message[:512])
+        text = _one_line(message)
         if row.get("category") == "held" and act == "conclude":
             # 02K: A HELD ENDING IS THE STAGE'S BLOCKER, named as one: the
             # attempt finished and its ending refused to settle, for this
@@ -2739,18 +2976,24 @@ def temp_space_notices(document):
     of its id, whether the ledger still counts its reservation (`held`) or
     records it closed with the ending owed, and the current cause)}. A brief
     may be cut by its reader; it is never the only place its notice is
-    printed (`whole`)."""
+    printed (`whole`). 0BI: "brief" names the attempt by its WHOLE id and
+    "short" by its short form; "lead" is the brief's head up to its cause
+    (the whole id, its state and "; refused: "). A reader takes "short"
+    only when its line cannot hold the whole lead with a column to spare,
+    whatever the cause's length -- the cause is what it cuts instead. A
+    remainder has no attempt: its brief and short are the same, its lead
+    empty."""
     held = _mapping(document)
-    found = [{"kind": "remainder", "whole": line, "brief": line[len("Temp space: "):] if line.startswith("Temp space: ") else line}
-             for line in temp_space_unattached_lines(held)]
+    found = [{"kind": "remainder", "whole": line, "brief": brief, "short": brief, "lead": ""}
+             for line in temp_space_unattached_lines(held) for brief in [line[len("Temp space: "):] if line.startswith("Temp space: ") else line]]
     rows = [one for one in map(_mapping, _rows(held.get("temp_space_unstarted")))]
     for one, line in zip(rows, temp_space_unstarted_lines(held)):
         attempt = _status_text(one.get("attempt_id"))
         kind, _dash, rest = attempt.partition("-")
         short = attempt if len(rest) <= 12 else kind + "-" + rest[:12] + "…"
-        found.append({"kind": "unstarted", "whole": line,
-                      "brief": short + (" released, ending owed" if one.get("released") is True else " held")
-                      + "; refused: " + _status_text(one.get("why")) + _unattributed_text(one.get("unattributed"))})
+        state = (" released, ending owed" if one.get("released") is True else " held") + "; refused: "
+        said = state + _status_text(one.get("why")) + _unattributed_text(one.get("unattributed"))
+        found.append({"kind": "unstarted", "whole": line, "brief": attempt + said, "short": short + said, "lead": attempt + state})
     return found
 
 
@@ -2813,7 +3056,9 @@ def deferral_lines(stage):
 
 
 def index_reason(observed):
-    """A bounded one-line reason; full messages and commands stay in detail."""
+    """The row's reason, whole: the model never cuts it to a width (0BI, owner 2026-12-24: views never hide or drop
+    information); each view wraps it (the TUI's sub-row, 0AF) or prints it whole (the monitor and `job status`).
+    Full messages and commands stay in detail."""
     reasons = observed.get("wait_reasons", [])
     if observed.get("headline") == HOST and reasons and str(observed.get("progress", "")).startswith("host/"):
         # 05N (owner 2026-12-16): a MANUAL host Run's row drops ONLY the open
@@ -2824,7 +3069,7 @@ def index_reason(observed):
         first = rest[len(" · "):] if mark and not any(one in name for one in ";·") and rest[:3] in ("", " · ") else reasons[0]
         reasons = ([first] if first else []) + reasons[1:]
     if not reasons and observed.get("headline") == UNKNOWN.upper():
-        # 007: an UNKNOWN row says why, the explanation FIRST and then the phase, so truncation keeps the explanation.
+        # 007: an UNKNOWN row says why, the explanation FIRST and then the phase.
         reasons = [("claimed by own offer, admit receipt " + admit_receipt_word(phase["live_attempt"]) if _mapping(phase.get("live_attempt")).get("claim_held")
                     else "admission evidence missing") + " · " + _status_text(phase["stage_id"])
                    for phase in observed.get("phases", ()) if missing_admission(phase)] or (
@@ -2837,14 +3082,9 @@ def index_reason(observed):
         return ""
     text = reasons[0]
     row = dict((one[0], one[1]) for one in observed.get("bound_waits", ()))
-    if text in row:
-        # 095: a phase waiting for its bound worker names the worker and the Job and phase holding it; the time is
-        # in Details and `job status`. The row wraps rather than cut it.
-        return row[text]
-    if text in observed.get("exit_holds", ()):
-        # 0AN: an exited agent's sentence is short and whole; the row wraps rather than cut it.
-        return text
-    return text if len(text) <= 48 else text[:47] + "…"
+    # 095: a phase waiting for its bound worker names the worker and the Job and phase holding it; the time is
+    # in Details and `job status`. 0AN: an exited agent's sentence is returned as it is. 0BI: every reason is whole.
+    return row.get(text, text)
 
 
 HANDOFF = "HANDOFF"
@@ -3285,7 +3525,7 @@ def _attempts(stage, job, *, canonical=False):
             attempt["inbox_delivery"] = cursor
         refused = _mapping(_mapping(stage.get("inbox_delivery")).get("refused")).get(identity) if valid else None
         if type(refused) is str and refused:
-            attempt["inbox_refused"] = _status_text(refused[:512])
+            attempt["inbox_refused"] = _status_text(refused)
         context = provider_session_text(_session_of(stage, identity)) if valid else None
         if context:
             attempt["context"] = context
@@ -3956,25 +4196,48 @@ def earlier_run_progress(runs):
     return ["Earlier Run " + str(run.get("job_id")) + (": " + run_progress(run) if run_progress(run) else "") for run in runs]
 
 
+def action_facts(actions):
+    """THE fact lines of owner actions (`decision_actions`), as status, the TUI, the monitor and `job decisions` say
+    them: each pending action, then a verbatim command as its own fact (02Y R2: no wrapping splits it), labelled a
+    template when it has words to fill (`command_fact`). 0BB: a decision's several exits share its one pending line,
+    each exit's label before its command."""
+    facts = []
+    for action in actions:
+        if action.get("verbatim"):
+            pending = PENDING_ACTION + action["phase"] + ": " + action["reason"]
+            if pending not in facts:
+                facts.append(pending)
+            facts.extend(([action["label"]] if action.get("label") else [])
+                         + [command_fact(action["command"], action.get("fill")) if action["command"] is not None else WITHHELD_COMMAND])
+        else:
+            facts.append(PENDING_ACTION + action["phase"] + ": " + action["reason"] + "; " + action["command"])
+    return facts
+
+
+def phase_views(document, job, *, fault_sentence=None):
+    """The `stage_view` of each phase of the Run JOB in a status DOCUMENT, as `job_view` reads them."""
+    return [stage_view(stage, _mapping(document).get("observed_at"), job, fault_sentence=fault_sentence,
+                       canonical=_mapping(document).get("canonical") is True)
+            for stage in _rows(_mapping(job).get("stages"))]
+
+
+def owed_actions(document, job):
+    """0BB: every owner decision the Run JOB in a status DOCUMENT owes -- THE classifier (`decision_actions`) over its
+    phases, what status, the TUI and the monitor show; [] when nothing waits on the owner. `job decisions` reads it."""
+    return decision_actions(job, phase_views(document, job))
+
+
 def job_view(document, job, *, labels=None, fault_sentence=None, row=None):
     """Interpret one Job without I/O; callers supply shared project display labels.
     07F: `headline` is `run_word` (`row`: the Job row acting on this Run, else looked up)."""
-    phases = [stage_view(stage, _mapping(document).get("observed_at"), job, fault_sentence=fault_sentence,
-                         canonical=_mapping(document).get("canonical") is True)
-              for stage in _rows(_mapping(job).get("stages"))]
+    phases = phase_views(document, job, fault_sentence=fault_sentence)
     count = sum(open_admitted(phase) for phase in phases if phase["state"] in _STATUS_STAGE_STATES and phase["state"] not in TERMINAL_STATES)
     if _mapping(job.get("cancellation")).get("shutdown") == "complete":
         count = 0
     headline, reason = run_word(document, job, phases, row=row)
     actions = decision_actions(job, phases)
     if phases:
-        for action in actions:
-            if action.get("verbatim"):
-                # The command is its own fact, so no wrapping splits it (02Y R2).
-                phases[0]["facts"].extend([PENDING_ACTION + action["phase"] + ": " + action["reason"],
-                                           command_fact(action["command"], action.get("fill"))])
-            else:
-                phases[0]["facts"].append(PENDING_ACTION + action["phase"] + ": " + action["reason"] + "; " + action["command"])
+        phases[0]["facts"].extend(action_facts(actions))
         phases[0]["facts"].extend(nomination_facts(job))
         phases[0]["facts"].extend(cleanup_facts(job))
         # 05U: a later phase waiting on a paused account is named where detail opens, with its resume.
@@ -4058,7 +4321,8 @@ def host_label(host):
     if others:
         reason += '; other host phases: ' + '; '.join(_host_brief(one) for one in others)
     if latest is not None:
-        short += ' · ' + latest['body'].splitlines()[0] if latest['body'].strip() else ''
+        # 0BI: the note's first line that says something (a note may open with a blank line); Details has it whole.
+        short += ' · ' + next(line for line in latest['body'].splitlines() if line.strip()) if latest['body'].strip() else ''
     return reason + said, short
 
 
@@ -4204,6 +4468,11 @@ def recovery_actions(row, run, phases, *, installed=None, managed_integration=Fa
                   else ' ' + shlex.quote(str(run['job_id'])) + ' --instance ' + shlex.quote(shlex.split(installed([]))[-1])) + ' --phase ' + phase
         exact = target + ' --attempt ' + shlex.quote(attempt)
         evidence = _mapping(_mapping(row.get('credential_recovery')).get(attempt))
+        # 0BB (owner 2026-12-25): an attempt held for the owner's decision offers exactly the model's exits
+        # (`held_for_owner`, already in `actions`, recovery first when it needs it), unconditionally: nothing below
+        # replaces, filters or rebuilds them.
+        if asked(stage, run) or held_for_owner(stage, run, next((one.get('live_attempt') for one in phases if one.get('stage_id') == stage['stage_id']), None)) is not None:
+            continue
         if (answered_recovery_pending(row, stage) or evidence.get('state') == 'initializing' or runtime.get('execution_runtime') == 'uncertain'
                 or _mapping(stage.get('allocation')).get('allocation_state') == 'recovery-required'
                 or ending in ('verification-failed', 'provider-failed') or runtime.get('provider_failure')):
@@ -4313,44 +4582,29 @@ def job_row(document, job):
 
 
 def run_actions(row, run, phases, *, installed=None, managed_integration=False):
-    """(decisions, actions) owed to the owner for this Run: `decisions`, the stages whose worker asked
-    the owner (unable, awaiting an answer, a held ending), whose actions are exactly the three owner
-    choices; otherwise the recovery actions from typed attempt evidence and the Job row's recovery
-    records. An unreadable ending withdraws every act on its attempt and offers inspection only."""
+    """(decisions, actions) owed to the owner for this Run: `decisions`, the stages held for the owner's decision
+    (`held_for_owner`: their choices are the model's acts every view names); `actions`, those acts and the recovery
+    actions from typed attempt evidence and the Job row's recovery records. An unreadable ending withdraws every act
+    on its attempt and offers inspection only."""
     row = _mapping(row)
     stages = _rows(run.get('stages'))
+    # 0BB: the owner's choices on a held attempt (a held ending, an owner hold) are the model's own acts
+    # (`held_for_owner`, in `decision_actions` and so in `recovery_actions`), the ones every view and `job decisions`
+    # name. A worker's unable ending or a phase awaiting the owner's answer, which the model holds no further, offers
+    # the owner's choices (`decision_act`), built by the same builder; nothing here builds a command.
+    owed = {action['phase'] for action in decision_actions(run, phases) if action.get('label')}
     decisions = []
     for stage in stages:
-        attempt = stage.get('attempt_id')
-        declaration = _mapping(_diagnostic(stage, attempt).get(_DECLARATION_MEMBER))
-        ending = _declared_fact(declaration, 'declared_ending')
-        provider = _mapping(stage.get('runtime')).get('provider_failure')
-        # Provider/verification faults have their own recovery, rather than
-        # silently becoming the worker's explicit unable decision.
-        unable = (_declared_fact(declaration, 'disposition') == 'unable'
-                  and ending != 'verification-failed' and not provider
-                  and (ending != 'provider-failed' or _declared_fact(declaration, 'failure_cause') is not None))
-        special_recovery = (answered_recovery_pending(row, stage) or provider or _mapping(stage.get('allocation')).get('allocation_state') == 'recovery-required'
+        special_recovery = (answered_recovery_pending(row, stage) or _mapping(stage.get('runtime')).get('provider_failure')
+                            or _mapping(stage.get('allocation')).get('allocation_state') == 'recovery-required'
                             or _mapping(stage.get('runtime')).get('execution_runtime') == 'uncertain'
-                            or any(_mapping(item.get('evidence')).get('attempt_id') == attempt for item in _rows(row.get('review_uncertainty'))))
-        if not special_recovery and (unable or stage.get('state') == 'awaiting-answer' or held_ending(stage)):
+                            or any(_mapping(item.get('evidence')).get('attempt_id') == stage.get('attempt_id') for item in _rows(row.get('review_uncertainty'))))
+        if not special_recovery and (stage.get('stage_id') in owed or worker_unable(stage) or stage.get('state') == 'awaiting-answer' and not asked(stage, run)):
             decisions.append(stage)
-    common = ' ' + shlex.quote(str(run['job_id'])) + ' --instance <instance>'
-    on_job = ' ' + shlex.quote(str(run_work_id(run) or '<job>')) + ' --instance <instance>'
-    if decisions:
-        # Exactly the three owner choices. The original phase/Run identifiers
-        # occur only in detail and commands, never in the index words.
-        stage = decisions[0]
-        phase = str(stage.get('kind', stage['stage_id']))
-        prerequisite = ('run settle-attempt' + common + ' --phase ' + shlex.quote(phase)
-                        + ' --attempt ' + shlex.quote(str(stage['attempt_id'])) + ' --request-id <uuid>; '
-                        if pending_decision_settlement(stage) else '')
-        actions = [dict(choice='answer', command=(prerequisite.removesuffix('; ') if _held_code(stage).startswith('cleanup/') and prerequisite
-                        else prerequisite + 'run start-phase' + common + ' --phase ' + shlex.quote(phase) + ' --request-id <uuid> --body <answer>')),
-                   dict(choice='success', command=prerequisite + 'job mark-done' + on_job + ' --request-id <uuid> --reason <text>'),
-                   dict(choice='failed', command='job cancel' + on_job + ' --reason <text>')]
-    else:
-        actions = recovery_actions(row, run, phases, installed=installed, managed_integration=managed_integration)
+    actions = recovery_actions(row, run, phases, installed=installed, managed_integration=managed_integration)
+    for stage in decisions:
+        if stage.get('stage_id') not in owed:
+            actions = [action for action in actions if action.get('phase') != stage['stage_id']] + owner_act_actions(decision_act(stage, run))
     for stage in stages:
         attempt = stage.get('attempt_id')
         recorded_ending = _mapping(_mapping(row.get('recovery_endings')).get(attempt)) if attempt else {}

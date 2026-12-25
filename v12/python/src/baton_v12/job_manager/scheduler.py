@@ -504,19 +504,19 @@ def pool_workers(store, generation=None):
 
 
 def _required_workers(store):
+    """The pool's workers now: the active generation's, and a prior one's
+    still holding a live allocation. 0AP: through `read_rows`, so a detached
+    status snapshot answers it as the live store does (the admission report's
+    worker list is this selection)."""
     active = active_generation(store)
     if active is None:
         return []
     rows = {(row["generation"], row["worker_id"]): row
             for row in pool_workers(store, active["generation"])}
-    for allocation in store._connection.execute(
-            "SELECT DISTINCT generation, worker_id FROM stage_allocations "
-            "WHERE allocation_state IN ('reserved', 'recovery-required')"):
+    for allocation in live_allocations(store):
         key = (allocation["generation"], allocation["worker_id"])
         if key not in rows:
-            row = store._connection.execute(
-                "SELECT * FROM pool_workers WHERE generation = ? "
-                "AND worker_id = ?", key).fetchone()
+            row = read_rows(store._connection, 'pool_workers', equal=(('generation', key[0]), ('worker_id', key[1]))).fetchone()
             if row is None:
                 _refuse(f"live allocation names missing pool worker "
                         f"{name_value(key[1])} in generation {key[0]}")
@@ -647,6 +647,16 @@ def _snapshot_allocations(store, equal=()):
             for row in read_rows(connection, 'stage_allocations')
             if row['generation'] in generations and (row['generation'], row['worker_id']) in workers]
     return [dict(row) for row in read_rows(connection, 'status_allocations', equal=equal, order=('reserved_at', 'assignment_id'))]
+
+
+def live_allocations(store):
+    """0AP: the allocations still holding a worker (`LIVE_STATES`), from the live store or a detached status
+    snapshot (its instance-wide `capacity_allocations`, even in a read scoped to one Run)."""
+    from ..records import Records
+    connection = store._connection
+    if isinstance(connection, Records):
+        return list(connection.tables["capacity_allocations"])
+    return [dict(row) for row in read_rows(connection, 'stage_allocations', within=(('allocation_state', LIVE_STATES),))]
 
 
 def allocation_rows(store, stage_id=None):
@@ -1979,7 +1989,7 @@ class PooledManagerOperations:
     canonical = True
 
     def __init__(self, store, workers, *, resolved_principals,
-                 independence=None, authority=None):
+                 independence=None, authority=None, unattached=False):
         """Attach to every worker this store still needs, and prove each one.
 
         `resolved_principals` IS REQUIRED AND COVERS LIVE PRIOR GENERATIONS,
@@ -2013,6 +2023,14 @@ class PooledManagerOperations:
         self.workers = dict(workers)
         self._independence = independence
         rows = _required_workers(store)
+        if unattached:
+            # 0AP: A RECORDED POOL NO JOB IS BOUND TO YET. Its workers are
+            # composed when the first Job binds; until then nothing is
+            # attached, and only while no allocation is live.
+            if self.workers or live_allocations(store):
+                _refuse("an unattached pool attaches no worker and holds no "
+                        "live allocation")
+            rows = []
         configured = {(row["generation"], row["worker_id"]) for row in rows}
         if set(self.workers) != configured:
             _refuse("pooled operations must provide exactly the active "
@@ -2767,7 +2785,8 @@ def worker_identity_of(store, allocation):
     worker = workers.get(allocation["worker_id"]) if workers is not None else None
     if worker is None:
         return None
-    held = dict(identity_of(worker), **({"provider": worker["provider"]} if worker.get("provider") else {}))
+    held = dict(identity_of(worker), **({"provider": worker["provider"]} if worker.get("provider") else {}),
+                **({"profile": worker["profile_name"]} if worker.get("profile_name") else {}))  # 09F: --review-profile's NAME
     # 084T (review r1): A MAPPED ASSIGNMENT RAN THE TIER MAP'S MODEL (and provider), not the one the worker was
     # composed with.
     from .cost_tier import assigned_selection
@@ -2809,7 +2828,6 @@ def capacity_wait(store, stage, excluded=None):
     not ordinary capacity waits. The scheduler still owns queued/admit and
     revalidates every fact under its reservation transaction.
     """
-    from ..records import Records
     from . import admission_drain
     # 05U: only paused candidates is WAITING naming the account and its
     # resume, over reservation's own eligibility (also for an underway Run
@@ -2840,10 +2858,7 @@ def capacity_wait(store, stage, excluded=None):
     eligible = account_pause.unpaused(store, eligible)
     if not eligible:
         return None
-    connection = store._connection
-    live = (connection.tables["capacity_allocations"] if isinstance(connection, Records)
-            else read_rows(connection, "stage_allocations", within=(("allocation_state", ("reserved", "recovery-required")),)))
-    live = list(live)
+    live = live_allocations(store)
     occupied = lambda worker, row: worker["worker_id"] == row["worker_id"] or worker["canonical_principal"] == row["canonical_principal"]
     if any(not any(occupied(worker, row) for row in live) for worker in eligible):
         return None
@@ -2908,6 +2923,18 @@ def integration_holds(store, stage, integration_account=None):
     return found
 
 
+GATE_HOLD = 'held by gate'
+
+
+def gate_discharge(gate):
+    """0BF: what discharges an Authority gate holding a Job, in words (`replacement_barrier`'s gate hold)."""
+    if type(gate) is dict and gate.get('kind') == 'runtime-quiescence':
+        return ('the serving manager discharges it once the runtime fenced at assignment generation '
+                + str(gate.get('detail')) + ' is proved absent: an ended attempt by its own ending, a cancelled '
+                'Run\'s attempts by its cleanup')
+    return 'its owner discharges it'
+
+
 def replacement_barrier(store, authority, control, binding, *, integration_account=None):
     """Read exact outstanding owners; absence or a stop request is not cessation."""
     from . import admission_drain, run_replacement, publication_recovery, publication_execution
@@ -2953,9 +2980,18 @@ def replacement_barrier(store, authority, control, binding, *, integration_accou
             for active in read_rows(control._connection, table, columns=(key, 'runtime_attempt_id'), equal=(('line_id', line['line_id']), ('state', 'active'))):
                 hold('custody resource requires release', active[0])
                 holds[-1]['attempt_id'] = active[1]  # 03U: the attempt that holds it, for the refusal
+    # 0BF: THE AUTHORITY'S HOLD BY ITS TRUE CAUSE, the first that applies: a Job no longer open, a live assignment,
+    # a gate (its token is the identity; `gate_discharge` says what discharges it), or a phase other than queued.
     work = authority.project_work(work_id)
-    if work['status'] != 'open' or work['phase'] != 'queued' or work['gate'] is not None or authority.assignment_of(work_id) is not None:
-        hold('Authority assignment or closed Job', work_id)
+    if work['status'] != 'open':
+        hold('closed Job (status ' + str(work['status']) + ')', work_id)
+    elif authority.assignment_of(work_id) is not None:
+        hold('Authority assignment', work_id)
+    elif work['gate'] is not None:
+        hold(GATE_HOLD, str(work['gate'].get('token')) if type(work['gate']) is dict else str(work['gate']))
+        holds[-1]['gate_discharge'] = gate_discharge(work['gate'])
+    elif work['phase'] != 'queued':
+        hold('Job not queued (phase ' + str(work['phase']) + ')', work_id)
     runs = authority.job_runs(work_id)
     if runs['selected_job_id'] != binding['job_id'] or runs['satisfying_job_id'] is not None:
         hold('selection moved or Job satisfied', work_id)

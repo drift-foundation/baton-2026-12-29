@@ -5058,19 +5058,25 @@ class _SingleWorker:
         # 09S: THE CANCELLATION'S FENCE INSTALLED `runtime-quiescence` and an attempt that never reached its ending
         # (a worker that faulted -- a launch refused over the mail bound, say) has no ending to carry its absence
         # proof across. Its runtime is now positively gone and its custody settled by the owner settlement above, so
-        # that settlement's proof is carried here (`discharge_settled_quiescence_gate`), while the Work is held by
-        # exactly this attempt's gate; `job replace-run` is then admitted as for any cancelled Run. KEEP_GATE, asked
+        # that settlement's proof is carried here, while the Work is held by exactly this attempt's gate; `job
+        # replace-run` is then admitted as for any cancelled Run. 0BF: so is the gate of an attempt that ENDED before
+        # the cancel but whose ending was HELD for the owner's decision (a review that rejected): the act of the
+        # family that ended it carries it (`discharge_ended_quiescence_gate`). KEEP_GATE, asked
         # only now (the runtime is gone), is the caller's own answer that the gate is still another owner's: a managed
         # apply whose target carries its publication is concluded by its own recovery (06A H3), whose fenced hand-off
         # needs the original gate.
         fixed = current["assignment"]
         if (fixed is not None and current["runtime_id"] is not None and current["execution_runtime"] == "destroyed"
                 and not (keep_gate is not None and keep_gate()) and intake._holds_quiescence_gate(self.port.project_work(fixed["work_ref"]["work_id"]), fixed)):
+            # 0BF: carrying the gate is not an act that ended the attempt, so it is not `acted` (an attempt that
+            # ended before the cancel stays `ended-before-request`); the answer says it separately.
             try:
-                if intake.discharge_settled_quiescence_gate(self.control, self.port, attempt_id=attempt_id) is not None:
-                    acted.append("gate-discharged")
+                discharged = intake.discharge_ended_quiescence_gate(
+                    self.control, self.port, attempt_id=attempt_id,
+                    retention_policy_digest=self.given["retention_policy_digest"]) is not None
             except ContractRefusal as refused:
                 return answer("pending", f"its runtime-quiescence gate is not discharged yet ({refused})")
+            return answer("released", acted=bool(acted), gate_discharged=discharged)
         return answer("released", acted=bool(acted))
 
     def _removed_cancelled(self, stage, attempt_id, adapter):

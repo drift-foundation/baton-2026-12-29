@@ -298,10 +298,10 @@ class Runner:
             # deployment in test_runtime_upgrade.AdapterPolicyCutover; here it
             # is a labelled stand-in that carries the request it was given.
             batch = mock.patch.multiple(
-                policy, prepare=lambda document, place, wanted, prior_reader=None, held=(): dict(
+                policy, prepare=lambda document, place, wanted, prior_reader=None, held=(), again=None: dict(
                     request=wanted, before=["before"] * 2, after=[{}, {"workers": []}], qualification={}, previous_adapters={},
                     held=list(held)),
-                validate=lambda *_: None, publish=lambda *_: None, receipt=lambda batch: dict(request=batch["request"]))
+                validate=lambda *_, again=None: None, publish=lambda *_: None, receipt=lambda batch: dict(request=batch["request"]))
             try:
                 with mock.patch.object(Authority, "upgrade_store_in_place",
                                        side_effect=lambda path, **_: self.stepped.append(path)), batch:

@@ -6714,6 +6714,38 @@ def discharge_settled_quiescence_gate(store, port, *, attempt_id):
                          signed={"cleanup_operation": operation})
 
 
+ENDED_KIND = "runtime.ended-gate"
+
+
+def discharge_ended_quiescence_gate(store, port, *, attempt_id, retention_policy_digest):
+    """0BF (PushCoin 01O, 2026-12-25): THE GATE AN ENDED ATTEMPT'S FENCE LEFT. An ending HELD for the owner's decision
+    (a review that rejected) keeps its gate, so a cancellation of its Run discharges it here, through THE ONE CROSSING
+    (`_carry_absence`) from the committed proof of the cleanup family that ended it: an owner settlement
+    (`discharge_settled_quiescence_gate`), an abandonment (`abandonment_cleanup_of`), else the ordinary ending
+    (`_absence_proof`, which refuses naming the missing proof). A discharge the family's own act already committed is
+    replayed rather than repeated."""
+    boundaries.identity(attempt_id, "a runtime attempt id")
+    boundaries.text(retention_policy_digest, "a retention policy digest")
+    settled = discharge_settled_quiescence_gate(store, port, attempt_id=attempt_id)
+    if settled is not None:
+        return settled
+    held = gate_discharge_of(store, attempt_id) or abandoned_gate_discharge_of(store, attempt_id)
+    if held is not None:
+        return held
+    attempt = _attempt_of(store._connection, attempt_id)
+    expect = _require_assignment(attempt, attempt_id)
+    abandoned = abandonment_cleanup_of(store, attempt_id=attempt_id, retention_policy_digest=retention_policy_digest)
+    if abandoned is not None:
+        runtime_id, operation = abandoned["runtime_id"], abandoned["cleanup"]["operation"]
+    else:
+        runtime_id = boundaries.identity(attempt["runtime_id"], f"attempt {name_value(attempt_id)}'s attached runtime identity")
+        operation = _absence_proof(store, attempt, attempt_id, retention_policy_digest)["operation"]
+    operands = {"attempt_id": attempt_id, "runtime_id": runtime_id, "assignment": expect}
+    return _carry_absence(store, port, attempt_id=attempt_id, expect=expect, runtime=runtime_id,
+                          kind=ENDED_KIND + ".discharge", identity=ENDED_KIND + ":" + attempt_id + ":discharge",
+                          operands=operands, signed={"cleanup_operation": dict(operation)})
+
+
 def settlement_intent_of(store, *, attempt_id):
     """Exact committed settlement intent, including the interval before axis update."""
     kind = "runtime.owner-start-retained.intent"

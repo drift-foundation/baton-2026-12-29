@@ -40,7 +40,13 @@ def _refuse(message):
 
 
 def live_reason(jobs, control, authority, *, work_id, run, instance=None):
-    """Why Run `run` is still live, or None when it failed, was cancelled or (092 M3) completed held by mail.
+    """Why Run `run` is still live, or None when it failed, was cancelled or (092 M3) completed held by mail
+    (`_liveness`'s reason)."""
+    return _liveness(jobs, control, authority, work_id=work_id, run=run, instance=instance)[0]
+
+
+def _liveness(jobs, control, authority, *, work_id, run, instance=None):
+    """`live_reason`, with the replacement barrier's holds behind it (None when the reason is not the barrier's).
 
     Replacement is for a Run that has ended: a cancellation whose shutdown is
     complete, or a failed phase with nothing still running, offered, answered
@@ -51,7 +57,7 @@ def live_reason(jobs, control, authority, *, work_id, run, instance=None):
     document = projection.status(jobs, _ReadOnly(control), observed_at=jobs._now(), job_ids=[run])
     job = next((one for one in document["jobs"] if one["job_id"] == run), None)
     if job is None:
-        return "Run " + run + " is not recorded in this instance"
+        return ("Run " + run + " is not recorded in this instance", None)
     # 03Y: a cancellation whose shutdown is COMPLETE has proved every runtime
     # ceased and settled; a phase still projected `answering` (a held review
     # answer the conclusion owner will never take after cancellation) is not
@@ -59,9 +65,9 @@ def live_reason(jobs, control, authority, *, work_id, run, instance=None):
     ended = (job.get("cancellation") or {}).get("shutdown") == "complete"
     for stage in job["stages"]:
         if stage["state"] in _LIVE_STATES and not (ended and stage["state"] == "answering"):
-            return "Run " + run + " is live: phase " + stage["kind"] + " is " + stage["state"]
+            return ("Run " + run + " is live: phase " + stage["kind"] + " is " + stage["state"], None)
         if stage.get("owner_start_pending"):
-            return "Run " + run + " is live: phase " + stage["kind"] + " has a pending owner Start"
+            return ("Run " + run + " is live: phase " + stage["kind"] + " has a pending owner Start", None)
     # 07W: a cancellation whose cleanup is outstanding is THE ONE GUARD's (`cancellation.require_cleaned`,
     # asked by the command before this), never a separate check here.
     # 092 M3 (plan 3.3): A COMPLETED RUN HELD ONLY BY CROSS-TEAM MAIL it never handled (status's `mail.unhandled`,
@@ -70,13 +76,17 @@ def live_reason(jobs, control, authority, *, work_id, run, instance=None):
     held_by_mail = bool((job.get("mail") or {}).get("unhandled"))
     if job.get("cancellation") is None and not held_by_mail and not any(stage["state"] in _ENDED_STATES
                                                                           for stage in job["stages"]):
-        return "Run " + run + " is live: no phase failed and it was not cancelled"
+        return ("Run " + run + " is live: no phase failed and it was not cancelled", None)
     barrier = scheduler.replacement_barrier(jobs, authority, control, dict(work_id=work_id, predecessor=run, job_id=run))
     if barrier["holds"]:
         hold = barrier["holds"][0]
         reason = "Run " + run + " is live: " + hold["kind"] + " (" + hold["identity"] + (
             " held by attempt " + hold["attempt_id"] if hold.get("attempt_id") else "") + ")"
-        if hold["kind"] == "dispatch intent requires reconciliation":
+        if hold["kind"] == scheduler.GATE_HOLD:
+            # 0BF: a Job held by an Authority gate is said as that gate and what discharges it; its working exits are
+            # the caller's, as data (`require_ended`: cancel the Run, or follow its cancellation, then rerun).
+            reason = "Run " + run + " is live: " + hold["kind"] + " " + hold["identity"] + " (" + hold["gate_discharge"] + ")"
+        elif hold["kind"] == "dispatch intent requires reconciliation":
             # 03P: an in-flight launch whose runtime may still act; no owner
             # command settles it, the serving manager does from positive evidence.
             reason += ("; the serving manager settles it from the runtime owner's positive ending -- follow it with "
@@ -91,16 +101,19 @@ def live_reason(jobs, control, authority, *, work_id, run, instance=None):
                        "cancelled -- if it is not, run " + job_archive.step("cancel", job=work_id, run=run, instance=instance) + "; follow it with "
                        + job_archive.step("cancel_status", job=work_id, run=run, instance=instance) + " "
                        "and `attempt diagnostics`, then rerun this replace-run with the same --request-id")
-        return reason
-    return None
+        return reason, barrier["holds"]
+    return None, None
 
 
-def require_ended(jobs, control, authority, *, work_id, run, display=None, instance=None, live=None, refused=None):
+def require_ended(jobs, control, authority, *, work_id, run, display=None, instance=None, live=None, refused=None, tier=None):
     """THE ONE STANDING CHECK that Run `run`, the Job's current Run, has ENDED so the Job may run again (`job
     replace-run`) or, 0B6, change first (`job revise`): the cleanup guard (07W, with its exits), then the replacement
     acceptance (`run_replacement.acceptance`) and the Run's liveness (`live_reason`), in that order. The caller says
-    its own refusals (each an exception to raise): `live(reason)` of a live Run, `refused(said)` of a Run that is not
-    replaced; omitted, replace-run's own. Returns the acceptance."""
+    its own refusals (each an exception to raise): `live(reason, cancelled)` of a live Run (0BF: `cancelled`, whether
+    that Run's cancellation is already requested, so its exits follow it instead of cancelling again), `refused(said)`
+    of a Run that is not replaced; omitted, replace-run's own. Its refusal of a live Run carries exits as data only
+    when a retry can pass (0BF, review r2): every barrier hold is a gate that the Run's ending or cancellation
+    discharges and no acceptance refusal stands; the retry keeps the caller's `tier`. Returns the acceptance."""
     def refuse(said, own):
         if own is not None:
             raise own(said)
@@ -109,9 +122,23 @@ def require_ended(jobs, control, authority, *, work_id, run, display=None, insta
     accepted = run_replacement.acceptance(jobs, authority, work_id=work_id, run=run, display=display)
     if accepted["selection"] is not None:
         refuse(accepted["selection"], refused)
-    reason = live_reason(jobs, control, authority, work_id=work_id, run=run, instance=instance)
+    reason, holds = _liveness(jobs, control, authority, work_id=work_id, run=run, instance=instance)
     if reason is not None:
-        refuse(reason if live is not None else reason + "; replace-run needs an ended Run", live)
+        cancelled = cancellation.fence_of(jobs, run) is not None
+        if live is not None:
+            raise live(reason, cancelled)
+        said = reason + "; replace-run needs an ended Run"
+        if not holds or accepted["refusals"] or any(hold["kind"] != scheduler.GATE_HOLD for hold in holds):
+            _refuse(said)  # no exit is offered where a retry cannot pass
+        from baton_v12 import command_line
+        from baton_v12.exits import refusal
+        from baton_v12.job_manager import job_words
+        job, selector = display or work_id, command_line.instance(instance)
+        raise refusal("refused", "precondition", said, [
+            job_words.ending_exit(job, run, selector, cancelled=cancelled),
+            job_words.word_exit("replace", job_words.replace_run(job, run, selector, request="<new-uuid>", reason="<reason>",
+                                                                 tier=None if tier is None else str(tier)),
+                                "once that is complete, run this replace-run again")])
     if accepted["refusals"]:
         refuse(accepted["refusals"][0], refused)
     return accepted
@@ -362,7 +389,7 @@ def replace(selector_path, *, job, expect_run, request_id, reason, clock, tier=N
             # the one function a printed `job replace-run` is asked of before it
             # is printed. Whether the Run has ended is asked between them, as before.
             accepted = require_ended(jobs, control, authority, work_id=work_id, run=expect_run, display=display,
-                                     instance=selector_path)
+                                     instance=selector_path, tier=tier)
             # 084B2b (review r1 8): THE SUCCESSOR'S BINDING SET, before anything is recorded -- 084T's feasibility
             # function over the instance's pool at the successor's tier, with its fixes as data.
             from baton_v12.exits import exits_of, refusal as refused

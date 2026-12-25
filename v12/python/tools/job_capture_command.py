@@ -608,7 +608,8 @@ def _ended_run(authority, jobs, work_id, selector_path):
     with ControlStore.open_readonly(jobs.selector['control_store'], incarnation='owner-job-revise', clock=_utc_clock()) as control:
         replace_run.require_ended(jobs.store, control, authority, work_id=work_id, run=run, display=shown,
                                   instance=selector_path,
-                                  live=lambda reason: objective_revision.live_run(shown, run, reason, selector_path),
+                                  live=lambda reason, cancelled: objective_revision.live_run(shown, run, reason, selector_path,
+                                                                                             cancelled=cancelled),
                                   refused=lambda said: job_words.successor_refusal(said + ', so its Job is not revised',
                                                                                    shown, selector_path))
     return run

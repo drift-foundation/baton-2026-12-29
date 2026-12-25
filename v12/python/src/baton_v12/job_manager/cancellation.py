@@ -591,8 +591,13 @@ def _instant(value):
     return None
 
 
-CLEANED_KIND = "job.cancel.cleaned"
+CLEANED_KIND = "job.cancel.released"
 CLEANED_STATES = ("released",)
+# 0BF (PushCoin 01O): a cleanup journalled under this older identity (before the 0BF release) answered `released` while its
+# attempt's held ending still left its runtime-quiescence gate on the Work. It is not trusted to stop the asking: the
+# serving manager asks that attempt's cleanup once more (idempotent; it now carries the gate), and journals it under
+# CLEANED_KIND. Its `acted` is still read for the report.
+EARLIER_CLEANED_KIND = "job.cancel.cleaned"
 
 
 def record_cleaned(store, *, job_id, attempt_id, state, acted):
@@ -613,13 +618,19 @@ def record_cleaned(store, *, job_id, attempt_id, state, acted):
                           job_signature(CLEANED_KIND, operands), lambda _connection: dict(operands))
 
 
-def cleaned_of(store, attempt_id):
-    """The cleanup record of one cancelled attempt (`record_cleaned`), or None."""
+def cleaned_of(store, attempt_id, kind=CLEANED_KIND):
+    """The cleanup record of one cancelled attempt (`record_cleaned`), or None. KIND: EARLIER_CLEANED_KIND reads the
+    record an earlier release journalled."""
     import json
-    held = store.operation_record(CLEANED_KIND + ":" + attempt_id)
-    if held is None or held.get("state") != "committed" or held.get("kind") != CLEANED_KIND:
+    held = store.operation_record(kind + ":" + attempt_id)
+    if held is None or held.get("state") != "committed" or held.get("kind") != kind:
         return None
     return json.loads(held["result"])
+
+
+def _cleanup_acted(store, attempt_id):
+    """Whether this cancellation's own cleanup ended the attempt, by either journalled cleanup record."""
+    return any((cleaned_of(store, attempt_id, kind) or {}).get("acted") for kind in (CLEANED_KIND, EARLIER_CLEANED_KIND))
 
 
 TRIED_KIND = "job.cancel.cleanup-tried"
@@ -793,8 +804,7 @@ def reported(record, targets, entries, *, observed_of, now, store, facts_of=None
         cessation = observed.get("cessation")
         state = target_state(dict(entry, cancellation=record), observed, targets, record["requested_at"])
         if state == "ended-before-request" and attempt is not None:
-            cleaned = cleaned_of(store, attempt["attempt_id"])
-            if cleaned is not None and cleaned["acted"]:
+            if _cleanup_acted(store, attempt["attempt_id"]):
                 state = "ceased"        # this cancellation's own cleanup ended it (06A)
         settled = settled and state in SETTLED_STATES
         if attempt is not None and axes is not None and axes["execution_runtime"] != "not-started" \

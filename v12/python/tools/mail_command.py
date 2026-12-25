@@ -794,10 +794,19 @@ def cmd_send(args, stream, clock):
 
 def cmd_receive(args, stream, clock):
     """`mail receive`: the serving manager's intake run by hand (with the stack stopped, or beside it: one mailbox lock
-    serialises the two). Each message is said with where it was recorded; one left in new/ says why."""
+    serialises the two). Each message is said with where it was recorded; one left in new/ says why. 0BG: each
+    message it lists on a Job is then read for this team (`mail_intake.mark_listed`); the manager's reads nothing."""
     from tools import instance, mail_intake
     selector = args.instance or instance.own_selector()
     results = mail_intake.run(selector, clock=clock, outgoing_age=0)
+    return said_received(selector, results, stream, then=lambda: mail_intake.mark_listed(selector, results))
+
+
+def said_received(selector, results, stream, then=None):
+    """`mail receive`'s words for intake `results` (`mail_intake.run`): each item with its state; refused, naming the
+    rerun, when an item was left where it is. 0 otherwise. `then` runs once the words are written and flushed, before
+    any refusal (0BG: `mail receive` reads what it wrote out; a failed write raises first and reads nothing)."""
+    from tools import instance
     kept = 0
     for kind, message_id, state, said in results:
         kept += state in ("kept",)
@@ -805,6 +814,9 @@ def cmd_receive(args, stream, clock):
     if not results:
         print("no message waits for team " + _configured(selector, instance.read(instance.selector_path(selector)))["team"],
               file=stream)
+    stream.flush()
+    if then is not None:
+        then()
     if kept:
         raise _refusal(str(kept) + " item(s) were left where they are, each with its reason above; repair that and "
                        "receive again. Everything else was recorded.",
@@ -879,12 +891,14 @@ def cmd_show(args, stream, clock):
 
 
 def _show_job(args, selector, stream):
-    """092 M4: `mail show --job J`: the Job's whole mail conversation (`mail.threads` over its discussion, the
-    Authority's own read-only reader), each message whole with its record. A read: nothing is changed."""
+    """092 M4: `mail show --job J`: the Job's whole mail conversation (`mail.threads` over its discussion), each
+    message whole with its record, as it stood when shown. 0BG (owner 2026-12-25): like an email client, showing
+    them reads them: every incoming message it displays that was new is then marked read for this team
+    (`mail.mark_read`); nothing else changes."""
     from baton_v12 import mail
     from baton_v12.authority import Refusal
-    from tools import instance, job_command
-    opened, _ = job_command._opened(["--instance", instance.selector_path(selector)])
+    from tools import job_capture_command
+    _, owner, opened = job_capture_command._open(selector)
     with opened as authority:
         try:
             work_id = authority.resolve_work(args.job)
@@ -893,7 +907,12 @@ def _show_job(args, selector, stream):
                                                      "name the conversation Job")) from None
         held = mail.threads(authority.work_discussion(work_id), owed=mail.owes(authority.project_work(work_id)))
         shown = authority.work_display_id(work_id) or work_id
-    return command_errors.say({"job": shown, "work_id": work_id, "threads": held}, stream=stream, ensure_ascii=False)
+        # 0BG: written out first; only what was written is read (a failed write raises and marks nothing).
+        code = command_errors.say({"job": shown, "work_id": work_id, "threads": held}, stream=stream, ensure_ascii=False)
+        stream.flush()
+        mail.mark_read(authority, owner, work_id, [one["record"]["message_id"] for thread in held
+                                                   for one in thread["messages"] if one["record"]["dir"] == "in"])
+    return code
 
 
 # -- settle (092 M3) ------------------------------------------------------------------------------------------
@@ -939,9 +958,7 @@ def cmd_settle(args, stream, clock):
         except Refusal as failure:
             raise _refusal(str(failure) + ". Nothing was settled.",
                            _step("again", _settle_words(args, selector, job="<job>"), "name the conversation Job")) from None
-        rows = mail.records(authority.work_discussion(work_id))
-        thread = next((name for name, held in rows.items() for row in held
-                       if row["message_id"] == args.message and row["dir"] == "in"), None)
+        thread = mail.received_thread(authority.work_discussion(work_id), args.message)
         if thread is None:
             raise _refusal("Job " + args.job + " holds no received message " + args.message + "; settle names a message "
                            "another team sent to it. Nothing was settled.",

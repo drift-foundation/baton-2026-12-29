@@ -620,7 +620,7 @@ def acknowledged(record):
 
 
 def _await_ready(root, mark, expecting, *, started, require_snapshot,
-                 ready_seconds, sleep, monotonic, now=time.time):
+                 ready_seconds, sleep, monotonic, now=time.time, processes=PROCESSES):
     """A BOUNDED, POSITIVE acknowledgement that the stack actually came up.
 
     [R3]: reading a pid's start time immediately after `Popen` proves that the
@@ -655,8 +655,9 @@ def _await_ready(root, mark, expecting, *, started, require_snapshot,
     acknowledge; the start that admitted it proved it, and its record says so.
     """
     deadline = monotonic() + ready_seconds
+    acknowledged_at = None
     while True:
-        for name in PROCESSES:
+        for name in processes:
             record = read_record(root, name)
             held = ownership(record)
             if held != LIVE:
@@ -674,10 +675,19 @@ def _await_ready(root, mark, expecting, *, started, require_snapshot,
                 # previous snapshot to mark, and would have skipped the
                 # observation check entirely.
                 return None
+            # 0AP: AND OBSERVED AFTER THIS START'S ACKNOWLEDGEMENTS. A manager
+            # acknowledges once its deployment composed -- its configured pool
+            # recorded -- so a snapshot observed before then read an empty
+            # store. Its log's time when the line is first seen is no earlier
+            # than the line itself.
+            if acknowledged_at is None:
+                acknowledged_at = max((os.stat(one["log"]).st_mtime for one in expecting), default=None)
             current = _snapshot_mark(root)
             published = snapshot(root, now())
+            age = (None if published["state"] != "fresh" else 0 if acknowledged_at is None else
+                   job_observation.observation_age(published["document"]["observed_at"], acknowledged_at))
             if (current is not None and current != mark
-                    and published["state"] == "fresh"):
+                    and age is not None and age <= 0):
                 return current
         if monotonic() >= deadline:
             if pending:
@@ -849,6 +859,13 @@ def _start_admitted(root, settings, environ, *, stream, ready_seconds, sleep,
             started.append(record)
             expecting.append(record)
         if held[PUBLISHER] != LIVE:
+            # 0AP: THE PUBLISHER'S FIRST READ FOLLOWS THE MANAGER'S
+            # ACKNOWLEDGEMENT, so the first published snapshot is of a composed
+            # deployment -- its configured pool recorded -- never of the empty
+            # store a manager still initializing leaves.
+            _await_ready(root, None, expecting, started=started,
+                         require_snapshot=False, ready_seconds=ready_seconds,
+                         sleep=sleep, monotonic=monotonic, processes=(MANAGER,))
             started.append(_spawn(root, PUBLISHER, publisher_argv(root), environ))
         _await_ready(root, mark, expecting, started=started,
                      require_snapshot=True, ready_seconds=ready_seconds,

@@ -188,6 +188,8 @@ class ExportedSurface(unittest.TestCase):
                     "add_route_handler", "canonical_target",
                     "capabilities_of", "certify_contract", "create_work",
                     "grant_capability", "holds_capability", "is_certified",
+                    # 090: the refusal a close would raise, read before a composite command acts.
+                    "close_refusal", "request_refusal",
                     "permit_contract_transition",
                     "permits_contract_transition", "policy",
                     "revoke_capability", "set_policy",

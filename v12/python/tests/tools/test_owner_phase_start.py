@@ -294,7 +294,8 @@ class OwnerPhaseStart(native.HandoffJobCase):
         # Worker Manager's inertness proof for that exact attempt.
         from baton_v12.worker_manager import attempts
         held = job_status.read(instance.settings(instance.read(selector)))
-        self.assertIn('review is answering', '; '.join(runtime_upgrade.unresolved(held)))
+        # 0BB: the held review ending is held for the owner's decision, never waited out as answering.
+        self.assertIn("review is held for the owner's decision (ending held", '; '.join(runtime_upgrade.unresolved(held)))
         answering = next(stage for job in held['jobs'] for stage in job['stages'] if stage['state'] == 'answering')
         self.assertEqual(runtime_upgrade.unresolved(held, inert=lambda one: attempts.execution_inert(self.control, one['attempt_id'])), [])
         self.assertTrue(attempts.execution_inert(self.control, answering['attempt_id']))

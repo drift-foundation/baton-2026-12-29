@@ -69,8 +69,11 @@ def run_words(document, runs):
     for job in document.get("jobs", ()):
         if job.get("job_id") in runs:
             seen = job_observation.job_view(document, job)
-            # 08W: a correction HOLD's reason carries its three exits with their exact commands, as status prints them.
+            # 08W: a correction HOLD's reason carries its three exits with their exact commands, as status prints them;
+            # 0BB: and so does every other modelled owner act (a held attempt, an open question), each exit labelled.
             exits = "".join("; " + label + ": " + command for label, command in job_observation.correction_hold_exits(job))
+            exits += "".join("; " + one["label"] + " -- " + job_observation.shown_command(one["command"]) for one in job_observation.owed_actions(document, job)
+                             if one.get("label"))
             found[job["job_id"]] = (seen["headline"], seen["headline_reason"] + exits)
     return found
 

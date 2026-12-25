@@ -313,6 +313,68 @@ class OwnerCommentedClosure(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertTrue(host_phases._all(self.c.job, host_phases.CLOSE).get(run))
 
+    def test_an_expected_assignment_the_close_would_refuse_ends_no_host_run(self):
+        """090 (08X review r4 item 4): the Authority's own close checks -- an --expect-assignment naming another
+        Job, or a stale one -- refuse before this close ends an open host Run, so the phase stays open and the
+        same close without the wrong precondition then closes both."""
+        from baton_v12.authority.identity import assignment_ref
+        from baton_v12.job_manager import host_phases
+        work, run = self.host_only_job()
+        import pathlib
+        import tempfile
+        folder = tempfile.TemporaryDirectory(prefix='v12-090-')
+        self.addCleanup(folder.cleanup)
+        path = pathlib.Path(folder.name) / 'assignment.json'
+        uuid_ = self.c.config['authority_uuid']
+        for named, text, operation in ((self.delivering_job(), 'the supplied assignment names', 'close-other'),
+                                       (work, 'stale assignment', 'close-stale')):
+            path.write_text(json.dumps(assignment_ref(uuid_, named, 'baton.impl', 1)))
+            with self.subTest(named=named):
+                code, out, err = self.host_close(work, 'non-satisfying', '--expect-assignment', str(path), operation=operation)
+                self.assertEqual(code, 2, err)
+                self.assertIn(text, err)
+                self.assertIn('nothing was changed', err)
+                self.assertEqual(out, '')
+                self.assertFalse(host_phases._all(self.c.job, host_phases.CLOSE).get(run))
+                [phase] = host_phases.report(self.c.job, run)['phases']
+                self.assertIsNone(phase.get('finish'))
+                with Authority.open_readonly(self.c.authority_path, expected_authority_uuid=uuid_) as authority:
+                    self.assertEqual(authority.project_work(work)['status'], 'open')
+                    # The one read the check makes is the refusal the close itself raises.
+                    self.assertIn(text, authority.close_refusal('baton.slaw', dict(
+                        work_id=work, operation_id='probe', outcome='non-satisfying', rationale=COMMENT,
+                        expect=json.loads(path.read_text()))))
+                    self.assertIsNone(authority.operation_result(operation))
+        code, _out, err = self.host_close(work, 'non-satisfying', operation='close-unexpected')
+        self.assertEqual(code, 0, err)
+        self.assertTrue(host_phases._all(self.c.job, host_phases.CLOSE).get(run))
+        with Authority.open_readonly(self.c.authority_path, expected_authority_uuid=uuid_) as authority:
+            self.assertEqual(authority.project_work(work)['status'], 'closed')
+            probe = dict(work_id=work, operation_id='probe', outcome='non-satisfying', rationale=COMMENT)
+            self.assertEqual(authority.close_refusal('baton.slaw', probe), 'Job is already closed')
+            # Review r1 EDGE: an outcome the close would refuse is refused by the read too.
+            self.assertEqual(authority.close_refusal('baton.slaw', dict(probe, outcome='bogus')), "unknown outcome 'bogus'")
+
+    def test_a_request_id_reused_on_another_job_ends_none_of_its_host_runs(self):
+        """090 review r1 item 4: Job A closed under one request id; the same id, participant, outcome and rationale
+        on Job B collide in the journal (the request binding and the derived close identity), and B's host Run and
+        phase stay open, B stays open and the collision is reported before anything is ended."""
+        from baton_v12.job_manager import host_phases
+        first, _ = self.host_only_job()
+        self.assertEqual(self.host_close(first, 'non-satisfying', operation='close-shared')[0], 0)
+        work, run = self.host_only_job()
+        code, out, err = self.host_close(work, 'non-satisfying', operation='close-shared')
+        self.assertEqual(code, 2, err)
+        self.assertIn('operation id was reused for different operands', err)
+        self.assertEqual(json.loads(out)['performed'], 'nothing')
+        self.assertFalse(host_phases._all(self.c.job, host_phases.CLOSE).get(run))
+        [phase] = host_phases.report(self.c.job, run)['phases']
+        self.assertIsNone(phase.get('finish'))
+        with Authority.open_readonly(self.c.authority_path, expected_authority_uuid=self.c.config['authority_uuid']) as authority:
+            self.assertEqual(authority.project_work(work)['status'], 'open')
+        self.assertEqual(self.host_close(work, 'non-satisfying', operation='close-own')[0], 0, err)
+        self.assertTrue(host_phases._all(self.c.job, host_phases.CLOSE).get(run))
+
     def display_of(self, work):
         with Authority.open_readonly(self.c.authority_path, expected_authority_uuid=self.c.config['authority_uuid']) as authority:
             return authority.work_display_id(work) or work

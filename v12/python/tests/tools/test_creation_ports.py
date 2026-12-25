@@ -349,8 +349,16 @@ class TheDerivationsOwnRefusals(DerivationCase):
         with self.assertRaises(BindingRefusal) as derived:
             port.derived(selection=dict(request))
         self.assertEqual(str(up_front.exception), str(derived.exception))
-        self.assertIn("--review-profile p-a is on no worker eligible for the review stage (eligible there: p-b). Fix: "
-                      "change or drop --review-profile; nothing was created or scheduled", str(up_front.exception))
+        # 09F: the fix before the eligible list (a long list cut at the diagnostic bound loses neither), each eligible
+        # profile with the workers carrying it, and `pool check` on this instance as a structured exit.
+        self.assertIn("--review-profile p-a is on no worker eligible for the review stage. Fix: change or drop "
+                      "--review-profile (the command below lists each worker's profile); nothing was created or "
+                      "scheduled. Eligible there: p-b on worker-b", str(up_front.exception))
+        from baton_v12 import exits
+        [check] = exits.carried(up_front.exception)
+        self.assertEqual(check["command"][1:4], ["pool", "check", "--instance"])
+        self.assertTrue(check["command"][4].endswith("instance.json"), check)
+        self.assertEqual(exits.carried(derived.exception), [check])
         admitted = dict(request, eligible_profiles={"review": ["p-b"]})
         self.assertEqual(port._selected_slots(port.held(), records, admitted),
                          ({"review": {"worker-b"}, "implementation": {"worker-a"}}, {"implementation": "worker-a"}))

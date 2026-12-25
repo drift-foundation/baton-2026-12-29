@@ -2598,8 +2598,10 @@ class WorkerCaps(InstalledPoolCase):
         self.assertEqual(code, 0, said)
         [impl] = [line for line in said.splitlines() if line.startswith("worker    impl-1 ")]
         [review] = [line for line in said.splitlines() if line.startswith("worker    review-1 ")]
-        self.assertIn(" worker.impl-1  caps 8 CPUs, 16 GiB  provider claude, account claude-team", impl)
-        self.assertIn(" worker.review-1  caps 2 CPUs, 4 GiB  provider claude, account claude-team", review)
+        # 09F: each worker's runtime profile name, the NAME --review-profile and the other profile flags take.
+        profile = {one["worker_id"]: one["deployment"]["profile_name"] for one in self.configuration()["workers"]}
+        self.assertIn(" worker.impl-1  profile " + profile["impl-1"] + "  caps 8 CPUs, 16 GiB  provider claude, account claude-team", impl)
+        self.assertIn(" worker.review-1  profile " + profile["review-1"] + "  caps 2 CPUs, 4 GiB  provider claude, account claude-team", review)
         # ONE PARSER: a fractional CPU count is exact, a finer one or a malformed size refuses with nothing changed.
         before = self.snapshot()
         for flags, needle in ((("--cpus", "1.0005"), "at most three decimals"), (("--memory", "lots"), "--memory is a size"),
@@ -2743,4 +2745,5 @@ class WorkerCaps(InstalledPoolCase):
         code, said = self.pool("check", "--inputs", os.path.join(self.state, "install-inputs.json"))
         self.assertEqual(code, 0, said)
         [line] = [one for one in said.splitlines() if one.startswith("worker    impl-1 ")]
-        self.assertTrue(line.endswith(" worker.impl-1  caps 3 CPUs, 6 GiB"), line)
+        profile = next(one for one in self.inputs()["workers"] if one["worker_id"] == "impl-1")["deployment"]["profile_name"]
+        self.assertTrue(line.endswith(" worker.impl-1  profile " + profile + "  caps 3 CPUs, 6 GiB"), line)

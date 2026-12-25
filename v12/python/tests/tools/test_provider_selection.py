@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import unittest
 from unittest import mock
@@ -2909,6 +2910,19 @@ class ProviderFailureRetry(unittest.TestCase):
         case.ops.close()
         return case, attempt
 
+    # 0BB: the held attempt's exits as status prints them (`job_observation.held_for_owner`), Start then cancel.
+    # The installed command's argv (`command_line.argv`), the cancel naming exactly this Run (`cancel_run`).
+    START = "baton-v12-stack run start-phase job-a --instance '<instance>' --phase implementation --request-id '<stable-operation-id>'"
+
+    def held_exits(self, actions):
+        self.assertEqual([one['command'] for one in actions][:1], [ProviderFailureRetry.START], actions)
+        self.assertEqual(len(actions), 2, actions)
+        self.assertTrue(actions[1]['command'].startswith('baton-v12-stack job cancel '), actions)
+        self.assertTrue(actions[1]['command'].endswith(" --run job-a --instance '<instance>' --reason '<reason>'"), actions)
+        self.assertEqual([one['fill'] for one in actions], [['<instance>', '<stable-operation-id>'], ['<instance>', '<reason>']])
+        self.assertEqual(actions[0]['reason'], actions[1]['reason'])
+        self.assertEqual([one['label'].split(':')[0] for one in actions], ['Start', 'Cancel'])
+
     def decided(self, case):
         from baton_v12.job_manager import status
         from tools import job_observation
@@ -2931,8 +2945,7 @@ class ProviderFailureRetry(unittest.TestCase):
         case, attempt = self.held_failure(result)
         self.assertEqual(model_attribution.provider_failure(case.control, attempt)['kind'], kind)
         actions = self.decided(case)
-        self.assertEqual([one['command'] for one in actions],
-                         ['run start-phase job-a --instance <instance> --phase implementation --request-id <stable-operation-id>'])
+        ProviderFailureRetry.held_exits(self, actions)
         self.assertIn('provider failure: ' + kind, actions[0]['reason'])
         launches = len(case.engine.starts)
         # Online: no stack stop, no settlement-remove; the one named command.
@@ -2975,8 +2988,102 @@ class ProviderFailureRetry(unittest.TestCase):
         self.assertEqual(scheduler.allocation_of(case.job, attempt)['allocation_state'], 'reserved')
         self.assertTrue(inert(stage))
         self.assertEqual(self.executing, ('running', False))
-        self.assertEqual(runtime_upgrade.unresolved(document), ['job-a/implementation is answering'])
-        self.assertEqual(runtime_upgrade.unresolved(document, inert=inert), [])
+        # 0BB: the refusal says the phase is held for the owner's decision, with the model's hold and exits.
+        found, held = runtime_upgrade.blocking(document)
+        self.assertEqual(list(held), ['job-a/implementation'])
+        self.assertEqual(found, ["job-a/implementation is held for the owner's decision (" + held['job-a/implementation']['reason'] + ")"])
+        self.assertEqual(runtime_upgrade.unresolved(document), found)
+        self.assertIn('owner start-phase settles the stopped runtime', held['job-a/implementation']['reason'])
+        exits = runtime_upgrade.owner_exits(held, lambda words: ['old-baton', *words])
+        self.assertEqual([one['label'] for one in exits], ['Start', 'Cancel'])
+        self.assertEqual(exits[0]['command'], ['old-baton', 'run', 'start-phase', 'job-a', '--instance', '<instance>', '--phase',
+                                               'implementation', '--request-id', '<stable-operation-id>'])
+        self.assertEqual(exits[1]['command'][:3], ['old-baton', 'job', 'cancel'])
+        self.assertEqual(exits[1]['command'][4:6], ['--run', 'job-a'])
+        # Proved inert, the held phase is settled and offers nothing.
+        self.assertEqual(runtime_upgrade.blocking(document, inert=inert), ([], {}))
+        # The upgrade's own refusal (`_quiet`) carries them as data, said once.
+        from tools import command_errors
+        with self.assertRaises(runtime_upgrade.UpgradeRefusal) as refused:
+            with mock.patch.object(runtime_upgrade, '_inert_reader', lambda document: lambda one: False), \
+                 mock.patch.object(runtime_upgrade.instance, 'settings', lambda document: {}):
+                runtime_upgrade._quiet({'destination': '/i'}, lambda settings: document)
+        self.assertRegex(str(refused.exception), "not settled: held for the owner's decision: Job [^ ]+ Implementation \\("
+                         + re.escape(held['job-a/implementation']['reason']) + "\\)")
+        self.assertNotIn('to settle:', str(refused.exception))
+        self.assertIn(runtime_upgrade.HELD_REMEDY, str(refused.exception))
+        # 0BBJ: the one working order (0BN's `settle_refusal`), the hold's own exits in place of a generic settle.
+        self.assertEqual([one['label'].split(' Job ')[0] for one in refused.exception.exits],
+                         ['1. Prepare stop', '1. Confirm the stop', '2. Start', '2. Cancel', '3. Again', '4. Resume execution',
+                          '4. Resume admissions'])
+        places = runtime_upgrade.instance.layout('/i')
+        self.assertEqual([one['command'] for one in refused.exception.exits[2:4]],
+                         [one['command'] for one in runtime_upgrade.owner_exits(runtime_upgrade.blocking(
+                             document, instance=places['instance'])[1], lambda words: [places['command'], *words])])
+        self.assertTrue(any('start-phase' in line for line in command_errors.exit_lines(refused.exception)))
+        # EDGE (review r1): an inert held phase beside another Run's executing phase offers no exits; only that one blocks.
+        busy = copy.deepcopy(document)
+        busy['jobs'].append({'job_id': 'job-b', 'stages': [{'stage_id': 'job-b/implementation', 'state': 'running',
+                                                            'runtime': {'execution_runtime': 'running'}}]})
+        self.assertEqual(runtime_upgrade.blocking(busy, inert=lambda one: one['stage_id'] == 'job-a/implementation' and inert(one)),
+                         (['job-b/implementation is running'], {}))
+        # `job decisions`: the held attempt IS the owner's act, with the model's actions (never "nothing is waiting").
+        from tools import disposition_command, job_observation
+        decided = ProviderFailureRetry.job_decisions(self, document)
+        self.assertEqual(decided['owner_action'], disposition_command.OWNER_DECISION)
+        self.assertNotIn('nothing here is waiting on a human', decided['due'])
+        self.assertEqual(decided['actions'], job_observation.owed_actions(document, document['jobs'][0]))
+        ProviderFailureRetry.held_exits(self, decided['actions'])
+        self.assertIn("job-a/implementation: provider failure", decided['due'])
+        self.assertIn(ProviderFailureRetry.START, decided['due'])
+        self.assertIn(' job cancel ', decided['due'])
+
+    def job_decisions(self, document, *, run='job-a'):
+        """`job decisions` of the live Run RUN whose status read is DOCUMENT, as printed. The Authority's disposition
+        (no candidate) and the Run's state readers are simulated; the hold comes from the status read."""
+        import contextlib
+        import io
+        from types import SimpleNamespace
+        from tools import disposition_command, job_command, job_finish, work_show
+        answer = dict(work=dict(work_id='work:' + run), owner_action=disposition_command.NO_CANDIDATE,
+                      due=disposition_command.MEANING[disposition_command.NO_CANDIDATE])
+        pin = SimpleNamespace(work_id='work:' + run, display_id='018', selected_run=run)
+        selector = dict(authority_store='authority.sqlite3', authority_uuid=fixtures.UUID, path='/i/instance.json')
+        out = io.StringIO()
+        with mock.patch.object(disposition_command, 'pending_answer', lambda taken: dict(answer, work=dict(answer['work']))), \
+                mock.patch.object(job_command, 'runs_of', lambda *args, **kwargs: {'stage': [run]}), \
+                mock.patch.object(job_command, 'run_states', lambda *args, **kwargs: {run: (True, False, None)}), \
+                mock.patch.object(job_command, 'runless', lambda *args, **kwargs: False), \
+                mock.patch.object(job_finish, 'run_state', lambda *args: (None, 'phases that have not finished')), \
+                mock.patch.object(job_finish, 'correction_hold_of', lambda *args: None), \
+                mock.patch.object(work_show, '_read', lambda selected, runs, clock: document), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(job_finish.decisions(pin, [], authority=mock.Mock(), selector=selector, clock=lambda: fixtures.NOW), 0)
+        return json.loads(out.getvalue())
+
+    def test_no_held_attempt_and_no_candidate_keeps_nothing_waiting(self):
+        """0BB: with no attempt held for the owner (a running implementation) and no candidate, `job decisions` says
+        nothing waits on a human; no exits are named."""
+        from tools import disposition_command
+        stage = dict(stage_id='job-a/implementation', kind='implementation', state='running', episode=1, attempt_id='attempt-1',
+                     episodes=[dict(episode=1, attempt_id='attempt-1', ended_state=None, ended_at=None)],
+                     runtime=dict(execution_runtime='running'))
+        document = dict(canonical=True, jobs=[dict(job_id='job-a', stages=[stage])])
+        from tools import runtime_upgrade
+        self.assertEqual(runtime_upgrade.blocking(document), (['job-a/implementation is running'], {}))
+        decided = ProviderFailureRetry.job_decisions(self, document)
+        self.assertEqual(decided['owner_action'], disposition_command.NO_CANDIDATE)
+        self.assertEqual(decided['due'], disposition_command.MEANING[disposition_command.NO_CANDIDATE])
+        self.assertIn('nothing here is waiting on a human', decided['due'])
+        self.assertNotIn('actions', decided)
+        # EDGE (review r1): an unreadable status never says nothing is waiting.
+        unread = ProviderFailureRetry.job_decisions(self, RuntimeError('the store is locked'))
+        self.assertEqual(unread['owner_action'], disposition_command.NO_CANDIDATE)
+        self.assertNotIn('nothing here is waiting on a human', unread['due'])
+        self.assertIn('the store is locked', unread['due'])
+        self.assertIn('whether an owner act is due is unknown', unread['due'])
+
+
 
     def test_03V_reclaimed_provider_failure_retries_with_start_phase(self):
         """Work 03V: the reclaimed shape. After the provider failure is held and
@@ -3011,8 +3118,7 @@ class ProviderFailureRetry(unittest.TestCase):
         actions = self.decided(case)
         # Status offers settle-attempt and start-phase; start-phase alone must
         # finish the settlement (no dead end behind the re-answered hold).
-        self.assertIn('run start-phase job-a --instance <instance> --phase implementation --request-id <stable-operation-id>',
-                      [one['command'] for one in actions])
+        self.assertIn(ProviderFailureRetry.START, [one['command'] for one in actions])
         try:
             selected = case.select('implementation', 'retry-after-reclaimed-failure')
         except ContractRefusal as refused:
@@ -3167,6 +3273,213 @@ def episodes_live(job):
     return episodes.live_of(job, 'job-a/implementation')
 
 
+class OwnerDecisionsAreDue(unittest.TestCase):
+    """0BB (review r1): every owner decision the model classifies is due in `job decisions` and blocks a deploy as held
+    for the owner's decision, with the exits that the status sentence names. Published status documents, simulated."""
+
+    @staticmethod
+    def stage(**extra):
+        one = dict(stage_id='job-a/implementation', kind='implementation', state='answering', episode=1, attempt_id='attempt-1',
+                   episodes=[dict(episode=1, attempt_id='attempt-1', ended_state=None, ended_at=None)],
+                   runtime=dict(execution_runtime='quiescent'), work_id='work-a')
+        one.update(extra)
+        return one
+
+    @staticmethod
+    def document(*stages, **job):
+        return dict(canonical=True, jobs=[dict(job_id='job-a', stages=list(stages), **job)])
+
+    def held(self, document):
+        from tools import job_observation
+        return job_observation.owner_holds(document, document['jobs'][0])
+
+    def labels(self, document):
+        return [[label for label, _words, _text in one['exits']] for one in self.held(document)]
+
+    def test_a_held_ending_is_due_and_blocks_a_deploy_as_held(self):
+        from tools import disposition_command, runtime_upgrade
+        ending = dict(outstanding=True, attempt_id='attempt-1', act='conclude', category='held', code='verdict/approve',
+                      message='the reviewer verdict is recorded')
+        document = self.document(self.stage(deferral=[ending]))
+        # Its custody unsettled, the owner settles first, then answers, marks the Job done or cancels this Run.
+        self.assertEqual(self.labels(document), [['Settle', 'Answer', 'Mark done', 'Cancel']])
+        found, held = runtime_upgrade.blocking(document)
+        self.assertEqual(list(held), ['job-a/implementation'])
+        self.assertTrue(found[0].startswith("job-a/implementation is held for the owner's decision (ending held (verdict/approve)"), found)
+        decided = ProviderFailureRetry.job_decisions(self, document)
+        self.assertEqual(decided['owner_action'], disposition_command.OWNER_DECISION)
+        self.assertEqual([one['command'].split()[1:3] for one in decided['actions']],
+                         [['run', 'settle-attempt'], ['run', 'start-phase'], ['job', 'mark-done'], ['job', 'cancel']])
+        self.assertEqual([one['choice'] for one in decided['actions']], ['settle', 'answer', 'success', 'failed'])
+        # A cleanup hold is settled, never answered.
+        cleanup = self.document(self.stage(deferral=[dict(ending, code='cleanup/pending')]))
+        self.assertEqual(self.labels(cleanup), [['Settle', 'Mark done', 'Cancel']])
+
+    def test_an_open_owner_question_is_due(self):
+        from tools import disposition_command
+        question = dict(state='open', kind='escalation', destination='owner', phase='implementation', question='Which base?',
+                        request_id='req-1', checkpoint_id='cp-1')
+        document = self.document(self.stage(state='awaiting-answer', runtime=dict(execution_runtime='destroyed')),
+                                 owner_questions=[question])
+        decided = ProviderFailureRetry.job_decisions(self, document)
+        self.assertEqual(decided['owner_action'], disposition_command.OWNER_DECISION)
+        self.assertIn('Which base?', decided['due'])
+        self.assertIn('run thread answer', decided['due'])
+        self.assertNotIn('nothing here is waiting on a human', decided['due'])
+
+    def test_a_settled_attribution_held_review_offers_start_not_settle(self):
+        declaration = dict(disposition=dict(known=True, value='unable'))
+        review = self.stage(stage_id='job-a/review', kind='review', stage_kind='review',
+                            runtime=dict(execution_runtime='destroyed', cleanup='retained', model_attribution_hold='model-attribution-missing'),
+                            settlement=dict(attempt_id='attempt-1', episode=1, worker_id='w-1'),
+                            allocation=dict(worker_id='w-1', assignment_id='attempt-1', allocation_state='released'),
+                            attempt_diagnostics=dict(attempt_id='attempt-1', schema='baton.v12.attempt-failure-cause/1',
+                                                     worker_declaration=declaration))
+        from tools import job_observation
+        self.assertIn('owner start-phase can request a fresh review', job_observation._hold_action(review))
+        # Settled: no second Settle; answer (a fresh review), mark the Job done, or cancel.
+        self.assertEqual(self.labels(self.document(review)), [['Answer', 'Mark done', 'Cancel']])
+
+    def test_a_cancelling_run_offers_no_start_and_no_second_cancel(self):
+        failed = self.stage(runtime=dict(execution_runtime='quiescent', model_attribution_hold='model-attribution-missing',
+                                         provider_failure='exited 143'))
+        self.assertEqual(self.labels(self.document(failed)), [['Start', 'Cancel']])
+        self.assertEqual(self.held(self.document(failed, cancellation=dict(requested_at='t'))), [])
+        # Before cessation the owner may still cancel; nothing it would refuse is offered.
+        running = self.stage(runtime=dict(execution_runtime='running', model_attribution_hold='model-attribution-missing',
+                                          provider_failure='exited 143'))
+        self.assertEqual(self.labels(self.document(running)), [['Cancel']])
+        # An attribution hold under cancellation still settles.
+        attribution = self.stage(runtime=dict(execution_runtime='quiescent', model_attribution_hold='model-attribution-missing'))
+        self.assertEqual(self.labels(self.document(attribution, cancellation=dict(requested_at='t'))), [['Settle']])
+
+    def held_states(self):
+        """Every held state of the class (copilot round 3 rule), as one published status document each."""
+        failed = dict(execution_runtime='quiescent', model_attribution_hold='model-attribution-missing', provider_failure='exited 143')
+        ending = dict(outstanding=True, attempt_id='attempt-1', act='conclude', category='held', code='verdict/approve',
+                      message='the reviewer verdict is recorded')
+        unable = dict(attempt_id='attempt-1', schema='baton.v12.attempt-failure-cause/1',
+                      worker_declaration=dict(disposition=dict(known=True, value='unable')))
+        question = dict(state='open', kind='escalation', destination='owner', phase='implementation', question='Which base?',
+                        request_id='req-1', checkpoint_id='cp-1')
+        return {
+            'provider failure, stopped': self.document(self.stage(runtime=failed)),
+            'provider failure, running': self.document(self.stage(runtime=dict(failed, execution_runtime='running'))),
+            'attribution hold': self.document(self.stage(runtime=dict(execution_runtime='quiescent',
+                                                                      model_attribution_hold='model-attribution-missing'))),
+            'held ending': self.document(self.stage(deferral=[ending])),
+            'held cleanup ending': self.document(self.stage(deferral=[dict(ending, code='cleanup/pending')])),
+            'settled unable review': self.document(self.stage(
+                stage_id='job-a/review', kind='review', stage_kind='review', attempt_diagnostics=unable,
+                runtime=dict(execution_runtime='destroyed', cleanup='retained', model_attribution_hold='model-attribution-missing'),
+                settlement=dict(attempt_id='attempt-1', episode=1, worker_id='w-1'),
+                allocation=dict(worker_id='w-1', assignment_id='attempt-1', allocation_state='released'))),
+            'open escalation': self.document(self.stage(state='awaiting-answer', runtime=dict(execution_runtime='destroyed')),
+                                             owner_questions=[question]),
+        }
+
+    def held_matrix(self):
+        """r4 (owner 2026-12-25): every held state x runtime {confirmed (its own), uncertain} x allocation {ordinary,
+        recovery-required}, as one published status document each."""
+        import copy
+        for name, document in self.held_states().items():
+            for runtime in ('confirmed', 'uncertain'):
+                for allocation in ('ordinary', 'recovery-required'):
+                    one = copy.deepcopy(document)
+                    stage = one['jobs'][0]['stages'][0]
+                    if runtime == 'uncertain':
+                        stage['runtime'] = dict(stage.get('runtime', {}), execution_runtime='uncertain')
+                    if allocation == 'recovery-required':
+                        stage['allocation'] = dict(stage.get('allocation', {'assignment_id': 'attempt-1'}), allocation_state='recovery-required')
+                    yield ' / '.join((name, runtime, allocation)), one
+
+    def test_status_json_actions_are_the_decisions_actions_for_every_held_state(self):
+        """Copilot round 3 rule 3: for every held state the status JSON's actions (`shared_job_view`'s `next_actions`,
+        what `status --json` and `project_jobs` publish) are exactly `job decisions`' actions -- one model answer
+        (`held_for_owner`, `escalations`), each command the installed command's complete argv; a step said to run
+        exactly as shown names no placeholder (rule 2); the deploy refusal's exits are the same commands."""
+        from tools import job_observation, runtime_upgrade
+        for name, document in self.held_matrix():
+            with self.subTest(name):
+                run = document['jobs'][0]
+                shown = job_observation.shared_job_view(document, dict(job_word='ACTIVE', acting_run=run, observation_state='available'))
+                decided = ProviderFailureRetry.job_decisions(self, document)
+                self.assertTrue(decided['actions'], name)
+                self.assertEqual(shown['next_actions'], decided['actions'], name)
+                for one in decided['actions']:
+                    self.assertTrue(one['command'].startswith('baton-v12-stack '), one)
+                    self.assertTrue(one.get('label'), one)
+                    if 'job cancel' in one['command'] or 'job mark-done' in one['command']:
+                        self.assertIn(' --run job-a ', one['command'])
+                for fact in job_observation.action_facts(decided['actions']):
+                    if fact.startswith(job_observation.COMMAND_FACT):
+                        self.assertNotIn('<', fact, name)
+                held = runtime_upgrade.blocking(document)[1]
+                if not name.startswith('open escalation'):
+                    self.assertEqual([one['command'] for one in runtime_upgrade.owner_exits(held)],
+                                     [__import__('shlex').split(one['command']) for one in decided['actions']], name)
+
+    def test_job_status_names_the_held_attempts_exits(self):
+        """EDGE (review r2): `job status`'s reason carries the held attempt's exits, as a correction hold's."""
+        from tools import job_status
+        document = self.held_states()['provider failure, stopped']
+        word, reason = job_status.run_words(document, ['job-a'])['job-a']
+        self.assertEqual(word, 'DECISION')
+        self.assertIn('Start: ', reason)
+        self.assertIn('baton-v12-stack run start-phase job-a', reason)
+        self.assertIn('Cancel: ', reason)
+        self.assertIn('baton-v12-stack job cancel work-a --run job-a', reason)
+
+    def test_an_unprintable_run_id_withholds_its_commands_and_keeps_the_raw_argv(self):
+        """0BBJ (review r2 C-d): a Run id with no one-line rendering (`a\\tb`) never crashes the readers: each exit keeps
+        its raw argv, its printed command is None and every reader says the shared withholding notice instead --
+        stopped (Start, Cancel) and running (Cancel) alike."""
+        import copy
+        from tools import job_observation, job_status
+        states = self.held_states()
+        for name, wanted in (('provider failure, stopped', ['Start', 'Cancel']), ('provider failure, running', ['Cancel'])):
+            with self.subTest(name):
+                document = copy.deepcopy(states[name])
+                run = document['jobs'][0]
+                run['job_id'] = 'a\tb'
+                actions = job_observation.owed_actions(document, run)
+                self.assertEqual([one['label'].split(':')[0] for one in actions], wanted)
+                for one in actions:
+                    self.assertIsNone(one['command'])
+                    self.assertIn('a\tb', one['argv'])
+                    self.assertEqual(job_observation.argv_text(one['argv']), None)
+                facts = job_observation.action_facts(actions)
+                self.assertEqual(facts.count(job_observation.WITHHELD_COMMAND), len(wanted), facts)
+                self.assertFalse(any(fact.startswith(job_observation.COMMAND_FACT) for fact in facts), facts)
+                shown = job_observation.shared_job_view(document, dict(job_word='ACTIVE', acting_run=run, observation_state='available'))
+                self.assertEqual(shown['next_actions'], actions)
+                word, reason = job_status.run_words(document, ['a\tb'])['a\tb']
+                self.assertEqual(reason.count(job_observation.WITHHELD_COMMAND), len(wanted), reason)
+                decided = ProviderFailureRetry.job_decisions(self, document, run='a\tb')
+                self.assertIn(job_observation.WITHHELD_COMMAND, decided['due'])
+
+    def test_a_recovery_required_provider_failure_offers_no_start(self):
+        """EDGE (review r2): Start refuses a recovery-required allocation (`owner_phase_start`), so it is not offered."""
+        failed = self.stage(runtime=dict(execution_runtime='quiescent', model_attribution_hold='model-attribution-missing',
+                                         provider_failure='exited 143'),
+                            allocation=dict(assignment_id='attempt-1', allocation_state='recovery-required'))
+        self.assertEqual(self.labels(self.document(failed)), [['Preview', 'Cancel']])
+
+    def test_a_recovery_required_held_cleanup_ending_offers_recovery_first(self):
+        """r3 #4 (owner 2026-12-25): recovery precedence is decided once (`recovery_first`): the removal preview, then the
+        held ending's own exits, in this order in decisions and the status JSON (the table above proves them equal)."""
+        from tools import job_observation
+        document = dict(self.held_matrix())['held cleanup ending / confirmed / recovery-required']
+        self.assertEqual(self.labels(document), [['Preview', 'Settle', 'Mark done', 'Cancel']])
+        decided = ProviderFailureRetry.job_decisions(self, document)
+        self.assertEqual(decided['actions'][0]['command'],
+                         "baton-v12-stack run settlement-preview job-a --instance '<instance>' --attempt attempt-1")
+        self.assertIn(job_observation.RECOVER_FIRST, decided['actions'][0]['reason'])
+        # r4 #4: an uncertain runtime is inspected first too, the same exits after it.
+        uncertain = dict(self.held_matrix())['held cleanup ending / uncertain / recovery-required']
+        self.assertEqual(self.labels(uncertain), [['Preview', 'Settle', 'Mark done', 'Cancel']])
+
+
 class CodexCredentialFaultRetry(unittest.TestCase):
     """Work 038: a Codex login rejected mid-turn (revoked refresh token) is a
     CREDENTIAL fault. The owner's one recovery command, `start-phase`, settles
@@ -3242,8 +3555,7 @@ class CodexCredentialFaultRetry(unittest.TestCase):
         self.assertIn('Provider failure: credential', model_attribution.diagnostic_of(case.control, attempt))
         self.stop(case, attempt)
         actions = ProviderFailureRetry.decided(self, case)
-        self.assertEqual([one['command'] for one in actions],
-                         ['run start-phase job-a --instance <instance> --phase implementation --request-id <stable-operation-id>'])
+        ProviderFailureRetry.held_exits(self, actions)
         self.assertIn('provider failure: credential', actions[0]['reason'])
         self.assertIn('re-seeds the retained provider credential from the current source and retries the phase', actions[0]['reason'])
 

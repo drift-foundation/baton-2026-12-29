@@ -1504,28 +1504,41 @@ def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None, rea
         return [argv[0], *cli_renames.spoken_by(identity, argv[1:])]
     # A resumed upgrade has already found the stack settled and stopped it;
     # `runtime_upgrade` rechecks both under its own lock.
-    done = run([old_command, "status", *common, "--json"], env=_distro_env(), timeout=600) if not resuming else None
-    try:
-        status = None if resuming or done.returncode != 0 else json.loads(done.stdout)
-    except ValueError:
-        status = None
+    def read_status():
+        """The installed runtime's own status read: (the document or None, the completed process)."""
+        done = run([old_command, "status", *common, "--json"], env=_distro_env(), timeout=600)
+        try:
+            return (json.loads(done.stdout) if done.returncode == 0 else None), done
+        except ValueError:
+            return None, done
+    status, done = read_status() if not resuming else (None, None)
     if status is None and not resuming:
         raise ReleaseRefusal("this instance's own status read failed, so whether anything is executing is unknown; "
                              "nothing was stopped. See: " + shlex.join([old_command, "status", *common])
                              + " ; then " + retry + ". " + (done.stderr or "")[-400:])
-    executing = runtime_upgrade.unresolved(status) if not resuming else []
-    if executing:
-        raise ReleaseRefusal("not settled: " + "; ".join(executing[:8]) + ". A runtime is replaced only while "
-                             "nothing is executing; nothing was stopped. Drain admissions and let the attempts "
-                             "end: " + shlex.join(spoken(document["identity"], [old_command, "manager", "drain-admissions",
-                                                   *common, "--operation-id", "deploy-" + chosen, "--reason",
-                                                   "deploy " + chosen])) + " ; then " + retry)
+    unsettled = not resuming and runtime_upgrade.unresolved(status)
     layout(base)["work"].mkdir(parents=True, exist_ok=True)
     unpacked = Path(tempfile.mkdtemp(prefix="deploy-", dir=layout(base)["work"]))
     try:
         distro = _unpack(target, unpacked)
         print("verified " + target["name"] + " runtime " + target["runtime"]["digest"][:16], file=stream)
         coming = _identity(distro / COMMAND, run=run)
+
+        def unsettled_refusal(found, why):
+            # 0BN (field report 2026-12-25): a drain is no stop fence; the working order is prepare-stop, each running
+            # attempt waited for or moved off, this deploy again (the recipe: never the unpacked runtime cleanup
+            # deletes), then resume -- the one `settle_refusal`, as exits, the resumes in the spelling of the runtime
+            # that serves after the deploy (`coming`).
+            # 0BBJ (review r1): the exits are carried as data only; the CLI prints them once (`print_exits`).
+            from baton_v12 import exits
+            again = instance_name.form_of("deploy")
+            prose, order = runtime_upgrade.settle_refusal(
+                found, instance.layout(document["destination"]), identity=instance.read(place)["identity"],
+                after_identity=coming, why=why,
+                again=[([str(word) for word in again.words], "then run this deploy again: " + again.text)])
+            return exits.attach(ReleaseRefusal(prose), order)
+        if unsettled:
+            raise unsettled_refusal(status, "A runtime is replaced only while nothing is executing; nothing was stopped.")
         # 04X: BEFORE ANYTHING STOPS, a changed worker adapter selects the
         # release's own worker images, passed to upgrade-runtime as its plan.
         plan = _worker_plan(document, place, target, distro, coming, recorded, base=base, stream=stream, run=run,
@@ -1540,12 +1553,23 @@ def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None, rea
             if done.stdout:
                 stream.write(done.stdout)
             if done.returncode != 0:
+                # 0BN (review r1 #8): the step's own refusal in full -- its exit lines too -- before the bounded
+                # summary; an upgrade-runtime refusal only after the check below (its exits may name the unpacked runtime).
+                if name != "upgrade-runtime":
+                    stream.write(done.stderr or "")
                 after = retry + " after the stop succeeds"
                 if name == "upgrade-runtime":
                     # The old runtime is still the installed one unless the
                     # upgrade got past its swap; start whatever is installed.
                     restarted = run(spoken(instance.read(place)["identity"], [old_command, "start", *common]),
                                     env=_distro_env(), timeout=1800)
+                    # 0BN (review r2 #8): work that appeared after the preflight refused the upgrade. Its own exits
+                    # name the unpacked runtime this deploy deletes, so the deploy's own order is said instead.
+                    found = read_status()[0] if restarted.returncode == 0 else None
+                    if found is not None and runtime_upgrade.unresolved(found):
+                        raise unsettled_refusal(found, "Work started after the first check, so upgrade-runtime refused "
+                                                "and the installed runtime was started again; nothing was replaced.")
+                    stream.write(done.stderr or "")
                     archive = target.get("archive") or target.get("distro")
                     unpack = ("tar -xzf " + shlex.quote(str(archive)) + " -C <dir> && " if target["kind"] == "release"
                               else "cp -a " + shlex.quote(str(archive)) + " <dir>/distro && ")
@@ -1776,6 +1800,9 @@ def main(argv=None, *, stream=sys.stdout, run=_run, environ=None):
             set_channel(taken.instance, taken.channel, stream=stream, environ=environ)
     except (ReleaseRefusal, instance.InstanceRefusal) as refusal:
         print("refused: " + str(refusal), file=sys.stderr)
+        # R144/0BB: the commands a refusal carries as data, each on its own line.
+        from tools import command_errors
+        command_errors.print_exits(refusal)
         return 2
     return 0
 

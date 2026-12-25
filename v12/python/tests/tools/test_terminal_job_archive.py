@@ -2390,6 +2390,41 @@ class RunCompletion(JobArchiveCase):
         line = ["baton-v12-stack", "job", "complete-run", self.display(1), "--run", self.job, "--instance", self.selector,
                 "--message", "Integrated as " + landed]
         self.assertIn(shlex.join(line), err)
+        finish = ["baton-v12-stack", "job", "finish", self.display(1), "--commit", landed, "--repository", str(self.source),
+                  "--instance", self.selector]
+        self.assertIn(shlex.join(finish), err)
+
+    def test_0a4_record_integration_of_an_owner_merge_with_other_bytes_names_complete_run_then_finish(self):
+        """0A4 (PushCoin 010): the owner merged the reviewed path with other bytes, so the real Git proof refuses and
+        nothing is recorded; the refusal names its exits filled in -- `job complete-run J --run R --message ...`, then
+        `job finish J --commit C --repository P` -- and both, run as printed, close the Job and archive it. The
+        accepted-verdict and checkpoint readers are SIMULATED, as in the 04D tests."""
+        import shlex
+        from baton_v12.job_manager import job_integration
+        head, _ = JobFinish.candidate(self, None)
+        self.held()  # the field state: the Run holds its accepted candidate, not live, not terminal
+        self.grant()
+        merged = self.land("Owner merge (" + self.display(1) + ")", name="reviewed.txt", data="owner-edited bytes\n")
+        code, out, err = self.stack("job", "record-integration", self.display(1), "--instance", self.selector, "--candidate", head,
+                                    "--commit", merged, "--repository", str(self.source), "--reference", "refs/heads/" +
+                                    self.git(self.source, "symbolic-ref", "--short", "HEAD"))
+        self.assertEqual((code, out), (2, ""), err)
+        self.assertIn("commit " + merged + " does not prove the accepted candidate", err)
+        self.assertIn("nothing was recorded", err)
+        store, _ = self.rows()
+        self.assertIsNone(job_integration.receipt_of(store, self.job))
+        complete = ["baton-v12-stack", "job", "complete-run", self.display(1), "--run", self.job, "--instance", self.selector,
+                    "--message", "Integrated as " + merged]
+        finish = ["baton-v12-stack", "job", "finish", self.display(1), "--commit", merged, "--repository", str(self.source),
+                  "--instance", self.selector]
+        self.assertIn(shlex.join(complete), err)
+        self.assertIn(shlex.join(finish), err)
+        ran = self.replay(err)
+        self.assertEqual([(argv[:2], code) for argv, code, _, _ in ran], [(["job", "complete-run"], 0), (["job", "finish"], 0)], ran)
+        closed = self.closure()
+        self.assertEqual((closed["status"], closed["outcome"]), ("closed", "satisfied-elsewhere"))
+        self.assertIn(merged, closed["rationale"])
+        self.assert_archived()
 
     # -- 07H round 3: one decider (`admission_drain.run_states`), items 2 to 6 --
 

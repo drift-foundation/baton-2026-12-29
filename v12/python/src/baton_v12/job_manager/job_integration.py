@@ -124,7 +124,11 @@ def record(store, job_id, *, candidate, target, actor, operations, control, adap
         _refuse(f"candidate {candidate} is not Job {job_id}'s accepted candidate {verdict['head_object']}")
     if adapter is None:
         _refuse("recording an integration requires a configured trusted adapter")
-    proof = adapter.prove(dict(verdict), dict(target))
+    try:
+        proof = adapter.prove(dict(verdict), dict(target))
+    except ContractRefusal as refusal:
+        refusal.proof_refused = True  # 0A4: the target does not prove the candidate; the command names its exits
+        raise
     if type(proof) is not dict or proof.get("adapter") != adapter.name or proof.get("verdict_id") != verdict["verdict_id"] or proof.get("candidate") != candidate or proof.get("target") != target or not proof.get("evidence"):
         _refuse("the trusted adapter proof does not bind the exact verdict, candidate and selected target")
     # Freeze the adapter answer into JSON values before entering the journal.

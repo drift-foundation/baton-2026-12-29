@@ -35,8 +35,16 @@ def posts(store, work, thread_id):
 
 
 def rows(store, work, thread_id):
-    """Line 1 (the record) of each of those posts."""
-    return [mail.post_record(mail.thread_name(thread_id), one["body"]) for one in posts(store, work, thread_id)]
+    """Line 1 (the record) of each mail post of those posts (`mail.records`; an owner `mail settle` post is no mail)."""
+    return mail.records(dict(posts=posts(store, work, thread_id))).get(mail.thread_name(thread_id), [])
+
+
+def manager_receive(selector, at):
+    """0BG: the serving manager's intake on SELECTOR at AT (`mail_intake.run`, reading nothing), said in `mail
+    receive`'s words (`mail_command.said_received`); a refusal raises as the command's does."""
+    out = io.StringIO()
+    mail_command.said_received(selector, mail_intake.run(selector, clock=lambda: at, outgoing_age=0), out)
+    return out.getvalue()
 
 
 def publisher_reads(settings, requests, out):
@@ -83,8 +91,12 @@ class IntakeCase(test_mail_send.MailCase):
         self.assertTrue(mail.publish(box or self.mine(), document["message_id"], mail.canonical(document)))
         return document
 
-    def receive(self, selector=None):
-        return test_mail_send.run_mail(selector or self.selector, "receive", at="2026-12-23T12:00:00.000Z")
+    def receive(self, selector=None, read=False):
+        """The serving manager's intake (it reads nothing), said in `mail receive`'s words; `read` runs `mail receive`
+        itself, which also reads what it lists (0BG)."""
+        if read:
+            return test_mail_send.run_mail(selector or self.selector, "receive", at="2026-12-23T12:00:00.000Z")
+        return manager_receive(selector or self.selector, "2026-12-23T12:00:00.000Z")
 
     def mail_jobs(self, store=None):
         return mail_jobs(store or self.owned["authority_store"])
@@ -212,9 +224,9 @@ class Routing(IntakeCase):
         self.receive()
         (work,) = self.mail_jobs()
         state = mail.turn(self.rows(work, first["thread_id"]))
-        # 0B0: closed by them, nothing is for us; their closing message is no question to answer.
-        self.assertEqual((state["closed"], state["for_us"], state["waiting"]), (True, [], []))
-        self.assertEqual(self.snapshot_mail()[work], dict(total=2, new=0, waiting=0))
+        # 0BG: closed by them, nothing waits, but both their messages are new for us until read (0B0 cleared them).
+        self.assertEqual((state["closed"], state["for_us"], state["waiting"]), (True, [first["message_id"], shut["message_id"]], []))
+        self.assertEqual(self.snapshot_mail()[work], dict(total=2, new=2, waiting=0))
         reopened = self.arrive(body="Sorry, one more", thread=first["thread_id"])
         self.receive()
         self.assertEqual(self.where(reopened), [work], "an open holder takes it after `closes`")
@@ -242,6 +254,116 @@ class Routing(IntakeCase):
                          (False, derived(request, "mail"), []))
         self.assertEqual(state["waiting"], [closing, derived(request, "mail")])
         self.assertEqual(self.snapshot_mail()[work], dict(total=3, new=0, waiting=2))
+
+    def test_their_closing_answer_is_new_for_us_until_read_and_waits_for_nobody(self):
+        """0BG (defect 2026-12-25, PushCoin): an answer sent with `mail send --closes --reply-to` was recorded on our
+        Job but counted new 0 and for_us 0 (0B0), so no watcher woke. A closing message is new for its receiver until
+        read (`mail show`/`mail receive`, or our reply); a view reads nothing; a closed thread has nothing waiting; a
+        later message counts again."""
+        first = self.arrive()
+        self.receive()
+        (work,) = self.mail_jobs()
+        request, _ = self.send("--body", "Which one do you need?", "--job", work, "--reply-to", first["message_id"])
+        ours = derived(request, "mail")
+        self.assertEqual(self.snapshot_mail()[work], dict(total=2, new=0, waiting=1))
+        shut = self.arrive(body="Version 3; closing", thread=first["thread_id"], replies=(ours,), closes=True,
+                           at="2026-12-23T11:10:00.000Z")
+        self.receive()
+        state = mail.turn(self.rows(work, first["thread_id"]))
+        self.assertEqual((state["closed"], state["for_us"], state["waiting"]), (True, [shut["message_id"]], []))
+        self.assertEqual(self.snapshot_mail()[work], dict(total=3, new=1, waiting=0))
+        # The instance's for_us follows the one count (the shared status read's `mail` member); a view reads nothing.
+        shared = self.shared_read()["mail"]
+        self.assertEqual((shared["for_us"], shared["jobs"], shared["waiting"]), (1, 1, 0))
+        self.status_text()
+        self.assertEqual(self.snapshot_mail()[work], dict(total=3, new=1, waiting=0))
+        # Owner ruling 2026-12-25: like an email client, `mail show` reads it. It shows what was new, then it is read.
+        (thread,) = json.loads(self.run_mail("show", "--job", work))["threads"]
+        self.assertEqual((thread["closed"], thread["for_us"], thread["waiting"]), (True, [shut["message_id"]], []))
+        self.assertEqual(self.snapshot_mail()[work], dict(total=3, new=0, waiting=0))
+        self.assertEqual(self.shared_read()["mail"]["for_us"], 0)
+        marks = [one for one in self.posts(work, first["thread_id"]) if mail.read_record(one["thread"], one["body"])]
+        self.assertEqual([mail.read_record(one["thread"], one["body"]) for one in marks], [shut["message_id"]])
+        # Idempotent: showing again marks nothing more.
+        (thread,) = json.loads(self.run_mail("show", "--job", work))["threads"]
+        self.assertEqual((thread["closed"], thread["for_us"]), (True, []))
+        self.assertEqual(len([one for one in self.posts(work, first["thread_id"]) if mail.read_record(one["thread"], one["body"])]), 1)
+        # A reopening message counts again.
+        again = self.arrive(body="One more", thread=first["thread_id"], at="2026-12-23T11:20:00.000Z")
+        self.receive()
+        state = mail.turn(self.rows(work, first["thread_id"]), read=mail.read_marks(self.posts(work, first["thread_id"]))
+                          .get(mail.thread_name(first["thread_id"]), ()))
+        self.assertEqual((state["closed"], state["reopened_by"], state["for_us"]), (False, again["message_id"], [again["message_id"]]))
+        self.assertEqual(self.snapshot_mail()[work], dict(total=4, new=1, waiting=0))
+
+    def test_mail_receive_reads_what_it_lists_and_the_manager_reads_nothing(self):
+        """0BG (owner 2026-12-25): `mail receive` marks read exactly the incoming messages it lists; the serving
+        manager's intake (the same `run`, `read` False) reads nothing; `mail settle` also reads."""
+        first = self.arrive()
+        self.receive()
+        (work,) = self.mail_jobs()
+        self.assertEqual(self.snapshot_mail()[work], dict(total=1, new=1, waiting=0))
+        later = self.arrive(body="And the import?", thread=first["thread_id"], at="2026-12-23T11:05:00.000Z")
+        said = self.receive(read=True)
+        self.assertIn("message " + later["message_id"] + "  recorded", said)
+        self.assertNotIn(first["message_id"], said)
+        # It listed `later` only: that one is read, the first stays new.
+        self.assertEqual(mail.counts(self.discussion(work)[0])["new"], [first["message_id"]])
+        self.run_mail("settle", first["message_id"], "--job", work, "--reason", "answered by phone",
+                      "--request-id", str(uuid4()))
+        self.assertEqual(self.snapshot_mail()[work], dict(total=2, new=0, waiting=0))
+
+    def read_marks(self, work, thread_id):
+        """The message ids this team's read marks name on WORK's thread THREAD_ID (`mail.read_record`)."""
+        return [mail.read_record(one["thread"], one["body"]) for one in self.posts(work, thread_id)
+                if mail.read_record(one["thread"], one["body"])]
+
+    def test_a_failed_write_reads_nothing(self):
+        """0BG r3 EDGE 1: `mail show --job` and `mail receive` mark read only what they wrote out: the output is
+        written and flushed first, so a write that fails marks nothing."""
+        class Broken(io.StringIO):
+            def write(self, text):
+                raise OSError("the terminal went away")
+        first = self.arrive()
+        self.receive()
+        (work,) = self.mail_jobs()
+        later = self.arrive(body="And the import?", thread=first["thread_id"], at="2026-12-23T11:05:00.000Z")
+        for argv in (("show", "--job", work), ("receive",)):
+            with self.subTest(argv=argv), self.assertRaises(OSError):
+                mail_command.main([argv[0], "--instance", self.selector, *argv[1:]], stream=Broken(),
+                                  clock=lambda: "2026-12-23T12:00:00.000Z")
+        self.assertEqual(self.read_marks(work, first["thread_id"]), [])
+        self.assertEqual(self.snapshot_mail()[work], dict(total=2, new=2, waiting=0))
+        self.assertIn(later["message_id"], self.receive(read=True) + self.run_mail("show", "--job", work))
+        self.assertEqual(self.snapshot_mail()[work], dict(total=2, new=0, waiting=0))
+
+    def test_an_identical_redelivery_listed_by_mail_receive_is_read(self):
+        """0BG r3 EDGE 2: a message the manager recorded, published again identically (done/ holds it), is listed by
+        `mail receive` as already received and read on the Job holding its recorded post (`mail.recorded`)."""
+        first = self.arrive()
+        self.receive()
+        (work,) = self.mail_jobs()
+        self.assertTrue(mail.publish(self.mine(), first["message_id"], mail.canonical(first)))
+        self.assertIn("already received (done/ holds the same message)", self.receive(read=True))
+        self.assertEqual(self.read_marks(work, first["thread_id"]), [first["message_id"]])
+        self.assertEqual(self.snapshot_mail()[work], dict(total=1, new=0, waiting=0))
+
+    def test_a_read_on_a_closed_job_stays_read_on_its_successor(self):
+        """0BG r3 EDGE 3: reading a closed Job's unanswered message is recorded there (a closed Job counts nothing
+        new, but the mark is kept), and its copy goes with the history, so it is not new again on the Job the thread
+        continues on; the later message is."""
+        first = self.arrive()
+        self.receive()
+        (work,) = self.mail_jobs()
+        self.close(work)
+        self.run_mail("show", "--job", work)
+        self.assertEqual(self.read_marks(work, first["thread_id"]), [first["message_id"]])
+        later = self.arrive(body="Still there?", thread=first["thread_id"], at="2026-12-23T11:30:00.000Z")
+        self.assertIn("(1 earlier messages copied)", self.receive())
+        (successor,) = self.where(later)
+        self.assertNotEqual(successor, work)
+        self.assertEqual(self.read_marks(successor, first["thread_id"]), [first["message_id"]])
+        self.assertEqual(self.snapshot_mail()[successor], dict(total=2, new=1, waiting=0))
 
     def test_five_questions_and_one_reply_covering_four(self):
         first = self.arrive(subject="Five questions", body="Q1")
@@ -444,9 +566,9 @@ class Routing(IntakeCase):
         shown = json.loads(self.run_mail("show", "--job", work))
         self.assertEqual(shown["work_id"], work)
         (thread,) = shown["threads"]
-        # 0B0: their message closed the thread, so nothing is for us or waiting.
+        # 0B0: their message closed the thread, so nothing waits; 0BG: their closing message is for us until read.
         self.assertEqual((thread["thread_id"], thread["team"], thread["closed"], thread["for_us"], thread["waiting"]),
-                         (first["thread_id"], "other", True, [], []))
+                         (first["thread_id"], "other", True, [later["message_id"]], []))
         self.assertEqual(thread["messages"][-1]["record"]["message_id"], later["message_id"])
         self.assertEqual([one["record"]["dir"] for one in thread["messages"]], ["in", "out", "in"])
         self.assertEqual(thread["messages"][0]["body"], "Q1")

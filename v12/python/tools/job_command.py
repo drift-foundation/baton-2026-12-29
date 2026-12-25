@@ -98,6 +98,9 @@ def _run(row, rest):
             from tools import job_capture_command, job_finish
             return job_capture_command.create_main(job_finish.with_own_instance(rest), prog=said)
         rest = [word for word in rest if word != "--schedule"]
+        given = command_errors.flags_given(rest, PARKED_ONLY)
+        if given and not command_errors.flags_given(rest, ("--mode",)):  # a MANUAL Run is not `job schedule`d
+            raise parked_only(rest, given)
     if row.new in (("job", "label"), ("job", "unlabel")):
         # 05O review R4: the selector combination is checked BEFORE the
         # instance is defaulted or anything is opened.
@@ -253,6 +256,72 @@ def required_template(said, again, place):
         return exits.attach(refused, [_exit("Template", argv, "the same command naming a template", fill)])
     return exits.attach(refused, [_exit("Template " + name, again(["--template", name])[0], "the same command on " + name)
                                   for name in names])
+
+
+# 09F: the parked Job's own facts (`job create` without --schedule): `job create --schedule` has no such operand, so
+# its parser would call them unknown arguments. The flags `parked_only` refuses, with the two commands that apply them.
+PARKED_ONLY = ("--tier", "--fit")
+# What `job create --schedule` takes that its two-step form does not carry to `job schedule`: the parked Job's facts
+# (its objective and labels go to the parked create), the instance (named again), and the stores and client
+# `job schedule` supplies itself (`start_work.main`).
+_NOT_SCHEDULED = ("--statement", "--label", *PARKED_ONLY, "--instance", "--store", "--incarnation", "--authority-uuid",
+                  "--authority", "--control")
+
+
+def parked_only(rest, given):
+    """09F (no dead end): the refusal of `job create --schedule` REST (its words after the verb, --schedule removed)
+    giving the parked-only flags GIVEN (`PARKED_ONLY`), before anything is retained. Its exits are the two-step form:
+    the parked `job create` with those flags and labels (its title and objective the --task and --statement given
+    when each is one printable line, else blanks), then `job schedule <job>` (`templates.schedule_words`) with every
+    other operand -- the request file included, since nothing was retained -- and the source it requires."""
+    from baton_v12 import command_line
+    from baton_v12.job_manager import job_words, templates
+    from tools import instance, job_finish
+    kept, taken = list(rest), {}
+    for flag in _NOT_SCHEDULED:
+        value, kept = cli_renames._take(kept, flag)
+        while value is not None:
+            taken.setdefault(flag, []).append(value)
+            value, kept = cli_renames._take(kept, flag)
+    last = {flag: values[-1] for flag, values in taken.items()}  # argparse keeps a repeated flag's last value
+
+    def line(value, blank):
+        return value if value and value.isprintable() else blank
+    place = cli_renames._take(job_finish.with_own_instance(rest, required=False), "--instance")[0]
+    selector = instance.layout(instance.destination_of(place))["instance"] if place else command_line.instance()
+    task, project = _last(kept, "--task")[1], _last(kept, "--project")[1]  # the values argparse keeps
+    create = job_words.create(selector, title="<title>", objective="<objective>", request="<new-uuid>")
+    for flag, value in (("--title", line(task, None)), ("--objective", line(last.get("--statement"), None))):
+        if value is not None:
+            at = create.index(flag)
+            create[at:at + 2] = command_errors.option(flag, value)  # a "-" value is attached
+    create += [word for flag in PARKED_ONLY if flag in last for word in command_errors.option(flag, last[flag])]
+    create += [word for label in taken.get("--label", ()) for word in command_errors.option("--label", label)]
+    create += command_errors.option("--project", project) if project else []
+    # A value that is not one printable line (a multi-line --acceptance) is a blank to fill: the renderer withholds
+    # a command it cannot print on one line.
+    printable = []
+    for at, word in enumerate(kept):
+        if word.isprintable() and word.startswith("-") and not word.startswith("--") and printable \
+                and printable[-1].startswith("--") and "=" not in printable[-1]:
+            printable[-1:] = command_errors.option(printable[-1], word)  # a "-" value the owner gave apart: attached here too
+        elif word.isprintable():
+            printable.append(word)
+        elif word.startswith("--") and "=" in word:
+            printable += [word.split("=", 1)[0], "<" + word.split("=", 1)[0][2:] + ">"]
+        else:
+            printable.append("<" + (kept[at - 1][2:] if at and kept[at - 1].startswith("--") else "value") + ">")
+    schedule = cli_renames.flag_user(templates.schedule_words(
+        "<job>", selector, given=printable, named=command_errors.flags_given(printable, templates.SCHEDULE_OPERANDS)))
+    named = " and ".join(sorted(given, key=PARKED_ONLY.index))
+    refused = command_errors.CommandRefusal(
+        "`job create --schedule` takes no " + named + ": " + ("it is" if len(given) == 1 else "they are") + " recorded on "
+        "a parked Job. Create the Job parked with " + named + ", then schedule its first Run with the same options (the "
+        "two commands below); nothing was created or scheduled")
+    return exits.attach(refused, [job_words.word_exit("create", create, "create the Job parked with " + named),
+                                  job_words.word_exit("schedule", schedule, "then schedule its first Run: replace <job> "
+                                                      "with the Job the create printed and <commit> with the exact "
+                                                      "source commit")])
 
 
 def _last(words, flag):
@@ -944,10 +1013,33 @@ def close(pin, rest, *, authority, selector, clock=None, refused=None):
     unfinished = unfinished_runs(pin, selector, clock=clock, runs=runs)
     if unfinished:
         refuse_unfinished(pin, args.instance, unfinished, "closed")
-    from baton_v12.job_manager import JobStore, host_phases
-    from tools.manual_job import _owner_actor
     answer = dict(job=job, work_id=pin.work_id, runs=[dict(run=run_, run_state="ended", run_closure=None) for run_ in runs["stage"]],
                   job_closure=None)
+    from tools import disposition_command
+    argv = ["close", "--authority-store", selector["authority_store"], "--authority-uuid", selector["authority_uuid"],
+            "--participant", args.participant, "--work", pin.work_id, "--request-id", args.operation_id,
+            "--outcome", args.outcome, "--rationale", args.rationale]
+    if args.evidence is not None:
+        argv = ["satisfied-elsewhere", *argv[1:argv.index("--outcome")], "--rationale", args.rationale,
+                "--evidence-kind", args.evidence_kind, "--evidence-reference", args.evidence]
+        answer["requested_outcome"], answer["recorded_outcome"] = args.outcome, recorded
+        if args.outcome != recorded:
+            answer["note"] = "recorded as satisfied-elsewhere (no Baton candidate)"
+    for name in ("proposal", "expect_candidate_digest", "root", "expect_assignment"):
+        if getattr(args, name) is not None:
+            argv += ["--" + name.replace("_", "-"), getattr(args, name)]
+    if args.integration_run is not None:
+        argv += ["--integration-run", args.integration_run, "--job-store", selector["job_store"]]
+    # 090: every refusal the Job closure would make comes before any host Run is ended (`check`: nothing bound or
+    # closed), so a refused close leaves each host phase open.
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = disposition_command.main(argv, check=True)
+    if code != 0:
+        sys.stdout.write(out.getvalue())
+        return code
+    from baton_v12.job_manager import JobStore, host_phases
+    from tools.manual_job import _owner_actor
     for run_ in runs["host"]:
         # 057 (owner ruling 2026-12-16), the one exception to 07H: a MANUAL host
         # Run has no worker to stop, so closing its Job ends it: any open host
@@ -969,21 +1061,6 @@ def close(pin, rest, *, authority, selector, clock=None, refused=None):
                            clock=clock) as jobs:
             entry["run_closure"] = host_phases.end_with_job(jobs, authority, run_, reason=args.rationale, evidence=evidence,
                                                             actor=_owner_actor(selector, selector["path"]))
-    from tools import disposition_command
-    argv = ["close", "--authority-store", selector["authority_store"], "--authority-uuid", selector["authority_uuid"],
-            "--participant", args.participant, "--work", pin.work_id, "--request-id", args.operation_id,
-            "--outcome", args.outcome, "--rationale", args.rationale]
-    if args.evidence is not None:
-        argv = ["satisfied-elsewhere", *argv[1:argv.index("--outcome")], "--rationale", args.rationale,
-                "--evidence-kind", args.evidence_kind, "--evidence-reference", args.evidence]
-        answer["requested_outcome"], answer["recorded_outcome"] = args.outcome, recorded
-        if args.outcome != recorded:
-            answer["note"] = "recorded as satisfied-elsewhere (no Baton candidate)"
-    for name in ("proposal", "expect_candidate_digest", "root", "expect_assignment"):
-        if getattr(args, name) is not None:
-            argv += ["--" + name.replace("_", "-"), getattr(args, name)]
-    if args.integration_run is not None:
-        argv += ["--integration-run", args.integration_run, "--job-store", selector["job_store"]]
     item_selector.recheck(authority, pin)
     out = io.StringIO()
     with contextlib.redirect_stdout(out):

@@ -214,7 +214,8 @@ class ReviewerChoice(scheduling.PoolCase):
         review = self.prepare(self.REVIEWERS)
         allocation = scheduler.reserve(self.jobs, review)
         # 083: with the worker's provider, so a phase's detail names it.
-        self.assertEqual(scheduler.worker_identity_of(self.jobs, allocation), dict(self.REVIEWERS["review-codex"][1], provider="codex"))
+        self.assertEqual(scheduler.worker_identity_of(self.jobs, allocation), dict(self.REVIEWERS["review-codex"][1], provider="codex",
+                                                                              profile="reference"))  # 09F: its profile name
         self.assertIsNone(scheduler.worker_identity_of(self.jobs, None))
 
 

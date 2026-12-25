@@ -366,9 +366,11 @@ class Dependencies(nomination.NominationCase):
         state = mock.Mock(job_id=None, job_at=None, query='')
         view = job_tui.view_of(mock.Mock(document=document, observed_at=document.get('observed_at')))
         block = next(block for block in job_tui._list_rows(state, view, 80)[0] if any(sentence[:30] in line for line in block))
-        at = next(index for index, line in enumerate(block) if line.lstrip().startswith(label))
+        # 0BH: the command is its own sub-row, `↳ ` at the row's mark, within the JOB column.
+        at = next(index for index, line in enumerate(block) if line.lstrip().startswith(job_tui.SUB_ROW + label))
         shown = block[at:]
-        self.assertEqual(shown, job_tui.command_lines(label, text, 80, indent=len(shown[0]) - len(shown[0].lstrip())))
+        mark = len(shown[0]) - len(shown[0].lstrip())
+        self.assertEqual(shown, job_tui._sub_row(command, mark, job_tui._list_layout(view, 80)[2], 80))
         self.assertTrue(all(len(line) <= 80 for line in shown), shown)
         # Pasted back, it is the command exactly: split between words with ` \\` -- or, a word (this fixture's long
         # instance path) wider than the screen, hard-wrapped under its "ONE command" note, joined with nothing.
@@ -376,7 +378,7 @@ class Dependencies(nomination.NominationCase):
             pasted = ''.join(line for line in shown if not line.startswith(' '))
         else:
             self.assertTrue(all(line.endswith(' \\') for line in shown[1:-1]), shown)
-            pasted = ' '.join(line.strip().removesuffix(' \\').strip() for line in shown).removeprefix(label).strip()
+            pasted = ' '.join(line.strip().removesuffix(' \\').strip() for line in shown).removeprefix(job_tui.SUB_ROW + label).strip()
         self.assertEqual(pasted, text)
         self.declare(self.nomination_commit)
         self.assertEqual(self.lane()['binding']['project_source']['revision'], self.nomination_commit)

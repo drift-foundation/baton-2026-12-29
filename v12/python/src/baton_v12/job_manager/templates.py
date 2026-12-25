@@ -1050,12 +1050,30 @@ def handoff_capable(resolution):
     return role_contract.HANDOFF_OUTPUT in {name for one in resolution["stages"] for name in one["produces"]}
 
 
-def schedule_words(job, selector="<instance>", *, source_commit="<commit>", run_id=None):
+# 09F: the operands `schedule_words` fills with a placeholder unless the owner's own words give them.
+SCHEDULE_OPERANDS = ("--task", "--acceptance", "--job-scope", "--work-scope", "--source-commit", "--source-base",
+                     "--template", "--run-id", "--job-id", "--request-file")
+
+
+def schedule_words(job, selector="<instance>", *, source_commit="<commit>", run_id=None, given=(), named=()):
     """THE ONE `job schedule J` command a hint names (080, review r1 K/C-e): every operand it requires, its template
-    (07U: refused without one) included; `run_id`, given, names a new Run id."""
-    return ["job", "schedule", str(job), "--instance", str(selector), "--task", "<task>", "--acceptance", "<criterion>",
-            "--job-scope", "<path>", "--source-commit", source_commit, "--template", "<template>",
-            *(["--run-id", run_id] if run_id else []), "--request-file", "<new-file>"]
+    (07U: refused without one) included; `run_id`, given, names a new Run id. 09F: GIVEN, the owner's own `job schedule`
+    operands (words), follow; NAMED, the `SCHEDULE_OPERANDS` they give (read by the one flag reader,
+    `tools.command_errors.flags_given`), are theirs, not placeholders."""
+    def blank(flags, words):
+        return [] if set(flags) & set(named) else words
+    return ["job", "schedule", str(job), "--instance", str(selector), *blank(("--task",), ["--task", "<task>"]),
+            *blank(("--acceptance",), ["--acceptance", "<criterion>"]),
+            *blank(("--job-scope", "--work-scope"), ["--job-scope", "<path>"]),
+            *blank(("--source-commit", "--source-base"), ["--source-commit", source_commit]),
+            *blank(("--template",), ["--template", "<template>"]),
+            *blank(("--run-id", "--job-id"), ["--run-id", run_id] if run_id else []),
+            *blank(("--request-file",), ["--request-file", "<new-file>"]), *[str(word) for word in given]]
+
+
+def pool_check_words(selector="<instance.json>"):
+    """THE `pool check` command a refusal names to list the pool's workers, each with its profile name (09F)."""
+    return ["pool", "check", "--instance", str(selector)]
 
 
 def add_worker_words(role, selector="<instance.json>", *, template="<template>", worker_id="<worker-id>",

@@ -39,7 +39,7 @@ def load(store, job_ids=None, holders=()):
         # 095: with the Run, phase and reservation instant of each, so a Job waiting for its bound worker names
         # what that worker runs, also in a read scoped to another Run.
         tables["capacity_allocations"] = [dict(row) for row in connection.execute(
-            "SELECT allocation.assignment_id, allocation.worker_id, allocation.canonical_principal, allocation.allocation_state, allocation.stage_id, "
+            "SELECT allocation.assignment_id, allocation.generation, allocation.worker_id, allocation.canonical_principal, allocation.allocation_state, allocation.stage_id, "
             "allocation.reserved_at, stage.job_id, stage.kind, stage.work_id FROM stage_allocations allocation "
             "LEFT JOIN stages stage ON stage.stage_id = allocation.stage_id "
             "WHERE allocation.allocation_state IN ('reserved', 'recovery-required')")]

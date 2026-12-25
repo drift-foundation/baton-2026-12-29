@@ -1952,7 +1952,23 @@ that is set but not exported reaches neither step, and both use the default.
    name is verified and kept, not retaken: if work ran since, give `--output`
    another name, such as `<date>-pre-<version>-2`.
 2. **`just deploy`** verifies the release's checksum and refuses while anything
-   is executing, naming the drain command. It then stops the stack, runs the new
+   is executing (Job 0BN). A drain is no stop fence: admitted Runs still
+   reserve workers for their next phases, so the refusal names the working
+   order as exits, filled in for the instance's own command: (1) `instance
+   prepare-stop --reason <reason>`, which fences every new stage reservation
+   and cancels nothing, and `scheduler drain-status` to see its stop epoch
+   (a serving manager may answer only `accepted`); (2) for each running attempt (Job, phase, worker), wait
+   for it, or move it off with `pool lock <worker>`, whose receipt prints its
+   `run settle-attempt`; a phase whose attempt is held for the owner's
+   decision is never waited out: it is named apart, held for the owner's
+   decision with its reason, with exactly that hold's owner exits (the
+   commands status and `job decisions` show); any other phase not settled but
+   not running is named apart, to settle, with its `run settle-attempt`; (3) `just deploy` again; (4) after it, `instance
+   resume-execution --epoch <stop epoch>` and, when a drain is open,
+   `scheduler resume --epoch <drain epoch>`. With prepare-stop already open the
+   refusal says so and names only what still runs. `instance upgrade-runtime`,
+   a worker image or adapter upgrade and a store conversion refuse the same
+   way. Once nothing runs, the deploy stops the stack, runs the new
    runtime's `instance upgrade-runtime` (which takes the in-place store steps),
    starts the stack, and checks `identity` against the release manifest. A rerun
    finishes an interrupted upgrade. [Releasing](RELEASING.md#recipes-job-04a)

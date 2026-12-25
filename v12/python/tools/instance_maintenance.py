@@ -382,8 +382,20 @@ def upgrade(place, distro, *, stream, worker_images=None, wait_seconds=600, comm
         paths = instance.layout(document["destination"])
         journal = Path(document["destination"]) / "upgrade.json"
         wanted = adapter_policy_upgrade.selection(worker_images) if worker_images else None
-        retry = shlex.join([str(Path(distro) / "baton-v12-stack"), "upgrade", "--instance", str(place), "--distro", str(distro)] +
-                           (["--worker-images", str(worker_images)] if worker_images else []))
+        again = ([str(Path(distro) / "baton-v12-stack"), "upgrade", "--instance", str(place), "--distro", str(distro)] +
+                 (["--worker-images", str(worker_images)] if worker_images else [])
+                 + (["--wait-seconds", str(wait_seconds)] if wait_seconds != 600 else []))  # 0BN r2: kept on retry
+        retry = shlex.join(again)
+
+        def unsettled(status):
+            # 0BN: attempts that have not ended refuse with the one working order (`settle_refusal`): prepare-stop,
+            # each running attempt waited for or moved off, this upgrade again (it resumes its journal), the resumes.
+            from baton_v12 import exits
+            prose, order = runtime_upgrade.settle_refusal(status, paths, identity=document.get("identity"),
+                                                          again=[(again, "then run this upgrade again")],
+                                                          why="An upgrade replaces the runtime only when nothing is, "
+                                                              "or may be, executing.")
+            return exits.attach(MaintenanceRefusal(prose), order)
         try:
             # Before any effect, the superseded-journal publish included: a Job store this build moves only by
             # export, fresh install and load refuses here, saying nothing was changed.
@@ -439,16 +451,19 @@ def upgrade(place, distro, *, stream, worker_images=None, wait_seconds=600, comm
                 deadline = monotonic() + wait_seconds
                 while True:
                     status = json.loads(command(old_command, ["status", *common, "--json", "--archive", "all"]))
-                    unresolved = runtime_upgrade.unresolved(status)
-                    if not unresolved:
+                    found, held = runtime_upgrade.blocking(status)
+                    if not found:
                         break
-                    _require(monotonic() < deadline, "attempts have not ended: " + "; ".join(unresolved))
+                    # 0BBJ (review r1): an attempt held for the owner's decision is never waited out.
+                    if held or monotonic() >= deadline:
+                        raise unsettled(status)
                     sleep(min(1, max(0, deadline - monotonic())))
                 advance("stop")
             if record["phase"] == "stop":
                 command(old_command, spoken(document, ["stop", *common]))
                 status = json.loads(command(old_command, ["status", *common, "--json", "--archive", "all"]))
-                _require(not runtime_upgrade.unresolved(status), "attempts remain unresolved after stop")
+                if runtime_upgrade.unresolved(status):
+                    raise unsettled(status)
                 status_file = Path(document["destination"]) / "upgrade-settled-status.json"
                 _publish(status_file, status)
                 record["settled_sha256"] = _digest(status_file)
@@ -516,8 +531,17 @@ def upgrade(place, distro, *, stream, worker_images=None, wait_seconds=600, comm
                 record["identity"] = installed["identity"]
                 advance("complete")
                 print("upgrade complete; identity " + json.dumps(installed["identity"], sort_keys=True) + "; admissions remain drained", file=stream)
-                print("Next: " + shlex.join([installed["command"], *spoken(installed, ["manager", "resume-admissions", *common,
-                                            "--epoch", str(drain["drain"]["open"]["epoch"]), "--operation-id", "OWNER-NEW-ID"])]), file=stream)
+                # 0BN: the one resume builder (`runtime_upgrade.resume_exits`): execution first when a prepare-stop is
+                # open, then admissions, each under its own request-id placeholder.
+                from types import SimpleNamespace
+                from baton_v12 import exits
+                from tools import command_errors
+                held = (drain.get("stop") or {}).get("open")
+                resumes = runtime_upgrade.resume_exits(paths, installed["identity"], selector=place,
+                                                       stop_epoch=held["epoch"] if held else None,
+                                                       drain_epoch=drain["drain"]["open"]["epoch"])
+                for line in command_errors.exit_lines(exits.attach(SimpleNamespace(), resumes)):
+                    print("Next: " + line, file=stream)
                 return 0
         except MoveRefusal:
             raise

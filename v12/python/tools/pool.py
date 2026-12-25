@@ -1616,12 +1616,15 @@ def catalog_faults(document):
 
 
 def worker_line(worker, identity=""):
-    """THE `pool check` line of one configured worker (`--inputs` and `--instance` alike): its id, role, participant
-    and (099) its own caps -- the ceiling a Job's phase on it runs within, which `pool set-resources` changes --
-    then `identity` (the installed check's catalog identity)."""
+    """THE `pool check` line of one configured worker (`--inputs` and `--instance` alike): its id, role, participant,
+    (09F) its runtime profile name -- the NAME `job create --schedule`/`job schedule` take as --design-profile,
+    --implementation-profile and --review-profile -- and (099) its own caps -- the ceiling a Job's phase on it runs
+    within, which `pool set-resources` changes -- then `identity` (the installed check's catalog identity)."""
     from baton_v12.job_manager import worker_resources
-    return "worker    %-24s %-14s %s  caps %s%s" % (worker["worker_id"], worker.get("role"), worker.get("participant"),
-                                                worker_resources.text(worker_resources.of_worker(worker)), identity)
+    profile = (worker.get("deployment") or {}).get("profile_name")
+    return "worker    %-24s %-14s %s%s  caps %s%s" % (worker["worker_id"], worker.get("role"), worker.get("participant"),
+                                                  "  profile " + profile if profile else "",
+                                                  worker_resources.text(worker_resources.of_worker(worker)), identity)
 
 
 def check(place, *, stream=sys.stdout):

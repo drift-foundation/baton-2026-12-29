@@ -15,7 +15,13 @@ import time
 
 @contextmanager
 def bounded(deadline, step, clock=time.monotonic):
-    """Interrupt blocking main-thread work; the outer process remains the backstop."""
+    """Interrupt blocking main-thread work; the outer process remains the backstop.
+
+    The step ends when `clock` reaches `deadline`, not when a real-time alarm set
+    from it runs out (Job 0BD): the alarm only wakes the check, and re-arms while
+    the clock is short of the deadline. On the real monotonic clock the two agree;
+    a budget on another clock is honoured as that clock tells it.
+    """
     remaining = deadline - clock()
     if remaining <= 0:
         raise TimeoutError('shutdown allowance exhausted: ' + step)
@@ -23,13 +29,21 @@ def bounded(deadline, step, clock=time.monotonic):
         raise RuntimeError('shutdown step requires the manager main thread')
     if signal.getitimer(signal.ITIMER_REAL) != (0.0, 0.0):
         raise RuntimeError('shutdown cannot replace an existing alarm')
+    armed = [True]
     def expired(number, frame):
+        if not armed[0]:
+            return
+        left = deadline - clock()
+        if left > 0:
+            signal.setitimer(signal.ITIMER_REAL, max(left, .001))
+            return
         raise TimeoutError('shutdown step timed out: ' + step)
     previous = signal.signal(signal.SIGALRM, expired)
     signal.setitimer(signal.ITIMER_REAL, remaining)
     try:
         yield
     finally:
+        armed[0] = False
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
 

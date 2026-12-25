@@ -9,7 +9,7 @@ import tempfile
 
 from baton_v12 import provider_policy
 from tools import instance, pool, worker_image_upgrade as images
-from tools.runtime_upgrade import UpgradeRefusal, unresolved
+from tools.runtime_upgrade import UpgradeRefusal, settle_refusal, unresolved
 from tools.worker_image_upgrade import file_identity
 
 
@@ -147,7 +147,7 @@ def qualify(worker, source, build):
     return dict(evidence, adapter_digest=dep["adapter_digest"])
 
 
-def prepare(document, place, wanted, *, prior_reader=None, held=()):
+def prepare(document, place, wanted, *, prior_reader=None, held=(), again=None):
     """0AS: a worker `held` on its stale team image (`runtime_upgrade._current_images`) keeps it: it is re-composed
     on that same image (review r1 item 2: its stored adapter is this build's realization, so the new runtime reads
     the configuration) but not qualified -- the image's own adapter is stale until it is rebuilt, and the worker is
@@ -162,7 +162,7 @@ def prepare(document, place, wanted, *, prior_reader=None, held=()):
             w["worker_id"] for w in inputs["workers"] if w["deployment"].get("provider_contract")}:
         raise UpgradeRefusal("select every configured provider worker exactly once")
     status = (prior_reader or prior_status)(document, place)
-    check_settled(status, wanted)
+    check_settled(status, wanted, document, again)
     after = images.prepare_workers(deployment, inputs, images.upgrade_stages(document, status), wanted["workers"])
     evidence = {}
     for row in (row for row in wanted["workers"] if row["worker"] not in held):
@@ -174,14 +174,20 @@ def prepare(document, place, wanted, *, prior_reader=None, held=()):
                 previous_adapters={w["worker_id"]: w["deployment"]["adapter_digest"] for w in deployment["workers"] if w["worker_id"] in workers})
 
 
-def check_settled(status, wanted):
+def check_settled(status, wanted, document, again=None):
+    """0BN: a worker still running refuses naming the working order (`settle_refusal`; `again`, the refused upgrade
+    as (argv, text) pairs) as exits."""
+    from baton_v12 import exits
     for row in wanted["workers"]:
-        held = unresolved(status, worker_id=row["worker"])
-        if held:
-            raise UpgradeRefusal("worker upgrade not settled: " + "; ".join(held))
+        if unresolved(status, worker_id=row["worker"]):
+            prose, order = settle_refusal(status, instance.layout(document["destination"]), worker_id=row["worker"],
+                                          identity=document.get("identity"), again=again,
+                                          why="A worker's image or adapter is replaced only when nothing on it is, or "
+                                              "may be, executing. Nothing was changed.")
+            raise exits.attach(UpgradeRefusal("worker upgrade " + prose), order)
 
 
-def validate(document, batch, reader):
+def validate(document, batch, reader, again=None):
     # Read original stores through the new runtime with the complete target
     # deployment, without publishing any part of it. Repeat after interruption.
     for p, old, new in zip(paths(document), batch["before"], batch["after"], strict=True):
@@ -191,7 +197,7 @@ def validate(document, batch, reader):
         json.dump(batch["after"][1], draft)
         draft.flush()
         status = reader(instance.settings(dict(document, deployment=draft.name)))
-    check_settled(status, batch["request"])
+    check_settled(status, batch["request"], document, again)
 
 
 def publish(document, batch):

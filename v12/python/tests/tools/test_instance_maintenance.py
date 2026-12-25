@@ -325,9 +325,11 @@ class ForwardUpgrade(Fixture):
         with JobStore.open(self.places['job_store'], authority_uuid=self.authority_uuid, incarnation='test', clock=lambda: fixtures.NOW) as jobs:
             self.assertIsNotNone(admission_drain.drain_state(jobs)['open'])
         # The named resume is the new runtime's spelling, and it succeeds there.
-        line = next(l for l in self.said.getvalue().splitlines() if l.startswith('Next: '))
-        argv = shlex.split(line[len('Next: '):])
+        # 0BN: the shared resume builder's lines; the request id is a placeholder, never an accepted literal.
+        line = next(l for l in self.said.getvalue().splitlines() if l.startswith('Next: ') and ' scheduler resume ' in l)
+        argv = shlex.split(line.rsplit(': ', 1)[1])
         self.assertEqual(argv[1:3], ['scheduler', 'resume'])
+        self.assertEqual(argv[argv.index('--request-id') + 1], '<admissions request-id>')
         argv[argv.index('--request-id') + 1] = 'owner-resume-1'
         self.command(argv[0], argv[1:])
         self.assertEqual(self.spoken[-1][1], True)
@@ -344,11 +346,37 @@ class ForwardUpgrade(Fixture):
 
     def test_timeout_leaves_running_and_names_retry(self):
         self.pending = [test_runtime_upgrade.document(test_runtime_upgrade.stage('implementation', 'running', runtime='uncertain'))]
-        with self.assertRaisesRegex(maintenance.MaintenanceRefusal, 'fix forward.*upgrade'):
+        with self.assertRaisesRegex(maintenance.MaintenanceRefusal, 'fix forward.*upgrade') as raised:
             self.release(wait_seconds=0)
+        # 0BN (review r1 #7): the timeout names the working order as exits, this upgrade again as step 3.
+        from baton_v12 import exits
+        order = exits.exits_of(raised.exception)
+        self.assertEqual([one['label'] for one in order][:2], ['1. Prepare stop', '1. Confirm the stop'])
+        again = next(one['command'] for one in order if one['label'] == '3. Again')
+        self.assertEqual(again[1:3], ['upgrade', '--instance'])
         self.assertTrue(self.running)
         self.assertFalse(any(call[0] == 'stop' for call in self.calls))
         self.assertEqual(self.release(), 0)
+
+    def test_an_attempt_held_for_the_owner_is_refused_at_once_never_waited_out(self):
+        # 0BBJ (review r1): a provider failure held for the owner's decision settles only by an owner exit, so the
+        # upgrade refuses on its first status read, with that hold's exits in the working order, never polling.
+        stage = {"stage_id": "job-a/implementation", "kind": "implementation", "state": "answering", "episode": 1,
+                 "attempt_id": "attempt-1", "episodes": [{"episode": 1, "attempt_id": "attempt-1", "ended_state": None, "ended_at": None}],
+                 "runtime": {"execution_runtime": "quiescent", "model_attribution_hold": "model-attribution-missing",
+                             "provider_failure": "exited 143"}}
+        self.pending = [{"canonical": True, "jobs": [{"job_id": "job-a", "stages": [stage]}]}] * 3
+        sleeps = []
+        with self.assertRaises(maintenance.MaintenanceRefusal) as raised:
+            self.release(sleep=lambda seconds: sleeps.append(seconds))
+        self.assertEqual(sleeps, [])
+        self.assertEqual(sum(call[0] == 'status' for call in self.calls), 1)
+        self.assertIn("held for the owner's decision: Job job-a implementation (provider failure: exited 143", str(raised.exception))
+        from baton_v12 import exits
+        labels = [one['label'] for one in exits.exits_of(raised.exception)]
+        self.assertIn('2. Start Job job-a implementation', labels)
+        self.assertNotIn('2. Settle Job job-a implementation', labels)
+        self.assertFalse(any(call[0] == 'stop' for call in self.calls))
 
     def test_failed_conversion_leaves_original_runnable_and_retryable(self):
         from tools import job_store_conversion

@@ -87,6 +87,9 @@ class MailInTheInbox(Posting, fixture.HandoffCase):
         # A post in a mail- thread whose line 1 is no record (not writable through `job thread post`, which refuses
         # the reserved names) is ordinary discussion, never mail.
         self.owner_post(self.authority, WORK_A, "note without a record", "plain", thread=mail.thread_name(THREAD))
+        # 0BG: this team's read mark (`mail show`/`mail receive`) is never delivery: no inbox entry at all.
+        self.owner_post(self.authority, WORK_A, mail.read_text(THREAD, question["message_id"]), "read",
+                        thread=mail.thread_name(THREAD))
         entries = worker_inbox.read(self.jobs, self.authority, "job-a")["entries"]
         kinds = [(one["kind"], one["origin"]["kind"]) for one in entries if "origin" in one]
         self.assertEqual(kinds, [(worker_inbox.MAIL, "mail"), (main_thread.RULING, "work-thread"),

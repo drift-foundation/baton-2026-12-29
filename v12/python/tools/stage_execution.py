@@ -302,7 +302,7 @@ _JOB_MEMBERS = ("job_work_id", "review_work_id", "line_declared_base",
 _INSTANCE_MEMBERS = tuple(one for one in _MEMBERS if one not in _JOB_MEMBERS)
 
 
-def unconfigured_work(job_store, control_store):
+def unconfigured_work(job_store, control_store, *, pool_configured=False):
     """Durable state this deployment configures NOBODY to serve. READ ONLY.
 
     W183883, review 2026-09-16T22-58-33Z [P1]. An instance with no execution
@@ -323,6 +323,11 @@ def unconfigured_work(job_store, control_store):
     this deployment does not configure -- including, as the review required,
     control work with no matching Job row, which is why the offers are asked
     about separately rather than derived from the Jobs.
+
+    0AP: `pool_configured` is a deployment that configures workers and so
+    records its own pool at serve start; an active generation is then its
+    own, not work nobody serves (`_pool_generation` refuses one it does not
+    configure).
     """
     from baton_v12.job_manager import scheduler, submission
     from baton_v12.worker_manager import outstanding_offers
@@ -332,12 +337,11 @@ def unconfigured_work(job_store, control_store):
     if jobs:
         found.append(f"{len(jobs)} Job(s) in the Job store "
                      f"({', '.join(sorted(one['job_id'] for one in jobs))})")
-    active = scheduler.active_generation(job_store)
+    active = None if pool_configured else scheduler.active_generation(job_store)
     if active is not None:
         found.append(f"an active pool generation {active['generation']}, which "
                      f"names workers this deployment does not configure")
-    live = [one for one in scheduler.allocation_rows(job_store)
-            if one["allocation_state"] in ("reserved", "recovery-required")]
+    live = scheduler.live_allocations(job_store)
     if live:
         found.append(f"{len(live)} live stage allocation(s) "
                      f"({', '.join(sorted(one['worker_id'] for one in live))})")
@@ -7287,7 +7291,7 @@ class StageExecution:
         if self.no_capacity_stores is None:
             return
         job_store, control_store = self.no_capacity_stores
-        found = unconfigured_work(job_store, control_store)
+        found = unconfigured_work(job_store, control_store, pool_configured=bool(self.configuration["workers"]))
         if found:
             _refuse_unconfigured(found, when)
 
@@ -10783,7 +10787,7 @@ def operations_from(document, job_store, control_store, *, engine_run=None,
             # that cannot serve what is already here must say so rather than
             # start and report nothing -- whether it has no capacity or has
             # capacity it binds no Job for.
-            found = unconfigured_work(job_store, control_store)
+            found = unconfigured_work(job_store, control_store, pool_configured=not empty)
             if found and empty:
                 _refuse_unconfigured(found, "at startup")
             if found:
@@ -10794,7 +10798,10 @@ def operations_from(document, job_store, control_store, *, engine_run=None,
                         f"was expired, abandoned, repaired or executed -- "
                         f"bind the Jobs this work belongs to.",
                         category="refused", code="precondition")
-        pool = None if idle else _pool_generation(job_store, given, resolved)
+        # 0AP: CONFIGURED WORKERS ARE RECORDED AT SERVE START, bound Job or
+        # not, so the Workers page lists the pool from the first snapshot.
+        # An idle pool composes and attaches no worker until a Job binds.
+        pool = None if empty else _pool_generation(job_store, given, resolved)
         # -- and everything below this line does ----------------------------
         #
         # `worker_preflight` is the half of a worker deployment the engine,
@@ -10999,10 +11006,10 @@ def operations_from(document, job_store, control_store, *, engine_run=None,
                     # shared handle would take the other two down with it.
                     dispose=lambda: None)
             composed.workers.append(dict(one, operations=operations))
-        generation = (None if idle else
+        generation = (None if empty else
                       scheduler.activate_pool(job_store, pool,
                                               resolved, admission_drain.observer(control_store))["generation"])
-        if not idle and generation != given["pool_generation"]:
+        if not empty and generation != given["pool_generation"]:
             # THE ACCEPTED OPERATION'S OWN ANSWER, KEPT. `_pool_generation`
             # above predicts this from the same durable state and refuses
             # before the activation; this compares what actually happened, so
@@ -11057,7 +11064,8 @@ def operations_from(document, job_store, control_store, *, engine_run=None,
             # which for an idle pool is nobody. The configured workers' own
             # principals were still proved above by `_resolved`.
             resolved_principals={} if idle else resolved,
-            independence=_job_eligibility(composed), authority=composed.authority)
+            independence=_job_eligibility(composed), authority=composed.authority,
+            unattached=idle and not empty)
         return composed
     except BaseException:
         composed.release()

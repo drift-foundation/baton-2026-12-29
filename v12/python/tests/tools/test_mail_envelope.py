@@ -123,6 +123,40 @@ class ThePostRecord(unittest.TestCase):
         self.assertEqual(mail.records({"posts": [{"thread": thread, "body": post}, {"thread": thread, "body": "note"},
                                                  {"thread": "other", "body": post}]}), {thread: [held]})
 
+    def test_a_closing_message_is_new_until_read_and_a_closed_thread_waits_for_nobody(self):
+        """0BG: `new` (for us) is the incoming messages not read -- answered, marked read or settled -- closed thread or not;
+        `waiting` is none in a closed thread; a reopening message counts again. Every view reads `mail.counts`."""
+        asked = message(subject="Q")
+        thread = mail.thread_name(asked["thread_id"])
+        answer = message(thread_id=asked["thread_id"], in_reply_to=[asked["message_id"]], closes=True)
+        posts = [{"thread": thread, "body": mail.post_text(asked, "out")}, {"thread": thread, "body": mail.post_text(answer, "in")}]
+        self.assertEqual(mail.counts({"posts": posts}), dict(total=2, new=[answer["message_id"]], waiting=[]))
+        self.assertEqual(mail.counts({"posts": posts[:1]}), dict(total=1, new=[], waiting=[asked["message_id"]]))
+        # Our closing message: nothing waits for the other team.
+        ours = [{"thread": thread, "body": mail.post_text(asked, "in")}, {"thread": thread, "body": mail.post_text(answer, "out")}]
+        self.assertEqual(mail.counts({"posts": ours}), dict(total=2, new=[], waiting=[]))
+        # Read: a read mark naming it (`mail show`/`mail receive`); a mark of another thread or message reads nothing.
+        mark = mail.read_text(asked["thread_id"], answer["message_id"])
+        self.assertEqual((mail.read_record(thread, mark), mail.read_mark(thread, mark)), (answer["message_id"],) * 2)
+        self.assertIsNone(mail.read_record(mail.thread_name(str(uuid4())), mark))
+        self.assertIsNone(mail.post_record(thread, mark))
+        other = mail.read_text(asked["thread_id"], str(uuid4()))
+        self.assertEqual(mail.counts({"posts": posts + [{"thread": thread, "body": other}]})["new"], [answer["message_id"]])
+        # A settlement also reads (`read_mark`), but is no read mark (`read_record`: the worker inbox still carries it).
+        settle = mail.settle_text(asked["thread_id"], answer["message_id"], "by phone")
+        self.assertEqual((mail.read_mark(thread, settle), mail.read_record(thread, settle)), (answer["message_id"], None))
+        self.assertEqual(mail.counts({"posts": posts + [{"thread": thread, "body": settle}]})["new"], [])
+        read = posts + [{"thread": thread, "body": mark}]
+        self.assertEqual(mail.counts({"posts": read}), dict(total=2, new=[], waiting=[]))
+        self.assertEqual(mail.summary({"posts": read}), dict(total=2, new=0, waiting=0))
+        (shown,) = mail.threads({"posts": read})
+        self.assertEqual((shown["closed"], shown["for_us"], shown["waiting"]), (True, [], []))
+        # A reopening message counts again; a closed Job owes nothing.
+        again = message(thread_id=asked["thread_id"])
+        reopened = read + [{"thread": thread, "body": mail.post_text(again, "in")}]
+        self.assertEqual(mail.counts({"posts": reopened}), dict(total=3, new=[again["message_id"]], waiting=[]))
+        self.assertEqual(mail.counts({"posts": posts}, owed=False), dict(total=2, new=[], waiting=[]))
+
 
 class TheMailbox(unittest.TestCase):
     def setUp(self):

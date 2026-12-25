@@ -247,9 +247,13 @@ def own_argv(places, words, identity=None, selector=None):
     (`verify` refuses any other executable), in the spelling its runtime speaks (`identity`; None is this build),
     naming the instance by `selector` or its layout's instance.json. 06C review r3 K: a command printed for ANOTHER
     instance than the running one names it so (14.2 assembly: shared with `lifecycle_argv`)."""
+    return [*spoken_argv(places, words, identity), "--instance", str(selector or places["instance"])]
+
+
+def spoken_argv(places, words, identity=None):
+    """`own_argv` without the instance operand: for words that already name it (0BB: an owner hold's exits)."""
     from tools import cli_renames
-    spoken = cli_renames.spoken_by(identity or {"cli_spelling": cli_renames.SPELLING}, words)
-    return [places["command"], *spoken, "--instance", str(selector or places["instance"])]
+    return [places["command"], *cli_renames.spoken_by(identity or {"cli_spelling": cli_renames.SPELLING}, words)]
 
 
 def own_command(places, words, identity=None):

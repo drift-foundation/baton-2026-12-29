@@ -688,6 +688,7 @@
          "account": null,
          "family": null,
          "model": null,
+         "profile": "reference",
          "vendor": null,
          "worker": "review"
         },
@@ -700,6 +701,7 @@
          "confirmation": "pending",
          "family": null,
          "model": null,
+         "profile": "reference",
          "text": "pending: the provider has not started",
          "vendor": null,
          "worker": "review"
@@ -935,6 +937,7 @@
          "account": null,
          "family": null,
          "model": null,
+         "profile": "reference",
          "vendor": null,
          "worker": "review"
         },
@@ -947,6 +950,7 @@
          "confirmation": "unconfirmed",
          "family": null,
          "model": null,
+         "profile": "reference",
          "vendor": null,
          "worker": "review"
         }

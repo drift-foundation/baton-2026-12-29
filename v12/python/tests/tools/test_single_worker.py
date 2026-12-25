@@ -434,13 +434,19 @@ class SingleWorkerCase(unittest.TestCase):
     def _release_manager_instance(self):
         """06U: the preflight's guard is a PROCESS-lifetime hold that a real
         manager drops at exit; this in-process case drops it at its end,
-        every holder counted, so a long run does not keep one per case."""
+        every holder counted, so a long run does not keep one per case.
+
+        06X: ONLY LIFETIME HOLDS ARE DROPPED HERE. A temporary borrower still
+        counted at the case's end is a leak in the code under test, so it
+        fails the case instead of being drained with the rest; and no refusal
+        is swallowed -- this runs before the root is removed."""
         from baton_v12.worker_manager import workspaces
-        try:
-            while (guard := workspaces.held_manager_instance(self.storage)) is not None:
-                guard.release()
-        except ContractRefusal:
-            pass                       # storage already gone: nothing held
+        if not os.path.isdir(self.storage):
+            return      # join 14.9: a subclass (publication recovery) removed its storage first; nothing can be held
+        self.assertEqual(workspaces.borrowers_of(self.storage), 0,
+                         "a temporary borrower of the manager instance outlived its case")
+        while (guard := workspaces.held_manager_instance(self.storage)) is not None:
+            guard.release()
 
     def setUp(self):
         # W71917: A DISK-BACKED ROOT, because the boundary this composition
@@ -4554,6 +4560,7 @@ class TheCertifiedWorkerReachesTheDeliveredTask(SingleWorkerCase):
             return subprocess.CompletedProcess(argv, 0, None, None)
 
         agent = ClaudeAgent(run=provider, home=scratch)
+        self.addCleanup(agent.close)   # 06X: the in-process host releases the verifier pin
         answered = spoken(self, LiveWorker(agent, launch_document(self)),
                           ["work"], ["op-w81115-1"])
         self.assertEqual(answered["ending"], "answered", answered["why"])

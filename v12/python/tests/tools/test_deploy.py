@@ -67,7 +67,12 @@ class DeployFixture(release_fixture.Fixture):
             self.deploy(place, target)
         self.assertEqual((place.read_bytes(), instance.manifest(place.parent / "distro")["digest"]), before)
         self.assertNotIn("stop", self.verbs())
-        return str(refused.exception)
+        return self.shown(refused.exception)
+
+    def shown(self, refusal):
+        """What the CLI prints for REFUSAL: its prose, then each exit it carries once (`print_exits`)."""
+        from tools import command_errors
+        return "\n".join([str(refusal)] + command_errors.exit_lines(refusal))
 
 
 class ADeployReplacesTheRuntime(DeployFixture):
@@ -1714,16 +1719,86 @@ class ADeployRefusesBeforeStopping(DeployFixture):
         said = self.refused(place, self.staged.name)
         self.assertIn("Rebuild commit " + self.commit + " with `" + self.just("build", "<sha>") + "`.", said)
 
-    def test_executing_work_is_refused_naming_the_drain(self):
+    def test_executing_work_is_refused_naming_the_working_order(self):
+        # 0BN (field report 2026-12-25): a drain is no stop fence, so the order is prepare-stop, each running attempt
+        # waited for or moved off, the deploy again, then resume -- each a whole exit line.
         place = self.instance()
         self.run.status = {"canonical": True, "jobs": [{"job_id": "job-a", "stages": [
             {"stage_id": "job-a/implementation", "state": "running", "runtime": {"execution_runtime": "running"}}]}]}
         said = self.refused(place, VERSION)
-        self.assertIn("job-a/implementation is running", said)
-        self.assertIn("manager drain-admissions --instance " + str(place), said)
-        # 035: the rc.1 runtime still takes its former retry operand.
-        self.assertIn(" --operation-id deploy-", said)
-        self.assertIn(self.just("deploy", "<project>", "<version|staged-id>"), said)
+        self.assertIn("not settled: to settle: Job job-a implementation (job-a/implementation is running)", said)
+        command = str(place.parent / "distro" / "baton-v12-stack")
+        # 035: the rc.1 runtime still takes its former names and retry operand.
+        self.assertIn(command + " manager prepare-stop --operation-id '<request-id>' --reason '<reason>' --instance "
+                      + str(place), said)
+        self.assertNotIn("drain-admissions", said)
+        self.assertIn("2. Settle Job job-a implementation: wait for Job job-a implementation to settle", said)
+        self.assertIn(self.just("deploy", "'<project>'", "'<version|staged-id>'"), said)
+        # The resumes run after the deploy, so they are the TARGET runtime's spelling (this fixture's speaks 2).
+        self.assertIn(" instance resume-execution --operation-id '<execution request-id>' --epoch '<stop epoch>' --instance "
+                      + str(place), said)
+        self.assertLess(said.index("prepare-stop"), said.index(" deploy "), said)
+        self.assertLess(said.index(" deploy "), said.index("resume-execution"), said)
+        # 0BBJ (review r1): the commands are carried as data and printed once, never also inside the prose.
+        with self.assertRaises(release.ReleaseRefusal) as refused:
+            self.deploy(place, VERSION)
+        self.assertNotIn("prepare-stop --operation-id", str(refused.exception))
+        self.assertEqual(said.count("prepare-stop --operation-id"), 1, said)
+
+    def test_an_attempt_held_for_the_owner_is_refused_naming_its_exits(self):
+        """0BB: a provider failure held for the owner is not waited out: the refusal says it is held for the owner's
+        decision and carries the model's exits (Start, which settles and retries, then cancel) in the installed
+        runtime's own command."""
+        from tools import command_errors, job_observation
+        place = self.instance()
+        stage = {"stage_id": "job-a/implementation", "kind": "implementation", "state": "answering", "episode": 1,
+                 "attempt_id": "attempt-1", "episodes": [{"episode": 1, "attempt_id": "attempt-1", "ended_state": None, "ended_at": None}],
+                 "runtime": {"execution_runtime": "quiescent", "model_attribution_hold": "model-attribution-missing",
+                             "provider_failure": "exited 143"}}
+        self.run.status = {"canonical": True, "jobs": [{"job_id": "job-a", "stages": [stage]}]}
+        self.assertIsNotNone(job_observation.held_for_owner(stage, self.run.status["jobs"][0], {"attempt_id": "attempt-1"}))
+        with self.assertRaises(release.ReleaseRefusal) as refused:
+            self.deploy(place, VERSION)
+        said = str(refused.exception)
+        self.assertNotIn("job-a/implementation is answering", said)
+        # 0BBJ: in 0BN's one working order, under its own group, the hold's exits in place of a generic settle.
+        self.assertIn("not settled: held for the owner's decision: Job job-a implementation (provider failure: exited 143; "
+                      "not acceptable work; owner start-phase settles the stopped runtime as non-work and retries the phase)", said)
+        self.assertNotIn("to settle:", said)
+        self.assertIn("never by waiting", said)
+        exits = refused.exception.exits
+        self.assertEqual([one["label"] for one in exits],
+                         ["1. Prepare stop", "1. Confirm the stop", "2. Start Job job-a implementation",
+                          "2. Cancel Job job-a implementation", "3. Again", "4. Resume execution", "4. Resume admissions"])
+        command = str(place.parent / "distro" / "baton-v12-stack")
+        self.assertEqual(exits[2]["command"], [command, "run", "start-phase", "job-a", "--instance", str(place), "--phase",
+                                               "implementation", "--request-id", "<stable-operation-id>"])
+        self.assertEqual(exits[3]["command"][:3], [command, "job", "cancel"])
+        self.assertEqual(exits[3]["command"].count("--instance"), 1)
+        self.assertTrue(any("start-phase" in line for line in command_errors.exit_lines(refused.exception)))
+
+    def test_a_held_attempt_of_an_escaped_identifier_keeps_its_exits_and_raw_operands(self):
+        """0BBJ (review r1 EDGE): a Run whose id display escapes (`café`) is matched to its hold by stage, never by the
+        escaped display phase; stopped it is offered Start and Cancel, running only Cancel (never wait or pool lock);
+        every operand is the raw id."""
+        place = self.instance()
+        for runtime, wanted in (("quiescent", ["Start", "Cancel"]), ("running", ["Cancel"])):
+            with self.subTest(runtime):
+                stage = {"stage_id": "café/implementation", "kind": "implementation", "state": "answering", "episode": 1,
+                         "attempt_id": "attempt-1", "episodes": [{"episode": 1, "attempt_id": "attempt-1", "ended_state": None,
+                                                                  "ended_at": None}],
+                         "allocations": [{"worker_id": "codex-1", "assignment_id": "attempt-1", "allocation_state": "reserved"}],
+                         "runtime": {"execution_runtime": runtime, "model_attribution_hold": "model-attribution-missing",
+                                     "provider_failure": "exited 143"}}
+                self.run.status = {"canonical": True, "jobs": [{"job_id": "café", "stages": [stage]}]}
+                with self.assertRaises(release.ReleaseRefusal) as refused:
+                    self.deploy(place, VERSION)
+                held = [one for one in refused.exception.exits if one["label"].startswith("2. ")]
+                self.assertEqual([one["label"].split(" Job ")[0] for one in held], ["2. " + one for one in wanted])
+                self.assertNotIn("pool", [word for one in held for word in one["command"] or ()])
+                self.assertIn("café", held[-1]["command"])
+                self.assertNotIn("to settle:", str(refused.exception))
+                self.assertNotIn("still running:", str(refused.exception))
 
     def test_an_unreadable_status_is_refused(self):
         place = self.instance()
@@ -1800,16 +1875,56 @@ class AFailedStepNamesTheWayOn(DeployFixture):
         self.run.calls.clear()
         with self.assertRaises(release.ReleaseRefusal) as refused:
             self.deploy(place, VERSION)
-        self.assertEqual(self.verbs(), ["status", "identity", "stop", "upgrade-runtime", "start"])
+        # 0BN (review r2 #8): after the restart the status is read again; nothing runs, so the failure is the step's.
+        self.assertEqual(self.verbs(), ["status", "identity", "stop", "upgrade-runtime", "start", "status"])
         # The restart addresses the runtime still installed, in its own spelling.
-        self.assertEqual(self.run.spoken[-1], ("start", False))
-        self.assertEqual(self.run.calls[-1][1], "start")
+        self.assertEqual(self.run.spoken[-2], ("start", False))
+        self.assertEqual(self.run.calls[-2][1], "start")
         self.assertIn("the installed runtime was started again", str(refused.exception))
         self.assertEqual(instance.read(place)["runtime"], before)
         # 04X: it names the step to run by hand, not "fix the cause".
         self.assertNotIn("fix the cause", str(refused.exception))
         self.assertIn("instance upgrade-runtime --instance " + str(place), str(refused.exception))
         self.assertIn(self.just("start", "<project>"), str(refused.exception))
+
+    def test_work_that_appears_after_the_check_is_refused_with_the_deploy_s_own_retry(self):
+        # 0BN (review r2 #8): upgrade-runtime refuses because a review started after the preflight; its exits name the
+        # unpacked runtime this deploy deletes, so the deploy reads the status again and names its own durable order.
+        place = self.instance()
+        unpacked = "/deleted/deploy-x/distro/baton-v12-stack instance upgrade-runtime"
+        self.run.fail["upgrade-runtime"] = "refused: not settled\n3. Again\n" + unpacked
+        started = {"canonical": True, "jobs": [{"job_id": "job-a", "stages": [
+            {"stage_id": "job-a/review", "state": "running", "attempt_id": "attempt-r1",
+             "runtime": {"execution_runtime": "running"},
+             "allocations": [{"worker_id": "codex-1", "allocation_state": "reserved", "assignment_id": "attempt-r1"}]}]}]}
+        quiet = self.run.status
+        reads = []
+
+        def status():
+            reads.append(True)
+            return quiet if len(reads) == 1 else started
+        with unittest.mock.patch.object(type(self.run), "status", property(lambda _self: status(), lambda _self, _v: None),
+                                        create=True):
+            with self.assertRaises(release.ReleaseRefusal) as refused:
+                self.deploy(place, VERSION)
+        said = self.shown(refused.exception)
+        self.assertIn("Work started after the first check", said)
+        self.assertIn("still running: Job job-a review on worker codex-1", said)
+        self.assertIn(" pool lock codex-1 ", said)
+        self.assertIn(self.just("deploy", "'<project>'", "'<version|staged-id>'"), said)
+        self.assertNotIn(unpacked, said + self.stream.getvalue())
+
+    def test_a_failed_step_s_own_refusal_is_shown_whole(self):
+        # 0BN (review r1 #8): work that appears after the preflight makes upgrade-runtime refuse with the working
+        # order; its exit lines are shown in full, not cut to the summary's bounded tail.
+        place = self.instance()
+        refusal = ("refused: not settled: still running: Job 0AB review on worker codex-1. " + "x" * 900
+                   + "\n1. Prepare stop: first fence\nbaton-v12-stack instance prepare-stop\n"
+                   + "2. Job 0AB review: wait\nbaton-v12-stack pool lock codex-1\n" + "y" * 900)
+        self.run.fail["upgrade-runtime"] = refusal
+        with self.assertRaises(release.ReleaseRefusal):
+            self.deploy(place, VERSION)
+        self.assertIn(refusal, self.stream.getvalue())
 
     def test_an_identity_that_disagrees_with_the_manifest_is_refused_naming_a_rollback(self):
         place = self.instance()
@@ -1932,19 +2047,25 @@ class EachRuntimeInItsOwnSpelling(DeployFixture):
         self.assertEqual([one for one in self.run.spoken if one[0] in ("stop", "upgrade-runtime", "start")],
                          [("stop", True), ("upgrade-runtime", True), ("start", True)])
 
-    def test_the_drain_named_for_executing_work_is_the_installed_runtime_s(self):
+    def test_the_stop_named_for_executing_work_is_the_installed_runtime_s(self):
         place = self.instance()
         self.assertEqual(self.deploy(place, VERSION), 0)
         self.run.calls.clear()
         self.run.status = {"canonical": True, "jobs": [{"job_id": "job-a", "stages": [
             {"stage_id": "job-a/implementation", "state": "running", "runtime": {"execution_runtime": "running"}}]}]}
         said = self.refused(place, self.staged.name)
-        self.assertIn("scheduler drain --instance " + str(place), said)
-        self.assertNotIn("manager drain-admissions", said)
+        self.assertIn(" instance prepare-stop --operation-id '<request-id>' --reason '<reason>' --instance "
+                      + str(place), said)
+        self.assertNotIn("manager prepare-stop", said)
+        self.assertNotIn("drain-admissions", said)
+        self.assertNotIn("scheduler drain --instance", said)
         # 035: this fixture's installed runtime reports `cli_spelling` 2: the
         # S6 nouns with the former operand; spelling 3 takes `--request-id`.
-        self.assertIn(" --operation-id deploy-", said)
+        # 0BN (review r1 #4): the resumes run after the deploy, so they are spoken in the TARGET runtime's spelling,
+        # read from its own `identity` before anything stops -- spelling 2 here, never this build's assumed 3.
         self.assertNotIn("--request-id", said)
+        self.assertIn(" instance resume-execution --operation-id '<execution request-id>'", said)
+        self.assertIn("identity", self.verbs())
 
 
 class AnAdapterChangeDeploysTheReleaseImages(DeployFixture):

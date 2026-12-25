@@ -100,6 +100,14 @@ def settle(selector_path, *, job_id, phase, attempt_id, operation_id, clock, acc
             time.sleep(0.2)
 
 
+def settle_words(run, phase, attempt, request, spelled='--operation-id'):
+    """0BN: THE ONE `settle-attempt` words of one exact attempt: `run settle-attempt R --phase P --attempt A`. With the
+    former `--operation-id` (`spelled`) they are the old spelling (`manager settle-attempt --job R`), which
+    `instance.own_argv`/`cli_renames.spoken_by` speak in the installed runtime's own."""
+    head = ['run', 'settle-attempt', str(run)] if spelled == '--request-id' else ['manager', 'settle-attempt', '--job', str(run)]
+    return [*head, '--phase', str(phase), '--attempt', str(attempt), spelled, str(request)]
+
+
 def _retry_exit(operands, selector):
     """05L: the complete command that repeats one settlement request, AS DATA, from its own operands and instance.
 
@@ -123,8 +131,8 @@ def _retry_exit(operands, selector):
     elif operands.get('ending') == 'direct-integration':
         words = ['attempt', 'end-integration', '--attempt', attempt, '--request-id', operation]
     else:
-        words = ['run', 'settle-attempt', str(operands.get('job_id')), '--phase', str(operands.get('phase')), '--attempt', attempt,
-                 '--request-id', operation, *(['--accept-unconfirmed-attribution'] if operands.get('accept_attribution') else [])]
+        words = [*settle_words(operands.get('job_id'), operands.get('phase'), attempt, operation, spelled='--request-id'),
+                 *(['--accept-unconfirmed-attribution'] if operands.get('accept_attribution') else [])]
     return _exit('repeat', command_errors.installed_argv([*words, '--instance', str(selector)]),
                  'repeat this settlement request under the request id it was made with')
 

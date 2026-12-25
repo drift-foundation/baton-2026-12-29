@@ -2485,3 +2485,165 @@ class PrelaunchReviewCancellation(TestCase):
                 else:
                     finished.assert_not_called()
                     self.assertEqual((runtime['execution_runtime'], runtime['cleanup']), ('not-started', 'pending'))
+
+
+class RejectedReviewCancellation(TestCase):
+    """0BF (PushCoin 01O, 2026-12-25): a review REJECTED the Run, whose review ending is held for the owner's
+    decision and keeps its fence's `runtime-quiescence` gate; the owner cancels the Run (both attempts ended before
+    the request), then `job revise` and `job replace-run`. Real owners; the provider and engine are the fixture's
+    deterministic simulations."""
+
+    def rejected(self):
+        from tests.tools.test_parked_work_nomination import JoinedNomination
+        from baton_v12.worker_manager import review_cycles
+        case = JoinedNomination('runTest')
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        held = case.deployment()
+        case.capture_pair()
+        first = case.start()
+        case.adopted(held)
+        old = case.driven(held, case.job)
+        self.assertEqual(case.turn(held, 'implementation', old['attempt_id'], case.job), 0)
+        review = case.driven(held, case.job, kind='review')
+        reviewer = case.worker_of(held['composed'], 'review')
+        attachment = review_cycles.review_for_attempt(held['control'], attempt_id=review['attempt_id'], generation=reviewer.stage.deployment.generation_of(review['attempt_id']))
+        checkpoint = review_cycles.checkpoint_of(held['control'], attachment['checkpoint_id'])
+        case._judging = case.reviewing_agent(checkpoint['evidence'], verdict='rejected')
+        self.assertEqual(case.turn(held, 'review', review['attempt_id'], case.job), 0)
+        case._judging = None
+        case.ticked(held, rounds=3)
+        work = held['composed'].authority.project_work(first['work_id'])
+        # The reproduction's own precondition: the held review ending left its gate.
+        self.assertEqual((work['status'], work['phase'], work['gate']['token']), ('open', 'block', 'runtime-quiescence:2'))
+        return case, held, first, (old['attempt_id'], review['attempt_id'])
+
+    def cancel(self, case, held):
+        from baton_v12.job_manager import cancellation
+        cancellation.request(held['jobs'], job_id=case.job, reason='Owner cancels the rejected Run')
+        case.ticked(held, rounds=4)
+
+    def holds(self, held, first, case):
+        from baton_v12.job_manager import scheduler
+        return scheduler.replacement_barrier(held['jobs'], held['composed'].authority, held['control'],
+                                             dict(work_id=first['work_id'], predecessor=case.job, job_id=case.job))['holds']
+
+    def report(self, held, case):
+        from baton_v12.job_manager import cancellation
+        return cancellation.report(held['jobs'], case.job, observed_of=lambda entry: cancellation.observed_from(held['control'], entry['attempt']['attempt_id']), now='2099-01-01T00:00:00.000Z')
+
+    def revised_and_replaced(self, case, held, first):
+        self.assertEqual(ReplaceRunCommand.revise(self, case, 'Revised after the rejected Run')['revision'], 2)
+        answer = ReplaceRunCommand.command(self, case, reason='Run the revised objective')
+        self.assertEqual(answer['predecessor'], case.job)
+        self.assertEqual(held['composed'].authority.job_runs(first['work_id'])['selected_job_id'], answer['run_id'])
+
+    def test_0BF_cancel_discharges_the_held_review_gate_then_revise_and_replace_run_pass(self):
+        from baton_v12.job_manager import cancellation
+        from baton_v12.worker_manager import intake
+        case, held, first, (producer, reviewer) = self.rejected()
+        self.cancel(case, held)
+        work = held['composed'].authority.project_work(first['work_id'])
+        self.assertEqual((work['status'], work['phase'], work['gate']), ('open', 'queued', None))
+        self.assertIsNone(held['composed'].authority.assignment_of(first['work_id']))
+        # Through THE ONE crossing (`_carry_absence`), journalled under the ended-gate identity, from the ordinary
+        # ending's committed cleanup.
+        carried = held['control'].operation_record(intake.ENDED_KIND + ':' + reviewer + ':discharge')
+        self.assertEqual((carried['state'], carried['kind']), ('committed', intake.ENDED_KIND + '.discharge'))
+        report = self.report(held, case)
+        self.assertEqual(report['shutdown'], 'complete')
+        # Carrying the gate did not end the review: both attempts ended before the request, as reported.
+        self.assertEqual({one['attempt_id']: one['state'] for one in report['targets']}, {producer: 'ended-before-request', reviewer: 'ended-before-request'})
+        self.assertIsNotNone(cancellation.cleaned_of(held['jobs'], reviewer))
+        self.assertEqual(self.holds(held, first, case), [])
+        # Idempotent: further passes change nothing.
+        case.ticked(held, rounds=2)
+        self.assertEqual(held['composed'].authority.project_work(first['work_id'])['gate'], None)
+        self.revised_and_replaced(case, held, first)
+
+    def test_0BF_a_gate_still_held_is_said_as_that_gate_with_its_working_exit(self):
+        """(2): while the gate holds (its discharge refused this time), the refusal names the gate and what discharges
+        it -- never 'Authority assignment or closed Job' -- and both `job replace-run` and `job revise` carry their
+        working exits as data: follow the cancelled Run's cancellation (never a second cancel), then rerun."""
+        from baton_v12.worker_manager import intake
+        from tools import replace_run
+        case, held, first, _ = self.rejected()
+        authority = held['composed'].authority
+        said = replace_run.live_reason(held['jobs'], held['control'], authority, work_id=first['work_id'], run=case.job)
+        self.assertNotIn('Authority assignment or closed Job', said)
+        refused = ContractRefusal('refused', 'precondition', 'fixture: discharge not answered')
+        with mock.patch.object(intake, 'discharge_ended_quiescence_gate', side_effect=refused):
+            self.cancel(case, held)
+        self.assertEqual([(one['kind'], one['identity']) for one in self.holds(held, first, case)],
+                         [('held by gate', 'runtime-quiescence:2')])
+        said = replace_run.live_reason(held['jobs'], held['control'], authority, work_id=first['work_id'], run=case.job, instance=case.selector)
+        self.assertIn('Run ' + case.job + ' is live: held by gate runtime-quiescence:2 (the serving manager discharges it once the runtime fenced at assignment generation 2 is proved absent', said)
+        self.assertNotIn('Authority assignment or closed Job', said)
+        shown = authority.work_display_id(first['work_id'])
+        # Both commands' one standing check (`require_ended`), with their exits as data.
+        def ended(tier=None):
+            with self.assertRaises(ContractRefusal) as caught:
+                replace_run.require_ended(held['jobs'], held['control'], authority, work_id=first['work_id'], run=case.job,
+                                          display=shown, instance=case.selector, tier=tier)
+            return caught.exception
+        refused = ended(tier=2)
+        self.assertIn('held by gate runtime-quiescence:2', str(refused))
+        # The complete sequence: follow the cancellation, then the same replace-run, its --tier kept.
+        self.assertEqual([(one['label'], one['command'][1:]) for one in refused.exits],
+                         [('follow', ['job', 'cancel-status', shown, '--run', case.job, '--instance', case.selector]),
+                          ('replace', ['job', 'replace-run', shown, '--instance', case.selector, '--expect-run', case.job,
+                                       '--request-id', '<new-uuid>', '--reason', '<reason>', '--tier', '2'])])
+        # Review r2: where a retry cannot pass (a closed Job, or a hold no ending discharges beside the gate), the
+        # refusal offers no retry at all.
+        from baton_v12.exits import exits_of
+        from baton_v12.job_manager import scheduler
+        real = authority.project_work(first['work_id'])
+        with mock.patch.object(type(authority), 'project_work', lambda _self, _work: dict(real, status='closed')):
+            closed = ended()
+        self.assertIn('closed Job (status closed)', str(closed))
+        self.assertEqual(exits_of(closed), [])
+        permanent = dict(kind='final disposition prevents successor launch', identity=case.job)
+        barrier = scheduler.replacement_barrier
+        with mock.patch.object(scheduler, 'replacement_barrier',
+                               lambda *a, **k: dict(barrier(*a, **k), holds=barrier(*a, **k)['holds'] + [permanent])):
+            self.assertEqual(exits_of(ended()), [])
+        with self.assertRaises(Refusal) as revised:
+            ReplaceRunCommand.revise(self, case, 'Too early')
+        self.assertIn('Run ' + case.job + ' is cancelled, so follow that cancellation', str(revised.exception))
+        self.assertEqual([one['label'] for one in revised.exception.exits], ['follow', 'revise', 'replace'])
+        # The next pass discharges it; no hand step.
+        case.ticked(held, rounds=2)
+        self.assertEqual(self.holds(held, first, case), [])
+        self.revised_and_replaced(case, held, first)
+
+    def test_0BF_the_authority_hold_is_split_into_its_true_causes(self):
+        case, held, first, _ = self.rejected()
+        self.cancel(case, held)
+        authority = held['composed'].authority
+        real = authority.project_work(first['work_id'])
+        for shape, assignment, cause in ((dict(status='closed'), None, 'closed Job (status closed)'),
+                                         ({}, {'generation': 3}, 'Authority assignment'),
+                                         (dict(phase='block'), None, 'Job not queued (phase block)')):
+            with self.subTest(cause=cause), \
+                    mock.patch.object(type(authority), 'project_work', lambda _self, _work: dict(real, **shape)), \
+                    mock.patch.object(type(authority), 'assignment_of', lambda _self, _work: assignment):
+                self.assertEqual([one['kind'] for one in self.holds(held, first, case)], [cause])
+
+    def test_0BF_an_instance_upgraded_with_a_stuck_gate_is_discharged_by_the_next_pass(self):
+        """(3) PushCoin's 01O: the cancellation's cleanup was journalled by an earlier release (its older record) while
+        the gate stayed. SIMULATED: the earlier release's journal identity and its gate step that discharged nothing.
+        The upgraded serving manager's normal pass asks that cleanup once more and discharges the gate."""
+        from baton_v12.job_manager import cancellation
+        from baton_v12.worker_manager import intake
+        case, held, first, (producer, reviewer) = self.rejected()
+        with mock.patch.object(cancellation, 'CLEANED_KIND', cancellation.EARLIER_CLEANED_KIND), \
+                mock.patch.object(intake, 'discharge_ended_quiescence_gate', return_value=None):
+            self.cancel(case, held)
+        self.assertIsNotNone(cancellation.cleaned_of(held['jobs'], reviewer, cancellation.EARLIER_CLEANED_KIND))
+        self.assertIsNone(cancellation.cleaned_of(held['jobs'], reviewer))
+        self.assertEqual(held['composed'].authority.project_work(first['work_id'])['gate']['token'], 'runtime-quiescence:2')
+        case.ticked(held, rounds=1)
+        self.assertEqual(held['composed'].authority.project_work(first['work_id'])['gate'], None)
+        self.assertIsNotNone(cancellation.cleaned_of(held['jobs'], reviewer))
+        self.assertEqual(self.holds(held, first, case), [])
+        self.revised_and_replaced(case, held, first)

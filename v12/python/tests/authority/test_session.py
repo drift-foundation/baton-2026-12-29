@@ -191,6 +191,8 @@ class Minting(SessionCase):
             "add_route_handler", "authority_uuid", "capabilities_of",
             "certify_contract", "create_work", "dispose", "grant_capability",
             "holds_capability", "is_certified", "permit_contract_transition",
+            # 090: the refusal a close would raise, read by an operator command before it acts.
+            "close_refusal", "request_refusal",
             "permits_contract_transition", "policy", "revoke_capability",
             "set_lookup_available", "set_policy", "withdraw_certification",
             # W202663 OWNER-HANDOFF-PR-JOBS: the HUMAN accepted-base

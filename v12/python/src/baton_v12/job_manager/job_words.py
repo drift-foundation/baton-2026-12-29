@@ -11,6 +11,8 @@ prose.
 """
 from .. import command_line
 from ..exits import exit as _exit, refusal as _refusal
+# `job cancel J --run R`, defined with the status words so the dependency-free status model names it too (0BB).
+from ..status_words import cancel_run  # noqa: F401
 
 # `job finish --message` closes the old Job satisfied-elsewhere with this rationale, so it names its successor.
 SUPERSEDED = "Superseded by <new-job>"
@@ -25,9 +27,6 @@ def replace_run(job, run, selector, *, request, reason, tier=None):
             "--reason", reason, *(["--tier", tier] if tier is not None else [])]
 
 
-def cancel_run(job, run, selector, *, reason):
-    """`job cancel J --run R`: cancel exactly Run `run` of Job `job` (never "the current Run")."""
-    return ["job", "cancel", job, "--run", run, "--instance", selector, "--reason", reason]
 
 
 def candidate(job, selector, *, diff, draft=False):
@@ -45,10 +44,21 @@ def create(selector, *, title, objective, request):
     return ["job", "create", "--instance", selector, "--title", title, "--objective", objective, "--request-id", request]
 
 
-def word_exit(label, words, text):
+def word_exit(label, words, text, argv=command_line.argv):
     """THE ONE exit of an installed command's WORDS (`baton_v12.exits.exit`): its argv, and its `<placeholder>` words
-    as `fill`, so a reader prints it as a template, never as runnable as shown."""
-    return _exit(label, command_line.argv(words), text, command_line.fill_of(words))
+    as `fill`, so a reader prints it as a template, never as runnable as shown. `argv` makes the argv of the words
+    (default: this installed command's; 0BB: a deploy names the instance's own installed runtime)."""
+    return _exit(label, argv(words), text, command_line.fill_of(words))
+
+
+def ending_exit(job, run, selector, *, cancelled):
+    """0BF: the first exit toward Run `run` having ENDED: cancel it -- or, already cancelled, follow that cancellation
+    until its cleanup is complete (never a second cancel)."""
+    if cancelled:
+        from .job_archive import STEPS
+        return word_exit("follow", command_line.filled(STEPS["cancel_status"], job=job, run=run, instance=selector),
+                         "follow Run " + run + "'s cancellation until its cleanup is complete")
+    return word_exit("cancel", cancel_run(job, run, selector, reason="<reason>"), "cancel Run " + run + " first")
 
 
 def no_run_exits(job, selector):

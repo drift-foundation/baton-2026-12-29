@@ -20,6 +20,7 @@ import subprocess
 import unittest
 
 from baton_v12.contracts import ContractRefusal
+from baton_v12.worker_manager import oci
 from baton_v12.worker_manager import (authorize_refused_session_cleanup,
                                       certify_agent_session_profile, lanes,
                                       open_agent_session, request_freeze,
@@ -35,17 +36,22 @@ RETENTION = "sha256:" + "7" * 64
 class ARefusedHandshakeReallyEndsItsRuntime(W.Lifecycle):
     """One container, started for real, refused for real, and removed."""
 
-    def refusing(self, version=9, interactive=False):
+    def refusing(self, version=9):
         """A real running runtime whose handshake this manager refuses.
 
         THE REFUSAL IS DERIVED, not injected: the session is opened against a
         certified profile pinned to wire version 1, and the agent answers a
         version that profile does not accept.  Nothing here manufactures a
         `ContractRefusal`.
+
+        Job 064: AND THE CONTAINER IS REALLY RUNNING when it is refused. The
+        channel is held open for every case (without it PID 1 reads EOF and
+        exits about 130 ms after it starts, so a case could prove the ending
+        of a container that had already exited), and the daemon is asked
+        just before the refusal.
         """
-        adapter, roots, inputs = self.prepared()
+        adapter, roots, inputs = self.prepared(interactive=True)
         self.roots_of_this_attempt = roots
-        adapter = self.adapter(roots=roots, mounts=self.plan(roots), interactive=interactive)
         request_runtime_start(self.store, adapter, attempt_id=self.attempt,
                               inputs=inputs)
         self.runtime_id = self.attempt_row()["runtime_id"]
@@ -59,6 +65,8 @@ class ARefusedHandshakeReallyEndsItsRuntime(W.Lifecycle):
         self.reference = {"runtime_attempt_id": self.attempt,
                           "posture": "execution", "session_epoch": 1,
                           "provider_session_id": None}
+        self.assertTrue(self.inspected(self.runtime_id)["State"]["Running"],
+                        "the container exited before its handshake was refused")
         answer = settle_unsupported_version(
             self.store, self.port, W.RecordingAgent(self.trace), adapter,
             session_ref=self.reference, agent_protocol_version=version)
@@ -71,11 +79,21 @@ class ARefusedHandshakeReallyEndsItsRuntime(W.Lifecycle):
         identity this manager attaches is not guaranteed to be one -- so the
         question is put to `container inspect`, which answers about exactly
         the identity it was given or fails.
+
+        0AI: AND ONLY THE ENGINE'S OWN ABSENCE SENTENCE FOR THIS IDENTITY IS
+        ABSENCE (the adapter's `_absent_prose` rule); any other failure, e.g.
+        a daemon that cannot be reached, fails the case instead of proving
+        the removal.
         """
         found = subprocess.run([self.engine, "container", "inspect",
                                 runtime_id],
                                capture_output=True, timeout=120)
-        return found.returncode == 0
+        if found.returncode == 0:
+            return True
+        stderr = found.stderr.decode("utf-8", "replace")
+        self.assertTrue(oci._absent_prose(self.engine, stderr, runtime_id),
+                        "the daemon did not answer about " + runtime_id + ": " + stderr[:2000])
+        return False
 
     def ended(self):
         self.session.live_assignment = None
@@ -159,7 +177,8 @@ class ARefusedHandshakeReallyEndsItsRuntime(W.Lifecycle):
         self.ended()
         self.settled(adapter)
         self.assertFalse(self.present(self.runtime_id))
-        self.assertTrue(self.present(beside))
+        self.assertTrue(self.inspected(beside)["State"]["Running"],
+                        "the sibling container stopped")
 
     def test_a_restart_between_the_refusal_and_the_ending_still_ends_once(self):
         """RESTART, and it is a real one: a new store handle over the same
@@ -196,9 +215,9 @@ class ARefusedHandshakeReallyEndsItsRuntime(W.Lifecycle):
         # 130 ms after it starts, and `running` below was a race against that
         # exit which a slower engine loses every time.
         with self.assertRaises(ContractRefusal) as caught:
-            self.refusing(version=1, interactive=True)
+            self.refusing(version=1)
         self.assertIn("negotiated wire version", str(caught.exception))
-        self.assertTrue(self.present(self.runtime_id))
+        self.assertTrue(self.inspected(self.runtime_id)["State"]["Running"])
         self.assertEqual(self.attempt_row()["execution_runtime"], "running")
 
     def test_the_freeze_door_is_still_shut_and_this_one_is_not(self):

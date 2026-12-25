@@ -35,12 +35,16 @@ replay); the closure is said on stderr, and a replay answers the closed Job.
 When the closure cannot be composed (a Run still not terminal, or any refusal)
 the integration stays recorded and stderr names `job finish J` as the exact
 next step, after the refusal's own exits.
+
+0A4 (PushCoin 010): when the target does not prove the accepted candidate (an
+owner merge of other bytes, or kept bytes gone) nothing is recorded and the
+refusal names its exits, filled in: `job complete-run J --run R --message ...`,
+then `job finish J --commit C --repository P`.
 """
 from tools import command_errors
-from baton_v12.exits import attach, exit as _exit
+from baton_v12.exits import attach
 import argparse
 import json
-import shlex
 import sys
 
 from baton_v12.contracts import ContractRefusal
@@ -52,18 +56,19 @@ from tools import instance
 COMMANDS = ("record-integration", "decline-integration")
 
 
-def _missing_candidate(refusal, args):
-    """07H: the kept candidate is gone, so its integration cannot be proved; the owner marks the Run
-    completed with a message (a commit or anything else) instead."""
-    from tools import cli_renames
-    job = cli_renames._job_of_run(["--instance", args.instance], args.job) or "<job>"
-    complete = ["job", "complete-run", job, "--run", args.job, "--instance", args.instance, "--message",
-                "Integrated as " + str(args.commit)]
-    said = command_errors.CommandRefusal(refusal.message + "; the candidate's bytes are no longer kept, so its integration cannot "
-                                         "be proved. Mark the Run completed with your message instead: `"
-                                         + shlex.join(command_errors.installed_argv(complete)) + "`; nothing was recorded")
-    attach(said, [_exit("Complete", command_errors.installed_argv(complete), "mark Run " + args.job + " COMPLETED with your message")])
-    return said
+def _not_proved(refusal, args, job):
+    """07H, 0A4 (PushCoin 010): the target does not prove the accepted candidate -- its kept bytes are gone, or the
+    owner merged other bytes -- so nothing is recorded; the refusal names the exits, filled in: complete the Run with
+    the owner's message, then `job finish J --commit C --repository P` (`job_finish.delivered_elsewhere`)."""
+    from tools import cli_renames, job_finish
+    job = job or cli_renames._job_of_run(["--instance", args.instance], args.job) or "<job>"
+    why = ("the candidate's bytes are no longer kept, so its integration cannot be proved" if getattr(refusal, "candidate_missing", False)
+           else "commit " + str(args.commit) + " does not prove the accepted candidate")
+    said, exits = job_finish.delivered_elsewhere(job, args.job, str(args.commit), args.repository, args.instance,
+                                                 "Integrated as " + str(args.commit))
+    refused = command_errors.CommandRefusal(refusal.message + "; " + why + ". " + said + "; nothing was recorded")
+    attach(refused, exits)
+    return refused
 
 
 def main(argv, *, clock=None, stream=None, job=None):
@@ -102,8 +107,8 @@ def main(argv, *, clock=None, stream=None, job=None):
                                                 operations=_ReadOnly(control), control=control,
                                                 adapter=GitProofAdapter(control, repository=args.repository))
             except ContractRefusal as refusal:
-                if getattr(refusal, "candidate_missing", False):
-                    raise _missing_candidate(refusal, args) from None
+                if getattr(refusal, "proof_refused", False):
+                    raise _not_proved(refusal, args, job) from None
                 raise
         else:
             answer = job_integration.decline(store, args.job, candidate=args.candidate, reason=args.reason, actor=actor,

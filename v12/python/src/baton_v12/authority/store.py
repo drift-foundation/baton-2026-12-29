@@ -514,6 +514,19 @@ class Store:
         self._db.execute(f"RELEASE {name}")
         return {"ok": True, "value": value}
 
+    def replay_refusal(self, operation_id, signature):
+        """090: what `replay` would answer for this identity and signature before running anything, as a READ:
+        (the Refusal it would raise or `None`, whether it would replay a committed result)."""
+        from .identity import check_opaque_id
+
+        check_opaque_id(operation_id,
+                        "every mutating operation needs an operation id, and one")
+        prior = self.operation_row(operation_id)
+        if prior is None:
+            return None, False
+        refusal = _prior_refusal(prior, signature)
+        return refusal, refusal is None
+
     def replay(self, operation_id, signature, action, *, at):
         """Effectively-once over the FULL effective operands.
 
@@ -539,14 +552,9 @@ class Store:
         def body():
             prior = self.operation_row(operation_id)
             if prior is not None:
-                if prior["state"] == "retired":
-                    return {"ok": False, "refusal": Refusal(
-                        json.loads(prior["detail"])["reason"])}
-                if prior["signature"] != signature:
-                    return {"ok": False, "refusal": Refusal(
-                        "operation id was reused for different operands")}
-                if prior["state"] == "refused":
-                    return {"ok": False, "refusal": Refusal(prior["detail"])}
+                refusal = _prior_refusal(prior, signature)
+                if refusal is not None:
+                    return {"ok": False, "refusal": refusal}
                 return {"ok": True, "value": json.loads(prior["result"]),
                         "replayed": True}
             attempt = self._savepoint(action)
@@ -906,3 +914,15 @@ def _check_compatibility(path, recorded, expected_authority_uuid, *, readable=()
             f"the authority at {name_of(path)} is {name_of(uuid)}, not "
             f"{name_of(expected_authority_uuid)}; "
             f"an authority UUID is durable and is never reassigned")
+
+
+def _prior_refusal(prior, signature):
+    """The refusal a journalled identity answers a request with, or `None` when it replays its committed result.
+    RETIREMENT before the signature: see `Store.replay`."""
+    if prior["state"] == "retired":
+        return Refusal(json.loads(prior["detail"])["reason"])
+    if prior["signature"] != signature:
+        return Refusal("operation id was reused for different operands")
+    if prior["state"] == "refused":
+        return Refusal(prior["detail"])
+    return None

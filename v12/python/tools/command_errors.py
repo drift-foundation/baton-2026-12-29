@@ -279,8 +279,7 @@ def exit_lines(error):
         if argv:
             fill = one.get("fill")
             label = job_observation.template_label(fill) if type(fill) is list and fill else job_observation.COMMAND_FACT
-            lines.append(label + shown if shown is not None
-                         else "(this command is withheld: it is not one printable line)")
+            lines.append(label + shown if shown is not None else job_observation.WITHHELD_COMMAND)
     return lines
 
 

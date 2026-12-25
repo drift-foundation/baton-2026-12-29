@@ -401,6 +401,17 @@ class Authority:
         return self._core.holds_capability(participant, capability,
                                            scope=scope)
 
+    def close_refusal(self, participant, operands):
+        """090: the refusal `session(participant).close(operands)` would raise
+        now, or `None`. A READ, performing no transition: a composite operator
+        command checks the close before acting on anything else."""
+        operands = dict(operands)
+        return self._core.close_refusal(operands.pop("work_id"), actor=participant, **operands)
+
+    def request_refusal(self, work_id, request, *, operation_id):
+        """090: the refusal `bind_request` would raise now, or `None`. A READ, journalling nothing."""
+        return self._core.request_refusal(work_id, request, operation_id=operation_id)
+
     def handles_route(self, route, participant):
         """Whether `participant` is a configured handler of `route`: the
         decision a claim on a Work created there would be authorized by,

@@ -125,15 +125,17 @@ def _regarded(authority, document, team):
 
 
 def _history(authority, holders, name):
-    """Every earlier mail post of thread `name` across its (closed) holders, oldest holder first, each message once."""
+    """Every earlier mail post of thread `name` across its (closed) holders, oldest holder first, each message once,
+    with this team's read marks (0BG `mail.read_record`, each once) so a message read there stays read here."""
     from baton_v12 import mail
     seen, held = set(), []
     for work_id in reversed(holders):
         for post in authority.work_discussion(work_id, name)["posts"]:
             row = mail.post_record(name, post["body"])
-            if row is None or (row["message_id"], row["dir"]) in seen:
+            key = (row["message_id"], row["dir"]) if row is not None else ("read", mail.read_record(name, post["body"]))
+            if key[1] is None or key in seen:
                 continue
-            seen.add((row["message_id"], row["dir"]))
+            seen.add(key)
             held.append(post)
     return held
 
@@ -190,7 +192,8 @@ def record(authority, owner, config, document, payload):
                                            recorded=[post["author"], post["recorded_at"]])
         authority.post_work_discussion(owner, work=work_id, thread=name, body=body,
                                        operation_id=derived(request_id, "post"))
-        return dict(work_id=work_id, route=route, continues=continues, copied=len(copied or ()))
+        return dict(work_id=work_id, route=route, continues=continues,
+                    copied=sum(1 for post in copied or () if mail.post_record(name, post["body"]) is not None))
 
     _, created, value = owner_request.bound(
         authority, owner, request_id=request_id, verb=VERB, flags=FLAGS,
@@ -329,7 +332,7 @@ def arrival_order(mailbox):
 
 def run(selector, *, clock, wait=True, outgoing_age=SETTLE_AFTER_SECONDS):
     """Receive every message in `new/`, republish settled `outgoing/` copies and refresh a stale registry entry, under
-    the mailbox lock. [(kind, message_id, state, said)]. Refuses (CommandRefusal with its exit) an instance that does
+    the mailbox lock. [(kind, message_id, state, said)]. It reads nothing (0BG: `mark_listed` is `mail receive`'s). Refuses (CommandRefusal with its exit) an instance that does
     not own its team's mail now, mail not set up, or an unusable mailbox; raises mail.Locked when `wait` is False and
     another process holds the lock."""
     from baton_v12 import mail
@@ -371,6 +374,29 @@ def run(selector, *, clock, wait=True, outgoing_age=SETTLE_AFTER_SECONDS):
     finally:
         os.close(lock)
     return results
+
+
+def mark_listed(selector, results):
+    """0BG (owner 2026-12-25): `mail receive`, once its words are written out (`mail_command.said_received`'s `then`):
+    mark read for this team each incoming message it listed as recorded or already received, on the Job holding its
+    recorded post (`mail.recorded`, from its done/ envelope's thread), so an identical redelivery already in done/ is
+    read too (`mail.mark_read`)."""
+    from baton_v12 import mail
+    from tools import instance, job_capture_command, mail_command
+    mailbox = mail_command._configured(selector, instance.read(instance.selector_path(selector)))["mailbox"]
+    _, owner, opened = job_capture_command._open(selector)
+    with opened as authority:
+        for kind, message_id, state, _ in results:
+            if kind != "in" or state not in ("recorded", "already"):
+                continue
+            try:
+                payload = mail.read_file(os.path.join(mailbox, mail.DONE, mail.message_file(message_id)), mail.MAX_ENVELOPE_BYTES)
+                document = mail.parse_envelope(payload, _team_name) if payload is not None else None
+            except mail.MailRefusal:
+                continue
+            found = mail.recorded(authority, document["thread_id"], message_id, "in") if document else None
+            if found is not None:
+                mail.mark_read(authority, owner, found[0], [message_id])
 
 
 def serving_intake(config_path=None, *, clock=None, stream=None):

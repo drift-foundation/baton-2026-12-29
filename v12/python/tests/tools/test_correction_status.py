@@ -288,7 +288,7 @@ class CorrectionHandoffNeverReadsBlocked(unittest.TestCase):
                 self.assertEqual(model.index_status(doc['job_rows'][0], seen)[0], seen['headline'])
                 if headline == 'WAITING':
                     # The index says the transition, not a capacity wait it is not.
-                    self.assertEqual(model.index_reason(seen), reason if len(reason) <= 48 else reason[:47] + '…')
+                    self.assertEqual(model.index_reason(seen), reason)  # 0BI: whole, never cut
                 for rendered in observation.views(doc):
                     if headline != 'BLOCKED':
                         self.assertNotIn('BLOCKED', rendered)

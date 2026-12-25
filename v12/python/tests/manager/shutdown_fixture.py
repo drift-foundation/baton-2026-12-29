@@ -15,10 +15,13 @@ import time
 from unittest.mock import patch
 
 CONTROLLER = 'v12/python/tools/authoring_enforcement.py'
+# The real clock and sleep, taken before `HeldClock` may stand in for them: journal
+# rows and the fixture's own stalls always run on real time.
+REAL_MONOTONIC, REAL_SLEEP = time.monotonic, time.sleep
 
 
 def _row(name, **data):
-    return dict(event=name, monotonic=time.monotonic(), pid=os.getpid(), thread=threading.get_ident(), **data)
+    return dict(event=name, monotonic=REAL_MONOTONIC(), pid=os.getpid(), thread=threading.get_ident(), **data)
 
 
 def _write(root, row):
@@ -63,6 +66,101 @@ INJECTED_SIGNAL = signal.SIGINT
 ACKNOWLEDGEMENT_SECONDS = 2
 DEFERRED_RECORD = 'signal ' + str(int(INJECTED_SIGNAL))
 CONTROLLER_RECORD = 'signal ' + str(int(signal.SIGTERM))
+
+
+# Job 0B8: A STALL AFTER `defer` IS REACHED ON AN EVENT, NOT BY OUTRUNNING THE DEADLINE.
+# `stuck_cleanup` stalls the first cleanup-window sweep, `stuck_accounting` the workload
+# evidence and `stuck_workload` the workload publication. Each is a bounded step the
+# manager reaches only while its slice of the shutdown budget is open, and that budget
+# ends about 1.75 s after `defer` (cleanup slice ~0.9 s, accounting ~0.25 s after the
+# window). Under `sys.settrace` and a loaded host the manager's own reads, cancellation
+# and accounting before the step could spend the slice, the step was refused as
+# exhausted, and the injection "never happened" (14.8 full run, stuck_cleanup). So the
+# deadline clock is HELD from `defer` until the mode's stall is journaled: it does not
+# move while the manager works, and moves by exactly the time the manager's main thread
+# asks to sleep (the cleanup window's own ticks, poll loops), so every deliberate wait
+# still spends the budget and the window still closes on schedule. The stall then runs
+# under the product's own bound (its alarm is set from the same clock), and the clock
+# resumes real time from where it stood. It is ONE clock for both processes: the
+# controller kills the manager AT the requested deadline, so a manager-only hold would
+# only move the race to that SIGKILL. The manager owns the hold and publishes it in the
+# run root; the controller reads it. The lag removed is journaled and summarised.
+# Job 0BD: the product's bound now ends on this clock, not on a real-time alarm set from
+# it, so neither the progress write nor any work before the stall can time a held step
+# out. The three snapshot modes are held the same way from `defer` until the guard's
+# final publication journals `snapshot_delay`, and are checked by the same `unreached`
+# rules; the product's guard stop asks for that publication and its join waits for it
+# on an event, so the guard-stop slice cannot be spent before the injection.
+HELD_MODES = ('stuck_cleanup', 'stuck_accounting', 'stuck_workload')
+SNAPSHOT_MODES = ('delayed_snapshot', 'snapshot_before', 'stuck_snapshot')
+HELD_MODES += SNAPSHOT_MODES
+
+
+class HeldClock:
+    """A monotonic clock the fixture can hold; real time while not held.
+
+    The process that holds it owns it and publishes its state to `path`; every other
+    process reading the same path follows that state.
+    """
+    def __init__(self, journal, path=None, real=REAL_MONOTONIC, sleep=REAL_SLEEP):
+        self.journal, self.path, self.real, self.real_sleep = journal, path, real, sleep
+        self.lock = threading.Lock()
+        self.lag, self.held, self.owner = 0.0, None, False
+
+    def _state(self):
+        if self.owner or self.path is None:
+            return self.held, self.lag
+        try:
+            state = json.loads(Path(self.path).read_text())
+        except FileNotFoundError:
+            return None, 0.0
+        return state['held'], state['lag']
+
+    def _publish(self):
+        if self.path is not None:
+            from baton_v12 import durable
+            durable.replace(self.path, json.dumps({'held': self.held, 'lag': self.lag}).encode(), mode=0o600)
+
+    def __call__(self):
+        with self.lock:
+            held, lag = self._state()
+            return held if held is not None else self.real() - lag
+
+    def hold(self, at):
+        with self.lock:
+            if self.held is not None:
+                return
+            self.owner, self.held = True, self.real() - self.lag
+            self._publish()
+        self.journal.record('clock_held', at=at, held=self.held)
+
+    def release(self, by):
+        with self.lock:
+            if self.held is None:
+                return
+            before, self.lag = self.lag, self.real() - self.held
+            self.held = None
+            self._publish()
+        self.journal.record('clock_released', by=by, lag=round(self.lag - before, 4))
+
+    def sleep(self, seconds):
+        """Sleep in real time; the owner's main-thread sleep advances a held clock by what it slept."""
+        started = self.real()
+        try:
+            self.real_sleep(seconds)
+        finally:
+            if threading.current_thread() is threading.main_thread():
+                with self.lock:
+                    if self.held is not None:
+                        self.held += min(seconds, max(0, self.real() - started))
+                        self._publish()
+
+
+def signal_safe(clock):
+    """0BD: the product's step alarm reads the deadline clock from a signal handler on the
+    main thread, which may already be inside the clock; its lock must be re-entrant."""
+    clock.lock = threading.RLock()
+    return clock
 
 
 def observed_termination(journal):
@@ -198,6 +296,16 @@ def unreached(mode, events):
     missing = []
     if mode in INJECTIONS and INJECTIONS[mode] not in names:
         missing.append('selected injection ' + INJECTIONS[mode] + ' never happened')
+    if mode in HELD_MODES:
+        if 'clock_held' not in names:
+            missing.append('the manager clock was never held at defer')
+        released = [index for index, row in enumerate(events) if row['event'] == 'clock_released' and row['by'] == INJECTIONS[mode]]
+        if not released:
+            missing.append('the held clock was not released by ' + INJECTIONS[mode])
+        held = names.index('clock_held') if 'clock_held' in names else None
+        stalled = names.index(INJECTIONS[mode]) if INJECTIONS[mode] in names else None
+        if None not in (held, stalled) and released and not held < stalled < released[0]:
+            missing.append('the hold, ' + INJECTIONS[mode] + ' and the release are out of order')
     if 'token_acquire_refused' in names:
         missing.append('token acquisition was refused: ' + next(row['refusal'] for row in events if row['event'] == 'token_acquire_refused'))
     if mode == 'pre_signal':
@@ -326,11 +434,33 @@ def fixture(source, argv):
                 return self.answer(status=1, stderr='Error: No such container: ' + argv[-1])
             return super().__call__(argv, seconds=seconds)
     engine = FakeEngine()
+    clock = HeldClock(journal, root / 'deadline-clock.json')
+    signal_safe(clock)
+    final_publication = threading.Event()
+    class JoinAfterFinalPublication:
+        """0BD: the guard thread, whose join first waits for the delayed final publication
+        the product's own stop request starts; everything else is the thread's."""
+        def __init__(self, thread):
+            self.thread = thread
+        def join(self, timeout=None):
+            final_publication.wait(10)
+            return self.thread.join(timeout)
+        def __getattr__(self, name):
+            return getattr(self.thread, name)
+    real_guard_stop = e.Guard.stop
+    def guard_stop(self, **kwargs):
+        if mode in SNAPSHOT_MODES and not isinstance(self.thread, JoinAfterFinalPublication):
+            self.thread = JoinAfterFinalPublication(self.thread)
+        return real_guard_stop(self, **kwargs)
+    def stall(injection):
+        """The mode's stall, inside the product's bounded step; the held clock resumes as it starts."""
+        event(root, injection)
+        clock.release(injection)
+        REAL_SLEEP(60)
     real_sweep = manager.sweep
     def sweep(*args, **kwargs):
         if mode == 'stuck_cleanup' and phase['cleanup']:
-            event(root, 'stalled_cleanup_sweep')
-            time.sleep(60)
+            stall('stalled_cleanup_sweep')
         answer = real_sweep(*args, **kwargs)
         if mode in ('blocked_sweep', 'unknown') and engine.running and not phase['cleanup']:
             event(root, 'blocked_serving_sweep')
@@ -382,9 +512,11 @@ def fixture(source, argv):
     real_publish = e.publish_guard
     def publish(path, guard):
         event(root, 'snapshot_begin', stopping=guard.stopping.is_set(), finished=guard.finished.is_set(), report=guard.report)
-        if guard.finished.is_set() and mode in ('delayed_snapshot', 'snapshot_before', 'stuck_snapshot'):
+        if guard.finished.is_set() and mode in SNAPSHOT_MODES:
             delay = 60 if mode == 'stuck_snapshot' else (6 if mode == 'delayed_snapshot' else .01)
             event(root, 'snapshot_delay', seconds=delay)
+            clock.release('snapshot_delay')
+            final_publication.set()
             time.sleep(delay)
         real_publish(path, guard)
         event(root, 'snapshot_replaced', finished=guard.finished.is_set())
@@ -392,15 +524,13 @@ def fixture(source, argv):
     real_evidence = baseline._workload_evidence
     def evidence(*args, **kwargs):
         if mode == 'stuck_accounting':
-            event(root, 'stalled_workload_accounting')
-            time.sleep(60)
+            stall('stalled_workload_accounting')
         return real_evidence(*args, **kwargs)
 
     real_workload_publish = baseline._publish
     def workload_publish(path, document):
         if mode == 'stuck_workload':
-            event(root, 'workload_publication_stalled')
-            time.sleep(60)
+            stall('workload_publication_stalled')
         return real_workload_publish(path, document)
 
     real_prepared = single_worker._SingleWorker._prepared
@@ -417,6 +547,8 @@ def fixture(source, argv):
         real_defer(self)
         if mode == 'absent_cleanup':
             inject(self, journal)
+        if mode in HELD_MODES:
+            clock.hold('defer')
 
     real_prepare = e.prepare_manager
     def prepare_manager(control, packet):
@@ -450,6 +582,7 @@ def fixture(source, argv):
         stack.enter_context(patch.object(baseline.Termination, 'defer', defer))
         stack.enter_context(patch.object(e, 'Process', Process))
         stack.enter_context(patch.object(e, 'publish_guard', publish))
+        stack.enter_context(patch.object(e.Guard, 'stop', guard_stop))
         stack.enter_context(patch.object(e, 'prepare_manager', prepare_manager))
         stack.enter_context(patch.object(single_worker._SingleWorker, '_prepared', prepared))
         stack.enter_context(patch.object(stage_execution, 'operations_from', operations))
@@ -457,6 +590,15 @@ def fixture(source, argv):
         stack.enter_context(patch.object(tokens, 'acquire', acquire))
         stack.enter_context(patch.object(manager, 'sweep', sweep))
         stack.enter_context(patch.object(api, 'sweep', sweep))
+        # 0B8: the manager's budget and cleanup window and the controller's deadline read
+        # ONE clock. `Shutdown`, `bounded` and `supervise_process` bind their default
+        # clock at definition, so each is given this one.
+        real_shutdown, real_bounded, real_supervise = e.Shutdown, e.bounded, e.supervise_process
+        stack.enter_context(patch.object(e, 'Shutdown', lambda *args, **kwargs: real_shutdown(*args, clock=clock, **kwargs)))
+        stack.enter_context(patch.object(e, 'bounded', lambda deadline, step: real_bounded(deadline, step, clock)))
+        stack.enter_context(patch.object(e, 'supervise_process', lambda *args, **kwargs: real_supervise(*args, clock=clock, **kwargs)))
+        stack.enter_context(patch.object(time, 'monotonic', clock))
+        stack.enter_context(patch.object(time, 'sleep', clock.sleep))
         return e.main(argv)
 
 

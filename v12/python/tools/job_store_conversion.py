@@ -667,11 +667,20 @@ def _settled(document, status_place, places):
             "`baton-v12-stack status --instance <instance.json> --json --archive all`. "
             "Nothing was changed.")
     _complete(status, status_place)
-    found = runtime_upgrade.unresolved(status)
-    if found:
-        raise ConversionRefusal(
-            "not settled: " + "; ".join(found) + ". A store is converted only "
-            "when nothing is, or may be, executing. Nothing was changed.")
+    if runtime_upgrade.unresolved(status):
+        from baton_v12 import command_line, exits  # 0BN: the working order (`settle_refusal`) as exits
+        own = instance.layout(document["destination"])
+        # Step 3 is a FRESH complete status read by the stopped instance's own build, then this conversion on it.
+        read = instance.own_argv(own, ["status", "--json", "--archive", "all"], document.get("identity"))
+        again = [(instance.own_argv(own, ["stop"], document.get("identity")), "then stop the instance with its own command"),
+                 (["sh", "-c", '"$@" > "$0"', "<status.json>", *read],
+                  "write <status.json>: the stopped instance's complete status by its own build"),
+                 (command_line.argv(["admin", "run-store", "--instance", own["instance"], "convert", "--settled-status",
+                                     "<status.json>"]), "then convert on that status")]
+        prose, order = runtime_upgrade.settle_refusal(status, own, identity=document.get("identity"), again=again,
+                                                      why="A store is converted only when nothing is, or may be, "
+                                                          "executing. Nothing was changed.")
+        raise exits.attach(ConversionRefusal(prose), order)
     at = _instant(status["observed_at"])
     for place in [places["store"]] + [places["store"] + one for one in SUFFIXES
                                       if one != "-shm"]:

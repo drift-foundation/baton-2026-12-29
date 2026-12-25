@@ -62,6 +62,9 @@ def _work_posts(store, authority, job_id):
     works = dict.fromkeys(row["work_id"] for row in main_thread._job(store, job_id))
     for work_id in works:
         for post in authority.work_discussion(work_id)["posts"]:
+            if mail.read_record(post["thread"], post["body"]) is not None:
+                # 0BG (owner 2026-12-25): this team's read mark is a team-level fact, never delivery: no entry.
+                continue
             identity = "work.post:" + digest({"work_id": work_id, "operation_id": post["operation_id"]})[7:]
             record = mail.post_record(post["thread"], post["body"])
             if record is not None:

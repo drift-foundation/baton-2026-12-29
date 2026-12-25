@@ -91,8 +91,11 @@ class Fixture(unittest.TestCase):
         document.update(members)
         return document
 
-    def acknowledge(self, named, name="manager"):
-        """What `job_manager serve` writes once its deployment has composed."""
+    def acknowledge(self, named=None, name="manager"):
+        """What `job_manager serve` writes once its deployment has composed. 0AP: NAMED defaults to the incarnation
+        the recorded manager was started with."""
+        if named is None:
+            named = stack.read_record(self.root, stack.MANAGER)["incarnation"]
         with open(stack.log_path(self.root, name), "a") as writing:
             writing.write(stack.SERVING_ACKNOWLEDGEMENT + repr(named)
                           + " operations='tools.stage_execution:factory'\n")
@@ -127,7 +130,7 @@ class Fixture(unittest.TestCase):
         os.utime(place, (self.published, self.published))
         return place
 
-    def fake_spawn(self, spawned=None, *, publish=True, acknowledge=True):
+    def fake_spawn(self, spawned=None, *, publish=True, acknowledge=True, holding=None):
         """A `_spawn` substitute owning one real process per role.
 
         It does what the real children do that `start` now insists on seeing: a
@@ -141,6 +144,8 @@ class Fixture(unittest.TestCase):
             if spawned is not None:
                 spawned.append((name, argv))
             record = self.record_for(name, self.sleeper(), **(extra or {}))
+            if holding is not None:
+                holding.append(record)
             if name == stack.MANAGER and acknowledge:
                 self.acknowledge(argv[argv.index("--incarnation") + 1])
             if publish and name == stack.PUBLISHER:
@@ -1586,14 +1591,8 @@ class VisibilityLostDuringCleanup(Fixture):
         import io
 
         holding = []
-
-        def fake(root, name, argv, environ, extra=None):
-            record = self.record_for(name, self.sleeper(), **(extra or {}))
-            holding.append(record)
-            return record
-
         stream = io.StringIO()
-        with mock.patch.object(stack, "_spawn", fake):
+        with mock.patch.object(stack, "_spawn", self.fake_spawn(publish=False, holding=holding)):
             looking, signalling, _ = self.goes_blind(0)
             real = stack._proc
 
@@ -1748,6 +1747,55 @@ class ServingAcknowledgement(Fixture):
         self.assertNotIn("ready:", stream.getvalue())
         for name in stack.PROCESSES:
             self.assertIsNone(stack.read_record(self.root, name), name)
+
+    def test_the_publisher_is_started_only_after_the_manager_acknowledges(self):
+        """0AP: the publisher's first read follows the manager's acknowledgement (its pool recorded), so the first
+        published snapshot is never an initializing manager's empty store."""
+        calls, seen = [], []
+        fake = self.fake_spawn(acknowledge=False, publish=True)
+
+        def spawn(root, name, argv, environ, extra=None):
+            if name == stack.PUBLISHER:
+                seen.append(stack.acknowledged(stack.read_record(self.root, stack.MANAGER)))
+            return fake(root, name, argv, environ, extra)
+
+        def sleep(_seconds):
+            calls.append(1)
+            if len(calls) == 3:
+                self.acknowledge()
+
+        with mock.patch.object(stack, "_spawn", spawn):
+            with open(os.devnull, "w") as quiet:
+                self.assertEqual(stack.start(self.root, self.environ, stream=quiet, ready_seconds=0.5, sleep=sleep), 0)
+        self.assertEqual(seen, [True])
+
+    def restarted_manager(self, *, publish_after):
+        """0AP: a publisher already running publishes while a newly started manager is still composing; the
+        manager acknowledges later, and the publisher publishes again only when `publish_after`."""
+        self.record_for(stack.PUBLISHER, self.sleeper())
+        calls = []
+
+        def sleep(_seconds):
+            calls.append(1)
+            if len(calls) == 1:
+                self.publish_snapshot()
+                time.sleep(0.05)
+                self.acknowledge()
+            elif len(calls) == 2 and publish_after:
+                self.publish_snapshot()
+
+        with mock.patch.object(stack, "_spawn", self.fake_spawn(acknowledge=False, publish=False)):
+            with open(os.devnull, "w") as quiet:
+                return stack.start(self.root, self.environ, stream=quiet, ready_seconds=0.5, sleep=sleep)
+
+    def test_a_snapshot_observed_before_the_manager_composed_is_not_readiness(self):
+        with self.assertRaises(stack.StackRefusal) as raised:
+            self.restarted_manager(publish_after=False)
+        self.assertIn("no valid, freshly observed status snapshot was published", str(raised.exception))
+        self.assertIsNone(stack.read_record(self.root, stack.MANAGER))
+
+    def test_the_first_snapshot_observed_after_the_manager_composed_is_readiness(self):
+        self.assertEqual(self.restarted_manager(publish_after=True), 0)
 
     def test_a_previous_runs_acknowledgement_does_not_answer_for_this_start(self):
         """Stale acknowledgement across restart. The line is in the log; it was
@@ -2266,10 +2314,11 @@ class ValidIdleComposition(_stage_case.ServingCase if _stage_case else unittest.
         os.chmod(place, 0o600)
         return place
 
-    def deployment(self):
-        """The accepted document, with the production credential registry."""
+    def deployment(self, *, unbound=False):
+        """The accepted document, with the production credential registry. 0AP: `unbound` is a fresh instance's
+        -- its workers configured, no Job bound yet."""
         registry = self.credential_registry()
-        document = self.composed_document()
+        document = self.unbound_document() if unbound else self.composed_document()
         document["workers"] = [
             dict(one, deployment=dict(one["deployment"],
                                       credential_sources=registry))
@@ -2295,15 +2344,26 @@ class ValidIdleComposition(_stage_case.ServingCase if _stage_case else unittest.
                                clock=clock):
             pass
 
-    def environment(self):
+    def environment(self, *, unbound=False):
         self.empty_stores()
         prepared = dict(os.environ)
         prepared.update({
             "BATON_V12_JOB_STORE": self.job_store,
             "BATON_V12_CONTROL_STORE": self.control_store,
             "BATON_V12_AUTHORITY_UUID": self.config["authority_uuid"],
-            stack.CONFIG_ENV: self.deployment()})
+            stack.CONFIG_ENV: self.deployment(unbound=unbound)})
         return prepared
+
+    def test_a_fresh_instances_first_published_snapshot_lists_its_configured_workers(self):
+        """0AP: workers configured, no Job bound. The publisher starts only after the real manager acknowledged, so
+        the FIRST snapshot it publishes already carries every configured worker."""
+        import io
+        environ = self.environment(unbound=True)
+        stream = io.StringIO()
+        self.assertEqual(stack.start(self.state, environ, stream=stream), 0, stream.getvalue())
+        published = json.loads(stack.snapshot_path(self.state).read_bytes())
+        self.assertEqual(self.worker_ids(published["admission_control"]["workers"]),
+                         self.worker_ids(self.composed_document()["workers"]))
 
     def test_the_real_children_compose_an_empty_configured_stack(self):
         import io
@@ -3437,9 +3497,8 @@ class ThePublishedDocumentCarriesTheWorkers(unittest.TestCase):
     def served(self, fixture):
         """THE MANAGER'S POOL ACTIVATION, standing in (as `installed` stands in for its first control-store open): the
         serving manager's own steps (`stage_execution._resolved`, `_pool_generation`, `scheduler.activate_pool`)
-        record the configured workers in the Job store, where the admission report reads them. The serving manager
-        activates only once a Job is bound or a research worker is configured (`stage_execution`, `idle`); this
-        stands in for that serving instance, not for a fresh idle one, whose pool is not yet recorded."""
+        record the configured workers in the Job store, where the admission report reads them. 0AP: the serving
+        manager records them at start whether or not a Job is bound (`ValidIdleComposition` proves it end to end)."""
         from baton_v12.authority import Authority
         from baton_v12.job_manager import JobStore, admission_drain, scheduler
         from baton_v12.worker_manager import ControlStore

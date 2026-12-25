@@ -1714,6 +1714,21 @@ class AnObservedAgentExitIsNotProgress(unittest.TestCase):
         view = model.job_view(doc, doc["jobs"][0])
         return view, {phase["role"]: phase for phase in view["phases"]}
 
+    def test_a_long_recorded_refusal_is_whole_in_the_model_and_every_view(self):
+        """0BI review r1 (2): a 513-character refusal (a tab among it) is never cut: the headline reason, the phase's
+        reason and the index reason carry it whole, a non-printable character as a space; every view prints it."""
+        doc = self.job()
+        long = "precondition " + "x" * 250 + "\t" + "y" * 249
+        self.assertEqual(len(long), 513)
+        doc["jobs"][0]["stages"][0]["deferral"][0]["message"] = long
+        view, phases = self.seen(doc)
+        sentence = "agent exit observed; conclude refused: " + long.replace("\t", " ")
+        self.assertEqual((view["headline"], view["headline_reason"]), ("BLOCKED", "job-a/implementation: " + sentence))
+        self.assertEqual(phases["implementation"]["reason"], sentence)
+        self.assertEqual(model.index_reason(view), "job-a/implementation: " + sentence)
+        for rendered in views(doc):
+            self.assertIn(long.replace("\t", " ")[-300:], rendered)
+
     def test_the_5f42cf2e_shape_reads_BLOCKED_with_the_recorded_refusal_on_every_surface(self):
         doc = self.job()
         view, phases = self.seen(doc)
@@ -1998,7 +2013,7 @@ class AnExitedAgentIsAHandoff(unittest.TestCase):
             session = job_tui.Session(job_tui.source_from(place))
             test_job_tui.read(session)
             painted = "\n".join(session.frame(24, 160).lines)
-        self.assertRegex(painted, r"impl/1/\?\s+HANDOFF\n +implementation: agent exited 6 min ago; recording its hand-in")
+        self.assertRegex(painted, r"impl/1/\?\s+HANDOFF\n +↳ implementation: agent exited 6 min ago; recording its hand-in")
         self.assertNotIn("PROGRESS", painted)
         self.assertNotIn("BLOCKED", painted)
 
@@ -3445,7 +3460,7 @@ class AdmissionTransitionFromRecordedSnapshots(unittest.TestCase):
         # The headline and the Run word are main's.
         self.assertEqual([self.view(doc)["headline"] for _, doc in steps], ["QUEUED", "UNKNOWN", "UNKNOWN"])
         self.assertEqual([self.tui_row(doc) for _, doc in steps],
-                         ["QUEUED"] + ["UNKNOWN · " + self.CLAIM_ROW[:47] + "…"] * 2)
+                         ["QUEUED"] + ["UNKNOWN · " + self.CLAIM_ROW] * 2)
         for _, doc in steps[1:]:
             phase = self.view(doc)["phases"][0]
             # A claim is a fact, not admission: the row keeps its unknown position.
@@ -3462,7 +3477,7 @@ class AdmissionTransitionFromRecordedSnapshots(unittest.TestCase):
         del bare["jobs"][0]["stages"][0]["claim"]
         self.assertEqual((self.view(doc)["headline"], self.view(doc)["headline_reason"], self.shared_word(doc)),
                          (self.view(bare)["headline"], self.view(bare)["headline_reason"], self.shared_word(bare)))
-        self.assertEqual(self.tui_row(bare), "UNKNOWN · admission evidence missing · job-a/implementati…")
+        self.assertEqual(self.tui_row(bare), "UNKNOWN · admission evidence missing · job-a/implementation")
         self.assertNotIn("claimed by its own offer", "\n".join(self.surfaces(bare)))
 
     def test_RULE_1_a_claim_is_evidence_only_when_canonical_open_unique_and_one_offer(self):
@@ -3546,8 +3561,8 @@ class AdmissionTransitionFromRecordedSnapshots(unittest.TestCase):
                 facts = self.view(doc)["phases"][0]["facts"]
                 self.assertIn("claimed by its own offer (Worker Manager); admit receipt " + word, facts)
                 self.assertFalse(any("absent" in fact for fact in facts), facts)
-                # The 48-character index reason keeps its first 47 characters.
-                self.assertEqual(self.tui_row(doc), "UNKNOWN · " + ("claimed by own offer, admit receipt " + word + " · job-a/implementation")[:47] + "…")
+                # 0BI: the index reason is whole (the model never cuts it; the view wraps it).
+                self.assertEqual(self.tui_row(doc), "UNKNOWN · claimed by own offer, admit receipt " + word + " · job-a/implementation")
                 for text in self.surfaces(doc):
                     self.assertNotIn("admit receipt absent", text)
 
@@ -3557,7 +3572,8 @@ class AdmissionTransitionFromRecordedSnapshots(unittest.TestCase):
         stage = doc["jobs"][0]["stages"][0]
         stage["stage_id"] = "12345678-1234-4234-9234-123456789abc/implementation"
         row = self.tui_row(doc)
-        self.assertTrue(row.startswith("UNKNOWN · claimed by own offer, admit receipt absent · 12…"), row)
+        # 0BI: the explanation first, then the whole stage id -- never cut by the model.
+        self.assertEqual(row, "UNKNOWN · claimed by own offer, admit receipt absent · 12345678-1234-4234-9234-123456789abc/implementation")
         # 0AOb review r1 (5): the monitor keeps the model's whole explanation under the row, not only the cut index text.
         listed = views(doc)[1]
         self.assertIn("claimed by own offer, admit receipt absent", listed)

@@ -1064,6 +1064,35 @@ class Core:
         BOUNDED BY `own`, like every other document operand: 512 members, eight
         levels, exact built-ins only, and no behaviour-bearing container.
         """
+        document, signature = self._request_signature(work_id, request)
+        at = self._now()
+
+        def body():
+            # THE WORK FIRST, so a binding for a Work this authority does not
+            # have refuses before the journal keeps anything.
+            self._work(work_id)
+            return {"kind": "command-request", "work_id": work_id,
+                    "verb": document["verb"], "request": document,
+                    "bound_at": at}
+
+        return self._replay(operation_id, signature, body, at=at)
+
+    def request_refusal(self, work_id, request, *, operation_id):
+        """090: the refusal `bind_request` would raise now, or `None` (it would bind or replay). A READ: the same
+        request rules and journal comparison (`Store.replay_refusal`), nothing journalled."""
+        try:
+            signature = self._request_signature(work_id, request)[1]
+            refusal, replays = self._store.replay_refusal(operation_id, signature)
+            if refusal is not None:
+                raise refusal
+            if not replays:
+                self._work(work_id)
+        except Refusal as refusal:
+            return str(refusal)
+        return None
+
+    def _request_signature(self, work_id, request):
+        """A command request's owned document and its journal signature."""
         check_work_id(work_id)
         document = own(request, what="a command request")
         if type(document) is not dict or not document:
@@ -1076,21 +1105,7 @@ class Core:
         if type(document.get("verb")) is not str or not document["verb"]:
             raise Refusal(
                 "a command request names the verb it is a request for")
-        at = self._now()
-
-        def body():
-            # THE WORK FIRST, so a binding for a Work this authority does not
-            # have refuses before the journal keeps anything.
-            self._work(work_id)
-            return {"kind": "command-request", "work_id": work_id,
-                    "verb": document["verb"], "request": document,
-                    "bound_at": at}
-
-        return self._replay(
-            operation_id,
-            signature_of("bind-request", {"work_id": work_id,
-                                          "request": document}),
-            body, at=at)
+        return document, signature_of("bind-request", {"work_id": work_id, "request": document})
 
     def add_route_handler(self, route, participant):
         _text(route, "a route")
@@ -2799,46 +2814,10 @@ class Core:
         identity, and HOLDING THE ASSIGNMENT IS NOT BY ITSELF AUTHORITY to
         terminalize the Work.
         """
-        check_work_id(work_id)
-        _text(outcome, "an outcome")
-        _text(rationale, "a rationale")
-        if outcome == "satisfied-elsewhere":
-            from .satisfied_elsewhere import attributed, parse
-            cited = parse(rationale, work_id)[1]
-            attributed(cited["kind"], cited["reference"], actor)
-        if expect is not ABSENT:
-            expect = normalize_assignment(expect)
-            # The cut-2 lesson: an identity is compared against the Work it
-            # belongs to or not at all.
-            if expect is not None \
-                    and expect["work_ref"]["work_id"] != work_id:
-                raise Refusal(
-                    f"the supplied assignment names "
-                    f"{name_of(expect['work_ref']['work_id'])} and this close "
-                    f"is for {name_of(work_id)}")
+        expect = self._close_request(work_id, outcome, rationale, actor, expect)
 
         def body():
-            # THE WORK FIRST.  Review [P0]: the capability check ran before
-            # this load, so a close was authorized in the deployment scope
-            # whatever scope the Work belonged to -- an actor granted `close`
-            # only in the Work's own scope was refused, and a
-            # deployment-scoped grant closed a Work in another scope.
-            work = self._work(work_id)
-            from .nomination import work_selection
-            selection = work_selection(self, work_id)
-            if selection is not None and selection["activation"] is None:
-                raise Refusal("pending nomination cannot be closed or withdrawn")
-            decision = self._require_capability(actor, "close", "close",
-                                                scope=work["scope"])
-            if work["status"] != "open":
-                raise Refusal("Job is already closed")
-            live = self.assignment_of(work_id)
-            if live is not None and expect is ABSENT:
-                raise Refusal(
-                    "a close that ends a live assignment must supply its exact "
-                    "assignment identity")
-            if expect is not ABSENT and expect is not None:
-                self._expect(expect)
+            decision, live = self._close_preconditions(work_id, actor, expect)
             if live is not None:
                 # `phase: None` is TERMINAL, not a scheduler state: a closed
                 # Work has no phase at all.
@@ -2854,18 +2833,79 @@ class Core:
             return {"outcome": outcome, "actor": actor, "assignment": live,
                     "decision": decision.as_document()}
 
-        return self._replay(
-            operation_id,
-            signature_of("close", {"work_id": work_id, "outcome": outcome,
-                                   "rationale": rationale, "actor": actor,
-                                   "expect": expect}), body)
+        return self._replay(operation_id, _close_signature(work_id, outcome, rationale, actor, expect), body)
+
+    def close_refusal(self, work_id, *, operation_id, outcome, rationale,
+                      actor, expect=ABSENT):
+        """090: the refusal `close` would raise for these operands now, or
+        `None` (it would close, or replay its committed close). A READ: the
+        same journal comparison (`Store.replay_refusal`), request and state
+        checks `close` runs, with no effect, so a composite command (`job
+        close`) refuses before it ends anything."""
+        try:
+            expect = self._close_request(work_id, outcome, rationale, actor, expect)
+            refusal, replays = self._store.replay_refusal(
+                operation_id, _close_signature(work_id, outcome, rationale, actor, expect))
+            if refusal is not None:
+                raise refusal
+            if not replays:
+                self._close_preconditions(work_id, actor, expect)
+        except Refusal as refusal:
+            return str(refusal)
+        return None
+
+    def _close_request(self, work_id, outcome, rationale, actor, expect):
+        """The close operands' own rules; answers the normalized `expect`."""
+        check_work_id(work_id)
+        _text(outcome, "an outcome")
+        _known_outcome(outcome)
+        _text(rationale, "a rationale")
+        if outcome == "satisfied-elsewhere":
+            from .satisfied_elsewhere import attributed, parse
+            cited = parse(rationale, work_id)[1]
+            attributed(cited["kind"], cited["reference"], actor)
+        if expect is not ABSENT:
+            expect = normalize_assignment(expect)
+            # The cut-2 lesson: an identity is compared against the Work it
+            # belongs to or not at all.
+            if expect is not None \
+                    and expect["work_ref"]["work_id"] != work_id:
+                raise Refusal(
+                    f"the supplied assignment names "
+                    f"{name_of(expect['work_ref']['work_id'])} and this close "
+                    f"is for {name_of(work_id)}")
+        return expect
+
+    def _close_preconditions(self, work_id, actor, expect):
+        """The close's state checks, effect-free; answers (decision, live)."""
+        # THE WORK FIRST.  Review [P0]: the capability check ran before
+        # this load, so a close was authorized in the deployment scope
+        # whatever scope the Work belonged to -- an actor granted `close`
+        # only in the Work's own scope was refused, and a
+        # deployment-scoped grant closed a Work in another scope.
+        work = self._work(work_id)
+        from .nomination import work_selection
+        selection = work_selection(self, work_id)
+        if selection is not None and selection["activation"] is None:
+            raise Refusal("pending nomination cannot be closed or withdrawn")
+        decision = self._require_capability(actor, "close", "close",
+                                            scope=work["scope"])
+        if work["status"] != "open":
+            raise Refusal("Job is already closed")
+        live = self.assignment_of(work_id)
+        if live is not None and expect is ABSENT:
+            raise Refusal(
+                "a close that ends a live assignment must supply its exact "
+                "assignment identity")
+        if expect is not ABSENT and expect is not None:
+            self._expect(expect)
+        return decision, live
 
     def _closed(self, work_id, outcome, rationale):
         """The terminal Work row: `close` and a loaded closed Job (06C `job load`) write it here alone, and its outcome
-        is checked here alone (06C review r2 D). A refusal rolls back the act's savepoint (`_store.replay`), so a close
+        is checked here by `_known_outcome`, the one rule `close` also applies first (06C review r2 D; 090). A refusal rolls back the act's savepoint (`_store.replay`), so a close
         refused here has ended no assignment."""
-        if outcome not in INTAKE_OUTCOMES:
-            raise Refusal(f"unknown outcome {name_of(outcome)}")
+        _known_outcome(outcome)
         self._store.run(
             "UPDATE work SET status = 'closed', phase = NULL, gate = NULL, "
             "outcome = ?, rationale = ? WHERE work_id = ?",
@@ -3106,3 +3146,15 @@ def _optional_text(value, what):
     # bound by the rule here, once, where it is accepted.
     what = label_of(what)
     return check_text(value, what, optional=True)
+
+
+def _known_outcome(outcome):
+    """A Work's terminal outcome is one this authority records (`close`, `close_refusal`, `_closed`)."""
+    if outcome not in INTAKE_OUTCOMES:
+        raise Refusal(f"unknown outcome {name_of(outcome)}")
+
+
+def _close_signature(work_id, outcome, rationale, actor, expect):
+    """The close's journal signature (`close`, `close_refusal`)."""
+    return signature_of("close", {"work_id": work_id, "outcome": outcome, "rationale": rationale, "actor": actor,
+                                  "expect": expect})

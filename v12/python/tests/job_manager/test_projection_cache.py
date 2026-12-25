@@ -352,11 +352,13 @@ class IdleCostIsProportionalToChange(CacheCase):
         self.assertNotIn("controls", kept)
         self.assertNotIn("now", retained)
         observed = self.acts.observe_count
-        started = time.monotonic()
+        # 05P/04L: PROCESS CPU TIME, because the bound below is a CPU bound;
+        # wall-clock time also measured the host's load and failed under it.
+        started = time.process_time()
         rounds = 20
         for _ in range(rounds):
             sweep(self.jobs, self.acts, now=NOW)
-        elapsed = (time.monotonic() - started) / rounds
+        elapsed = (time.process_time() - started) / rounds
         # NO RE-DERIVATION AT ALL: the snapshot object is the retained one and
         # not one canonical observation was re-acquired across 20 idle ticks.
         self.assertIs(getattr(self.jobs, "_projection_snapshot_cache")
@@ -641,7 +643,9 @@ class TheStackSamplerIsOptIn(unittest.TestCase):
         import threading
         from tools.job_manager import STACK_SAMPLES, _stack_sampler
         self.assertIsNone(_stack_sampler({}))
-        path = os.path.join(tempfile.mkdtemp(prefix="v12-sampler-"), "samples.txt")
+        place = tempfile.TemporaryDirectory(prefix="v12-sampler-")
+        self.addCleanup(place.cleanup)       # 0AI: no sampler output left behind
+        path = os.path.join(place.name, "samples.txt")
         busy = threading.Event()
 
         def spin():
@@ -657,6 +661,7 @@ class TheStackSamplerIsOptIn(unittest.TestCase):
         finally:
             busy.set()
             worker.join()
-        text = open(path, encoding="utf-8").read()
+        with open(path, encoding="utf-8") as reading:
+            text = reading.read()
         self.assertTrue(text.startswith("# baton-v12 stack samples: "))
         self.assertIn(":spin:", text)

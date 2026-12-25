@@ -496,6 +496,21 @@ def conversation(answered=False, posts=(), inherited=()):
     return discussion, thread
 
 
+def each_message(session, rows=60, columns=200):
+    """0BK: every message of a Messages tab in list order, as the pane below shows it once selected (one flat string
+    each: its head, then its body)."""
+    session.key("home")
+    said = []
+    while True:
+        painted = session.frame(rows, columns).lines
+        at = next(at for at, line in enumerate(painted) if line and set(line) <= {"-", "="})
+        said.append(" ".join(" ".join(painted[at + 1:-1]).split()))
+        chosen = session.state.message_id
+        session.key("down")
+        if session.state.message_id == chosen:
+            return said
+
+
 class DetailsTabs(tui.Case):
     """09R (owner 2026-12-23): a Run's Details are two tabs: Phases (the list above, the selected phase below) and
     Messages (the Job's whole conversation in time order, each message whole, tagged with the phase it met)."""
@@ -534,27 +549,44 @@ class DetailsTabs(tui.Case):
         tabs = frame.lines[frame.state.detail_tab and 2]
         # 0AF (owner 2026-12-24): the tab's count is the Job's MAIL cell (total/new) from its published mail member.
         self.assertEqual(tabs, "[1 Phases][2 Messages 1/1]")
-        self.assertTrue(frame.pulse, "the Messages label blinks while it has new mail")
-        row, start, end = frame.pulse[0]
-        self.assertEqual(frame.lines[row][start:end], "2 Messages 1/1")
+        self.assertEqual(frame.pulse, (), "0BL (owner 2026-12-25): new mail standing when the TUI opens blinks nothing")
         session.key("tab-2")
         self.assertEqual(session.state.detail_tab, job_tui.MESSAGES)
-        flat = " ".join(" ".join(session.frame(40, 120).lines).split())
-        said = ["#1 2026-11-26 10:05 · baton.slaw · post · main — between phases", "Mind the export path.",
-                "#2 2026-11-26 10:17 · baton.mail · mail from Drift · message " + ASKED_ID + " · thread " + THREAD_ID + " · for us — delivered to 3", "Subject: Export path",
-                "Can you also cover the export path?",
-                "#3 2026-11-26 10:31 · baton.slaw · ruling — during 4 · review", "Keep the old flag."]
-        at = 0
-        for piece in said:
-            found = flat.find(piece, at)
-            self.assertGreaterEqual(found, 0, piece)
-            at = found + len(piece)
-        # Our reply answers the mail: nothing is new, nothing blinks.
+        # 0BK (owner 2026-12-25): a LIST, one row per message in time order -- #, WHEN, FROM → TO (mail: the sending and
+        # the receiving team, never the participant that recorded it), MARK, SUBJECT (a note's first line) -- above the
+        # selected message in full. The tab opens on the newest message new for us.
+        frame = session.frame(40, 120)
+        rows = [" ".join(line.split()) for line in frame.lines[3:7]]
+        self.assertEqual(rows, ["# WHEN FROM → TO MARK SUBJECT",
+                                "1 11-26 10:05 baton.slaw → main between phases Mind the export path.",
+                                "> 2 11-26 10:17 Drift → Baton new · delivered to 3 Export path",
+                                "3 11-26 10:31 baton.slaw → main during 4 · review Keep the old flag."])
+        self.assertEqual(frame.selected, 5)
+        self.assertTrue(frame.lines[7].startswith("-"))
+        self.assertEqual(frame.lines[8:15], ("#2 2026-11-26 10:17 · from Drift to Baton · mail", "Subject: Export path",
+                                             "Message " + ASKED_ID + " · thread " + THREAD_ID + " · recorded by baton.mail",
+                                             "Mark: new · delivered to 3", "", "  Can you also cover the export path?", ""))
+        self.assertTrue(all(len(line) <= 120 for line in frame.lines))
+        self.assertEqual(each_message(session), [
+            "#1 2026-11-26 10:05 · from baton.slaw to main · post Message op-1 · thread main · recorded by baton.slaw Mark: between phases Mind the export path.",
+            "#2 2026-11-26 10:17 · from Drift to Baton · mail Subject: Export path Message " + ASKED_ID + " · thread " + THREAD_ID
+            + " · recorded by baton.mail Mark: new · delivered to 3 Can you also cover the export path?",
+            "#3 2026-11-26 10:31 · from baton.slaw to main · ruling Message main-1 · thread main · recorded by baton.slaw Mark: during 4 · review Keep the old flag."])
+        # 80 columns: every row and the pane fit; a long subject is cut in the list and whole in the pane.
+        narrow = session.frame(24, 80)
+        self.assertTrue(all(job_tui.cells(line) <= 80 for line in narrow.lines), narrow.lines)
+        # Our reply answers the mail: nothing is new, nothing blinks, and the tab opens on the newest message.
         discussion, thread = conversation(answered=True)
         session = self.opened(discussion, thread)
         frame = session.frame(40, 120)
         self.assertEqual(frame.lines[2], "[1 Phases][2 Messages 2/0]")
         self.assertEqual(frame.pulse, ())
+        session.key("tab-2")
+        frame = session.frame(40, 120)
+        self.assertEqual(" ".join(frame.lines[frame.selected].split()), "> 4 11-26 10:31 baton.slaw → main during 4 · review Keep the old flag.")
+        # A mark longer than its column is cut in the list; the pane below says it whole.
+        self.assertIn("3 11-26 10:18 Baton → Drift waiting for Drift · bet… Export path", [" ".join(line.split()) for line in frame.lines])
+        self.assertIn("Mark: waiting for Drift · between phases", each_message(session)[2])
 
     def test_a_message_the_run_never_handled_says_so_on_its_messages_tab(self):
         """09W: the per-message delivery the Messages tab lacked. A message carried by no launch, published to no
@@ -566,12 +598,12 @@ class DetailsTabs(tui.Case):
             job["mail"] = dict(unhandled=[dict(message_id=ASKED_ID, team="Drift")], exits=[])
         session = self.opened(*conversation(), exchange=exchange, shaped=shaped)
         session.key("tab-2")
-        flat = " ".join(" ".join(session.frame(40, 160).lines).split())
-        self.assertIn("mail from Drift · message " + ASKED_ID + " · thread " + THREAD_ID + " · for us · not handled by this Run (holds " + job_observation.INTEGRATE + ") — between phases", flat)
-        self.assertEqual(flat.count("not handled by this Run"), 1)
+        said = each_message(session)
+        self.assertIn("Mark: new · not handled by this Run (holds " + job_observation.INTEGRATE + ") · between phases", said[1])
+        self.assertEqual(" ".join(said).count("not handled by this Run"), 1)
         session = self.opened(*conversation())
         session.key("tab-2")
-        self.assertNotIn("not handled", " ".join(session.frame(40, 160).lines))
+        self.assertNotIn("not handled", " ".join(each_message(session)))
 
     def test_each_message_says_its_thread_its_turn_and_how_it_reached_each_attempt(self):
         """09W: each mail message names its thread and its turn (for us, waiting for the other team, answered; closes
@@ -581,9 +613,11 @@ class DetailsTabs(tui.Case):
         exchange["stages"][0]["attempts"][1].update(delivered=[], published=[ASKED_ID], handled=[ASKED_ID])
         session = self.opened(*conversation(answered=True), exchange=exchange)
         session.key("tab-2")
-        flat = " ".join(" ".join(session.frame(40, 200).lines).split())
-        self.assertIn("mail from Drift · message " + ASKED_ID + " · thread " + THREAD_ID + " · answered — published to 3, handled by 3", flat)
-        self.assertIn("mail to Drift · message " + ANSWER_ID + " · thread " + THREAD_ID + " · waiting for Drift", flat)
+        said = each_message(session)
+        self.assertIn("from Drift to Baton · mail Subject: Export path Message " + ASKED_ID + " · thread " + THREAD_ID
+                      + " · recorded by baton.mail Mark: answered · published to 3, handled by 3", said[1])
+        self.assertIn("from Baton to Drift · mail Subject: Export path Message " + ANSWER_ID + " · thread " + THREAD_ID
+                      + " · recorded by baton.mail Mark: waiting for Drift · between phases", said[2])
         closing = _mail("44444444-4444-4444-8444-444444444444", "2026-11-26T10:19:00.000Z", "in", "Done, closing.")
         closing["body"] = closing["body"].replace('"closes":false', '"closes":true')
         reopen = _mail("55555555-5555-4555-8555-555555555555", "2026-11-26T10:40:00.000Z", "in", "One more thing.")
@@ -591,9 +625,9 @@ class DetailsTabs(tui.Case):
         self.assertIsNotNone(mail.post_record(closing["thread"], closing["body"]))
         session = self.opened(*conversation(answered=True, posts=[closing, reopen]))
         session.key("tab-2")
-        flat = " ".join(" ".join(session.frame(40, 200).lines).split())
-        self.assertIn("· for us · closes the thread", flat)
-        self.assertIn("· for us · reopens the thread", flat)
+        flat = " ".join(each_message(session))
+        self.assertIn("Mark: new · closes the thread ·", flat)
+        self.assertIn("Mark: new · reopens the thread ·", flat)
 
     def test_the_count_is_the_published_mail_member(self):
         """0AF (owner 2026-12-24): the TUI has no role in mail: its Messages tab count is the Job's published mail
@@ -612,9 +646,9 @@ class DetailsTabs(tui.Case):
         held = session.view.job(session.state.job_id)
         self.assertEqual(job_tui.message_counts(session.view, held), dict(total=1, new=0, waiting=0))
         session.key("tab-2")
-        flat = " ".join(" ".join(session.frame(40, 200).lines).split())
-        self.assertIn("mail from Drift · message " + ASKED_ID + " · thread " + THREAD_ID + " — delivered to 3", flat)
-        self.assertNotIn("for us", flat)
+        flat = " ".join(each_message(session))
+        self.assertIn("Message " + ASKED_ID + " · thread " + THREAD_ID + " · recorded by baton.mail Mark: delivered to 3", flat)
+        self.assertNotIn("Mark: new", flat)
 
     def test_a_reader_that_cannot_read_posts_says_so_and_keeps_the_rest(self):
         discussion, thread = conversation()
@@ -637,9 +671,9 @@ class DetailsTabs(tui.Case):
         session = self.opened(discussion, thread)
         self.assertEqual(session.frame(40, 120).lines[2], "[1 Phases][2 Messages 1/1]")
         session.key("tab-2")
-        flat = " ".join(" ".join(session.frame(60, 160).lines).split())
-        self.assertIn("#1 2026-11-26 09:00 · baton.slaw · inherited from an earlier Run · ruling — between phases", flat)
-        self.assertIn("Standing guidance from the first Run.", flat)
+        said = each_message(session)
+        self.assertEqual(said[0], "#1 2026-11-26 09:00 · from baton.slaw to main · inherited from an earlier Run · ruling Message old-1 · thread main"
+                         " · recorded by baton.slaw Mark: between phases Standing guidance from the first Run.")
 
     def test_phase_facts_and_tags_come_only_from_each_attempts_own_evidence(self):
         # The review's episode opens with its phase's submission (10:00): no time of an episode, offer or acceptance
@@ -652,17 +686,17 @@ class DetailsTabs(tui.Case):
                          [["worker-impl-1", "—", "8m 12s"], ["worker-review-1", "—", "8m 12s"],
                           ["worker-impl-2", "11-26 10:21", "8m 12s"], ["worker-review-2", "11-26 10:30", "8m 12s"]])
         session.key("tab-2")
-        flat = " ".join(" ".join(session.frame(60, 160).lines).split())
-        self.assertIn("baton.slaw · post · main — between phases Mind the export path.", flat)
-        self.assertIn("baton.slaw · post · main — between phases After the review ran.", flat, "27 minutes after the review ended")
+        flat = " ".join(each_message(session))
+        self.assertIn("from baton.slaw to main · post Message op-1 · thread main · recorded by baton.slaw Mark: between phases Mind the export path.", flat)
+        self.assertIn("Mark: between phases After the review ran.", flat, "27 minutes after the review ended")
         # Without the invocation evidence nothing is "during" and nothing started; the launch delivery still tells.
         session = self.opened(*conversation(), invoked=False)
         cells = {one["number"]: one["cells"] for one in job_tui._steps(session.view, session.view.job(session.state.job_id))[0]}
         self.assertEqual([cells[number][3] for number in (1, 2, 3, 4)], ["—"] * 4)
         session.key("tab-2")
-        flat = " ".join(" ".join(session.frame(60, 160).lines).split())
-        self.assertIn("mail from Drift · message " + ASKED_ID + " · thread " + THREAD_ID + " · for us — delivered to 3", flat)
-        self.assertIn("ruling — between phases", flat)
+        flat = " ".join(each_message(session))
+        self.assertIn("Message " + ASKED_ID + " · thread " + THREAD_ID + " · recorded by baton.mail Mark: new · delivered to 3", flat)
+        self.assertIn("ruling Message main-1 · thread main · recorded by baton.slaw Mark: between phases", flat)
         self.assertNotIn("during", flat)
         # No worker or time on record: "—"; a provider time the pane shows fills TOOK (`provider ran 3m30s`).
         session = self.opened_unmeasured(*conversation(), recorded())
@@ -734,59 +768,90 @@ class DetailsTabs(tui.Case):
             session.key(key)
             self.assertEqual(session.state.screen, screen, key)
 
-    def test_the_pane_takes_vim_keys_and_searches_both_ways_round_the_ends(self):
+    def test_the_list_selects_the_pane_takes_vim_keys_and_search_sweeps_every_message(self):
+        """0BK (owner 2026-12-25): as on the Phases tab, the moves select a message in the list and Enter gives the
+        focus to the selected message below, whose pane takes the vim keys (] and [: the next or previous message);
+        / n N search every message from either, selecting the message each match is in."""
         many = [{"seq": 10 + index, "thread": "main", "author": "baton.prompt", "recorded_at": "2026-11-26T11:%02d:00.000Z" % index,
-                 "body": "note %d\nline two of note %d\nline three" % (index, index)} for index in range(30)]
+                 "body": "note %d\nline two of note %d\nline three" % (index, index) if index else "\n".join("long %d" % line for line in range(40))}
+                for index in range(30)]
         discussion, thread = conversation(posts=many)
         session = self.opened(discussion, thread)
         session.key("tab-2")
-        session.frame(12, 100)
-        self.assertIsNone(session.state.messages_at, "Messages open at the newest message")
+        frame = session.frame(16, 100)
+        asked = (ASKED_ID, "2026-11-26T10:17:00.000Z")
+        self.assertEqual((session.state.focus, session.state.message_id), ("list", asked), "the newest message new for us")
+        self.assertIn("↑↓ message  Enter read it", frame.lines[-1])
+        session.key("down")
+        self.assertEqual(session.state.message_id, ("main-1", "2026-11-26T10:31:00.000Z"), "the next message in time order")
+        session.key("end")
+        self.assertEqual(session.state.message_id[1], "2026-11-26T11:29:00.000Z")
+        session.key("g")
+        self.assertEqual(session.state.message_id, ("op-1", "2026-11-26T10:05:00.000Z"), "g: the first")
+        session.key("pgdn")
+        self.assertGreater(session.state.message_at, 1)
+        # The long note, read in its pane: Enter, then vim's keys over its lines.
+        for _ in range(40):
+            if session.state.message_id[1] == "2026-11-26T11:00:00.000Z":
+                break
+            session.key("down" if session.state.message_id[1] < "2026-11-26T11:00:00.000Z" else "up")
+        session.key("open")
+        frame = session.frame(16, 100)
+        self.assertEqual(session.state.focus, "pane")
+        self.assertIn("Esc list", session.frame(16, 200).lines[-1])
+        self.assertTrue(frame.lines[frame.selected].startswith("> 4 "), frame.lines)
+        session.key("down")
+        self.assertEqual(session.state.messages_at, (0, 1), "j: one line")
+        session.key("half-down")
+        self.assertGreater(session.state.messages_at, (0, 1))
+        session.key("end")
+        end = session.state.messages_at
+        self.assertGreater(end, (0, 20), "G: the last window of the message")
+        self.assertIn("long 39", session.frame(16, 100).lines[-2])
         for key in ("g", "g"):
             session.key(key)
-        self.assertEqual(session.state.messages_at, (0, 0), "gg: the top")
+        self.assertEqual(session.state.messages_at, (0, 0), "gg: its top")
         session.key("next-section")
-        self.assertEqual(session.state.messages_at, (1, 0), "]: the next message")
-        session.key("half-down")
-        half = session.state.messages_at
-        self.assertGreater(half, (1, 0))
-        session.key("half-up")
-        self.assertEqual(session.state.messages_at, (1, 0))
+        self.assertEqual((session.state.message_at, session.state.messages_at), (4, (0, 0)), "]: the next message")
         session.key("previous-section")
-        self.assertEqual(session.state.messages_at, (0, 0))
-        session.key("pgdn")
-        self.assertGreater(session.state.messages_at, (0, 0))
+        self.assertEqual(session.state.message_at, 3, "[: the previous message")
+        session.key("back")
+        self.assertEqual((session.state.screen, session.state.focus), (job_tui.DETAIL, "list"), "Esc: back to the list")
+        # / from the list: every message is searched; the match's message is selected and the match highlighted.
         session.key("end")
-        self.assertIsNone(session.state.messages_at, "G: the end, following new messages")
-        # / searches down: from the end it wraps to the top, and says so; matches are highlighted.
         session.key("search")
         for char in "drift":
             session.key("text:" + char)
         session.key("open")
-        frame = session.frame(12, 100)
+        frame = session.frame(16, 100)
+        self.assertEqual(session.state.message_id, asked, "the match's message")
+        self.assertEqual(session.state.focus, "list")
         self.assertIn("search hit BOTTOM, continuing at TOP", frame.lines[-2])
         self.assertIn("J jobs  W workers  ? help", frame.lines[-1], "the wrap notice sits above the key line")
         self.assertTrue(frame.highlights, "the matches are highlighted")
         row, start, end = frame.highlights[0]
         self.assertEqual(frame.lines[row][start:end].lower(), "drift")
-        found = session.state.messages_at
-        session.key("next")
-        self.assertNotEqual(session.state.messages_at, found, "n: the next match")
-        # N goes back up; n and N go on from the last match, not the window, so every match is visited in turn
-        # (one near the end, where the window cannot scroll it to the top, is passed, never repeated).
-        session.key("previous")
-        self.assertEqual(session.state.messages_at, found)
         session.key("search")
         for char in "line three":
             session.key("text:" + char)
         session.key("open")
         visited, wrapped = [], False
-        for _ in range(31):
-            visited.append(session.state.pane_match)
+        for _ in range(30):
+            visited.append((session.state.message_id, session.state.pane_match[1]))
             session.key("next")
             wrapped = wrapped or "search hit BOTTOM" in session.state.message
-        self.assertEqual(len(set(visited)), 30, "each of the 30 matches once")
+        self.assertEqual(len(set(visited)), 29, "each of the 29 matches once, each in its own message")
+        self.assertEqual(len({one[0] for one in visited}), 29)
         self.assertTrue(wrapped)
+        found = session.state.pane_match
+        session.key("next")
+        session.key("previous")
+        self.assertEqual(session.state.pane_match, found, "N goes back up")
+        # From a message's pane too.
+        session.key("open")
+        session.key("previous")
+        self.assertEqual(session.state.focus, "pane")
+        self.assertNotEqual(session.state.pane_match, found)
         # ? is Help, in a focused pane too (copilot 2026-12-23); Esc returns to the pane.
         session.key("help")
         self.assertEqual(session.state.screen, job_tui.HELP_PAGE)
@@ -796,11 +861,134 @@ class DetailsTabs(tui.Case):
         for char in "zzz":
             session.key("text:" + char)
         session.key("open")
-        lines = session.frame(12, 100).lines
+        lines = session.frame(16, 100).lines
         self.assertEqual((lines[-2], "J jobs  W workers  ? help" in lines[-1]), ("Pattern not found: zzz", True))
-        # Esc leaves the Details: no list sits under the Messages pane.
+        # Esc: the list, then the Job list.
+        session.key("back")
         session.key("back")
         self.assertEqual(session.state.screen, job_tui.LIST)
+
+    def test_a_selected_message_stays_selected_and_a_vanished_one_says_so(self):
+        """0BK: the selection is the message's identity: newer mail keeps it; a message no longer in the reading is
+        one row saying so until the operator moves."""
+        session = self.opened(*conversation())
+        session.key("tab-2")
+        session.frame(30, 120)
+        asked = session.state.message_id
+        later = _mail("66666666-6666-4666-8666-666666666666", "2026-11-26T11:00:00.000Z", "in", "Another one.")
+        session.discussion_source = lambda work_id, job_id=None: conversation(posts=[later])[0]
+        tui.read(session)
+        frame = session.frame(30, 120)
+        self.assertEqual(session.state.message_id, asked, "newer mail does not move the selection")
+        self.assertIn("Can you also cover the export path?", " ".join(frame.lines))
+        session.discussion_source = lambda work_id, job_id=None: dict(conversation()[0], posts=conversation()[0]["posts"][:1])
+        tui.read(session)
+        frame = session.frame(30, 120)
+        self.assertTrue(frame.lines[frame.selected].endswith(job_tui.ABSENT), frame.lines)
+        session.key("up")
+        self.assertEqual(session.state.message_id, ("op-1", "2026-11-26T10:05:00.000Z"))
+
+    def test_a_work_message_shows_its_destination_its_own_text_and_its_recorded_thread(self):
+        """0BK review r1: a clarification request is FROM its author TO its recorded destination, its SUBJECT the first
+        line of its text (never a member's name); each message names the thread it was recorded in -- the Run's own,
+        or an inherited entry's earlier Run's (`main_thread.identity`)."""
+        from baton_v12.job_manager import main_thread
+        old = {"message_id": "old-1", "job_id": "job-old", "author": "baton.slaw", "recorded_at": "2026-11-26T09:00:00.000Z",
+               "kind": "ruling", "body": "Standing guidance."}
+        discussion, thread = conversation(inherited=[old])
+        thread["entries"].append({"message_id": "req-1", "job_id": RUN, "thread_id": "main-run", "author": "baton.impl", "destination": "baton.rvpc",
+                                  "recorded_at": "2026-11-26T10:40:00.000Z", "kind": "clarification-request",
+                                  "body": {"body": "Which API version?\nThe old or the new one."}})
+        session = self.opened(discussion, thread)
+        session.key("tab-2")
+        frame = session.frame(40, 160)
+        self.assertIn("5 11-26 10:40 baton.impl → baton.rvpc between phases Which API version?", [" ".join(line.split()) for line in frame.lines])
+        said = each_message(session)
+        self.assertIn("#5 2026-11-26 10:40 · from baton.impl to baton.rvpc · clarification-request Message req-1 · thread main-run", said[4])
+        self.assertIn("Message old-1 · thread " + main_thread.identity("job-old") + " ·", said[0])
+
+    def test_search_reads_the_list_rows_and_cells_fit_the_screen(self):
+        """0BK review r1: `/` finds what a list row shows (FROM → TO); a fullwidth subject is fitted by display cells
+        at 80 columns; an authored control character is shown, never sent to the terminal."""
+        wide = _mail("77777777-7777-4777-8777-777777777777", "2026-11-26T10:50:00.000Z", "in", "Wide.")
+        wide["body"] = wide["body"].replace("Subject: Export path", "Subject: " + "全" * 40 + "\x1b[2Kold")
+        session = self.opened(*conversation(posts=[wide]))
+        session.key("tab-2")
+        session.key("home")
+        for char in "drift → baton":
+            session.key("text:" + char) if session.state.editing else (session.key("search"), session.key("text:" + char))
+        session.key("open")
+        frame = session.frame(24, 80)
+        self.assertEqual(session.state.message_id, (ASKED_ID, "2026-11-26T10:17:00.000Z"), session.state.message)
+        self.assertTrue(any(frame.lines[row][start:end].lower() == "drift → baton" for row, start, end in frame.highlights), frame.highlights)
+        session.key("end")
+        frame = session.frame(24, 80)
+        self.assertTrue(all(job_tui.cells(line) <= 80 for line in frame.lines), [job_tui.cells(line) for line in frame.lines])
+        self.assertFalse(any("\x1b" in line for line in frame.lines))
+        self.assertIn("\\x1b[2Kold", " ".join(frame.lines))
+
+    def test_a_page_moves_by_the_rows_shown_and_an_unread_reading_is_not_called_empty(self):
+        many = [{"seq": 10 + index, "thread": "main", "author": "baton.prompt", "recorded_at": "2026-11-26T11:%02d:00.000Z" % index,
+                 "body": "note %d" % index} for index in range(30)]
+        session = self.opened(*conversation(posts=many))
+        session.key("tab-2")
+        session.key("home")
+        frame = session.frame(24, 80)
+        session.key("pgdn")
+        shown = len([line for line in frame.lines if line[:2] in ("> ", "  ") and line[2:3].isdigit()])
+        self.assertEqual(session.state.message_at, shown, "one page: the rows the list shows")
+        # A reader that cannot read the posts (and no main thread yet) says so; it never says there are none.
+        session = self.opened(*conversation())
+        session.discussion_source = None
+        session.thread_source = None
+        tui.read(session)
+        session.key("tab-2")
+        text = "\n".join(session.frame(40, 120).lines)
+        self.assertIn("No messages shown: see above.", text)
+        self.assertNotIn("No messages or posts on this Job yet.", text)
+
+    def test_r2_frame_without_a_view_paints_every_screen(self):
+        """0BK review r2: the public `frame` without `view` composes its own (no local shadows `listed`)."""
+        session = self.opened(*conversation())
+        for screen in (job_tui.LIST, job_tui.DETAIL):
+            state = dataclasses.replace(session.state, screen=screen, detail_tab=job_tui.MESSAGES)
+            painted = job_tui.frame(dataclasses.replace(state, pane_query="drift"), session.snapshot, self.clocks.now, self.clocks.wall, 30, 120)
+            self.assertEqual(len(painted.lines), 30, screen)
+
+    def test_r2_search_reads_the_row_as_painted_and_highlights_by_display_cells(self):
+        """0BK review r2: `/` finds the text a list row shows (its cut included), and curses gets each highlight
+        at its display-cell column."""
+        long = {"seq": 9, "thread": "main", "author": "baton.prompt", "recorded_at": "2026-11-26T11:00:00.000Z",
+                "body": "A very long message about the export path and every one of its consequences for the release"}
+        session = self.opened(*conversation(posts=[long]))
+        session.key("tab-2")
+        session.key("home")
+        frame = session.frame(24, 80)
+        shown = next(line for line in frame.lines if "A very long" in line)
+        query = shown[shown.index("A very long"):].rstrip()[-12:]
+        self.assertTrue(query.endswith("…"), shown)
+        session.key("search")
+        for char in query:
+            session.key("text:" + char)
+        session.key("open")
+        frame = session.frame(24, 80)
+        self.assertNotIn("Pattern not found", frame.lines[-2])
+        self.assertEqual(session.state.message_id[1], "2026-11-26T11:00:00.000Z")
+        from tests.tools.test_job_tui import TabBar
+        painted = job_tui.Frame(("界界HELLO",), None, session.state, highlights=((0, 2, 7),))
+        window = TabBar.Window(1)
+        job_tui.paint(window, painted, 80, TabBar.Terminal)
+        self.assertIn((0, 4, "HELLO"), [one[:3] for one in window.overpainted], "column 4: two wide characters before it")
+
+    def test_mail_names_the_sending_and_receiving_teams(self):
+        """0BK: FROM and TO of mail are the teams its header names (`mail.message_facts`); a header that does not say
+        keeps the record's other side."""
+        from baton_v12 import mail
+        post = _mail(ASKED_ID, "2026-11-26T10:17:00.000Z", "in", "Hello")
+        record, header, body = mail.post_parts(post["thread"], post["body"])
+        self.assertEqual(mail.message_facts(record, header), dict(sender="Drift", receiver="Baton", subject="Export path"))
+        self.assertEqual(mail.message_facts(record, "garbled"), dict(sender="Drift", receiver=None, subject=None))
+        self.assertEqual(mail.message_facts(dict(record, dir="out"), ""), dict(sender=None, receiver="Drift", subject=None))
 
     def test_the_instance_reader_reads_the_jobs_discussion_read_only(self):
         from tools import job_status
@@ -831,11 +1019,13 @@ class DetailsTabs(tui.Case):
         session = self.opened(discussion, thread)
         session.key("tab-2")
         with mock.patch.object(mail, "post_parts", wraps=mail.post_parts) as split, \
-                mock.patch.object(job_tui, "_message_tag", wraps=job_tui._message_tag) as tagged:
+                mock.patch.object(job_tui, "_message_block", wraps=job_tui._message_block) as laid, \
+                mock.patch.object(job_tui, "_step_line", wraps=job_tui._step_line) as rows:
             frame = session.frame(24, 100)
-        shown = len([line for line in frame.lines if line.startswith("#")])
         self.assertLessEqual(split.call_count, len(discussion["posts"]), "each post is split once per reading")
-        self.assertLessEqual(tagged.call_count, shown + 1, "only the messages in the window are laid out")
+        # 0BK: only the selected message is laid out in full, and only the list rows in the window are formatted.
+        self.assertEqual(laid.call_count, 1, "only the selected message is laid out")
+        self.assertLessEqual(rows.call_count, len([line for line in frame.lines if line[:2] in ("  ", "> ")]) + 1)
         with mock.patch.object(mail, "post_parts", wraps=mail.post_parts) as split, \
                 mock.patch.object(mail, "post_record", wraps=mail.post_record) as classified, \
                 mock.patch.object(job_tui, "_message_tag", wraps=job_tui._message_tag) as tagged, \
@@ -884,24 +1074,24 @@ class DetailsTabs(tui.Case):
             exchange["stages"][1]["attempts"][1]["ended_at"] = ended
             session = self.opened(*conversation(posts=[later]), exchange, shaped=shaped)
             session.key("tab-2")
-            flat = " ".join(" ".join(session.frame(60, 160).lines).split())
-            return flat[flat.index("baton.slaw · post · main — ", flat.index("Keep the old flag.")):flat.index("Long after.")]
+            said = next(one for one in each_message(session) if one.endswith("Long after."))
+            return said[said.index("Mark: ") + len("Mark: "):said.index(" Long after.")]
         # No invocation end: a completed or cancelled review is over; only one with no terminal record still runs.
-        self.assertEqual(tag("completed"), "baton.slaw · post · main — between phases ")
-        self.assertEqual(tag("cancelled"), "baton.slaw · post · main — between phases ")
-        self.assertEqual(tag("running"), "baton.slaw · post · main — during 4 · review ")
+        self.assertEqual(tag("completed"), "between phases")
+        self.assertEqual(tag("cancelled"), "between phases")
+        self.assertEqual(tag("running"), "during 4 · review")
         # The attempt's terminal record ends it at its recorded instant.
-        self.assertEqual(tag("running", ended="2026-11-26T11:00:00.000Z"), "baton.slaw · post · main — between phases ")
-        self.assertEqual(tag("running", ended="2026-11-26T11:02:00.000Z"), "baton.slaw · post · main — during 4 · review ")
+        self.assertEqual(tag("running", ended="2026-11-26T11:00:00.000Z"), "between phases")
+        self.assertEqual(tag("running", ended="2026-11-26T11:02:00.000Z"), "during 4 · review")
         # 09U: the exchange's terminal record ends it too: answering, its terminal answered with disposition
         # completed, its runtime destroyed, and no invocation end -- each record alone, and all together.
         answered = {"ending": "answered", "answered": ["describe", "work"], "disposition": "completed", "fault_code": None}
-        self.assertEqual(tag("answering"), "baton.slaw · post · main — during 4 · review ", "no terminal record yet")
-        self.assertEqual(tag("answering", terminal=answered), "baton.slaw · post · main — between phases ")
-        self.assertEqual(tag("answering", terminal={"ending": "faulted", "fault_code": "agent"}), "baton.slaw · post · main — between phases ")
-        self.assertEqual(tag("answering", runtime="destroyed"), "baton.slaw · post · main — between phases ")
-        self.assertEqual(tag("answering", terminal=answered, runtime="destroyed"), "baton.slaw · post · main — between phases ")
-        self.assertEqual(tag("answering", runtime="running"), "baton.slaw · post · main — during 4 · review ")
+        self.assertEqual(tag("answering"), "during 4 · review", "no terminal record yet")
+        self.assertEqual(tag("answering", terminal=answered), "between phases")
+        self.assertEqual(tag("answering", terminal={"ending": "faulted", "fault_code": "agent"}), "between phases")
+        self.assertEqual(tag("answering", runtime="destroyed"), "between phases")
+        self.assertEqual(tag("answering", terminal=answered, runtime="destroyed"), "between phases")
+        self.assertEqual(tag("answering", runtime="running"), "during 4 · review")
 
     def test_every_attempt_kind_ends_by_the_one_attempt_ended_at(self):
         # 09U: one reading for a producer's and a review's attempt alike: the invocation's end, else the terminal record.
@@ -1044,7 +1234,7 @@ class DetailsTabs(tui.Case):
         self.assertIsNotNone(saved)
         # The saved match records (tab, phase, d, the pane's rendered content, its section count).
         held = lambda: session.view.job(session.state.job_id)
-        content = lambda: job_tui._detail_page(session.state, session.view, held(), 14, 100, [])["pane content"]
+        content = lambda: job_tui._detail_page(session.state, session.view, held(), 14, 100, [])["search identity"][3]
         tags = lambda: [job_tui._message_tag(mark) for mark in job_tui._message_marks(job_tui._message_items(session.view, held())[0], job_tui._steps(session.view, held())[0])[0]]
         self.assertEqual(content(), saved[0][3])
         shown, count = tags(), len(tags())

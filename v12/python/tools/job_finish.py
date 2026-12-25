@@ -879,22 +879,30 @@ def _finish_candidate(pin, job, runs, args, authority, selector, searched, given
         # 2026-12-18): finish never ends or declines a Run itself; the owner
         # completes the Run with a message, then finish closes the Job.
         repository, commit = given or landed
-        again = ["job", "finish", job, "--commit", commit, "--repository", repository, "--instance", selector["path"]]
-        if unfinished[0][1]:
-            ended = job_command.unfinished_exits(pin, selector["path"], unfinished)
-        else:
-            complete = ["job", "complete-run", job, "--run", run, "--instance", selector["path"], "--message", "Delivered on main at " + commit]
-            ended = [_exit("Complete", command_errors.installed_argv(complete), "mark Run " + run + " COMPLETED, citing the commit")]
-        refusal = command_errors.CommandRefusal(
-            "Job " + job + " cannot be finished as integrated: " + why + ". If " + commit + " delivered the Job, make Run " + run
-            + " terminal (`" + shlex.join(ended[0]["command"]) + "`), then finish it (`"
-            + shlex.join(command_errors.installed_argv(again)) + "`); nothing was done")
-        attach(refusal, ended + [_exit("Finish", command_errors.installed_argv(again), "then close the Job satisfied-elsewhere and archive it")])
+        ended = job_command.unfinished_exits(pin, selector["path"], unfinished) if unfinished[0][1] else None
+        said, exits = delivered_elsewhere(job, run, commit, repository, selector["path"], ELSEWHERE + commit, ended)
+        refusal = command_errors.CommandRefusal("Job " + job + " cannot be finished as integrated: " + why + ". " + said + "; nothing was done")
+        attach(refusal, exits)
         raise refusal
     _missing_commit(job, why, searched, selector["path"], (pin, unfinished))
 
 
 ELSEWHERE = "Delivered on main at "
+
+
+def delivered_elsewhere(job, run, commit, repository, place, message, ended=None):
+    """0A4 (PushCoin 010): commit C in repository P holds other bytes than Run R's reviewed candidate (an owner merge,
+    a host fix, an edited batch), so its integration cannot be proved. The two exits, filled in: make R terminal
+    (`ended`, else `job complete-run J --run R --message <message>`), then `job finish J --commit C --repository P`,
+    which closes the Job satisfied-elsewhere and archives it. `(sentence, exits)`; shared by `job finish` and
+    `job record-integration`."""
+    if not ended:
+        complete = ["job", "complete-run", job, "--run", run, "--instance", place, "--message", message]
+        ended = [_exit("Complete", command_errors.installed_argv(complete), "mark Run " + run + " COMPLETED with your message")]
+    again = command_errors.installed_argv(["job", "finish", job, "--commit", commit, "--repository", repository, "--instance", place])
+    said = ("If " + commit + " delivered the Job, make Run " + run + " terminal (`" + shlex.join(ended[0]["command"])
+            + "`), then finish it (`" + shlex.join(again) + "`)")
+    return said, ended + [_exit("Finish", again, "then close the Job satisfied-elsewhere and archive it")]
 
 
 def _declined_by_finish(selector, pin, clock):
@@ -1081,11 +1089,20 @@ def decisions(pin, rest, *, authority, selector, clock=None):
         verdict, why = (None, "Run " + run + " is terminal (" + str(how) + ")") if terminal else run_state(selector, run, clock)
         answer["run"] = dict(run=run, accepted_candidate=None if verdict is None else verdict["head_object"],
                              live=live, terminal=terminal, disposition=how, reason=why)
+        owed = []
         if not terminal:
             # 095: a ready phase waiting on a named cause (its bound worker busy with another Job, a paused account)
             # says why in plain words, from the one status read `job status` lists it from (`work_show._waiting`).
-            from tools import work_show
-            waits = work_show._waiting(work_show._read(selector, [run], clock), run)
+            from tools import job_observation, work_show
+            document = work_show._read(selector, [run], clock)
+            waits = work_show._waiting(document, run)
+            # 0BB: every owner decision the Run owes, from the same read and the one classifier status shows.
+            owed = [] if isinstance(document, Exception) else [
+                one for listed in document.get("jobs", ()) if listed.get("job_id") == run
+                for one in job_observation.owed_actions(document, listed)]
+            if isinstance(document, Exception) and answer["owner_action"] == disposition_command.NO_CANDIDATE:
+                # An unreadable status never reads as nothing waiting.
+                answer["due"] = work_show._unread(document) + "; whether an owner act is due is unknown"
             # An unreadable status says so (UNKNOWN with its reason), never reads as no wait.
             said = [("" if one.get("state") == "WAITING" else str(one.get("state")) + ": ") + one["reason"]
                     for one in waits if one.get("reason")]
@@ -1099,6 +1116,12 @@ def decisions(pin, rest, *, authority, selector, clock=None):
             answer["due"] = correction_hold.message(held, instance=selector["path"])
             answer["run"]["correction_hold"] = dict(reason=held["reason"], used=held["used"], allowance=held["allowance"],
                                                     origin=held["origin"], exits=_hold_exits(held, selector))
+        elif owed and answer["owner_action"] != disposition_command.CLOSED:
+            # 0BB: a held attempt, an open question or any other owner decision IS the owner's act: each as status
+            # names it (`decision_actions`: reason and command), never "nothing is waiting".
+            answer["owner_action"] = disposition_command.OWNER_DECISION
+            answer["actions"] = owed
+            answer["due"] = "Run " + run + " waits for the owner's decision: " + "; ".join(job_observation.action_facts(owed))
         elif answer["owner_action"] != disposition_command.CLOSED:
             if terminal:
                 answer["owner_action"] = disposition_command.CLOSURE_DUE

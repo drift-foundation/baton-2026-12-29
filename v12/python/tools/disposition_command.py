@@ -114,6 +114,9 @@ CLOSURE_DUE = "closure-due"
 CLOSED = "closed"
 # 08W: the Run waits at a correction HOLD; `job decisions` sets it from the Run's hold record (never the receipts).
 CORRECTION_HOLD = "correction-hold"
+# 0BB: the Run waits for an owner decision (an attempt held for the owner, an open question, ...); `job decisions`
+# sets it from the status model's classifier (`job_observation.owed_actions`), `due` naming each and its command.
+OWNER_DECISION = "owner-decision"
 
 # What each answer MEANS, in the one sentence an operator needs. Kept beside the
 # constants so an answer and its explanation cannot drift apart.
@@ -143,6 +146,8 @@ MEANING = {
                  "due",
     CORRECTION_HOLD: "the Run is held at a correction HOLD and waits for the owner: continue one round, revise the "
                      "direction, or cancel; `due` names the hold and each exit's exact command",
+    OWNER_DECISION: "the Run waits for the owner's decision (an attempt held for the owner, an open question or "
+                    "another owner act); `due` names each and its exact command",
     CLOSED: "this Job is terminal and its outcome is recorded; no further "
             "disposition is due",
 }
@@ -537,7 +542,7 @@ def _derived(operation_id, suffix):
     return held
 
 
-def _bind(authority, taken, request):
+def _bind(authority, taken, request, *, check=False):
     """THE ONE ARBITER of whether this invocation is the same act as before.
 
     W321689 review 2026-10-18T16-55-00Z. Two cuts of this command compared
@@ -563,6 +568,12 @@ def _bind(authority, taken, request):
     from baton_v12.authority.errors import Refusal
 
     try:
+        if check:
+            # 090: the same arbiter as a READ (`Authority.request_refusal`), so a check binds nothing.
+            said = authority.request_refusal(taken.work, request, operation_id=taken.operation_id)
+            if said is not None:
+                raise Refusal(said)
+            return None
         return authority.bind_request(taken.work, request,
                                       operation_id=taken.operation_id)
     except Refusal as refusal:
@@ -1149,7 +1160,7 @@ def _close(taken):
               "an ending that is not one checks no candidate. Nothing was "
               "changed", code=2)
     close_act = _derived(taken.operation_id, "close")
-    with _authority(taken, writable=True) as authority:
+    with _authority(taken, writable=not taken.check) as authority:
         work = authority.project_work(taken.work)
         # WHAT MAY JUSTIFY SKIPPING VALIDATION, and it is the same one thing
         # `integrated` relies on: this complete request having been validated
@@ -1267,11 +1278,6 @@ def _close(taken):
                     f"ends it must supply --expect-assignment naming that "
                     f"exact identity; `pending` reports it under "
                     f"work.assignment. Nothing was changed", code=2)
-        # THE ARBITER, after validation and before the close: an exact retry
-        # replays this binding, and a request differing in any member --
-        # including the PRESENCE of an assignment precondition -- collides here.
-        bound = _bind(authority, taken, _closure_request(taken, expect))
-        session = authority.session(taken.participant)
         # THE ACCEPTANCE RIDES THE RATIONALE, so it is durable, it is in the
         # authority's own close signature, and it is reproduced here EXACTLY as
         # the first execution composed it -- from the stored clause on a retry,
@@ -1284,6 +1290,17 @@ def _close(taken):
                         if acceptance["required"] else None)}
         if expect is not None:
             operands["expect"] = expect
+        # THE ARBITER, after validation and before the close: an exact retry
+        # replays this binding, and a request differing in any member --
+        # including the PRESENCE of an assignment precondition -- collides here.
+        request = _closure_request(taken, expect)
+        bound = _bind(authority, taken, request, check=True) if taken.check else _bind(authority, taken, request)
+        if taken.check:
+            # 090 (`main(check=True)`): every refusal this close would make -- both journal identities and the
+            # Authority's close checks -- and nothing bound or closed.
+            said = authority.close_refusal(taken.participant, operands)
+            return 0 if said is None else command_errors.refused(said + "; nothing was changed", code=2)
+        session = authority.session(taken.participant)
         said = session.close(operands)
         answer = {"authority_uuid": authority.authority_uuid,
                   "work_id": taken.work, "closed": said, "request": bound,
@@ -1320,7 +1337,9 @@ VERBS = {"pending": _pending,
          "satisfied-elsewhere": _satisfied_elsewhere}
 
 
-def main(argv=None):
+def main(argv=None, *, check=False):
+    """`check` (090, `close` and `satisfied-elsewhere` only): make every refusal the close would make, bind and close
+    nothing (`job close` runs it before ending any host Run)."""
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = command_errors.ArgumentParser(
         prog="baton-v12-stack disposition",
@@ -1416,6 +1435,9 @@ def main(argv=None):
                            integration_run=None, job_store=None)
 
     taken = parser.parse_args(argv)
+    if check and taken.verb not in ("close", "satisfied-elsewhere"):
+        raise ValueError("only a close is checked")
+    taken.check = check
     from baton_v12.authority.errors import Refusal
 
     try:

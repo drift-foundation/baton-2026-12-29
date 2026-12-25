@@ -9,6 +9,7 @@ import sys
 
 from baton_v12.authority import Authority
 from baton_v12.contracts import ContractRefusal, digest
+from baton_v12.status_words import removal_commands  # noqa: F401  (0BB: one builder, shared with the status model)
 from baton_v12.job_manager import JobStore, episodes, scheduler, submission
 from baton_v12.worker_manager import ControlStore, attempts, boundaries, intake, tokens, frozen_output_of
 from baton_v12.worker_manager import stopped_settlement as owner
@@ -278,15 +279,6 @@ def _refuse_plan(plan):
 def _direct_integration(configuration, stage):
     """An integration attempt its own owner ends (`attempt end-integration`), as `stage_execution._prepares` decides it."""
     return stage["kind"] == "integration" and configuration.get("integration_preparation") is not True
-
-
-def removal_commands(job_id, attempt_id, selector="<instance.json>"):
-    """The owner's two supported commands for one attempt's removal (02U)."""
-    return {"command": ["run", "settlement-preview", job_id, "--instance", selector,
-                        "--attempt", attempt_id],
-            "then": ["run", "settlement-remove", job_id, "--instance", selector,
-                     "--attempt", attempt_id, "--digest", "<digest from settlement-preview>",
-                     "--reason", "<why>"]}
 
 
 def _removal_identity(attempt_id, given):

@@ -232,7 +232,7 @@ class HostPhases(unittest.TestCase):
         self.assertEqual(job_observation.index_reason(hosted), 'Halfway')
         line = self.list_line(document)
         # 0AF (owner 2026-12-24): the row ends at its status word; the note is the indented sub-row under it.
-        self.assertIn('host/impl  M HOST\n      Halfway', line)
+        self.assertIn('host/impl  M HOST\n      ' + job_tui.SUB_ROW + 'Halfway', line)
         self.assertNotIn('implementation (host)', line)
         self.assertNotIn('DECISION', line)
         self.renders(document, 'job-a', 'implementation (host)', 'Halfway')
@@ -371,7 +371,7 @@ class HostPhases(unittest.TestCase):
         self.assertNotIn(' | ', line)
         # 05N: the phase name goes, the note stays -- 0AF: on the row's sub-row, never inline.
         self.assertTrue(line.endswith('host/impl  M HOST'), line)
-        self.assertEqual(lines[at + 1], ' ' * 6 + 'Repro captured')
+        self.assertEqual(lines[at + 1], ' ' * 6 + job_tui.SUB_ROW + 'Repro captured')
         self.assertNotIn('implementation (host)', line)
         self.assertNotIn('AWAITING ASSIGNMENT', line)
         self.assertNotIn(run[:3] + ' ', line[:6])

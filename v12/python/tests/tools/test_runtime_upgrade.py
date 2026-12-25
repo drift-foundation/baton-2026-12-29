@@ -228,6 +228,131 @@ class NothingIsReplacedUnderSomethingRunning(Fixture):
         self.assertEqual(held, [True])
 
 
+def underway(stop=None, drain=None, *extra):
+    """0BN's field shape: Job 0AB's implementation ended, its review runs on worker codex-1, its integration is queued
+    next (and `extra` stages); the status read's admission control with the given open stop and drain records."""
+    review = dict(stage("review", "running", runtime="running"), work_id="work-0ab", kind="review",
+                  allocations=[{"worker_id": "codex-1", "allocation_state": "reserved", "assignment_id": "attempt-review1"}])
+    return dict(document(stage("implementation", "completed"), review, stage("integration", "queued", runtime=None),
+                         *extra),
+                works=[{"work_id": "work-0ab", "display_id": "0AB"}],
+                admission_control={"stop": {"open": stop}, "drain": {"open": drain}})
+
+
+class ANotSettledRefusalNamesTheWorkingOrder(Fixture):
+    """0BN (field report 2026-12-25): a drain is no stop fence -- reviews of underway Runs reserved the workers it
+    freed -- so a refusal names prepare-stop, each running attempt, the command again and the resumes, as exits."""
+
+    FILLED = {"<request-id>": "8c1b7d2e-1111-4111-8111-111111111111", "<reason>": "deploy", "<stop epoch>": "1",
+              "<drain epoch>": "1", "<execution request-id>": "8c1b7d2e-2222-4111-8111-111111111111",
+              "<admissions request-id>": "8c1b7d2e-3333-4111-8111-111111111111",
+              "<settle request-id>": "8c1b7d2e-4444-4111-8111-111111111111"}
+
+    def setUp(self):
+        super().setUp()
+        # The installed runtime speaks this build's spelling (`instance prepare-stop`, `--request-id`).
+        from tools import cli_renames
+        held = instance.read(self.places["instance"])
+        instance.publish(self.places["instance"], dict(held, identity=dict(held["identity"],
+                                                                           cli_spelling=cli_renames.SPELLING)))
+
+    def refusal(self, status, **operands):
+        with self.assertRaises(runtime_upgrade.UpgradeRefusal) as raised:
+            self.upgrade(reader=lambda _s: status, **operands)
+        self.assertUnchanged()
+        from baton_v12 import exits
+        return str(raised.exception), exits.exits_of(raised.exception)
+
+    def assertRunnable(self, order):
+        """Every exit carries a command, and its RENDERED line (`command_errors.exit_lines`), its placeholders filled,
+        is what the installed parser serves (`test_cli_help.invocation_problems`) -- the upgrade's own retry too."""
+        import shlex
+        from types import SimpleNamespace
+        from baton_v12 import exits
+        from tools import command_errors
+        from tests.tools import test_cli_help as cli
+        shown = command_errors.exit_lines(exits.attach(SimpleNamespace(), order))
+        for one in order:
+            if one["label"].startswith("2. ") and one["command"] is None:
+                continue  # a phase that is not positively running is waited for: no command
+            self.assertIsNotNone(one["command"], one)
+            line = next(line for line in shown if line.endswith(shlex.join(one["command"])))
+            words = [self.FILLED.get(word, word) for word in shlex.split(line.split(": ", 1)[1])]
+            self.assertTrue(words[0].endswith("baton-v12-stack"), line)
+            self.assertEqual(cli.invocation_problems(words[1:], cli.installed_leaves()), [], line)
+
+    def test_an_underway_run_with_a_queued_next_phase_names_prepare_stop_first(self):
+        said, order = self.refusal(underway(None, {"epoch": 4}))
+        self.assertIn("not settled: still running: Job 0AB review on worker codex-1 (job-a/review is running)", said)
+        self.assertIn("A drain alone does not settle it", said)
+        self.assertEqual([one["label"] for one in order], ["1. Prepare stop", "1. Confirm the stop", "2. Job 0AB review",
+                                                            "3. Again", "4. Resume execution", "4. Resume admissions"])
+        prepare, confirm, running, again, execution, admissions = (one["command"] for one in order)
+        self.assertEqual(prepare, [self.places["command"], "instance", "prepare-stop", "--request-id", "<request-id>",
+                                   "--reason", "<reason>", "--instance", self.places["instance"]])
+        self.assertEqual(confirm[1:3], ["scheduler", "drain-status"])
+        self.assertEqual(running[1:4], ["pool", "lock", "codex-1"])
+        self.assertIn("run settle-attempt", order[2]["text"])
+        self.assertEqual(again, [str(self.source / "baton-v12-stack"), "instance", "upgrade-runtime", "--instance",
+                                 self.places["instance"], "--distro", str(self.source)])
+        self.assertEqual(execution[1:7], ["instance", "resume-execution", "--request-id", "<execution request-id>", "--epoch",
+                                          "<stop epoch>"])
+        self.assertEqual(admissions[1:7], ["scheduler", "resume", "--request-id", "<admissions request-id>", "--epoch", "4"])
+        self.assertNotIn("scheduler drain ", said)
+        self.assertRunnable(order)
+
+    def test_with_the_stop_fence_open_only_what_still_runs_is_named(self):
+        said, order = self.refusal(underway({"epoch": 7}))
+        self.assertIn("execution stop epoch 7 is open (prepare-stop); still running: Job 0AB review on worker "
+                      "codex-1 (job-a/review is running).", said)
+        self.assertNotIn("integration", said)
+        self.assertNotIn("implementation", said)
+        self.assertEqual([one["label"] for one in order], ["2. Job 0AB review", "3. Again", "4. Resume execution"])
+        self.assertEqual(order[2]["command"][1:7], ["instance", "resume-execution", "--request-id", "<execution request-id>",
+                                                    "--epoch", "7"])
+        self.assertRunnable(order)
+
+    def test_an_unsettled_phase_that_is_not_running_is_named_to_settle_never_running(self):
+        # Review r1 #5, r2 #5: a quiescent `answering` attempt still holding its worker, and a held phase whose
+        # container is still there, are not settled (the checks are unchanged) -- yet neither is running, so neither
+        # is "still running" nor offered a lock: each is named apart "to settle", with its own `run settle-attempt`.
+        answering = dict(stage("answer", "answering", runtime="quiescent"), allocations=[
+            {"worker_id": "claude-2", "allocation_state": "reserved", "assignment_id": "attempt-answer1"}])
+        held = stage("held", "awaiting-answer", runtime="quiescent")
+        said, order = self.refusal(underway({"epoch": 7}, None, answering, held))
+        self.assertIn("still running: Job 0AB review on worker codex-1 (job-a/review is running); to settle: Job 0AB "
+                      "answer on worker claude-2 (job-a/answer is answering); Job 0AB held (job-a/held "
+                      "(awaiting-answer) has a runtime quiescent).", said)
+        locks = [one["command"][3] for one in order if one["command"] and one["command"][1:3] == ["pool", "lock"]]
+        self.assertEqual(locks, ["codex-1"])
+        settles = [one["command"] for one in order if one["label"].startswith("2. Settle ")]
+        self.assertEqual([argv[1:9] for argv in settles],
+                         [["run", "settle-attempt", "job-a", "--phase", "answer", "--attempt", "attempt-answer1",
+                           "--request-id"], ["run", "settle-attempt", "job-a", "--phase", "held", "--attempt",
+                                             "attempt-held1", "--request-id"]])
+        self.assertRunnable(order)
+
+    def test_an_unknown_admission_control_still_names_the_admission_resume_as_conditional(self):
+        status = underway()
+        del status["admission_control"]
+        _said, order = self.refusal(status)
+        self.assertEqual(order[0]["label"], "1. Prepare stop")
+        self.assertIn("under the epoch `scheduler drain-status` shows, only if it shows one open", order[-1]["text"])
+        self.assertRunnable(order)
+
+    def test_a_worker_upgrade_refused_by_its_adapter_check_names_the_upgrade_again(self):
+        # Review r1 #3: the adapter path (`adapter_policy_upgrade.check_settled`) carries the actual retry argv.
+        from tools import adapter_policy_upgrade
+        document_ = instance.read(self.places["instance"])
+        again = [(["baton-v12-stack", "instance", "upgrade-runtime", "--instance", "i.json", "--distro", "d"], "again")]
+        with self.assertRaises(runtime_upgrade.UpgradeRefusal) as raised:
+            adapter_policy_upgrade.check_settled(underway(), {"workers": [{"worker": "codex-1"}]}, document_, again)
+        from baton_v12 import exits
+        order = exits.exits_of(raised.exception)
+        self.assertTrue(str(raised.exception).startswith("worker upgrade not settled: "))
+        self.assertEqual(next(one["command"] for one in order if one["label"] == "3. Again"), again[0][0])
+
+
 class EndedExecutionCanKeepItsWorkflowHold(Fixture):
     @classmethod
     def setUpClass(cls):

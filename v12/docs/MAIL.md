@@ -138,7 +138,8 @@ manager's registration. A refusal names the owner and `mail setup --instance I -
    message too: the thread reopens.
 2. **The thread is held only by closed Jobs:** a closed Job never takes mail. A new parked Job titled with the
    subject continues the conversation. It is labelled `mail` and `later`, its objective names the closed Job, and
-   every earlier message of the thread is copied onto it with its original author and time. Later messages go to
+   every earlier message of the thread is copied onto it with its original author and time, with this team's read
+   marks, so what was read stays read. Later messages go to
    it (rule 1).
 3. **A new thread whose `regarding` names exactly one open local Job:** that Job (the thread is opened on it).
    Closed Jobs it names are not counted.
@@ -171,32 +172,36 @@ and prints itself to rerun once that is repaired. The manager says it once per r
   send. A copy never recorded is left to its own `mail send` rerun.
 - The registry entry is rewritten, seen now, once it is an hour old.
 
-**Turn state** is derived from a thread's records (`mail.turn`): the messages for us are the incoming ones no later
-outgoing message answers (`in_reply_to`), the ones waiting are the outgoing ones not answered, and the thread is
-closed when its last message closes it. A closed thread has nothing for us or waiting, whichever side closed it; a
-later message reopens it and its counts return. M4 shows it ("Seeing the mail").
+**Turn state** is derived from a thread's records (`mail.turn`): the messages for us are the incoming ones we have
+not read, that is no later outgoing message answers them (`in_reply_to`) and none is marked read ("What each side
+sees"); the ones waiting are the outgoing ones not answered; the thread is closed when its last message closes it.
+Closing a thread clears only what waits: a closed thread has nothing waiting, whichever side closed it, but a
+message for us stays for us until read, a closing one included. A later message reopens the thread and its waiting
+counts again. M4 shows it ("Seeing the mail").
 
 ## Seeing the mail
 
 Every Job's mail is counted from its records by one function (`mail.counts`): **total** is every mail post of its
-`mail-*` threads, in and out; **new** is the messages for us (incoming, no reply of ours answers them yet). The status
+`mail-*` threads, in and out; **new** is the messages for us (incoming and not read yet: no reply of ours answers
+them and they are not marked read, whether or not the thread is closed). The status
 snapshot copies only line 1 of each mail post, the record, so the count costs no message bodies; each Job with mail
 carries `mail = {total, new, waiting}`. A closed Job's thread continues on a new Job holding a copy of its history, so
 a closed Job keeps its total and counts nothing new or waiting: each message is counted once. Every view (status,
 the TUI list and Messages tab, `mail show --job`) reads this one rule (`mail.owes`).
 
 - **TUI Jobs list.** A `MAIL` column `total/new`, e.g. `3/1`, in the cells the team and project gave back. It is
-  blank for a Job without mail, and it blinks while new > 0 and stops once our reply answers. The header says
+  blank for a Job without mail, and it blinks while new > 0 and stops once the messages are read (our reply, `mail show --job`, `mail receive`). The header says
   `· N for us` (the new messages of every Job) and `· N waiting intake`, or `mail unknown` when the mail could not
   be read. Key `f` lists only the Jobs with new mail, whatever the label filter;
   `f` again returns to the label filter's list.
 - **TUI Details.** The Messages tab tells the whole conversation, `2 Messages T/N` showing the Job's published MAIL total/new (the TUI counts no mail of its own). Each
   mail message names its message id (what `mail send --reply-to` takes), its thread and its turn (`for us`,
-  `waiting for TEAM`, `answered`; none on a closed Job; `closes the thread`, `reopens the thread`) and each attempt it reached: `delivered to N` (at launch), `published to N` (into its exchange
+  `waiting for TEAM`, `read` (read, not answered), `answered`; none on a closed Job; `closes the thread`, `reopens the thread`) and each attempt it reached: `delivered to N` (at launch), `published to N` (into its exchange
   during its turn; its phase-start page is not its turn), `handled by N` (its catch-up report). A received message the Run never handled says `not handled
   by this Run (holds INTEGRATE)`. A Job without a Run says `Mail: 3 messages, 1 new for us` in its information.
 - **`mail show --job J`.** The Job's whole mail conversation as JSON, thread by thread: the thread, the other team,
-  `for_us`, `waiting`, `closed`, `reopened_by` and every message whole with its record. A read.
+  `for_us`, `waiting`, `read`, `closed`, `reopened_by` and every message whole with its record, as they stood when shown.
+  It reads them: each incoming message it shows that was new is then marked read.
 - **`status`.** One line by the counts, when there is mail or a mailbox is set up:
 
       mail       team ours; 2 for us in 1 Job; 1 waiting for other teams; 1 waiting intake
@@ -211,7 +216,24 @@ the TUI list and Messages tab, `mail show --job`) reads this one rule (`mail.owe
   `baton status --for-us` (and the TUI's `f`) lists only the Jobs with new mail; when the mail cannot be read it says
   the mail is unknown, never that there is none. With none, it says `No Jobs with new mail for us`.
 
-**What each side sees.** Both teams count the same messages, each from its own records:
+**What each side sees.** One rule on both sides (owner, 2026-12-25: like an email client, reading makes it read):
+- **new** (for us) is the messages delivered to us that we have not read yet, closed thread or not, so a closing
+  message is new for its receiver until read. Reading is `mail show --job J` (every incoming message it shows) and
+  `mail receive` (every message it lists, an identical redelivery already in `done/` included, on the Job holding
+  its post), or a reply of ours (the messages it answers). The output is written first: only what was written out
+  is read, and a failed write reads nothing. Each read is one durable `baton.mail-read/1` post in the message's own
+  thread, on this instance only, recorded once (`mail.mark_read`); a read on a closed Job is recorded too, and is
+  copied with the history, so the message is not new again on the Job its thread continues on.
+  `mail settle` also counts as read.
+- **waiting** is a thread where the other side owes a reply; a closed thread has none.
+- Reading only clears `new`. It is not settlement: it never releases a Run's mail hold, never touches integration,
+  and is never delivered to a worker. A worker getting mail inside its Run is delivery, not this team's read.
+- Views never mark anything read: `status`, `status --json`, `status --until-change`, the publisher's snapshot, the
+  TUI and the monitor only show the count. The instance's `for_us`, each Job's `mail.new`, the TUI's MAIL cell and
+  Messages tab and `status --until-change` all follow this one count.
+
+Both teams count the same messages, each from its own records. Here the serving manager receives (it reads
+nothing):
 
 | Step | Sender's instance | Receiver's instance |
 | --- | --- | --- |
@@ -220,7 +242,8 @@ the TUI list and Messages tab, `mail show --job`) reads this one rule (`mail.owe
 | One reply answering all five | the Job still `5/0`; `1 waiting intake` | `6/0`; `1 waiting for other teams` |
 | The reply received | `6/1` blinking; `1 for us in 1 Job` | unchanged |
 | A reply closing the thread (`--closes`) | `7/0`; nothing waiting | `1 waiting intake` |
-| The closing reply received | unchanged | `7/0`; nothing for us or waiting |
+| The closing reply received | unchanged | `7/1` blinking; `1 for us in 1 Job`; nothing waiting |
+| Beta reads it (`mail show --job`) | unchanged | `7/0`; nothing for us or waiting |
 
 "Waiting intake" counts every entry in the mailbox's `new/`, including one already recorded on a Job whose intake
 stopped before moving it to `done/`. The serving manager receives them, or `mail receive` does while the stack is
@@ -299,7 +322,8 @@ the replacement supersedes it, the Run owes nothing:
     baton mail settle MSG --instance I --job J --reason "handled by phone" --request-id <uuid>
 
 `mail settle` records an owner post `baton.mail-settle/1` in the message's thread and settles that one message for
-every Run of the Job; nothing else is published or settled. A rerun with the same request id is a replay; the same id
+every Run of the Job; nothing else is published or settled. A settled message also counts as read ("What each side
+sees"); reading never settles. A rerun with the same request id is a replay; the same id
 with different operands is refused.
 
 ## The format

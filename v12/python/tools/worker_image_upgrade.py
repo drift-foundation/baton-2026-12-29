@@ -559,12 +559,13 @@ def upgrade(args, stream):
     pending = root / INTENT
     places = (root / "install-inputs.json", Path(selector["deployment"]))
     # Refuse existing reservations before even creating a lifecycle or publication lock file.
-    # Recheck after locking because an admission could have won in between.
-    runtime_upgrade._quiet(selector, job_status.read, worker_id=args.worker_id)
+    # Recheck after locking because an admission could have won in between. 0BN: the refusal's step 3 is this switch.
+    again = [(pool.template(retry_words(args.instance, selected))[0], "then run this switch again")]
+    runtime_upgrade._quiet(selector, job_status.read, worker_id=args.worker_id, again=again)
     with stack.admission(Path(selector["state"])), DeploymentBinding(root)._publishing(image_upgrade=True):
         instance.verify(selector)
         runtime_upgrade._stopped(Path(selector["state"]))
-        status = runtime_upgrade._quiet(selector, job_status.read, worker_id=args.worker_id)
+        status = runtime_upgrade._quiet(selector, job_status.read, worker_id=args.worker_id, again=again)
         if (root / runtime_upgrade.INTENT).exists():
             raise pool.PoolRefusal("finish the pending host runtime upgrade first")
         if any(path.is_symlink() for path in (*places, pending)):

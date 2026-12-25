@@ -11,7 +11,7 @@ Historical Run receipts remain read-only detail. They never imply a Job-level
 act, even when all its Runs were hidden by the retired command (OBS-J2).
 """
 
-from .. import durable
+from .. import durable, status_words
 from ..records import read_rows
 import json
 
@@ -39,7 +39,7 @@ STEPS = dict(
     restore=("job", "restore", "{job}", "--instance", "{instance}"),
     status=("status", "--instance", "{instance}"),
     view=("job", "status", "{job}", "--instance", "{instance}"),
-    mark_done=("job", "mark-done", "{job}", "--run", "{run}", "--instance", "{instance}", "--request-id", "{request_id}", "--reason", "{reason}"),
+    mark_done=status_words.MARK_DONE,  # 0BB: shared with the status model's owner choices
     # 0AK: a dependent's wait on a Job that cannot be marked DONE (host Runs only), removed by the owner.
     release_edge=("job", "prerequisite", "remove", "{job}", "--edge", "{edge}", "--instance", "{instance}", "--request-id", "{request_id}"),
     replace=("job", "replace-run", "{job}", "--instance", "{instance}", "--expect-run", "{run}", "--request-id", "{request_id}", "--reason", "{reason}"),

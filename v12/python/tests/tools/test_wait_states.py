@@ -789,7 +789,8 @@ class BoundWorkerWait(scheduling.PoolCase, tui.Case):
         for columns in (220, 100):
             block, joined = self.row(published, "B", columns)
             self.assertTrue(block[0].rstrip().endswith(" WAITING"), block)
-            self.assertEqual(block[1].strip(), row_words, block)
+            # 0BH: `↳ ` at the row's mark, wrapped within the JOB column.
+            self.assertEqual(" ".join(line.strip() for line in block[1:]), job_tui.SUB_ROW + row_words, block)
             self.assertNotIn("reserved at", joined)
         # `job status` and `job decisions` say the same words from the same document.
         from tools import work_show

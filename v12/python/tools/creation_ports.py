@@ -138,23 +138,32 @@ def pin_of(producer, records):
     return {cost_tier.slot(first): producer} if producer is not None and first is not None else {}
 
 
-def chosen_workers(found, names, shared, kind):
+def chosen_workers(found, names, shared, kind, selector="<instance.json>"):
     """THE ONE READING of stage KIND's requested profile NAMES (review r2 K/5): the workers of FOUND (those eligible
     for the stage) carrying them, refused unless NAMES is a nonempty unique list each on one of them -- naming the
     profiles that are not, the stage and the fix (review r3 EDGE). SHARED names the stage keys of the binding the
-    stage shares (one producer binding: each names the same workers)."""
+    stage shares (one producer binding: each names the same workers). 09F: the refusal carries `pool check` on
+    SELECTOR (each worker's profile) as a structured exit, and says its fix before the eligible list, so a long
+    list cut at the diagnostic bound loses neither."""
     if type(names) is not list or not names or any(type(name) is not str for name in names) or len(set(names)) != len(names):
         raise BindingRefusal("eligible profile names must be a nonempty unique list")
     kept = [one for one in found if one["deployment"]["profile_name"] in names]
     missing = sorted(set(names) - {one["deployment"]["profile_name"] for one in kept})
     if missing:
-        eligible = sorted({one["deployment"]["profile_name"] for one in found})
-        raise BindingRefusal(
+        from baton_v12 import exits
+        from baton_v12.job_manager import job_words, templates
+        # 09F: each eligible profile with the workers carrying it, as `pool check` prints them (a profile name is
+        # the deployment's, never the worker id or its participant).
+        eligible = [name + " on " + ", ".join(sorted(one["worker_id"] for one in found if one["deployment"]["profile_name"] == name))
+                    for name in sorted({one["deployment"]["profile_name"] for one in found})]
+        raise exits.attach(BindingRefusal(
             "requested profile is not installed for this role: --" + kind + "-profile " + ", ".join(missing)
-            + " is on no worker eligible for the " + kind + " stage (eligible there: " + (", ".join(eligible) or "none")
-            + ")" + (f", or the profiles named for {', '.join(shared)} differ: they share the Run's one producer "
-                     f"binding, so each names the same workers" if len(shared) > 1 else "")
-            + ". Fix: change or drop --" + kind + "-profile; nothing was created or scheduled")
+            + " is on no worker eligible for the " + kind + " stage"
+            + (f", or the profiles named for {', '.join(shared)} differ: they share the Run's one producer "
+               f"binding, so each names the same workers" if len(shared) > 1 else "")
+            + ". Fix: change or drop --" + kind + "-profile (the command below lists each worker's profile); nothing was "
+            "created or scheduled. Eligible there: " + (", ".join(eligible) or "none")),
+            [job_words.word_exit("check", templates.pool_check_words(selector), "list each worker's profile name")])
     return kept
 
 
@@ -351,6 +360,11 @@ class DeploymentDerivation:
     def _destination(self):
         return self._root if self._root.is_dir() else None
 
+    def _selector(self):
+        """The instance.json of this instance, the selector every command its refusals name runs on (09F)."""
+        from tools import instance
+        return instance.layout(str(self._root))["instance"]
+
     def template_file(self, version):
         """084B2c: the installed team template file VERSION names on this instance (`installed_file`), the definition
         a Run of it is resolved from (`templates.run_template`); None for a built-in."""
@@ -520,7 +534,7 @@ class DeploymentDerivation:
                     + "`; nothing was created or scheduled")
             for each in shared:
                 if each in choices:
-                    found = chosen_workers(found, choices[each], shared, each)
+                    found = chosen_workers(found, choices[each], shared, each, self._selector())
             lanes[kind] = found
         # 084B2c (084B2b r4 EDGE): a profile flag for a stage this template does not have still names installed
         # profiles -- a missing one is refused naming it, the stage and the fix, never silently ignored.
@@ -570,9 +584,8 @@ class DeploymentDerivation:
         installed here (084B2c: a Run of either is created and dispatched from its own records) -- with the request's
         own selection. Refused with the fixes as data."""
         from baton_v12.job_manager import templates
-        from tools import instance
         version = templates.version_named(templates.requested_version(request))
-        selector = instance.layout(str(self._root))["instance"]
+        selector = self._selector()
         from baton_v12.job_manager import scheduler
         held = self.held()
         records = template_records(version, self._destination())

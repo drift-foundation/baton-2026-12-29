@@ -11628,6 +11628,11 @@ class EveryProbeProvesItArrived(BoundaryCase):
                   (lambda fn: lambda: fn(store, port, attempt_id="attempt-1", retention_policy_digest=SURROGATE))(fn))
             probe(f"intake.py:{name}", "port", gate,
                   (lambda fn: lambda: fn(store, object(), attempt_id="attempt-1", retention_policy_digest=RETENTION_POLICY))(fn))
+        # 0BF: the ended attempt's gate discharge (one of the family acts above) owns its two operands first.
+        probe("intake.py:discharge_ended_quiescence_gate", "attempt_id", aid,
+              lambda: intake.discharge_ended_quiescence_gate(store, port, attempt_id=SURROGATE, retention_policy_digest=RETENTION_POLICY))
+        probe("intake.py:discharge_ended_quiescence_gate", "retention_policy_digest", rpd,
+              lambda: intake.discharge_ended_quiescence_gate(store, port, attempt_id="attempt-1", retention_policy_digest=SURROGATE))
         # Work 030: the unstarted settlement owns its attempt and its gate capability.
         probe("intake.py:settle_fenced_unstarted", "attempt_id", aid,
               lambda: intake.settle_fenced_unstarted(store, port, attempt_id=SURROGATE))
@@ -16435,7 +16440,8 @@ class StatedRules(BoundaryCase):
         import tempfile
         from baton_v12.worker_manager import workspaces as _ws
 
-        source = ast.parse(open(_ws.__file__).read())
+        with open(_ws.__file__, encoding="utf-8") as reading:
+            source = ast.parse(reading.read())
         built = [node for node in ast.walk(source)
                  if isinstance(node, ast.Call)
                  and isinstance(node.func, ast.Name)

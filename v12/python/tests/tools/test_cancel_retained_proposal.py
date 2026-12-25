@@ -120,7 +120,8 @@ class ProviderTimeoutConclusion(unittest.TestCase):
         document = status(job, composed, observed_at=fixtures.NOW)
         view = document["jobs"][0]
         actions = job_observation.decision_actions(view, job_observation.job_view(document, view)["phases"])
-        retry = [one for one in actions if one["command"].startswith("run start-phase")]
+        # 0BB: the held provider failure's Start, the installed command's argv (`job_observation.held_for_owner`).
+        retry = [one for one in actions if one["command"].split()[1:3] == ["run", "start-phase"]]
         self.assertEqual(len(retry), 1, actions)
         self.assertIn("timeout", retry[0]["reason"])
         # And no attribution acceptance is offered for a provider failure.
@@ -326,7 +327,13 @@ def scenario(self, *, safety=False, shallow=False, owner_settled=False, interrup
             for p in Path(a["custody_locator"][7:]).rglob("*") if p.is_file()} for a in receipt["artifacts"]}, artifact_bytes)
         original_settlement = ending.settlement_of(job, alloc["stage_id"], alloc["episode"])
         restart()
+        # D-o: an exact cancel-job replay after the restart answers the one
+        # committed request and leaves shutdown complete, not ending-in-progress.
+        first = cancellation.requests_of(job)
+        cancellation.request(job, job_id=job_id, reason="retire failed correction")
+        self.assertEqual(cancellation.requests_of(job), first)
         sweep(job, composed, now=fixtures.NOW)
+        self.assertEqual(cancel_status()["shutdown"], "complete")
         self.assertEqual(ending.settlement_of(job, alloc["stage_id"], alloc["episode"]), original_settlement)
         self.assertEqual(self.engine.starts, starts)
         self.assertEqual(self.invocations, turns)
@@ -633,7 +640,8 @@ class ProviderSignalConclusion(unittest.TestCase):
         self.assertIn("provider exited 143 (SIGTERM)", declared)
         self.assertLess(declared.index("provider exited 143"), declared.index("provider bound"))
         actions = job_observation.decision_actions(job, view["phases"])
-        self.assertEqual([one["command"].split()[:2] for one in actions], [["run", "start-phase"]], actions)
+        # 0BB: the held attempt's exits, each the installed command's argv: Start, then cancel this Run.
+        self.assertEqual([one["command"].split()[1:3] for one in actions], [["run", "start-phase"], ["job", "cancel"]], actions)
         self.assertIn("provider exited 143 (SIGTERM)", actions[0]["reason"])
 
     def test_a_cancel_ends_an_unable_ending_that_froze_nothing(self):

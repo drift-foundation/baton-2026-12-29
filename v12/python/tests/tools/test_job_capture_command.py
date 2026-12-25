@@ -1027,6 +1027,61 @@ class TheInstalledCommand(test_connected_creation.ConnectedCreationCase):
         out, _ = self.stack(*words[1:])
         self.assertEqual(json.loads(out)['job_id'], self.job)
 
+    def test_09F_create_schedule_with_tier_refuses_naming_the_two_step_form_whose_commands_run(self):
+        """09F (no dead end): `job create --schedule ... --tier 2` was argparse's "unrecognized arguments". The form
+        INSTALL.md shows (the instance by its directory, the Run store triple, --authority and --control), with a
+        label, refuses before anything is retained, naming the parked `job create --tier 2` (title and objective the
+        --task and --statement given, the label) on instance.json and then `job schedule <job>` from
+        `templates.schedule_words`: every other option, none of the stores or the client `job schedule` supplies,
+        and the source commit ordinary creation never takes. The two, filled and run as printed, schedule the Job at
+        the owner's tier 2."""
+        from baton_v12.job_manager import cost_tier
+        from tools import cli_renames
+        before = self.works()
+        argv = self.argv(task='Tiered now', statement='Strong from the start', label='idea', request_file=self.request_file)
+        verb = argv.index('create')
+        argv = cli_renames.flag_user(['job', 'create', '--schedule', *argv[:verb], *argv[verb + 1:], '--tier', '2'])
+        self.assertIn(self.state, argv)
+        _, err = self.stack(*argv, expected=2)
+        said = ' '.join(err.split())
+        self.assertIn('`job create --schedule` takes no --tier: it is recorded on a parked Job. Create the Job parked '
+                      'with --tier, then schedule its first Run with the same options', said)
+        self.assertIn('nothing was created or scheduled', said)
+        self.assertNotIn('unrecognized arguments', said)
+        self.assertFalse(os.path.exists(self.request_file))
+        self.assertEqual(self.works(), before)
+        from tests.tools.test_pool_apply import printed_commands
+        create, schedule = printed_commands(err)
+        self.assertEqual(create[1:9], ['job', 'create', '--instance', self.selector, '--title', 'Tiered now',
+                                       '--objective', 'Strong from the start'])
+        self.assertEqual(create[-6:], ['--tier', '2', '--label', 'idea', '--project', self.creation_project])
+        self.assertEqual(schedule[1:5], ['job', 'schedule', '<job>', '--instance'])
+        self.assertEqual(schedule[5], self.selector)
+        self.assertEqual(schedule[schedule.index('--source-commit') + 1], '<commit>')
+        for gone in ('--tier', '--statement', '--schedule', '--label', '--store', '--incarnation', '--authority-uuid',
+                     '--authority', '--control', self.state):
+            self.assertNotIn(gone, schedule)
+        out, _ = self.stack(*[request_id() if word == '<new-uuid>' else word for word in create[1:]], '--json')
+        receipt = json.loads(out)
+        self.assertEqual(receipt['tier'], 2)
+        filled = {'<job>': receipt['display_id'], '<commit>': self.nomination_commit}
+        out, _ = self.stack(*[filled.get(word, word) for word in schedule[1:]])
+        self.assertEqual(json.loads(out)['job_id'], argv[argv.index('--run-id') + 1])
+        store, _ = self.rows()
+        self.assertEqual(cost_tier.owner_tier(store, receipt['work_id'])['tier'], 2)
+        self.assertEqual(self.capture(receipt['work_id'])[0]['labels'], ['idea'])
+        # A statement of more than one line is not printable on one command line: the objective is a blank to fill,
+        # and so is a multi-line criterion, so both commands are still printed. A value starting with "-" is
+        # attached, so the parser reads it as that value.
+        argv[argv.index('--statement') + 1] = 'Two\nlines'
+        argv[argv.index('--acceptance') + 1] = 'One\nand two'
+        argv[argv.index('--task') + 1] = '-brief'
+        _, err = self.stack(*argv, expected=2)
+        create, schedule = printed_commands(err)
+        self.assertEqual(create[5:8], ['--title=-brief', '--objective', '<objective>'])
+        self.assertEqual(schedule[schedule.index('--acceptance') + 1], '<acceptance>')
+        self.assertIn('--task=-brief', schedule)
+
     def test_an_objective_past_the_bound_refuses_to_schedule_naming_job_revise(self):
         """08B review r2 (C-c): a Job whose objective is past `MAX_STATEMENT` (loaded from before 08B; here
         the bound is lowered instead) refuses `job schedule` before anything is retained, naming `job revise J`;

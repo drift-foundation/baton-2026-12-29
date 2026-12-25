@@ -84,7 +84,10 @@ DETAIL_KEYS = DETAIL_TAB_KEYS + TAB_KEYS + " ↑↓ phase  Enter read it  i inbo
 # 09R: a pane has the focus (the selected phase, Messages, a Job without a Run): vim keys; ? is still Help.
 PANE_KEYS = DETAIL_TAB_KEYS + TAB_KEYS + " / search  n N | j k ^d ^u ^f ^b gg G ] [ | i inbox  %sq quit"
 PANE_ON_PHASES = "d diagnostics  Esc list  "      # a phase's pane: d, and Esc back to the Phases list
-PANE_ELSEWHERE = "Esc back  "                     # Messages, a Job without a Run: Esc leaves the Details
+PANE_ELSEWHERE = "Esc back  "                     # a Job without a Run: Esc leaves the Details
+PANE_ON_MESSAGES = "Esc list  "                 # 0BK: a message's pane: Esc back to the Messages list
+# 0BK: the Messages list has the focus; Enter gives it to the selected message below.
+MESSAGES_KEYS = DETAIL_TAB_KEYS + TAB_KEYS + " ↑↓ message  Enter read it  / search  n N  i inbox  Esc back  r read  q quit"
 THREAD_KEYS = TAB_KEYS + " ↑↓ PgUp/PgDn Home/End | Esc detail | r refresh | q quit"
 ABSENT_KEYS = TAB_KEYS + " Esc back   r read now   q quit"
 HELP_KEYS = " J jobs W workers ? help | ↑↓ PgUp/PgDn Home/End | Esc back"     # whole at 60 columns
@@ -121,17 +124,22 @@ BINDINGS = {
            (_BACK, "clear the committed search"),
            ("L", "edit the label filter (+include -exclude, each a regex matched against the whole label; Enter commits, Esc cancels)"),
            ("f", "show only the Jobs with new mail for us (unanswered messages from other teams), whatever the labels; f again: the label filter")),
-    DETAIL: (("1 2 m", "the Phases tab (a list of the Run's phases, the selected one in full below) or the Messages tab (the whole "
-                     "conversation in time order)"),
-             ("↑↓ k j", "in the Phases list: select the previous or next phase (the first row is the Job's information)"),
-             ("PgUp/PgDn Home/End g G", "in the Phases list: move the selection a page, or to the first or last phase"),
-             ("Enter l →", "read the selected phase: the focus goes to the pane below"),
-             ("Esc", "from the phase pane, back to the Phases list; otherwise return to the Job list")) + _PANE + (
+    DETAIL: (("1 2 m", "the Phases tab (a list of the Run's phases, the selected one in full below) or the Messages tab (a list "
+                     "of the Job's messages in time order -- #, when, from → to (for mail the sending and receiving teams), its "
+                     "mark (new for us, waiting, answered; the phases it met) and subject -- the selected one in full below; it "
+                     "opens on the newest message new for us, else the newest)"),
+             ("↑↓ k j", "in the Phases list: select the previous or next phase (the first row is the Job's information); in the "
+                        "Messages list: the previous or next message"),
+             ("PgUp/PgDn Home/End g G", "in the Phases or Messages list: move the selection a page, or to the first or last row"),
+             ("Enter l →", "read the selected phase or message: the focus goes to the pane below"),
+             ("Esc", "from the phase or message pane, back to its list; otherwise return to the Job list"),
+             ("/ n N", "on the Messages tab, from its list or a message: search every message; the match's message is selected")) + _PANE + (
+             ("] [", "in a message's pane: the next or previous message"),
              ("i", "open the Job's main inbox (a Job with a Run)"),
              ("d", "on the Phases tab, show or hide the diagnostics: every attempt, identity, time, log path, lifecycle step and model "
                    "detail of the selected phase, exactly as before; without them the phase shows what it was asked and its result"),
              _PROJECT,
-             (_BACK, "return to the Job list (from the phase pane: to the Phases list)")),
+             (_BACK, "return to the Job list (from a phase's or message's pane: to its list)")),
     THREAD: _SCROLL + (_PROJECT, (_BACK, "return to the Job's Details")),
     WORKERS: _SCROLL + (_PROJECT, (_BACK, "return to the Job list")),
 }
@@ -158,7 +166,10 @@ class State:
     detail_tab: str = PHASES    # 09R: the Details tab shown (`DETAIL_TABS`)
     focus: str = "list"         # 09R: on a Run's Phases tab, "list" or "pane" (the selected phase below holds the keys)
     pane_at: tuple = (0, 0)     # 09R: the Phases pane's first shown line, (section, line in it)
-    messages_at: object = None  # 09R: the Messages pane's first shown line, (message, line in it); None follows the end
+    messages_at: object = (0, 0)  # 09R/0BK: the selected message's pane's first shown line, (0, line in it)
+    message_id: object = None   # 0BK: the selected message's identity (`_message_ident`); None: the newest new for us, else the newest
+    message_at: int = 0         # 0BK: where it last sat in the Messages list, so a vanished one keeps its place
+    message_top: int = 0        # 0BK: the Messages list's first shown row
     pane_query: str = ""        # 09R: the committed pane search (`/`; n down, N up)
     pane_match: object = None   # 09R: (content, (section, line)) of the last match, where n and N go on from; None: the window
     pending: str = ""           # 09R: "g" after one g in a pane, waiting for the second
@@ -219,7 +230,7 @@ class Frame:
     blinking: tuple = ()        # indices into `lines` of index rows whose Job's headline, labels or archive state just changed
     tab: tuple = ()             # 083: (start, end) cells of the current view's tab in header row 1 (row 0), or ()
     keys: tuple = ()            # 09R: (row, start, end) of each tab's key, painted bold and underlined
-    pulse: tuple = ()           # 09R: (row, start, end) blinking cells: the Messages tab while it has new mail
+    pulse: tuple = ()           # 09R: (row, start, end) blinking cells: the Messages tab while its mail change's cue lasts (0BL)
     current: tuple = ()         # 09R: (row, start, end) of the current Details tab, in reverse video
 
 
@@ -355,10 +366,12 @@ def search_hits(view, query):
 HELP = ("d (in a Run's Details): show or hide every diagnostic of the selected phase; without it the phase shows what "
         "it was asked and its result in plain words (the implementer's report, the review's verdict and each finding, whole). "
         "Details tabs: 1 Phases (the phase list above, the selected phase below; Enter reads it, Esc returns to the list), "
-        "2 Messages T/N (the Job's MAIL total/new; the label blinks while N > 0). "
+        "2 Messages T/N (the Job's MAIL total/new; the label blinks on a change): the message list above (#, when, from → to, "
+        "mark, subject; it opens on the newest new for us), the selected message below; Enter reads it, ] [ the next or previous, "
+        "/ n N search every message, Esc returns to the list. "
         "Row: > marks the selected row; Job ID; name; labels (whole labels in stored order, +N counts the rest; "
         "Details lists all); MAIL total/new (every mail message of the Job, in and out / the new ones for us, not yet "
-        "answered; blinks while new > 0; blank: no mail); progress; tier; M manual (blank: automatic, or no Run); "
+        "answered; blinks on a change; blank: no mail); progress; tier; M manual (blank: automatic, or no Run); "
         "status (its word; under the row, indented: the rest -- reason, evidence, host note). "
         "L labels: +include -exclude, each a regex matched against the whole label (regex, whole label): "
         "14\\..* every 14.x label, pc|drift either. "
@@ -888,7 +901,8 @@ def _moved(present, selected, at, key, page):
 def _closed(state, screen):
     """09R: `screen`, leaving a Job's Details: its tab, focus, selection, pane places and search are forgotten."""
     return dataclasses.replace(state, screen=screen, stage_id=None, stage_at=0, stage_top=0, info=False, detail_tab=PHASES,
-                               focus="list", pane_at=(0, 0), messages_at=None, pane_query="", pane_match=None, pending="")
+                               focus="list", pane_at=(0, 0), messages_at=(0, 0), message_id=None, message_at=0, message_top=0,
+                               pane_query="", pane_match=None, pending="")
 
 
 def _opened(state, view, tab):
@@ -1030,14 +1044,19 @@ def _detail_key(state, key, view, held, *, page, rows, columns, spare):
         at = tabs.index(state.detail_tab) if state.detail_tab in tabs else 0
         there = {"tab-1": PHASES, "tab-2": MESSAGES, "messages": MESSAGES,
                  "complete": tabs[(at + 1) % len(tabs)], "back-tab": tabs[(at - 1) % len(tabs)]}[key]
-        return dataclasses.replace(state, detail_tab=there, pane_match=None)
+        # 0BK: a tab opens on its list; Messages on the newest message new for us, else the newest.
+        return dataclasses.replace(state, detail_tab=there, pane_match=None, focus="list", message_id=None, messages_at=(0, 0), message_top=0)
     if key == "back":
-        if run and state.detail_tab == PHASES and state.focus == "pane":
+        if state.focus == "pane" and (run or state.detail_tab == MESSAGES):
             return dataclasses.replace(state, focus="list")
         return _closed(state, LIST)
     if held is None:
         return state
     detail = _detail_page(state, view, held, rows or 24, columns or 80, [""] * max(0, 1 - spare))
+    if state.detail_tab == MESSAGES:
+        moved = _messages_key(state, key, detail, page=page, rows=rows, columns=columns)
+        if moved is not None:
+            return moved
     if not detail["pane focus"]:
         # THE PHASES LIST: the Job's information row, then one row per phase.
         if key == "open":
@@ -1067,18 +1086,8 @@ def _detail_key(state, key, view, held, *, page, rows, columns, spare):
     if key in ("next", "previous"):
         if not state.pane_query:
             return state
-        # From the last match, not the window: a match the window cannot scroll to the top of is passed, not repeated.
-        back = key == "previous"
-        content = _pane_identity(state, detail)
-        saved = state.pane_match
-        found = _pane_find(shown, saved[1] if saved and saved[0] == content and saved[1][0] < shown.count else at, state.pane_query, back)
-        if found is None:
-            return dataclasses.replace(state, message="Pattern not found: " + state.pane_query)
-        there, wrapped = found
-        notice = ("search hit TOP, continuing at BOTTOM" if back else "search hit BOTTOM, continuing at TOP") if wrapped else ""
-        # The notice takes its rows above the key line first, so the match is placed in the rows still shown.
-        taken = len(_bottom(dataclasses.replace(state, message=notice), "", rows or 24, columns or 80)) - 1
-        return dataclasses.replace(state, message=notice, pane_match=(content, there), **{field: _pane_clamp(shown, there, max(1, height - taken))})
+        found, there, taken = _searched(state, key == "previous", shown, at, _pane_identity(state, detail), rows, columns)
+        return found if there is None else dataclasses.replace(found, **{field: _pane_clamp(shown, there, max(1, height - taken))})
     half = max(1, height // 2)
     steps = {"up": -1, "down": 1, "pgup": -height, "pgdn": height, "half-up": -half, "half-down": half}
     if key in steps:
@@ -1086,7 +1095,7 @@ def _detail_key(state, key, view, held, *, page, rows, columns, spare):
     elif key == "home":
         there = (0, 0)
     elif key == "end":
-        there = None if field == "messages_at" else _pane_end(shown, height)
+        there = _pane_end(shown, height)
     elif key == "next-section":
         there = _pane_clamp(shown, (at[0] + 1, 0), height) if at[0] + 1 < shown.count else _pane_end(shown, height)
     elif key == "previous-section":
@@ -1094,6 +1103,71 @@ def _detail_key(state, key, view, held, *, page, rows, columns, spare):
     else:
         return state
     return dataclasses.replace(state, pane_match=None, **{field: there})
+
+
+def _messages_key(state, key, detail, *, page, rows, columns):
+    """0BK (owner 2026-12-25): one key on the Messages tab, as on the Phases tab: on its LIST the moves select a
+    message and Enter gives the focus to the selected message below; in that PANE `]` and `[` go to the next or
+    previous message and the other keys scroll it (None: `_detail_key`'s pane keys). `/`, n and N search the whole
+    conversation from either, selecting the message each match is in. The selection is the message's identity."""
+    keys, chosen = detail.get("message keys") or [], detail.get("message chosen")
+    pane = state.focus == "pane"
+    if key == "search":
+        return dataclasses.replace(state, editing="find", draft="")
+    if key in ("next", "previous"):
+        return _messages_found(state, key == "previous", detail, rows, columns)
+    if pane and key in ("next-section", "previous-section"):
+        if key == "previous-section" and tuple(state.messages_at or (0, 0)) != (0, 0):
+            return dataclasses.replace(state, messages_at=(0, 0))
+        key = "down" if key == "next-section" else "up"
+    elif pane:
+        return None
+    if key == "open":
+        return dataclasses.replace(state, focus="pane")
+    if key not in _MOVES:
+        return state
+    # Review r1: a page is the list rows shown, as many as the window holds.
+    there, at = _moved(keys, chosen, state.message_at, key, max(1, detail.get("listing") or page))
+    if there == chosen:
+        return state
+    return dataclasses.replace(state, message_id=there, message_at=at, messages_at=(0, 0))
+
+
+def _messages_found(state, back, detail, rows, columns):
+    """0BK: n (N when `back`) on the Messages tab: the next match of the committed search below (above) the last one,
+    else below (above) the selected message's window, across the whole conversation (`_pane_find` over every
+    message's lines, `detail["search"]`), round the ends with a notice; its message is selected and scrolled to it."""
+    if not state.pane_query:
+        return state
+    if "search" not in detail:
+        return dataclasses.replace(state, message="Pattern not found: " + state.pane_query)
+    every, keys = detail["search"], detail["message keys"]
+    here = keys.index(detail["message chosen"]) if detail["message chosen"] in keys else min(state.message_at, max(0, len(keys) - 1))
+    # Each message's search lines are its list row, then its pane's lines (`_messages_page`): line 0 is the row.
+    found, there, taken = _searched(state, back, every, (here, tuple(state.messages_at or (0, 0))[1] + 1), detail["search identity"], rows, columns)
+    if there is None:
+        return found
+    index, line = there
+    one = _Pane(lambda section: every.block(index)[1:], 1)
+    return dataclasses.replace(found, message_id=keys[index], message_at=index,
+                               messages_at=_pane_clamp(one, (0, max(0, line - 1)), max(1, detail["pane height"] - taken)))
+
+
+def _searched(state, back, searched, at, identity, rows, columns):
+    """09R/0BK: THE n/N CONTINUATION of a committed pane search, for a phase's pane and the Messages tab alike:
+    from the last match while it belongs to this content (`identity`), else from `at`, the next match below (above,
+    when `back`) in `searched` round the ends with its notice. `(state, there, taken)`: the state saying the notice
+    and holding the match, the match's (section, line) or None (then the state says it was not found), and the
+    rows the notice takes above the key line, so the caller places the match in the rows still shown."""
+    saved = state.pane_match
+    # From the last match, not the window: a match the window cannot scroll to the top of is passed, not repeated.
+    found = _pane_find(searched, saved[1] if saved and saved[0] == identity and saved[1][0] < searched.count else at, state.pane_query, back)
+    if found is None:
+        return dataclasses.replace(state, message="Pattern not found: " + state.pane_query), None, 0
+    there, wrapped = found
+    notice = ("search hit TOP, continuing at BOTTOM" if back else "search hit BOTTOM, continuing at TOP") if wrapped else ""
+    taken = len(_bottom(dataclasses.replace(state, message=notice), "", rows or 24, columns or 80)) - 1
+    return dataclasses.replace(state, message=notice, pane_match=(identity, there)), there, taken
 
 
 def _age(seconds):
@@ -1111,6 +1185,14 @@ def _cut(text, columns):
     """One fact per line: a long line is cut with an ellipsis, never wrapped."""
     text = str(text).replace("\n", " ")
     return text if len(text) <= columns else text[:max(0, columns - 1)] + "…"
+
+
+def _fit(text, width, pad=False):
+    """0BK: `_cut` by DISPLAY CELLS (`cells`: wide characters take 2), padded to `width` cells when `pad`."""
+    text = str(text).replace("\n", " ")
+    if cells(text) > width:
+        text = fit_cells(text, max(0, width - 1)) + "…"
+    return text + " " * max(0, width - cells(text)) if pad else text
 
 
 # job_status labels a read it does itself because no publisher runs with this prefix.
@@ -1354,14 +1436,13 @@ def _list_blocks(state, view, columns):
 
 
 def _list_rows(state, view, columns):
-    """The index rows: (blocks, selected, highlights, pulse, own) -- `pulse` the (line, start, end) MAIL cells that
-    blink while their Job has new mail (09W); a row that wraps keeps only a cell its first line still holds; `own`
-    each block's count of its row's own lines (without its sub-row), the lines a changed row's cue blinks.
+    """The index rows: (blocks, selected, highlights, own) -- `own` each block's count of its row's own lines
+    (without its sub-row), the lines a changed row's cue blinks (0BL: a change of its MAIL count too, never steady).
 
     0AF (owner 2026-12-24): a row shows only its status words, never free text, at any width; the text after them
-    (`_row_status`) is ONE indented sub-row under it, cut to the width (`fit_cells`).
+    (`_row_status`) is its sub-row under it: each line `↳ `, wrapped within the JOB column (`_sub_row`, 0BH).
     A Job's row and its sub-row are one block: the cursor, the window and the search move by Job."""
-    blocks, selected, highlights, pulse, own = [], None, [], [], []
+    blocks, selected, highlights, own = [], None, [], []
     line_at = 0
     present = {one[0]: one for one in view.jobs}
     prefixes, prefix_width, name_width, progress_width, tier_width, labels_width = _list_layout(view, columns)
@@ -1387,9 +1468,6 @@ def _list_rows(state, view, columns):
         labelled = (_labels_cell(_row_labels(seen, held[2]), labels_width).ljust(labels_width) + "  ") if labels_width else ""
         mail = _row_mail(view, held)
         cell = work_views.mail_cell(mail)
-        if cell and mail.get("new"):
-            start = len(mark) + name_width + 2 + len(labelled)
-            pulse.append((line_at, start, start + len(cell)))
         labelled += (cell.ljust(mail_width) + "  ") if mail_width else ""
         front = (mark + shown_name.ljust(name_width) + "  " + labelled
                  + progress.ljust(progress_width) + ("  " if progress_width else "")
@@ -1404,20 +1482,38 @@ def _list_rows(state, view, columns):
                           for start, end in occurrences(shown_name, state.query))
         highlights.extend((line_at, 2 + start, 2 + end)
                           for start, end in occurrences(prefix, state.query))
-        if block[0] != line:
-            pulse = [one for one in pulse if one[0] != line_at or one[2] <= len(block[0])]
         own.append(len(block))
         if detail:
-            # 0B2 (owner: never truncate a fact): the sub-row wraps, indented, when it does not fit.
+            # 0B2 (owner: never truncate a fact): the sub-row wraps, within the JOB column (0BH), when it does not fit.
             for line in detail.split("\n"):
-                if job_observation.is_command_fact(line):
-                    # 0B2 r3: a held base's fix is a command -- never wrapped as prose (`command_lines`, as other exits).
-                    block.extend(command_lines(*job_observation.split_command_fact(line), columns, indent=len(mark)))
-                else:
-                    block.extend(_authored(" " * len(mark) + line, columns))
+                block.extend(_sub_row(line, len(mark), name_width, columns))
         blocks.append(block)
         line_at += len(block)
-    return blocks, selected, highlights, pulse, own
+    return blocks, selected, highlights, own
+
+
+SUB_ROW = "↳ "
+# 0BH (owner 2026-12-25): a sub-row wraps within the JOB column, but never narrower than this on a narrow terminal.
+SUB_ROW_MIN = 40
+
+
+def sub_row_limit(indent, name_width, columns):
+    """0BH: the cell where a sub-row ends: the row's mark (`indent`) plus the JOB column's width, at least
+    SUB_ROW_MIN cells, at most the screen; always room for the arrow and a character."""
+    return indent + max(len(SUB_ROW) + 2, min(columns - indent, max(name_width, SUB_ROW_MIN)))
+
+
+def _sub_row(line, indent, name_width, columns):
+    """0BH (owner 2026-12-25): one sub-row line under a Job row: `↳ ` at the row's mark (`indent`), its text wrapped
+    within the JOB column (`sub_row_limit`), continuation lines aligned under the text after the arrow. A command
+    fact keeps `command_lines`' own copyable layout, shifted by the arrow's width. Nothing is cut."""
+    pad = " " * (indent + len(SUB_ROW))
+    limit = sub_row_limit(indent, name_width, columns)
+    if job_observation.is_command_fact(line):
+        lines = command_lines(*job_observation.split_command_fact(line), limit, indent=len(pad))
+    else:
+        lines = _filled(line.split(" "), limit, pad, hang="") or [pad]
+    return [lines[0][:indent] + SUB_ROW + lines[0][len(pad):]] + lines[1:]
 
 
 def _phase_label(phase, job_id):
@@ -1516,12 +1612,16 @@ def _phase_notes(phase, columns, indent="      "):
     lines = _authored(job_observation.visible_line(phase["reason"]), columns, indent) if phase["reason"] else []
     host = phase.get("operation") == "host phase"
     for fact in (phase["facts"] if host else job_observation.owner_facts(phase["facts"])):
-        if job_observation.is_command_fact(fact):
-            words, command = job_observation.split_command_fact(fact)
-            lines.extend(command_lines(words, command, columns, indent=len(indent)))
-        else:
-            lines.extend(_authored(job_observation.visible_line(fact), columns, indent))
+        lines.extend(_fact_lines(fact, columns, indent))
     return lines
+
+
+def _fact_lines(fact, columns, indent=""):
+    """One fact's lines: a command fact as `command_lines` lays it out (one copyable unit, never prose), else the
+    terminal-safe line wrapped as authored text (`_authored`)."""
+    if job_observation.is_command_fact(fact):
+        return command_lines(*job_observation.split_command_fact(fact), columns, indent=len(indent))
+    return _authored(job_observation.visible_line(fact), columns, indent)
 
 
 # 09R (owner 2026-12-23): THE DETAILS TABS. A Run's Phases tab is a compact list (`_steps`, one row per attempt of
@@ -1736,7 +1836,7 @@ def _step_widths(steps):
     if steps and "widths" in steps[0]:
         return steps[0]["widths"]
     rows = [list(STEP_TITLES), _INFO_CELLS] + [one["cells"] for one in steps]
-    widths = [min(cap, max(len(row[at]) for row in rows)) for at, cap in enumerate(STEP_WIDTHS)]
+    widths = [min(cap, max(cells(job_observation.visible_line(row[at])) for row in rows)) for at, cap in enumerate(STEP_WIDTHS)]
     if steps:
         steps[0]["widths"] = widths
     return widths
@@ -1744,7 +1844,8 @@ def _step_widths(steps):
 
 def _step_line(row, widths, columns):
     """09R: one list row as a line; a long cell is cut with `…`, the last cell takes the rest of the row."""
-    return _cut("  ".join(_cut(row[at], widths[at]).ljust(widths[at]) for at in range(len(widths))) + "  " + row[-1], columns).rstrip()
+    row = [job_observation.visible_line(cell) for cell in row]      # 0BK: an authored cell's controls are shown, never executed
+    return _fit("  ".join(_fit(row[at], widths[at], pad=True) for at in range(len(widths))) + "  " + row[-1], columns).rstrip()
 
 
 def _section(title, pairs, columns):
@@ -1931,8 +2032,15 @@ def _message_items(view, held):
 
 def _message_items_of(view, held):
     items, notes = [], []
-    entry = lambda one, what="": dict(id=one.get("message_id"), at=str(one.get("recorded_at") or ""), who=str(one.get("author") or "unknown"),
-                                      what=what + str(one.get("kind") or "message"), body=one.get("body"))
+    # 0BK: a local message (no team) is FROM its participant TO its recorded destination, else its thread; its thread is
+    # the one it was recorded in (a Run's main thread, `main_thread.identity`, an inherited one its earlier Run's).
+    from baton_v12.job_manager import main_thread
+    def entry(one, what=""):
+        thread = one.get("thread_id") or (main_thread.identity(one["job_id"]) if one.get("job_id") else None) \
+            or (None if what else (view.thread or {}).get("thread_id")) or "main"
+        return dict(id=one.get("message_id"), at=str(one.get("recorded_at") or ""), who=str(one.get("author") or "unknown"),
+                    sender=str(one.get("author") or "unknown"), receiver=str(one.get("destination") or "main"), subject=None, thread=str(thread),
+                    what=what + str(one.get("kind") or "message"), state=None, flags=(), body=one.get("body"))
     if held[1].get("kind") != "work":
         if view.thread_failure:
             notes.append("Main thread unavailable: " + str(view.thread_failure))
@@ -1951,16 +2059,24 @@ def _message_items_of(view, held):
         owed = _owed(view, held)
         states = _kept("mail states", (view.discussion,), lambda: _mail_states(view.discussion, owed), owed)
         items += [entry(one, "inherited from an earlier Run · ") for one in view.discussion.get("inherited") or ()]
+        from baton_v12 import mail
         for post in view.discussion.get("posts") or ():
             body = str(post.get("body") or "")
             parts = _post_parts(post)
-            what = (("mail from " if parts[0]["dir"] == "in" else "mail to ") + str(parts[0]["team"])) if parts else "post · " + str(post.get("thread"))
-            if parts:
-                what += states.get(parts[0]["message_id"], "")
-            if parts and parts[0]["message_id"] in unhandled:
-                what += " · not handled by this Run (holds " + INTEGRATE + ")"
-            items.append(dict(id=parts[0]["message_id"] if parts else post.get("operation_id"), at=str(post.get("recorded_at") or ""),
-                              who=str(post.get("author") or "unknown"), what=what, body=parts[1] + "\n\n" + parts[2] if parts else body))
+            who = str(post.get("author") or "unknown")
+            if mail.read_record(post.get("thread"), body) is not None:
+                continue     # 0BG/0BK join: a read mark is bookkeeping, no message; its effect is the message's mark
+            if not parts:
+                items.append(dict(id=post.get("operation_id"), at=str(post.get("recorded_at") or ""), who=who, sender=who,
+                                  receiver=str(post.get("thread")), subject=None, thread=str(post.get("thread")), what="post",
+                                  state=None, flags=(), body=body))
+                continue
+            # 0BK: mail is FROM the sending team TO the receiving team (`mail.message_facts`); `who` only recorded it.
+            facts, said = mail.message_facts(parts[0], parts[1]), states.get(parts[0]["message_id"], {})
+            flags = tuple(said.get("flags") or ()) + ((("not handled by this Run (holds " + INTEGRATE + ")"),) if parts[0]["message_id"] in unhandled else ())
+            items.append(dict(id=parts[0]["message_id"], at=str(post.get("recorded_at") or ""), who=who, sender=facts["sender"] or "unknown",
+                              receiver=facts["receiver"] or "unknown", subject=facts["subject"], thread=parts[0]["thread_id"], what="mail",
+                              state=said.get("state"), flags=flags, body=parts[2]))
     return sorted(items, key=lambda one: one["at"]), notes
 
 
@@ -1978,22 +2094,24 @@ def _owed(view, held):
     return mail.owes(_works_of(view.document).get(job_identity(held)))
 
 
+NEW_FOR_US = "new"      # 0BK: the mark of a message for us (`mail.turn`'s for_us), in the Messages list and pane
+
+
 def _mail_states(discussion, owed=True):
-    """09W: {message id: its words in the Messages tab} from the one conversation reading (`mail.threads`): its
-    message id (what `mail send --reply-to` takes), its thread, whether it is for us (not answered yet), waiting for
-    the other team, or answered (no turn on a closed Job), and whether it closes or reopens its thread."""
+    """09W: {message id: {state, flags}} from the one conversation reading (`mail.threads`): whether it is new for
+    us (not read yet), waiting for the other team, read (0BG: marked read, not answered) or answered (None on a
+    closed Job: no turn), and whether it closes or reopens its thread."""
     from baton_v12 import mail
     words = {}
     for thread in mail.threads(discussion, _post_parts, owed=owed):
         for one in thread["messages"]:
             record = one["record"]
             ident = record["message_id"]
-            state = ("for us" if ident in thread["for_us"] else "waiting for " + thread["team"] if ident in thread["waiting"]
-                     else "answered")
+            state = (NEW_FOR_US if ident in thread["for_us"] else "waiting for " + thread["team"] if ident in thread["waiting"]
+                     else "read" if ident in thread["read"] else "answered")
             # A closed Job owes nothing (`mail.owes`): its messages name no turn; the thread goes on on another Job.
-            words[ident] = (" · message " + ident + " · thread " + thread["thread_id"] + (" · " + state if owed else "")
-                            + (" · closes the thread" if record["closes"] else "")
-                            + (" · reopens the thread" if thread["reopened_by"] == ident else ""))
+            words[ident] = dict(state=state if owed else None,
+                                flags=(("closes the thread",) if record["closes"] else ()) + (("reopens the thread",) if thread["reopened_by"] == ident else ()))
     return words
 
 
@@ -2036,22 +2154,75 @@ def _message_tag(mark):
 
 
 def _message_key(item):
-    """09U: THE content key of one message as the Messages pane shows it (its block and the pane's identity)."""
-    return (item["id"], item["at"], item["who"], item["what"], str(item["body"]))
+    """09U: THE content key of one message as the Messages tab shows it (its row, its pane and the search identity)."""
+    return (item["id"], item["at"], item["who"], item["sender"], item["receiver"], item["subject"], item["thread"], item["what"],
+            item["state"], tuple(item["flags"]), str(item["body"]))
+
+
+def _message_ident(item):
+    """0BK: THE identity of one message, which the Messages list's selection holds: its id and recorded time."""
+    return (item["id"], item["at"])
+
+
+def _message_default(items):
+    """0BK (owner 2026-12-25): the message the Messages tab opens on: the newest new for us, else the newest."""
+    fresh = [one for one in items if one["state"] == NEW_FOR_US]
+    return _message_ident((fresh or items)[-1]) if items else None
+
+
+# 0BK (owner 2026-12-25): the Messages list's columns, as the Phases list's (`STEP_TITLES`): MARK before SUBJECT so the
+# short mark is never cut; SUBJECT takes the rest of the row, and every message is whole in the pane below.
+MESSAGE_TITLES = ("#", "WHEN", "FROM → TO", "MARK", "SUBJECT")
+MESSAGE_WIDTHS = (3, 11, 26, 24)
+
+
+def _message_mark(item, mark):
+    """0BK: a message's mark in the list: new for us / waiting / answered (mail), then the phases it met."""
+    return " · ".join(([item["state"]] if item["state"] else []) + [_message_tag(mark)])
+
+
+def _message_subject(item):
+    """0BK: a message's SUBJECT cell: its subject, or the first line of its text (`_first_text`)."""
+    return item["subject"] or _first_text(item["body"])
+
+
+def _first_text(value):
+    """0BK (review r1): the first nonblank line of a message's own text: a structured body's text members first
+    (`body`, `text`, `summary`, `question`), never a member's name."""
+    if isinstance(value, dict):
+        ordered = [value[key] for key in ("body", "text", "summary", "question") if key in value] + list(value.values())
+        return next((line for line in map(_first_text, ordered) if line), "")
+    if isinstance(value, list):
+        return next((line for line in map(_first_text, value) if line), "")
+    return next((line.strip() for line in str(value if value is not None else "").split("\n") if line.strip()), "")
+
+
+def _message_cells(items, marks):
+    """0BK: every message's list row, `[#, WHEN, FROM → TO, MARK, SUBJECT]`, and the columns' widths (each as wide as
+    its widest cell, titles included, up to `MESSAGE_WIDTHS`)."""
+    rows = [[job_observation.visible_line(cell) for cell in (str(number), _when(item["at"]) or NONE, item["sender"] + " → " + item["receiver"],
+                                                              _message_mark(item, mark), _message_subject(item))]
+            for number, (item, mark) in enumerate(zip(items, marks), 1)]
+    widths = [min(cap, max(cells(row[at]) for row in rows + [list(MESSAGE_TITLES)])) for at, cap in enumerate(MESSAGE_WIDTHS)]
+    return rows, widths
 
 
 def _message_block(item, number, mark, columns):
-    """One message whole: its head (number, time, author, what it is, the phases it met: `mark`), then its body;
-    laid out once per message, its phases, content and width (`_kept`), so a frame lays out only the messages it
-    shows that are new."""
+    """0BK: ONE MESSAGE IN FULL, the Messages pane: its head -- number, time, from and to, what it is; its subject;
+    its message and thread ids and who recorded it; its mark (new / waiting / answered, closes or reopens the
+    thread, not handled, the phases it met: `mark`) -- then its body. Laid out once per message, its phases, content
+    and width (`_kept`)."""
     def made():
         at = item["at"]
         when = at[:10] + " " + at[11:16] if len(at) >= 16 else at
-        head = "#%d %s · %s · %s — %s" % (number, when, item["who"], item["what"], _message_tag(mark))
-        lines = _authored(job_observation.visible_line(head), columns)
+        head = ["#%d %s · from %s to %s · %s" % (number, when, item["sender"], item["receiver"], item["what"])]
+        head += ["Subject: " + item["subject"]] if item["subject"] else []
+        head += ["Message %s · thread %s · recorded by %s" % (item["id"] or NONE, item["thread"], item["who"])]
+        head += ["Mark: " + " · ".join(([item["state"]] if item["state"] else []) + list(item["flags"]) + [_message_tag(mark)])]
+        lines = [line for one in head for line in _authored(job_observation.visible_line(one), columns)] + [""]
         for line in _body_lines(item["body"]):
             lines.extend(_authored(job_observation.visible_line(line), columns, "  "))
-        return lines + [""]
+        return lines
     return _kept("message", (), made, number, columns, mark, hash(_message_key(item)))
 
 
@@ -2069,8 +2240,9 @@ def _chosen(state, keys):
 
 
 def _pane_focus(state, held):
-    """09R: True when a pane holds the keys: Messages, a Job without a Run, or a Run's phase pane after Enter."""
-    return state.detail_tab == MESSAGES or held[1].get("kind") == "work" or state.focus == "pane"
+    """09R: True when a pane holds the keys: a Job without a Run's Phases tab, or a phase's or (0BK) a message's
+    pane after Enter."""
+    return (state.detail_tab == PHASES and held[1].get("kind") == "work") or state.focus == "pane"
 
 
 def _detail_page(state, view, held, rows, columns, saying):
@@ -2086,24 +2258,17 @@ def _detail_page(state, view, held, rows, columns, saying):
     tabs, current, keys = _tabs(entries, state.detail_tab)
     head = _header(state, title, columns) + list(saying) + [_cut(tabs, columns)]
     page = {"tab row": len(head) - 1, "tab keys": keys, "pulse": (), "current": current, "keys": [], "list": [], "selected": None, "top": state.stage_top,
-            "pane focus": _pane_focus(state, held), "field": "messages_at" if state.detail_tab == MESSAGES else "pane_at", "head": head}
-    if counts and counts.get("new"):
+            "top field": "stage_top", "pane focus": _pane_focus(state, held), "field": "messages_at" if state.detail_tab == MESSAGES else "pane_at", "head": head}
+    if counts:
+        # 0BL: the Messages tab's span; `_frame` blinks it only while a mail change's cue lasts.
         start = len(_tabs(entries[:1], None)[0])
         page["pulse"] = ((page["tab row"], start + 1, start + 1 + len(entries[1][0]) + 1 + len(entries[1][1])),)
     steps, story = _steps(view, held) if run else ([], None)
     page["keys"] = [one["key"] for one in steps]
     if state.detail_tab == MESSAGES:
-        items, notes = _message_items(view, held)
-        lead = [notes] if notes else []
-        # 09U: the pane's display key -- each message (`_message_key`), the phases each met (`_message_marks`), the
-        # notes and the width.
-        marks, tagged = _message_marks(items, steps)
-        page["pane content"] = (tagged, _kept("messages content", (items,), lambda: _content([_message_key(one) for one in items])), _content(lead), columns)
-        page["pane"] = _Pane(lambda index: lead[index] if index < len(lead) else _message_block(items[index - len(lead)], index - len(lead) + 1, marks[index - len(lead)], columns),
-                             len(lead) + len(items)) if lead or items else _Pane(lambda: [["No messages or posts on this Job yet."]])
-    elif not run:
+        return _messages_page(page, state, view, held, steps, rows, columns)
+    if not run:
         page["pane"] = _Pane(lambda: [_work_details(view, held, columns)])
-    if not run or state.detail_tab == MESSAGES:
         page["pane height"] = max(0, rows - len(head) - 1)
         return page
     extra = ([_cut("  " + seen["headline_reason"], columns)] if seen["headline_reason"] else []) \
@@ -2123,6 +2288,22 @@ def _detail_page(state, view, held, rows, columns, saying):
         page["pane"] = _Pane(lambda: [[str(chosen) + ABSENT]])
     # Only the rows in the list's window are laid out; their cells and the columns' widths are made with the steps.
     widths = _step_widths(steps)
+    cells_of = lambda key: _INFO_CELLS if key == _INFO else by_key[key]["cells"] if key in by_key else None
+    return _listed(page, entries, chosen, state.stage_top, cells_of, STEP_TITLES, widths, rows, columns)
+
+
+def _row_line(cells, widths, columns):
+    """0BK: THE text of one Details list row as painted after its 2-cell mark (`_step_line`), formatted once per
+    content and width (`_kept`); the Messages search reads the same text."""
+    return _kept("row", (), lambda: _step_line(list(cells), widths, columns - 2), tuple(cells), tuple(widths), columns)
+
+
+def _listed(page, entries, chosen, top, cells_of, titles, widths, rows, columns, absent=lambda key: str(key) + ABSENT):
+    """09R/0BK: THE LIST ABOVE THE PANE of a Details tab (Phases, Messages): the list's column titles, a window of its
+    rows (`entries`, `chosen` marked `>`; a row whose `cells_of` is None was selected and is no longer in the
+    reading), a rule, then the room left for the pane (`page["pane height"]`). Each row is formatted once per content
+    and width (`_kept`); a frame formats only the rows in the window not formatted yet."""
+    head = page["head"]
     room = rows - len(head) - 1
     listing = min(len(entries), max(1, (room - 2) * 2 // 5))
     decorated = room - listing - 2 >= 2
@@ -2131,16 +2312,54 @@ def _detail_page(state, view, held, rows, columns, saying):
         listing, height = (0, max(0, room)) if page["pane focus"] else (max(0, room), 0)
     elif height < 1:
         listing, height = room - 1, 1
-    shown, at, top = _window([[key] for key in entries], entries.index(chosen) if chosen in entries else None, state.stage_top, listing)
-    # Each row is formatted once per reading and width (`_kept`); a frame formats only rows not formatted yet.
-    row = lambda key: _kept("row", (), lambda: _step_line(_INFO_CELLS if key == _INFO else by_key[key]["cells"], widths, columns - 2),
-                            tuple(_INFO_CELLS if key == _INFO else by_key[key]["cells"]), tuple(widths), columns)
-    shown = [("> " if key == chosen else "  ") + (row(key) if key == _INFO or key in by_key else str(key) + ABSENT) for key in shown]
-    page.update(top=top, selected=(None if at is None else at + (1 if decorated else 0)), **{"pane height": height})
+    shown, at, top = _window([[key] for key in entries], entries.index(chosen) if chosen in entries else None, top, listing)
+    row = lambda cells: _row_line(cells, widths, columns)
+    shown = [("> " if key == chosen else "  ") + (_fit(absent(key), columns - 2) if cells_of(key) is None else row(cells_of(key))) for key in shown]
+    page.update(top=top, selected=(None if at is None else at + (1 if decorated else 0)), listing=listing, **{"pane height": height})
     rule = ("=" if page["pane focus"] else RULE) * columns
-    titles = _kept("row", (), lambda: _step_line(list(STEP_TITLES), widths, columns - 2), tuple(STEP_TITLES), tuple(widths), columns)
-    page["list"] = ([_cut("  " + titles, columns)] if decorated else []) + (shown if listing else []) + ([rule] if decorated else [])
+    named = _row_line(titles, widths, columns)
+    page["list"] = ([_cut("  " + named, columns)] if decorated else []) + (shown if listing else []) + ([rule] if decorated else [])
     return page
+
+
+def _messages_page(page, state, view, held, steps, rows, columns):
+    """0BK (owner 2026-12-25): THE MESSAGES TAB, the shape of the Phases tab: a list of the Job's messages in time
+    order (`_message_cells`: #, WHEN, FROM → TO, MARK, SUBJECT) above the selected message in full (`_message_block`).
+    What could not be read yet is said under the tabs, wrapped. `search` is every message's lines in order, which
+    `/`, n and N sweep (`_messages_found`); its identity (`search identity`) is the conversation's display key."""
+    items, notes = _message_items(view, held)
+    page["head"].extend(line for note in notes for line in _authored(job_observation.visible_line(note), columns))
+    page.update({"top field": "message_top", "top": state.message_top})
+    if not items:
+        # Review r1: what could not be read is said above; only a complete reading says there is nothing.
+        page["pane"] = _Pane(lambda: [["No messages shown: see above." if notes else "No messages or posts on this Job yet."]])
+        page["pane height"] = max(0, rows - len(page["head"]) - 1)
+        return page
+    # 09U: the conversation's display key -- each message (`_message_key`), the phases each met (`_message_marks`), the width.
+    marks, tagged = _message_marks(items, steps)
+    content = _kept("messages content", (items,), lambda: _content([_message_key(one) for one in items]))
+    keys = _kept("message keys", (items,), lambda: [_message_ident(one) for one in items])
+    cells, widths = _kept("message rows", (), lambda: _message_cells(items, marks), content, tagged)    # by content: a refresh formats no row again
+    chosen = _message_default(items) if state.message_id is None else state.message_id
+    block = lambda index: _message_block(items[index], index + 1, marks[index], columns)
+    # Review r1/r2: a search sweeps each message's list row as painted (`_row_line`), then its whole pane.
+    page.update({"message keys": keys, "message chosen": chosen, "search": _Pane(lambda index: [_row_line(cells[index], widths, columns)] + block(index), len(items)),
+                 "search identity": (MESSAGES, None, False, (tagged, content, columns), len(items))})
+    if chosen in keys:
+        index = keys.index(chosen)
+        page["pane content"] = (tagged, _message_key(items[index]), columns)
+        page["pane"] = _Pane(lambda section: block(index), 1)
+    else:
+        page["pane"] = _Pane(lambda: [[_absent_message(chosen)]])
+    entries = _entries(keys, chosen, state.message_at)
+    at = {key: number for number, key in enumerate(keys)}
+    return _listed(page, entries, chosen, state.message_top, lambda key: cells[at[key]] if key in at else None, MESSAGE_TITLES, widths, rows, columns,
+                   absent=_absent_message)
+
+
+def _absent_message(key):
+    """0BK: a selected message no longer in the reading, by its id (`_message_ident`'s first part)."""
+    return "message " + str(key[0] if isinstance(key, tuple) else key) + ABSENT
 
 
 OVERFLOW_NOTE = "(ONE command: it is hard-wrapped at the screen edge; join the lines below with nothing between them)"
@@ -2161,7 +2380,10 @@ def command_lines(label, command, columns, *, indent):
     even that cannot fit (one quoted word wider than the screen, or a command
     not in canonical shell-quoted form), the command is hard-wrapped at the
     screen edge with no indent -- the pieces concatenate to it exactly --
-    under a note saying it is one line. Widths are display cells."""
+    under a note saying it is one line. Widths are display cells. 0BH: a
+    label wider than the screen wraps as prose (`_filled`), its lines
+    aligned at the indent, never forcing the command into hard wrapping and
+    never cut."""
     pad = " " * indent
     if cells(pad + label + " " + command) <= columns:
         return [pad + label + " " + command]
@@ -2174,7 +2396,7 @@ def command_lines(label, command, columns, *, indent):
         if not quoted or " ".join(quoted) != part:
             return _hard_wrapped(pad, label, command, columns)
         words += (["&&"] if words else []) + quoted
-    lines, current = [pad + label], pad + "  " + words[0]
+    lines, current = _filled(label.split(" "), columns, pad, hang=""), pad + "  " + words[0]
     for word in words[1:]:
         if cells(current + " " + word + " \\") > columns:
             lines.append(current + " \\")
@@ -2199,7 +2421,7 @@ def _hard_wrapped(pad, label, command, columns):
         current += char
         used += size
     pieces.append(current)
-    return [pad + label] + textwrap.wrap(OVERFLOW_NOTE, width=width, initial_indent=pad, subsequent_indent=pad) + pieces
+    return _filled(label.split(" "), columns, pad, hang="") + textwrap.wrap(OVERFLOW_NOTE, width=width, initial_indent=pad, subsequent_indent=pad) + pieces
 
 
 def _status_lines(work, labels, observed_at, columns, *, phase=None, indent=""):
@@ -2211,15 +2433,15 @@ def _status_lines(work, labels, observed_at, columns, *, phase=None, indent=""):
     return [part for line in said if line for part in _filled(line.split(" "), columns, indent)] + _labels_lines(labels, columns, indent)
 
 
-def _filled(tokens, columns, indent=""):
+def _filled(tokens, columns, indent="", hang="  "):
     """Tokens joined by one space into lines of at most `columns` display
     cells (wide characters take 2, combining marks 0). A line breaks only
     BETWEEN tokens; a token wider than a whole line is hard-wrapped by
     character, a zero-width mark staying with its base. Continuation lines
-    are indented two more. Every character of every token appears."""
+    are indented `hang` (two) more. Every character of every token appears."""
     columns = max(2, columns)
     first = indent if cells(indent) + 2 <= columns else ""
-    more = first + "  " if cells(first) + 4 <= columns else first
+    more = first + hang if cells(first + hang) + 2 <= columns else first
     lines, current, used, empty = [], first, cells(first), True
     for token in tokens:
         size = cells(token)
@@ -2286,8 +2508,9 @@ def _information(view, held, columns):
 
 def _detail_lines(details, columns):
     """08B: each line of each detail (an objective has many), wrapped by DISPLAY CELLS (`_filled`), so
-    painting cuts no wide character and every character of a 32 KiB objective is shown."""
-    return [part for detail in details for line in detail.split("\n") for part in _authored(line, columns)]
+    painting cuts no wide character and every character of a 32 KiB objective is shown. 0BH review r2: a command
+    line (a held base's fix) stays one copyable command (`_fact_lines`)."""
+    return [part for detail in details for line in detail.split("\n") for part in _fact_lines(line, columns)]
 
 
 def _authored(line, columns, indent=""):
@@ -2405,7 +2628,7 @@ def _temp_space_area(document, columns, room):
     refused = sum(one["kind"] == "unstarted" for one in notices)
     shown = notices[:limit - 1]
     return [_temp_space_summary(refused, len(notices) - refused, len(shown), len(notices), columns)] \
-        + [_cut("  " + one["brief"], columns) for one in shown], None
+        + [_cut("  " + (one["brief"] if len("  " + one["lead"]) < columns else one["short"]), columns) for one in shown], None
 
 
 def _temp_space_summary(refused, left, shown, total, columns):
@@ -2437,6 +2660,12 @@ def _temp_space_lines(document, columns):
     return lines + [""]
 
 
+def _worker_said(said, columns):
+    """One fact under a worker on the workers page, wrapped (a long word broken), never cut."""
+    return textwrap.wrap(said, width=max(20, columns), initial_indent="      ", subsequent_indent="        ",
+                         break_long_words=True, break_on_hyphens=False)
+
+
 def _worker_lines(document, columns):
     """The workers page body: a few lines per published worker, every word
     from `job_observation.worker_rows` over the same status snapshot."""
@@ -2458,25 +2687,22 @@ def _worker_lines(document, columns):
         # 02Y review R1: the reason, owner, time and the whole unlock command
         # are wrapped, never cut.
         for said, unlock in row["locked"]:
-            lines.extend(textwrap.wrap(said, width=max(20, columns), initial_indent="      ",
-                                       subsequent_indent="        ", break_long_words=True, break_on_hyphens=False))
+            lines.extend(_worker_said(said, columns))
             # The unlock command is never escaped, cut or split mid-word (R2).
             lines.extend(command_lines("unlock:", unlock, columns, indent=8) if unlock
                          else ["        unlock: (no command can be printed here)"])
         # 05U: the paused account, who and when, and the whole resume command.
         for said, resume in row.get("paused") or ():
-            lines.extend(textwrap.wrap(said, width=max(20, columns), initial_indent="      ",
-                                       subsequent_indent="        ", break_long_words=True, break_on_hyphens=False))
+            lines.extend(_worker_said(said, columns))
             lines.extend(command_lines("resume:", resume, columns, indent=8) if resume
                          else ["        resume: (no command can be printed here)"])
         profile = (("provider " + row["provider"] + " · ") if row["provider"] else "") \
             + ("profile " + row["profile"] if row["profile"] else "no pool facts in this snapshot") \
             + ((" · " + row["participant"]) if row["participant"] else "")
-        lines.append(_cut("      " + profile, columns))
+        lines.extend(_worker_said(profile, columns))  # 09F: a profile name is never cut
         # Owner ruling 2026-12-24: a worker that shares a broker login says so, with every worker on it.
         for said in row.get("shared_login") or ():
-            lines.extend(textwrap.wrap(said, width=max(20, columns), initial_indent="      ",
-                                       subsequent_indent="        ", break_long_words=True, break_on_hyphens=False))
+            lines.extend(_worker_said(said, columns))
         if row["job_id"] or row["stage_id"]:
             job = "Job " + (row["work_display"] or "(no display id in this snapshot)") \
                 + " · Run " + str(row["job_id"] or "unknown")
@@ -2489,22 +2715,22 @@ def _worker_lines(document, columns):
     return lines or ["No workers are published in this snapshot."]
 
 
-def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=()):
+def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=(), mail_cue=()):
     """The whole screen (`_frame`), its current view's tab marked (083)."""
     _new_reading(snapshot)
-    return _with_tab(_frame(state, snapshot, now, wall_now, rows, columns, view=view, blink=blink))
+    return _with_tab(_frame(state, snapshot, now, wall_now, rows, columns, view=view, blink=blink, mail_cue=mail_cue))
 
 
-def _frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=()):
+def _frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=(), mail_cue=()):
     """The whole screen as text. Pure: the same inputs paint the same lines.
 
-    `blink` holds the Jobs (`job_identity`) whose headline, labels or archive
-    state changed within `BLINK_SECONDS`; whatever visible index row shows
-    such a Job now lands in `Frame.blinking`.
+    `blink` holds the Jobs (`job_identity`) whose headline, labels, archive
+    state or mail count changed within `BLINK_SECONDS`; whatever visible index row shows
+    such a Job now lands in `Frame.blinking`. `mail_cue` (0BL): the Jobs whose
+    mail count changed within `BLINK_SECONDS`; their Details Messages tab blinks meanwhile.
     """
     rows, columns = max(1, rows), max(1, columns)
     pane_marks, detail_keys, pulse, marked = [], (), (), ()       # 09R: a Details pane's search matches, the tab keys and the blinking tab
-    mail_cells = ()                                                 # 09W: the Job list's blinking MAIL cells (`_list_rows`)
     # 098: the team and project in every title, from this snapshot's instance catalog.
     state = dataclasses.replace(state, site=site_forms(snapshot.document), mail=mail_words(snapshot.document))
     said = banner(snapshot, now, wall_now)
@@ -2583,7 +2809,7 @@ def _frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=()
             head.append(_cut(('Search: ' if state.editing == 'search' else 'Labels (+include -exclude; regex, whole label): ') + state.draft, columns))
         elif state.query:
             head.append(_cut('Search: ' + state.query + ' — %d hits' % len(search_hits(view, state.query)), columns))
-        blocks, selected, matches, mail_cells, own = _list_rows(state, view, columns)
+        blocks, selected, matches, own = _list_rows(state, view, columns)
         if view.jobs:
             # 05D: the column titles and their rule, pinned above the rows.
             head.extend(_list_header(view, columns))
@@ -2641,15 +2867,24 @@ def _frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=()
             place = _pane_end(shown, max(1, height)) if place is None else _pane_clamp(shown, place, max(1, height))
             lines, _ = _pane_window(shown, place, height) if height > 0 else ([], [])
             if state.pane_query:
-                pane_marks = [(len(body) + row, start, end) for row, line in enumerate(lines) for start, end in occurrences(line, state.pane_query)]
+                # 0BK (review r1): the Messages list's rows are searched too, so their matches are marked as well.
+                in_list = list(enumerate(body)) if state.detail_tab == MESSAGES else []
+                pane_marks = [(row, start, end) for row, line in in_list + [(len(body) + row, line) for row, line in enumerate(lines)]
+                              for start, end in occurrences(line, state.pane_query)]
             body += lines
             run = held[1].get("kind") != "work"
-            keys = PANE_KEYS % (PANE_ON_PHASES if run and state.detail_tab == PHASES else PANE_ELSEWHERE) if page["pane focus"] else DETAIL_KEYS
+            messages = state.detail_tab == MESSAGES
+            keys = (PANE_KEYS % (PANE_ON_PHASES if run and not messages else PANE_ON_MESSAGES if messages else PANE_ELSEWHERE) if page["pane focus"]
+                    else MESSAGES_KEYS if messages else DETAIL_KEYS)
             detail_keys = tuple((page["tab row"], start, end) for start, end in page["tab keys"])
-            pulse = page["pulse"]
+            pulse = page["pulse"] if job_identity(held) in mail_cue else ()   # 0BL: only while a mail change's cue lasts
             marked = ((page["tab row"],) + page["current"],) if page["current"] else ()
             state = dataclasses.replace(state, **({field: place} if getattr(state, field) is not None else {}))
-        state = dataclasses.replace(state, stage_top=top)
+            if messages and state.message_id is None and page.get("message keys"):
+                # 0BK: the message the tab opened on stays selected while newer mail arrives, until the operator moves.
+                chosen = page["message chosen"]
+                state = dataclasses.replace(state, message_id=chosen, message_at=page["message keys"].index(chosen))
+        state = dataclasses.replace(state, **{page["top field"] if held is not None else "stage_top": top})
     bottom = _bottom(state, keys, rows, columns)
     lines = (head + body)[:max(0, rows - len(bottom))]
     lines += [""] * (rows - len(bottom) - len(lines))
@@ -2659,9 +2894,6 @@ def _frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=()
                        (len(head) + row, start, end) for row, start, end in pane_marks if len(head) + row < rows - len(bottom))
     blinking = tuple(len(head) + row - top for row in pulsing
                      if top <= row < top + len(body)) if state.screen == LIST else ()
-    if state.screen == LIST:
-        pulse = tuple((len(head) + row - top, start, end) for row, start, end in mail_cells
-                      if top <= row < top + len(body) and len(head) + row - top < rows - len(bottom))
     return Frame(tuple(lines[:rows]), (len(head) + at if at is not None else None), state, highlights,
                  blinking, keys=detail_keys, pulse=pulse, current=marked)
 
@@ -2811,6 +3043,7 @@ class Session:
         self.blink_baseline = None
         self.blink_until = {}
         self.fading = set()         # 07I: Jobs just archived, kept on the visible list while they blink
+        self.mail_cue = {}          # 0BL: Job -> the deadline its last mail count change armed (its Messages tab blinks until then)
 
     @property
     def snapshot(self):
@@ -2953,12 +3186,17 @@ class Session:
             self.blink_baseline = None
             self.blink_until = {}
             self.fading = set()
+            self.mail_cue = {}
             return
         # 07I: every Job by its stable identity (never the row key, which
         # changes with its current Run): the headline, live labels (what the
         # row shows) and archive state of whatever row shows it now.
-        held = {job_identity(one): (job_observation.index_status(one[2], one[1])[0], tuple(_row_labels(one[1], one[2])), bool(one[2].get("archived")))
-                for one in self._display.view(None, "all").jobs}
+        # 0BL (owner 2026-12-25: "a change of state blinks and then TUI can stop"): its MAIL cell too (total/new as
+        # shown, `work_views.mail_cell`), so a count change arms this same cue; mail standing in the baseline arms nothing.
+        every = self._display.view(None, "all")
+        held = {job_identity(one): (job_observation.index_status(one[2], one[1])[0], tuple(_row_labels(one[1], one[2])), bool(one[2].get("archived")),
+                                    work_views.mail_cell(_row_mail(every, one)))
+                for one in every.jobs}
         if self.blink_baseline is None:
             self.blink_baseline = held
             return
@@ -2971,6 +3209,10 @@ class Session:
                 self.blink_until[job_id] = now + BLINK_SECONDS
                 if facts[2] and before is not None and not before[2]:
                     self.fading.add(job_id)
+                if (before[3] if before is not None else "") != facts[3]:
+                    # 0BL r1: the mail change's own deadline, so a later change of something else re-arming the
+                    # row never extends the Messages tab's blink; a Job first seen with mail blinks it too.
+                    self.mail_cue[job_id] = self.blink_until[job_id]
         self.blink_baseline.update(held)
 
     def close(self):
@@ -3049,15 +3291,19 @@ class Session:
 
     def frame(self, rows, columns):
         now = self.clock()
-        if self.blink_until:
-            # W00P: expiry is elapsed time at the paint boundary — nothing to
-            # press, nothing to read again.
-            self.blink_until = {key: until for key, until in self.blink_until.items() if until > now}
+        # W00P: expiry is elapsed time at the paint boundary — nothing to
+        # press, nothing to read again.
+        self.blink_until, self.mail_cue = _unexpired(self.blink_until, now), _unexpired(self.mail_cue, now)
         self.fading &= set(self.blink_until)
         painted = frame(self.state, self.snapshot, now, self.wall(), rows, columns, view=self.view,
-                        blink=self.blink_until)
+                        blink=self.blink_until, mail_cue=self.mail_cue)
         self.state, self.rows, self.columns = painted.state, rows, columns
         return painted
+
+
+def _unexpired(deadlines, now):
+    """W00P/0BL: the armed cues (key -> elapsed-clock deadline) still running at `now`."""
+    return {key: until for key, until in deadlines.items() if until > now}
 
 
 def source_from(place, *, max_snapshot_bytes=job_viewer.MAX_SNAPSHOT_BYTES):
@@ -3139,7 +3385,8 @@ def paint(screen, painted, columns, terminal):
             pass
     for row, start, end in painted.highlights:
         try:
-            screen.addstr(row, start, painted.lines[row][start:end], terminal.A_BOLD | terminal.A_UNDERLINE | row_attribute(terminal, row, painted))
+            # 0BK (review r2): a highlight's start is a character offset; curses takes display cells.
+            screen.addstr(row, cells(painted.lines[row][:start]), painted.lines[row][start:end], terminal.A_BOLD | terminal.A_UNDERLINE | row_attribute(terminal, row, painted))
         except terminal.error:
             pass
     try:
@@ -3157,12 +3404,12 @@ def paint(screen, painted, columns, terminal):
             pass
     for row, start, end in painted.current:
         try:
-            screen.addstr(row, start, painted.lines[row][start:end], terminal.A_REVERSE | row_attribute(terminal, row, painted))
+            screen.addstr(row, cells(painted.lines[row][:start]), painted.lines[row][start:end], terminal.A_REVERSE | row_attribute(terminal, row, painted))
         except terminal.error:
             pass
     reversed_tabs = (([(0,) + tuple(painted.tab)] if painted.tab else []) + list(painted.current)) if reverse else []
     for row, start, end in painted.pulse + painted.keys:
-        # 09R: each tab's key bold and underlined; the Messages tab blinking while it has new mail. 09W: the offsets
+        # 09R: each tab's key bold and underlined; the Messages tab blinking while its mail change's cue lasts (0BL). 09W: the offsets
         # index the line's characters; the screen column is the display cells before them (a wide name before a
         # Job's MAIL cell).
         if row < len(painted.lines) and cells(painted.lines[row][:end]) <= cells(fit_cells(painted.lines[row], columns)):

@@ -1125,7 +1125,9 @@ def report(store, control, authority, instance_id, *, target=None, authority_sto
     pending = request_acceptance.pending(store)
     observations = {row["request_id"]: row for row in _records(store._connection, recovery_admission.HOLD)}
     recovery = [dict(row, status=observations.get(row["operation_id"])) for row in recovery_admission.pending(store)]
-    workers = sorted({row[0] for row in read_rows(store._connection, 'pool_workers', columns=('worker_id',), distinct=True)})
+    # 0AP: the workers the pool has now -- the active generation's, and an older one's still holding a live
+    # allocation -- never a worker a later generation removed.
+    workers = sorted({row["worker_id"] for row in scheduler._required_workers(store)})
     from . import worker_lock
     locks = worker_lock.state(store)
     selector = worker_lock.selector_of(store) or _selector_in(instance_id)

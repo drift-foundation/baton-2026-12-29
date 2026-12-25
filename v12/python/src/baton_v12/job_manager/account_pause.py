@@ -368,10 +368,8 @@ def _underway(store, job_id):
 
 def _all_busy(store, workers):
     """Every one of these workers is occupied by a live reservation (the ordinary capacity wait's own test)."""
-    from ..records import Records
-    connection = store._connection
-    live = list(connection.tables["capacity_allocations"] if isinstance(connection, Records)
-                else read_rows(connection, "stage_allocations", within=(("allocation_state", ("reserved", "recovery-required")),)))
+    from .scheduler import live_allocations
+    live = live_allocations(store)
     occupied = lambda worker, row: worker["worker_id"] == row["worker_id"] or worker["canonical_principal"] == row["canonical_principal"]
     return (all(any(occupied(worker, row) for row in live) for worker in workers)
             and not any(row["allocation_state"] == "recovery-required" and occupied(worker, row) for row in live for worker in workers))

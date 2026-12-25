@@ -3675,15 +3675,31 @@ class ServingCase(StageCase):
         given.update(members)
         return self.document(**given)
 
-    def serving(self, **members):
+    def unbound_document(self):
+        """0AP: `composed_document` as a fresh instance's -- its workers configured, no Job bound yet."""
+        given = self.composed_document(schema=stage_execution.MULTI_CONFIG_SCHEMA, job_bindings=[])
+        for name in stage_execution._JOB_MEMBERS:
+            given.pop(name)
+        return given
+
+    def composed_over(self, document, job, control):
+        """The serving composition of DOCUMENT over these stores; the caller releases it."""
         from tests.job_manager import fixtures
         from .test_single_worker import Engine
-        job, control = self.stores("stage-serving")
-        composed = stage_execution.operations_from(
-            self.composed_document(**members), job, control,
+        return stage_execution.operations_from(
+            document, job, control,
             engine_run=Engine(),
             credential_provider=lambda provider, reference: self.secret,
             clock=lambda: fixtures.NOW, checkout=self.checkout)
+
+    @staticmethod
+    def worker_ids(rows):
+        """0AP: the sorted worker ids of a document's workers, pool rows or a report's workers."""
+        return sorted(one["worker_id"] for one in rows)
+
+    def serving(self, **members):
+        job, control = self.stores("stage-serving")
+        composed = self.composed_over(self.composed_document(**members), job, control)
         self.addCleanup(composed.close)
         return job, control, composed
 
@@ -21781,6 +21797,85 @@ class OrdinaryReviewUncertainty(ComposedOneJobCase):
             self.tick(held)
         self.assertEqual(review_uncertainty.items_of(held.job), [])
         self.assertNotEqual(self.states(held.job, held.composed)["review"], "completed")
+
+
+class AFreshInstanceListsItsConfiguredWorkers(ServingCase):
+    """0AP: an instance that configures workers and binds no Job yet -- the
+    first screen a new team sees -- records its configured pool at serve
+    start, so the Workers page lists it from the first snapshot."""
+
+    def compose(self, job, control, given=None):
+        return self.composed_over(given or self.unbound_document(), job, control)
+
+    def test_serve_start_records_the_configured_pool_and_a_restart_keeps_it(self):
+        from baton_v12.job_manager import admission_drain, reconcile, scheduler, sweep
+        from tests.job_manager import fixtures
+        job, control = self.stores("fresh-pool")
+        configured = self.worker_ids(self.unbound_document()["workers"])
+        self.assertIsNone(scheduler.active_generation(job))
+        composed = self.compose(job, control)
+        try:
+            self.assertEqual(self.worker_ids(scheduler.pool_workers(job)), configured)
+            generation = scheduler.active_generation(job)["generation"]
+            self.assertEqual(generation, self.unbound_document()["pool_generation"])
+            # WHAT THE WORKERS PAGE READS: the snapshot's admission control lists every configured worker.
+            held = admission_drain.report(job, control, composed.authority, "fresh-instance")
+            self.assertEqual(self.worker_ids(held["workers"]), configured)
+            from tools import job_observation
+            self.assertEqual([state for _worker, state in job_observation.worker_states(
+                {"admission_control": held, "jobs": []})], ["idle"] * len(configured))
+            # AND IT SERVES: nothing is bound, so an ordinary tick does nothing and refuses nothing.
+            reconcile(job, composed, now=fixtures.NOW)
+            sweep(job, composed, now=fixtures.NOW)
+        finally:
+            composed.close()
+        # A RESTART WHILE STILL UNBOUND revalidates its own pool rather than calling it unconfigured work.
+        again = self.compose(job, control)
+        self.addCleanup(again.close)
+        self.assertEqual(scheduler.active_generation(job)["generation"], generation)
+        self.assertEqual(self.worker_ids(scheduler.pool_workers(job)), configured)
+
+    def test_a_worker_removed_while_stopped_is_no_longer_listed(self):
+        """Review r1 EDGE: start with three workers, remove one while stopped, restart: the Workers page lists the
+        pool the instance has now, not every generation's."""
+        from baton_v12.job_manager import admission_drain, scheduler
+        job, control = self.stores("fresh-removed")
+        self.compose(job, control).close()
+        given = self.unbound_document()
+        fewer = dict(given, pool_generation=given["pool_generation"] + 1)
+        fewer["workers"] = [one for one in fewer["workers"] if one["role"] != "integration"]
+        composed = self.compose(job, control, fewer)
+        self.addCleanup(composed.close)
+        kept = self.worker_ids(fewer["workers"])
+        self.assertEqual(self.worker_ids(scheduler.pool_workers(job)), kept)
+        held = admission_drain.report(job, control, composed.authority, "fresh-instance")
+        self.assertEqual(self.worker_ids(held["workers"]), kept)
+
+    def test_a_live_allocation_refuses_an_unattached_pool(self):
+        """NO FALSE IDLE: the unattached pool is only an answer while nothing
+        is live; otherwise attachment refuses as it always did."""
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.job_manager import scheduler
+        job, control = self.stores("fresh-live")
+        self.compose(job, control).close()
+        live = {"allocation_state": "reserved", "generation": scheduler.active_generation(job)["generation"],
+                "worker_id": scheduler.pool_workers(job)[0]["worker_id"]}
+        with mock.patch.object(scheduler, "live_allocations", return_value=[live]):
+            with self.assertRaisesRegex(ContractRefusal, "no live allocation"):
+                scheduler.PooledManagerOperations(job, {}, resolved_principals={}, unattached=True)
+        with self.assertRaises(ContractRefusal):
+            scheduler.PooledManagerOperations(job, {}, resolved_principals={})
+
+    def test_a_restart_still_asks_about_unserved_work_but_not_its_own_pool(self):
+        from baton_v12.job_manager import scheduler
+        job, control = self.stores("fresh-unserved")
+        self.compose(job, control).close()
+        self.assertEqual(stage_execution.unconfigured_work(job, control, pool_configured=True), [])
+        self.assertIn("an active pool generation", stage_execution.unconfigured_work(job, control)[0])
+        with mock.patch.object(stage_execution, "unconfigured_work", wraps=stage_execution.unconfigured_work) as asked:
+            self.compose(job, control).close()
+        self.assertEqual(asked.call_args.kwargs, {"pool_configured": True})
+        self.assertIsNotNone(scheduler.active_generation(job))
 
 
 class OwnerPacedResearchTurns(ComposedOneJobCase):

@@ -168,7 +168,7 @@ class NominationCase(test_connected_creation.ConnectedCreationCase):
             self.assertEqual(authority.project_work(self.captures[1]['work_id'])['phase'], 'parked')
         with Authority.open(self.owned['authority_store']) as authority:
             with self.assertRaisesRegex(Refusal, 'pending nomination'):
-                authority.session('baton.slaw').close(dict(work_id=self.captures[1]['work_id'], operation_id='close-pending', outcome='success',
+                authority.session('baton.slaw').close(dict(work_id=self.captures[1]['work_id'], operation_id='close-pending', outcome='satisfying',
                     rationale='must not withdraw selection'))
             with self.assertRaisesRegex(Refusal, 'nomination'):
                 authority.session('baton.slaw').start_phase(dict(work_id=self.captures[1]['work_id'], operation_id='phase-pending',

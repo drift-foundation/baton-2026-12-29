@@ -510,8 +510,10 @@ class SharedJobDisplay(unittest.TestCase):
         # 07F: the stage state alone is no external decision (DECISION-STATUS.md); the Run word is the
         # TUI's, and the three owner choices are still offered.
         self.assertEqual(row['run_word'], 'WAITING FOR AN ANSWER')
-        self.assertEqual([action['choice'] for action in row['next_actions']], ['answer', 'success', 'failed'])
-        self.assertIn('run start-phase job-a --instance <instance> --phase implementation --request-id <uuid> --body <answer>', row['next_actions'][0]['command'])
+        # 0BB: each choice its own installed command (`job_observation.decision_act`), a settlement first when custody is unsettled.
+        self.assertEqual([action['choice'] for action in row['next_actions'] if action['choice'] != 'settle'], ['answer', 'success', 'failed'])
+        self.assertIn("baton-v12-stack run start-phase job-a --instance '<instance>' --phase implementation --request-id '<stable-operation-id>' --body '<answer>'",
+                      [action['command'] for action in row['next_actions']])
         self.assertNotIn('fresh-attempt', json.dumps(row))
 
     def test_pending_cancellation_and_ready_are_separate_from_job_closure(self):
@@ -542,11 +544,11 @@ class SharedJobDisplay(unittest.TestCase):
                                              ('not-started', 'pending', False), ('quiescent', 'pending', True)):
             with self.subTest(execution=execution, cleanup=cleanup):
                 stage['runtime'].update(execution_runtime=execution, cleanup=cleanup)
-                command = self.view(document)['next_actions'][1]['command']
-                self.assertEqual(command.startswith('run settle-attempt '), pending)
+                choices = [action['choice'] for action in self.view(document)['next_actions']]
+                self.assertEqual(choices[0] == 'settle', pending)
         stage['runtime'].update(execution_runtime='destroyed', cleanup='retained')
         stage['allocation']['allocation_state'] = 'reserved'
-        self.assertTrue(self.view(document)['next_actions'][1]['command'].startswith('run settle-attempt '))
+        self.assertEqual(self.view(document)['next_actions'][0]['choice'], 'settle')
 
 
 class DecisionCommandAdmission(unittest.TestCase):
@@ -571,12 +573,11 @@ class DecisionCommandAdmission(unittest.TestCase):
         return job_observation.shared_job_view(document, dict(job_word='ACTIVE', acting_run=run, observation_state='available', recovery_endings=document.get('recovery_endings', {}), recovery_outputs=document.get('recovery_outputs', {})))
 
     def command(self, command):
-        import shlex
         from uuid import uuid4
         from contextlib import redirect_stdout
         from tools import stack_command, job_manager
         from tests.job_manager import fixtures
-        operands = shlex.split(command)
+        operands = DecisionCommandAdmission.command_words(command)
         replacements = {'<instance>': self.case.places['instance'], '<uuid>': str(uuid4()),
                         '<text>': 'Owner reviewed retained result', '<answer>': 'Continue the retained work',
                         '<stable-operation-id>': str(uuid4()), **getattr(self, 'operands', {})}
@@ -587,6 +588,31 @@ class DecisionCommandAdmission(unittest.TestCase):
              mock.patch.object(stack, 'main', side_effect=lambda argv: stack_main(argv, stream=out)):
             self.assertEqual(stack_command.main(operands), 0)
         return json.loads(out.getvalue())
+
+    CHOICES = ('answer', 'success', 'failed')
+
+    @staticmethod
+    def command_words(command):
+        """0BB: a shown command's words for the dispatcher: an exit printed as the installed command's argv names its
+        executable first, which is dropped."""
+        import shlex
+        from baton_v12 import command_line
+        words = shlex.split(command)
+        return words[1:] if words[:1] == [command_line.COMMAND] else words
+
+    def choices(self, actions):
+        """0BB: the owner's choices on a held attempt, by `choice`, its settlement first when custody is unsettled --
+        the model's acts (`job_observation.held_for_owner`), each its own command."""
+        return [one['choice'] for one in actions if one.get('choice')]
+
+    def chosen(self, actions, choice):
+        """Run CHOICE (an index of `CHOICES`, or a name) as the owner would: the settlement exit first when offered."""
+        name = self.CHOICES[choice] if type(choice) is int else choice
+        result = None
+        for one in [one for one in actions if one.get('choice') == 'settle'] + [one for one in actions if one.get('choice') == name]:
+            self.assertNotIn('; ', one['command'])
+            result = self.command(one['command'])
+        return result
 
     def test_one_unreadable_ending_record_does_not_fail_the_status_read(self):
         from baton_v12.contracts import ContractRefusal
@@ -626,11 +652,9 @@ class DecisionCommandAdmission(unittest.TestCase):
         attempt = self.case.stopped_field()
         row = self.view()
         self.assertEqual(row['run_word'], 'DECISION')
-        self.assertEqual([one['choice'] for one in row['next_actions']], ['answer', 'success', 'failed'])
-        commands = row['next_actions'][1]['command'].split('; ')
-        self.assertEqual(len(commands), 2)
-        self.assertTrue(commands[0].startswith('run settle-attempt '))
-        self.assertTrue(row['next_actions'][0]['command'].startswith(commands[0]))
+        self.assertEqual(self.choices(row['next_actions']), ['settle', 'answer', 'success', 'failed'])
+        commands = [one['command'] for name in ('settle', 'success') for one in row['next_actions'] if one.get('choice') == name]
+        self.assertEqual(commands[0].split()[1:3], ['run', 'settle-attempt'])
         # Admission evidence, not a defect: custody must be settled first.
         with self.assertRaisesRegex(ContractRefusal, 'mark-done requires settled runtime and cleanup'):
             self.command(commands[1])
@@ -649,28 +673,27 @@ class DecisionCommandAdmission(unittest.TestCase):
         attempt = self.case.stopped_field()
         self.case.settle_exact(attempt)
         actions = self.view()['next_actions']
-        self.assertEqual([one['choice'] for one in actions], ['answer', 'success', 'failed'])
+        self.assertEqual(self.choices(actions), list(self.CHOICES))
         self.assertTrue(all('; ' not in one['command'] for one in actions))
-        self.command(actions[1]['command'])
+        self.chosen(actions, 'success')
 
     def test_held_answer_settles_then_admits_same_run_retry(self):
         attempt = self.case.stopped_field()
-        commands = self.view()['next_actions'][0]['command'].split('; ')
-        self.assertEqual(len(commands), 2)
-        self.command(commands[0])
-        selected = self.command(commands[1])
+        actions = self.view()['next_actions']
+        self.assertEqual(self.choices(actions)[:2], ['settle', 'answer'])
+        selected = self.chosen(actions, 'answer')
         self.assertNotEqual(selected['attempt_id'], attempt)
 
     def test_settled_decision_answer_is_bare_and_admitted(self):
         attempt = self.case.stopped_field()
         self.case.settle_exact(attempt)
-        command = self.view()['next_actions'][0]['command']
-        self.assertNotIn('; ', command)
-        self.assertNotEqual(self.command(command)['attempt_id'], attempt)
+        actions = self.view()['next_actions']
+        self.assertNotIn('settle', self.choices(actions))
+        self.assertNotEqual(self.chosen(actions, 'answer')['attempt_id'], attempt)
 
     def test_held_failed_choice_admits_cancellation(self):
         self.case.stopped_field()
-        command = self.view()['next_actions'][2]['command']
+        [command] = [one['command'] for one in self.view()['next_actions'] if one.get('choice') == 'failed']
         self.assertNotIn('; ', command)
         self.command(command)
         from baton_v12.job_manager import cancellation
@@ -679,7 +702,7 @@ class DecisionCommandAdmission(unittest.TestCase):
     def test_settled_failed_choice_admits_cancellation(self):
         attempt = self.case.stopped_field()
         self.case.settle_exact(attempt)
-        self.command(self.view()['next_actions'][2]['command'])
+        self.chosen(self.view()['next_actions'], 'failed')
 
     def unable(self, commits):
         import claude_agent
@@ -713,10 +736,9 @@ class DecisionCommandAdmission(unittest.TestCase):
         attempt = self.unable(commits)
         row = self.view()
         actions = row['next_actions']
-        self.assertEqual([one['choice'] for one in actions], ['answer', 'success', 'failed'])
+        self.assertEqual([one for one in self.choices(actions) if one != 'settle'], list(self.CHOICES))
         self.assertIn('worker declared unable: other:', json.dumps(row['causes']))
-        for command in actions[choice]['command'].split('; '):
-            result = self.command(command)
+        result = self.chosen(actions, choice)
         if choice == 0:
             self.assertNotEqual(result['attempt_id'], attempt)
 
@@ -803,10 +825,13 @@ class DecisionCommandAdmission(unittest.TestCase):
         scheduler.require_recovery(self.case.job, attempt)
         sealed = frozen_output_of(self.case.control, attempt)
         row = self.view()
-        [action] = row['next_actions']
-        self.assertTrue(action['command'].startswith('run settlement-preview '))
+        # 0BB r3 #4: recovery precedence (`job_observation.recovery_first`): the preview first, then the held ending's exits.
+        from tools import job_observation
+        action, settle = row['next_actions'][:2]
+        self.assertEqual([one['choice'] for one in row['next_actions'][1:]], ['settle', 'answer', 'success', 'failed'])
+        self.assertTrue(self.command_words(action['command'])[:2] == ['run', 'settlement-preview'], action)
         self.assertNotIn('blocked_dependency', action)
-        self.assertIn('settlement removal', action['reason'])
+        self.assertIn(job_observation.RECOVER_FIRST, action['reason'])
         with mock.patch.object(single_worker, 'effective_engine_run', return_value=self.case.engine):
             preview = self.command(action['command'])
             self.assertEqual(preview['plan']['action'], 'remove-stopped-runtime')
@@ -816,6 +841,8 @@ class DecisionCommandAdmission(unittest.TestCase):
         self.assertTrue(removed['removed'], removed)
         self.assertEqual(scheduler.allocation_of(self.case.job, attempt)['allocation_state'], 'released')
         self.assertEqual(frozen_output_of(self.case.control, attempt), sealed)
+        # The next exit shown, Settle, is admitted once the runtime is removed.
+        self.assertEqual(self.command(settle['command'])['attempt_id'], attempt)
 
     def held_review(self, category):
         original_engine = type(self.case.engine).__call__
@@ -855,14 +882,15 @@ class DecisionCommandAdmission(unittest.TestCase):
         from baton_v12.job_manager import successful_done, cancellation
         attempt = self.held_review(category)
         row = self.view()
-        self.assertEqual([a['choice'] for a in row['next_actions']], ['answer', 'success', 'failed'])
+        # A held cleanup is settled, never answered (`_held_ending_route`).
+        wanted = ['success', 'failed'] if category == 'cleanup' else list(self.CHOICES)
+        self.assertEqual([one for one in self.choices(row['next_actions']) if one != 'settle'], wanted)
         self.assertIn('cleanup/unsettled' if category == 'cleanup' else 'verdict/rejected', json.dumps(row['causes']))
-        for command in row['next_actions'][choice]['command'].split('; '):
-            result = self.command(command)
+        result = self.chosen(row['next_actions'], choice)
         if choice == 0:
             if category == 'cleanup':
                 from baton_v12.job_manager import ending
-                self.assertNotIn('start-phase', row['next_actions'][0]['command'])
+                self.assertNotIn('start-phase', json.dumps(row['next_actions']))
                 self.assertEqual(ending.settlement_of(self.case.job, 'job-a/review', 1)['evidence']['outcome'], 'accepted')
             else:
                 self.assertNotEqual(result['attempt_id'], attempt)
@@ -1036,18 +1064,16 @@ class DecisionCommandAdmission(unittest.TestCase):
 
     def test_answered_held_review_answer_is_admitted(self):
         attempt = self.case.ended_answer('review', collect_before_expiry=True)
-        for command in self.view()['next_actions'][0]['command'].split('; '):
-            result = self.command(command)
+        result = self.chosen(self.view()['next_actions'], 'answer')
         self.assertNotEqual(result['attempt_id'], attempt)
 
     def test_answered_held_review_success_is_admitted(self):
         self.case.ended_answer('review', collect_before_expiry=True)
-        for command in self.view()['next_actions'][1]['command'].split('; '):
-            self.command(command)
+        self.chosen(self.view()['next_actions'], 'success')
 
     def test_answered_held_review_failed_is_admitted(self):
         self.case.ended_answer('review', collect_before_expiry=True)
-        self.command(self.view()['next_actions'][2]['command'])
+        self.chosen(self.view()['next_actions'], 'failed')
 
     def test_failure_before_launch_can_be_cancelled_without_inventing_custody(self):
         from tools import single_worker
