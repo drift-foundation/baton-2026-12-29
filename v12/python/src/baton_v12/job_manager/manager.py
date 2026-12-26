@@ -36,8 +36,9 @@ from ..source_profiles.checkout import ProfileRefusal
 # NOT in this tuple still escapes, which is the point of writing it down.
 _CHECKPOINT_REFUSAL = (ContractRefusal, ProfileRefusal)
 from ..contracts.errors import name_value
-from ..exits import exit
+from .. import exits as carried_exits
 from ..worker_manager import boundaries
+from ..status_words import HANDOVER_DEFERRAL
 from ..worker_manager import events
 from . import (cancellation, delegation, documents, ending, episodes,
                failure_analysis, job_control, manual_execution, projection,
@@ -188,7 +189,7 @@ def _sweep(store, operations, *, now, recovered, attach):
                 _defer(store, dict(stage_id=attempt["stage_id"],
                                    episode=attempt["episode"], act="claim",
                                    attempt_id=attempt["attempt_id"]),
-                       _reason(refusal),
+                       _deferred_reason(refusal),
                        operation_id=operations.canonical_operation("claim", attempt["offer_id"]))
     observed += _observe(store, operations, attach=settled)
     refreshed = _refresh(store, operations)
@@ -581,7 +582,7 @@ def _converse(store, operations, held):
             # holds: no receipt is written here, because the substeps are
             # journalled by their own owners. A deferral is not a receipt --
             # it is why an act this leaf owes has not happened yet.
-            reason = _reason(refusal)
+            reason = _deferred_reason(refusal)
             spoken.append(documents.stage_exchange(
                 stage_id=stage_id, episode=attempt["episode"],
                 attempt_id=attempt["attempt_id"], act=act, outcome="deferred",
@@ -664,6 +665,16 @@ def _owed_of(attempt, act):
     """
     return {"stage_id": attempt["stage_id"], "episode": attempt["episode"],
             "act": act, "attempt_id": attempt["attempt_id"]}
+
+
+def _deferred_reason(refusal):
+    """`_reason` of a refused owed act, as its deferral records it. 0BY: a wait for the replaced round's worker
+    release (`episodes.ReleasePending`) is a hand-over, recorded under `HANDOVER_DEFERRAL` with its sentence, so status
+    reads HANDOFF rather than a refusal needing an act; the scheduler's release lets the next tick perform the act."""
+    reason = _reason(refusal)
+    if isinstance(refusal, episodes.ReleasePending):
+        return dict(reason, category=HANDOVER_DEFERRAL, code="release-pending")
+    return reason
 
 
 def _reason(refusal):
@@ -766,7 +777,7 @@ def _recover_endings(store, operations, spoken):
             # services an ending registered by a PRIOR episode, so its reason
             # has to be attributable to that episode rather than to the live
             # one. `projection.deferral_of` reads both.
-            reason = _reason(refusal)
+            reason = _deferred_reason(refusal)
             owed = {"stage_id": intent["stage_id"],
                     "episode": intent["episode"], "act": "conclude",
                     "attempt_id": intent["attempt_id"]}
@@ -1119,22 +1130,9 @@ def _exits(refusal):
     return _shaped(getattr(refusal, "exits", None))
 
 
-def _shaped(held):
-    """`_exits` for a list of exits wherever it is held (round 6: a refusal's member, or a record's `failure.exits`)."""
-    if type(held) is not list:
-        return []
-    exits = []
-    for one in held:
-        if type(one) is not dict or type(one.get("label")) is not str or type(one.get("text")) is not str:
-            return []
-        command = one.get("command")
-        if command is not None and (type(command) is not list or not command or any(type(word) is not str for word in command)):
-            return []
-        fill = one.get("fill")
-        if fill is not None and (type(fill) is not list or any(type(word) is not str for word in fill)):
-            return []
-        exits.append(exit(one["label"], command, one["text"], fill))
-    return exits
+# `_exits` for a list of exits wherever it is held (round 6: a refusal's member, or a record's `failure.exits`);
+# 08Z: the one shape-checked reader, in the exits facility.
+_shaped = carried_exits.shaped
 
 
 def _journal_exits(store, members, refusal):
@@ -1542,10 +1540,16 @@ def _remedied(detail, observed):
     reports the same `detail.exits`, whether that pass was refused the same
     way, another way, or faulted before it reached any refusal. A record that
     holds none leaves the detail as the raised refusal made it."""
-    record = observed["start_failure"] if observed["start_failure"] is not None else observed["preparation_failure"]
-    failure = record.get("failure") if isinstance(record, dict) else None
-    exits = _shaped(failure.get("exits") if isinstance(failure, dict) else None)
+    exits = recorded_exits(observed)
     return dict(detail, exits=exits) if exits else detail
+
+
+def recorded_exits(observed):
+    """05R round 5 (`_remedied`), 08Z (status, `projection`): the exits the attempt's recorded failed start, else
+    failed preparation, holds (`failure.exits`), shape-checked (`_shaped`); [] when it holds none."""
+    record = observed.get("start_failure") if observed.get("start_failure") is not None else observed.get("preparation_failure")
+    failure = record.get("failure") if isinstance(record, dict) else None
+    return _shaped(failure.get("exits") if isinstance(failure, dict) else None)
 
 
 def _log_preparation_refusal(stage_id, attempt, record):
@@ -1573,6 +1577,10 @@ def _log_preparation_refusal(stage_id, attempt, record):
           f"attempt={attempt['attempt_id']} kind={failure.get('kind')} "
           f"reason={failure.get('category')}/{failure.get('code')} message={message}",
           file=sys.stderr, flush=True)
+    # 08Z (owner rule 2026-12-21: every place that shows a refusal prints its exits): then the record's exits, each
+    # whole on its own line, through the one exits renderer (`exits.lines`) every view prints with.
+    for line in carried_exits.lines(_shaped(failure.get("exits"))):
+        print(line, file=sys.stderr, flush=True)
 
 
 def apply_offer_state(store, event):
@@ -1815,7 +1823,7 @@ def _delegate(store, operations, owed, stage, job):
             # the honest state of the world rather than something to record.
             # A DURABLE one did commit a journal row, so the act is settled
             # and the row below is what settles it here too.
-            deferred = _reason(refusal)
+            deferred = _deferred_reason(refusal)
         else:
             deferred = None
         record = _proved(operations, canonical_id, stage, job)

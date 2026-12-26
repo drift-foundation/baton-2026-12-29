@@ -623,6 +623,27 @@ class ParkedCreateAndRevise(test_connected_creation.ConnectedCreationCase):
         out, _ = self.run_command(job_capture_command.create_main, ['--from', str(document), '--json'])
         self.assertEqual([result['state'] for result in json.loads(out)], ['created'])
 
+    def test_from_file_text_prints_a_refusals_exits_as_json_carries_them(self):
+        """08Z (owner rule 2026-12-21; copilot 2026-12-25): a refused Job's line in the batch TEXT output is followed by
+        exactly the lines of the one exits renderer (`exits.lines`, through `command_errors.print_exits`) for every exit
+        set of the shared table (`test_job_observation.exit_sets`), as `--json` carries them. SIMULATED: no ordinary
+        batch refusal carries exits yet, so the project selection raises one that does."""
+        from baton_v12 import exits
+        from tests.tools.test_job_observation import exit_sets
+        blocks = Path(self.root, 'fenced.txt')
+        blocks.write_text('title: Fenced\nrequest-id: ' + request_id() + '\nproject: ' + self.creation_project + '\n\nObjective\n')
+        for name, held in [*exit_sets().items(), ('none', [])]:
+            with self.subTest(exits=name):
+                def select(authority, owner, wanted):
+                    raise exits.refusal('refused', 'precondition', 'fixture project refusal', held)
+                with mock.patch.object(job_capture_command, 'select_project', select):
+                    out, _ = self.run_command(job_capture_command.create_main, ['--from', str(blocks)], expected=1)
+                    said, _ = self.run_command(job_capture_command.create_main, ['--from', str(blocks), '--json'], expected=1)
+                lines = out.splitlines()
+                self.assertTrue(lines[0].startswith('refused ') and lines[0].endswith(': fixture project refusal'), out)
+                self.assertEqual(lines[1:], exits.lines(held))
+                self.assertEqual(json.loads(said)[0].get('exits', []), held)
+
     def test_a_malformed_file_records_nothing(self):
         shared = request_id()
         cases = {'duplicate.txt': 'title: A\nrequest-id: ' + shared + '\n\nO\n---\ntitle: B\nrequest-id: ' + shared + '\n\nO\n',

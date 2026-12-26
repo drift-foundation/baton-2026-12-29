@@ -285,6 +285,36 @@ class MissingIsNotEmpty(LogRoom):
         self.assertEqual(len(every), len(attempt_logs.STREAMS))
         self.assertTrue(all(one["state"] == "inaccessible" for one in every))
 
+    def test_an_ABSENT_room_is_absent_not_corrupt_or_inaccessible(self):
+        """0C5: a room that was never made is one fact -- no log room -- and
+        not eight inaccessible streams with corrupt declarations; it never
+        claims more than the room's absence proves."""
+        delivery = attempt_logs.AttemptLogs(root=self.root, attempt_id="attempt-never")
+        found = attempt_logs.locators(delivery)
+        self.assertEqual(found["room"], "absent")
+        self.assertEqual(len(found["streams"]), len(attempt_logs.STREAMS))
+        for one in found["streams"]:
+            self.assertEqual((one["state"], one["declaration"], one["bytes"], one["file"]),
+                             ("absent", "none", 0, "absent"))
+            self.assertEqual(one["why"], attempt_logs.NO_ROOM)
+        self.assertEqual(found["native"]["state"], "absent")
+        self.assertEqual(found["native"]["why"], attempt_logs.NO_ROOM)
+        self.assertTrue(attempt_logs.NO_ROOM.startswith("no log room"))
+        self.assertIn("never launched or its room is not at this path", attempt_logs.NO_ROOM)
+        # A writer that needs the room is still refused, as the same refusal.
+        with self.assertRaises(ContractRefusal) as refused:
+            attempt_logs.record_capture(delivery, "worker.stdout", "failed")
+        self.assertEqual(refused.exception.message, attempt_logs.NO_ROOM)
+        # Near miss: a room that EXISTS and cannot be opened is still not absent.
+        made = self.made()
+        os.chmod(made.log_root, 0)
+        self.addCleanup(os.chmod, made.log_root, attempt_logs.LOG_DIR)
+        held = attempt_logs.locators(made)
+        self.assertEqual(held["room"], "inaccessible")
+        self.assertTrue(all(one["state"] == "inaccessible" and one["declaration"] == "corrupt"
+                            for one in held["streams"]))
+        self.assertEqual(attempt_logs.locators(self.made("attempt-present"))["room"], "present")
+
     def test_the_writer_s_declaration_is_DURABLE_and_reaches_every_reader(self):
         """R1: a state held only in a return value was lost the moment anybody
         else looked, and `read` answered `captured` for a declared prefix."""

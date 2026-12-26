@@ -1136,9 +1136,26 @@ def decisions(pin, rest, *, authority, selector, clock=None):
                                                         "--commit", "<commit>", "--repository", "<repository>"])
                                  + "` (add `--reference refs/heads/main` when main moved past the candidate's base), which closes "
                                  "and archives the Job (0A8)")
+    from baton_v12 import mail
     from baton_v12.job_manager import work_views
-    settled = (work_views.conversation_exits(authority.project_work(pin.work_id), authority.work_discussion(pin.work_id), job,
-                                             selector["path"]) if job_command.runless(pin, selector, runs=runs) else [])
+    from tools import mail_command
+    # 0C1 (review r1 EDGE): ONE read of the Job and its discussion answers both the replies owed and the settled exits.
+    work, discussion = authority.project_work(pin.work_id), authority.work_discussion(pin.work_id)
+    settled = (work_views.conversation_exits(work, discussion, job, selector["path"])
+               if job_command.runless(pin, selector, runs=runs) else [])
+    owed = work_views.replies_owed(mail.summary(discussion, owed=mail.owes(work)))
+    if owed and answer["owner_action"] != disposition_command.CLOSED:
+        # 0C1 (owner 2026-12-25): a reply we owe is an act due, like an owner decision, with its exact command. Where
+        # nothing else was due it IS the owner's act (review r1: never "no owner act is due" beside it).
+        lines = [mail.owed_line(one) for one in owed]
+        answer["replies_owed"] = [dict(one, line=line) for one, line in zip(owed, lines)]
+        answer["reply_exits"] = mail_command.reply_exits(selector["path"], job, owed)
+        owes = "Job " + job + " owes " + work_views.replies_owed_words(len(owed)) + ": " + "; ".join(lines)
+        nothing = disposition_command.MEANING[disposition_command.NO_CANDIDATE]
+        if answer["owner_action"] == disposition_command.NO_CANDIDATE:
+            answer["owner_action"] = disposition_command.OWNER_DECISION
+        # Only "no owner act is due" gives way; any other say (an unreadable status: unknown) stays beside it (review r2).
+        answer["due"] = "; ".join(([answer["due"]] if answer.get("due") not in (None, "", nothing) else []) + [owes])
     if settled:
         # 0AW (owner 2026-12-25): a Run-less conversation Job whose mail is all closed or answered offers finishing it.
         answer["due"] = ("Job " + job + " is a mail conversation with no Run, and none of its mail is new for us: finish it "

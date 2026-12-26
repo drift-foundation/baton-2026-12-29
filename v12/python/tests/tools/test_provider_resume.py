@@ -77,6 +77,20 @@ def _digest(raw):
     return "sha256:" + hashlib.sha256(raw).hexdigest()
 
 
+def transcript_spy():
+    """THE transcript spy (Job 0BS): `(opened, patch)`, where the patch counts every HOME transcript lookup the
+    resume decision makes (`provider_home._transcript_digest`, still answered honestly) into `opened`."""
+    opened, honest = [], provider_home._transcript_digest
+    return opened, mock.patch.object(provider_home, "_transcript_digest",
+                                     side_effect=lambda *a, **k: opened.append(1) or honest(*a, **k))
+
+
+def generation_of(control, attempt):
+    """The attempt's assignment generation."""
+    from baton_v12.worker_manager.attempts import assignment_of
+    return assignment_of(control, attempt)["generation"]
+
+
 class ResumeScript:
     """The scripted provider's resume behaviour, shared by both adapters.
 
@@ -391,6 +405,186 @@ class ClaudeCorrectionResumes(ClaudeResumeCase):
         self.assertEqual(session_continuity.settled_of(held.control, third)["outcome"], "resumed")
 
 
+class WorkerProcessDeath(ClaudeResumeCase):
+    """Job 05T (copilot rule, round 3): A WORKER PROCESS KILLED INSIDE ITS
+    TURN, through the real exchange. A forked worker runs `serve_exchange`
+    with the real Claude agent and is killed (`os._exit`, no unwinding) at
+    the named provider invocation; the restarted worker program enters the
+    same exchange again and, finding the receipt and no terminal, returns 4
+    without dispatching. Then Docker reports the container exited. ONE RULE:
+    only a decided resume of the stage's own session, interrupted that way
+    with no stop requested, ends `resume interrupted` with exactly one
+    successor that resumes the same session; every other case keeps today's
+    outcome. SIMULATED, and labelled: the provider and the engine (the
+    container is marked exited by the fixture)."""
+
+    resumed = staticmethod(lambda argv: argv[0] == "claude" and "--resume" in argv)
+    turned = staticmethod(lambda argv: argv[0] == "claude" and argv != ["claude", "--version"])
+
+    def died_inside(self, held, attempt, roots, when):
+        honest = self.provider
+
+        def provider(**operands):
+            run = honest(**operands)
+
+            def dying(argv, **options):
+                if when(argv):
+                    os._exit(9)
+                return run(argv, **options)
+            return dying
+        child = os.fork()
+        if child == 0:                                   # pragma: no cover
+            try:
+                self.provider = provider
+                self.turn(held.control, "implementation", attempt, roots)
+            except BaseException:
+                import traceback
+                traceback.print_exc()
+            os._exit(3)
+        _pid, status = os.waitpid(child, 0)
+        self.assertEqual((os.WIFEXITED(status), os.WEXITSTATUS(status)), (True, 9), "the worker never reached the cut")
+        # The restarted worker program dispatches NOTHING (the receipt fence).
+        before = list(self.turn_log)
+        self.assertEqual(self.turn(held.control, "implementation", attempt, roots), 4)
+        self.assertEqual(self.turn_log, before)
+
+    def assert_kept_as_today(self, held, second):
+        """No `resume interrupted` ending: nothing is invented and no successor is opened."""
+        for _ in range(4):
+            self.tick(held)
+        record = session_continuity.abandoned_of(held.control, second)
+        self.assertTrue(record is None or record["reason"] != session_continuity.LOST, record)
+        self.assertEqual(self.implementations(held), [held.attempt_id, second])
+        self.assertEqual(self.endings(held), [(held.attempt_id, "superseded-by-correction"), (second, None)])
+
+    def test_a_worker_restarted_inside_its_resume_ends_it_and_one_successor_resumes_the_session(self):
+        from tools import job_observation
+        held = self.rejected()
+        reviewed = self.line_row(held)["current_checkpoint_id"]
+        second, roots = self.next_attempt(held, [held.attempt_id])
+        first = session_continuity.settled_of(held.control, held.attempt_id)
+        self.assertEqual(session_continuity.decision_of(held.control, second)["mode"], "resume")
+        self.died_inside(held, second, roots, self.resumed)
+        self.engine.running = False                      # Docker: the container exited
+        third, later = self.next_attempt(held, [held.attempt_id, second])
+        record = session_continuity.abandoned_of(held.control, second)
+        self.assertEqual((record["requested"], record["reason"], record["declaration"]),
+                         (first["session_id"], "resume interrupted", "resume kept for the next attempt: resume interrupted"))
+        self.assertEqual(self.endings(held), [(held.attempt_id, "superseded-by-correction"),
+                                              (second, "resume-discarded"), (third, None)])
+        # The one failed-resume ending: abandoned, the line back at the reviewed checkpoint.
+        self.assertIsNotNone(intake.abandoned_gate_discharge_of(held.control, second))
+        from baton_v12.worker_manager.attempts import assignment_of
+        self.assertEqual(review_cycles.abandoned_correction_of(held.control, attempt_id=second,
+                                                               generation=assignment_of(held.control, second)["generation"])["checkpoint_id"], reviewed)
+        self.assertEqual((later["workspace"], self.tree(self.line).get("harness.py")), (self.line, ADMITTED))
+        label = session_continuity.label_of(held.control, second)
+        self.assertEqual((label["outcome"], label["reason"]), ("kept", "resume interrupted"))
+        self.assertTrue(job_observation.provider_session_text(label).startswith(
+            "context resume kept for the next attempt: resume interrupted"))
+        # EXACTLY ONE successor, on the same worker, resuming the SAME session.
+        decision = session_continuity.decision_of(held.control, third)
+        self.assertEqual((decision["mode"], decision["session_id"], decision["from_attempt"], decision["reason"]),
+                         ("resume", first["session_id"], second, None))
+        self.assertEqual(model_attribution.selection_of(held.control, third)["delivery"]["home_identity"]["worker_id"],
+                         model_attribution.selection_of(held.control, second)["delivery"]["home_identity"]["worker_id"])
+        self.assertEqual(self.turn(held.control, "implementation", third, later,
+                                   edits={"harness.py": "print('round two')\n"}), 0)
+        self.drive(held.job, held.composed, "implementation", "completed")
+        self.assertEqual([resumed for resumed, prompt in self.turn_log if FINDINGS in prompt], [first["session_id"]])
+        self.assertEqual(session_continuity.settled_of(held.control, third)["outcome"], "resumed")
+        self.assertEqual(self.tree(self.line).get("harness.py"), "print('round two')\n")
+        self.assertEqual(self.implementations(held), [held.attempt_id, second, third])
+
+    def test_a_non_resume_attempt_killed_inside_its_turn_keeps_todays_outcome(self):
+        held = self.rejected()
+        first = session_continuity.settled_of(held.control, held.attempt_id)
+        home = provider_home.location(self.config["provider_home_root"],
+                                      model_attribution.selection_of(held.control, held.attempt_id)["delivery"]["home_identity"]) / "home"
+        [transcript] = list(home.glob(".claude/projects/*/" + first["session_id"] + ".jsonl"))
+        with open(transcript, "ab") as damaged:              # the manager's proof fails: decided fresh
+            damaged.write(b"not a transcript record\n")
+        second, roots = self.next_attempt(held, [held.attempt_id])
+        self.assertEqual(session_continuity.decision_of(held.control, second)["mode"], "fresh")
+        self.died_inside(held, second, roots, self.turned)
+        self.engine.running = False
+        self.assert_kept_as_today(held, second)
+        self.assertEqual(self.states(held.job, held.composed).get("implementation"), "exceptional")
+
+    def test_an_ordinary_cancellation_keeps_todays_outcome(self):
+        from baton_v12.job_manager import cancellation
+        held = self.rejected()
+        second, roots = self.next_attempt(held, [held.attempt_id])
+        self.died_inside(held, second, roots, self.resumed)
+        cancellation.request(held.job, job_id="job-a", reason="the owner cancels")
+        self.engine.running = False
+        self.assert_kept_as_today(held, second)
+
+    def test_a_manager_ordered_temp_space_stop_keeps_todays_outcome(self):
+        """Owner round 4: the worker dies inside its resume, its scratch is over
+        the temp-space reservation, and THIS MANAGER judges it failed and orders
+        its container stopped. A receipt with no terminal and a stopped
+        container, but the stop was the manager's own (its temp-space journal):
+        never `resume interrupted`, no successor, the stage stays exceptional."""
+        from baton_v12.job_manager import temp_space_ledger
+        from baton_v12.worker_manager import temp_space
+        from tools import single_worker
+        held = self.rejected()
+        second, roots = self.next_attempt(held, [held.attempt_id])
+        self.died_inside(held, second, roots, self.resumed)
+        worker = self.worker_of(held.composed, "implementation")
+        scratch = temp_space.scratch_of(worker.given["workspace_storage"], second)
+        os.makedirs(scratch, exist_ok=True)
+        bound = worker._temp_owner().reservation(second)["bytes"]
+        with open(os.path.join(scratch, "over"), "wb") as over:     # what the dead worker left: past its bound
+            os.posix_fallocate(over.fileno(), 0, bound + (1 << 20))
+        from baton_v12.worker_manager.attempts import attempt_runtime_of
+        with mock.patch.object(single_worker, "TEMP_SPACE_MEASURE_SECONDS", 0):
+            self.tick(held)                                          # judged failed, its stop ordered
+            self.assertIsNotNone(temp_space_ledger.failure_of(held.job, second))
+            self.assertIsNotNone(worker._temp_owner().stop(second)["intended"])
+            self.assertTrue(worker.manager_stop_ordered(second))
+            self.engine.running = False                              # Docker: the ordered stop ended it
+            self.assert_kept_as_today(held, second)
+        self.assertIn(attempt_runtime_of(held.control, second)["execution_runtime"], ("quiescent", "destroyed"))
+        self.assertEqual(self.states(held.job, held.composed).get("implementation"), "exceptional")
+
+    def test_a_provider_loss_answered_by_the_worker_keeps_todays_discard(self):
+        """The worker outlives its provider and answers a terminal: the
+        ordinary failed-resume ending, its successor decided FRESH."""
+        held = self.rejected()
+        second, roots = self.next_attempt(held, [held.attempt_id])
+        self.behaviour = "timeout"
+        self.assertEqual(self.turn(held.control, "implementation", second, roots), 0)
+        self.behaviour = "accept"
+        third, _later = self.next_attempt(held, [held.attempt_id, second])
+        record = session_continuity.abandoned_of(held.control, second)
+        self.assertNotEqual(record["reason"], session_continuity.LOST)
+        decision = session_continuity.decision_of(held.control, third)
+        self.assertEqual((decision["mode"], decision["reason"]), ("fresh", record["declaration"]))
+
+    def test_a_pre_turn_fault_keeps_todays_outcome(self):
+        """The worker faults before any provider turn (its provider build
+        cannot be read) and answers a terminal: today's ending, never an
+        interrupted resume -- its successor is decided FRESH."""
+        held = self.rejected()
+        second, roots = self.next_attempt(held, [held.attempt_id])
+        honest = self.provider
+
+        def provider(**operands):
+            run = honest(**operands)
+            return lambda argv, **options: (subprocess.CompletedProcess(argv, 1) if argv == ["claude", "--version"]
+                                            else run(argv, **options))
+        self.provider = provider
+        self.turn(held.control, "implementation", second, roots)
+        self.provider = honest
+        third, _later = self.next_attempt(held, [held.attempt_id, second])
+        record = session_continuity.abandoned_of(held.control, second)
+        self.assertNotEqual(record["reason"], session_continuity.LOST)
+        decision = session_continuity.decision_of(held.control, third)
+        self.assertEqual((decision["mode"], decision["reason"]), ("fresh", record["declaration"]))
+
+
 class ClaudeReviewResumes(ClaudeResumeCase):
     """Owner ruling 2026-12-24: EVERY stage is sticky, a review exactly like a
     coder. The review's next round, on the same worker, resumes the review's
@@ -524,8 +718,7 @@ class ClaudeRefusedResumeIsDiscarded(ClaudeResumeCase):
         return cost_tier.streak(held.job, {"job_id": "job-a", "stage_id": STAGE}, 1)
 
     def generation_of(self, held, attempt):
-        from baton_v12.worker_manager.attempts import assignment_of
-        return assignment_of(held.control, attempt)["generation"]
+        return generation_of(held.control, attempt)
 
     def assert_discarded(self, held, second, third, roots):
         from baton_v12.job_manager import job_control
@@ -1161,8 +1354,9 @@ class CrashBoundaries(Dying, ClaudeRefusedResumeIsDiscarded):
 
 class ManagerProcessDeath(CrashBoundaries):
     """Round 9 (review r8 items 4 and C-f; owner ruling 2026-12-16, split):
-    until Job 05T an interrupted resume found after a restart is ENDED and
-    the next attempt runs FRESH. Each case forks a real manager process over
+    a decided resume whose manager died before starting it is ENDED never
+    started, and (Job 05T/0AC) its session is kept: the next attempt RESUMES
+    it. Each case forks a real manager process over
     the same persisted stores and kills it without unwinding (`os._exit`),
     then reopens every store in this process, as a restart does."""
 
@@ -1280,14 +1474,17 @@ class ManagerProcessDeath(CrashBoundaries):
         self.assertIsNone(session_continuity.abandoned_of(held.control, second))
         return ordinal
 
-    def assert_ended_and_one_fresh_successor(self, held, second, third, roots):
+    def assert_ended_and_one_resuming_successor(self, held, second, third, roots):
+        """Job 05T/0AC: the never-started attempt is ended, its session is KEPT
+        (nothing of it was used), and its one successor RESUMES that session."""
         from baton_v12.job_manager import correction_hold, job_control
         from baton_v12.worker_manager import workspaces
         from baton_v12.worker_manager.attempts import attempt_runtime_of
         first = session_continuity.settled_of(held.control, held.attempt_id)
         record = session_continuity.abandoned_of(held.control, second)
         self.assertEqual((record["requested"], record["reason"], record["declaration"]),
-                         (first["session_id"], "interrupted by restart", "resume discarded: interrupted by restart"))
+                         (first["session_id"], "not started before a restart",
+                          "resume kept for the next attempt: not started before a restart"))
         # THE SETTLEMENT: the attempt never started, is ended at the Authority
         # and its owner, and no container was ever started for it.
         self.assertEqual(self.starts_of(second), [])
@@ -1303,37 +1500,45 @@ class ManagerProcessDeath(CrashBoundaries):
         self.assertNotIn(second, [one["attempt_id"] for one in workspaces.outstanding_preparations(held.control)])
         # No restore was needed or made: nothing ever ran over the line.
         self.assertEqual(self.restores(held), 0)
-        # EXACTLY ONE successor, of the same round, decided FRESH for that
-        # reason, in one container over the untouched line.
+        # EXACTLY ONE successor, of the same round, decided to RESUME the first
+        # attempt's session over the same source, in one container over the
+        # untouched line.
         self.assertEqual(self.endings(held), [(held.attempt_id, "superseded-by-correction"),
                                               (second, "resume-discarded"), (third, None)])
         decision = session_continuity.decision_of(held.control, third)
-        self.assertEqual((decision["mode"], decision["from_attempt"], decision["reason"]),
-                         ("fresh", second, "resume discarded: interrupted by restart"))
+        self.assertEqual((decision["mode"], decision["session_id"], decision["from_attempt"], decision["reason"]),
+                         ("resume", first["session_id"], held.attempt_id, None))
         self.assertEqual(roots["workspace"], self.line)
         self.assert_one_container_over(third, self.line)
         row = self.line_row(held)
         self.assertEqual((row["line_path"], row["current_checkpoint_id"]), (self.line, self.reviewed))
         self.assertEqual(self.tree(self.line).get("harness.py"), ADMITTED)
         label = session_continuity.label_of(held.control, second)
-        self.assertEqual((label["outcome"], label["reason"]), ("discarded", "interrupted by restart"))
+        self.assertEqual((label["outcome"], label["reason"]), ("kept", "not started before a restart"))
+        from tools import job_observation
+        text = job_observation.provider_session_text(label)
+        self.assertTrue(text.startswith("context resume kept for the next attempt: not started before a restart"), text)
+        # The never-started attempt spent nothing of the Run's allowance: its
+        # reservation (none for a Job with no control) is released, never consumed.
         reserved = job_control.resume_reservation_in(held.job._connection, second)
-        self.assertIn(None if reserved is None else reserved["outcome"], (None, "consumed"))
+        self.assertIn(None if reserved is None else reserved["outcome"], (None, "released"))
         self.assertEqual(job_control.rounds_used_in(held.job._connection, "job-a"), self.rounds)
         self.assertIsNone(correction_hold.current(held.job, "job-a"))
-        # The fresh attempt does the correction and is published; nothing
-        # else is ever opened.
+        # The successor resumes (this class's provider refuses resumes; the
+        # successor's provider accepts), does the correction and is
+        # published; nothing else is ever opened.
+        self.behaviour = "accept"
         self.assertEqual(self.turn(held.control, "implementation", third, roots,
                                    edits={"harness.py": "print('round two')\n"}), 0)
         self.drive(held.job, held.composed, "implementation", "completed")
         corrections = [(resumed, prompt) for resumed, prompt in self.turn_log if FINDINGS in prompt]
-        self.assertEqual([resumed for resumed, _ in corrections], [None])
+        self.assertEqual([resumed for resumed, _ in corrections], [first["session_id"]])
         self.assertEqual(self.tree(self.line).get("harness.py"), "print('round two')\n")
-        self.assertEqual(session_continuity.settled_of(held.control, third)["outcome"], "fresh")
+        self.assertEqual(session_continuity.settled_of(held.control, third)["outcome"], "resumed")
         self.assertEqual(self.implementations(held), [third])
         self.assertEqual(len(self.endings(held)), 3)
 
-    def test_a_manager_killed_right_after_the_resume_decision_is_ended_and_one_fresh_successor_runs(self):
+    def test_a_manager_killed_right_after_the_resume_decision_is_ended_and_its_successor_resumes(self):
         held, second = self.decided_then_killed()
         self.assert_left_by_the_death(held, second)
         # The input root is partial: the decision was the last thing written.
@@ -1343,13 +1548,72 @@ class ManagerProcessDeath(CrashBoundaries):
         self.assertFalse(os.path.lexists(os.path.join(inputs, session_continuity.DOCUMENT)))
         self.assertFalse(os.path.lexists(os.path.join(inputs, "input.json")))
         third, roots = self.next_attempt(held, [held.attempt_id, second])
-        self.assert_ended_and_one_fresh_successor(held, second, third, roots)
+        self.assert_ended_and_one_resuming_successor(held, second, third, roots)
 
     def test_a_manager_killed_after_the_input_root_was_frozen_is_ended_the_same_way(self):
         held, second = self.decided_then_killed(cut="input")
         self.assert_left_by_the_death(held, second)
         third, roots = self.next_attempt(held, [held.attempt_id, second])
-        self.assert_ended_and_one_fresh_successor(held, second, third, roots)
+        self.assert_ended_and_one_resuming_successor(held, second, third, roots)
+
+    def test_a_manager_killed_after_a_review_resume_decision_ends_it_and_the_next_review_resumes(self):
+        """Review r1 (05T finding 2, 0AC): THE REVIEW STAGE. The round-two
+        review's resume is decided by a forked manager that is then killed;
+        the restarted manager ends that never-started review (its read-only
+        attachment ended before the never-started settlement, the line back
+        at `review-ready` on the same checkpoint) and the next review resumes
+        the review's own session over that checkpoint."""
+        from baton_v12.job_manager import episodes
+        from tools import job_observation
+        self.behaviour = "accept"
+        held, second, roots = self.corrected()
+        first_review = held.review
+        reviewed = session_continuity.settled_of(held.control, first_review)
+
+        def arm(die):
+            honest = session_continuity.decide
+
+            def deciding(*args, **kwargs):
+                answer = honest(*args, **kwargs)
+                if answer["mode"] == "resume" and kwargs.get("phase") == "review":
+                    die()
+                return answer
+            session_continuity.decide = deciding
+        self.killed(held, arm)
+        reviews = lambda: [one["attempt_id"] for one in episodes.episodes_of(held.job, "job-a/review")]
+        [later] = [one for one in reviews() if one != first_review]
+        self.assertEqual(session_continuity.decision_of(held.control, later)["mode"], "resume")
+        checkpoint = review_cycles.review_for_attempt(held.control, attempt_id=later,
+                                                      generation=self.generation_of(held, later))["checkpoint_id"]
+        for _ in range(16):
+            self.tick(held)
+            if len(reviews()) == 3 and self.states(held.job, held.composed).get("review") == "waiting":
+                break
+        [successor] = [one for one in reviews() if one not in (first_review, later)]
+        record = session_continuity.abandoned_of(held.control, later)
+        self.assertEqual(record["declaration"], "resume kept for the next attempt: not started before a restart")
+        self.assertEqual(self.starts_of(later), [])
+        self.assertEqual(intake.unstarted_settlement_of(held.control, attempt_id=later)["ended_before_start"], True)
+        self.assertEqual(review_cycles.verdicts_for_attempt(held.control, later), [])
+        self.assertEqual([(one["attempt_id"], one["ended_state"]) for one in episodes.episodes_of(held.job, "job-a/review")][-2:],
+                         [(later, "resume-discarded"), (successor, None)])
+        label = session_continuity.label_of(held.control, later)
+        self.assertEqual(label["outcome"], "kept")
+        decision = session_continuity.decision_of(held.control, successor)
+        self.assertEqual((decision["mode"], decision["session_id"], decision["from_attempt"]),
+                         ("resume", reviewed["session_id"], first_review))
+        attached = review_cycles.review_for_attempt(held.control, attempt_id=successor,
+                                                    generation=self.generation_of(held, successor))
+        self.assertEqual(attached["checkpoint_id"], checkpoint)
+        accepted = {"schema": "baton.review-report/1", "verdict": "accepted", "findings": "fine"}
+        self.assertEqual(self.turn(held.control, "review", successor, self.mounted(held.composed, "review", successor),
+                                   edits={"review-report.json": json.dumps(accepted)}), 0)
+        self.drive(held.job, held.composed, "review", "completed")
+        self.assertEqual(session_continuity.settled_of(held.control, successor)["outcome"], "resumed")
+        self.assertEqual([one["disposition"] for one in review_cycles.verdicts_for_attempt(held.control, successor)], ["accepted"])
+        self.assertEqual(job_observation._attempt_outcome(
+            {"attempt_id": later, "ending": "resume-discarded"}, {"provider_sessions": [label]}, True),
+            "resume kept for the next attempt: not started before a restart")
 
     def ending_cut(self, target, name):
         """The restarted manager itself dies inside the ending, right after
@@ -1358,7 +1622,7 @@ class ManagerProcessDeath(CrashBoundaries):
         fired = self.die_once(target, name, after=True)
         self.assertEqual((self.ticks(held, 4), fired), (1, [True]))
         third, roots = self.next_attempt(held, [held.attempt_id, second])
-        self.assert_ended_and_one_fresh_successor(held, second, third, roots)
+        self.assert_ended_and_one_resuming_successor(held, second, third, roots)
 
     def test_a_death_after_the_interrupted_abandonment_record(self):
         self.ending_cut(session_continuity, "abandon_interrupted")
@@ -2401,33 +2665,141 @@ class FrozenPreparationStaysFresh(ClaudeResumeCase):
 
 
 class OwnerContinueRunsFresh(ClaudeScript, owner.OwnerPhaseStart, selection.SelectedHandoffCase):
-    """Job 056 under design K. The owner's continue after a correction hold
-    starts a new phase on the reviewed checkpoint: that checkpoint's verdict
-    is no longer the current scheduler of a correction, so the existing
-    restore could not put the line back if a resume failed there -- and a
-    resume that cannot be undone is not offered. The attempt runs fresh and
-    says why."""
+    """Job 0CL (PushCoin 02T; supersedes Job 056's fresh start under design K). The owner's Start of the
+    implementation after a settled review -- changes-requested and held, or rejected -- returns the line to the
+    reviewed checkpoint, exactly as the review's own correction round does, so a failed resume is undone the same way
+    (`review_cycles.correction_basis`) and the stage resumes its own session (owner rule 14.6)."""
 
-    def test_an_owner_continue_after_a_hold_runs_fresh_because_its_line_could_not_be_restored(self):
-        from baton_v12.job_manager import correction_hold, episodes, sweep
+    RETAINED = "print('retained checkpoint')\n"
+
+    def owner_started(self, disposition, findings=None, attachments=None, edits=None, body="Resubmit unchanged."):
+        """A settled `disposition` review, then the owner's implementation Start driven through its turn
+        (`continued`); answers `(verdict, held, selected, roots, found)`: the review's verdict, the earlier and the
+        started attempt, the started turn's roots and what it found on the line before it wrote."""
+        from baton_v12.job_manager import episodes, sweep
         from tests.job_manager import fixtures
-        self.completed_review("changes-requested", CITING, ATTACHED)
-        self.assertEqual(correction_hold.current(self.job, "job-a")["reason"], correction_hold.EXHAUSTED)
+        verdict = self.completed_review(disposition, findings, attachments)
         held = episodes.episodes_of(self.job, "job-a/implementation")[0]["attempt_id"]
-        self.continued("continue-1", "Address the review findings.", {"harness.py": "print('continued')\n"})
+        seen = []
+        self.continued("continue-1", body, edits or {"harness.py": "print('continued')\n"},
+                       before=lambda roots: seen.append((roots, Path(roots["workspace"], "harness.py").read_text())))
+        [(roots, found)] = seen
         selected = episodes.live_of(self.job, "job-a/implementation")["attempt_id"]
         self.assertNotEqual(selected, held)
         for _ in range(4):
             sweep(self.job, self.ops, now=fixtures.NOW)
+        return verdict, held, selected, roots, found
+
+    def assert_resumed(self, held, selected):
+        session = session_continuity.settled_of(self.control, held)["session_id"]
+        self.assertIsNotNone(session)
         decision = session_continuity.decision_of(self.control, selected)
         self.assertEqual((decision["mode"], decision["session_id"], decision["from_attempt"], decision["reason"]),
-                         ("fresh", None, held, "no reviewed checkpoint to restore the line to"))
-        resumed, prompt = self.turn_log[-1]
-        self.assertIsNone(resumed)
-        roots = self.mounted(self.ops, "implementation", selected)
-        ClaudeResumeCase.assert_correction_inputs(self, None, selected, roots, prompt)
+                         ("resume", session, held, None))
+        self.assertEqual(self.turn_log[-1][0], session, "the started turn continued the implementer's own session")
         settled = session_continuity.settled_of(self.control, selected)
-        self.assertEqual((settled["outcome"], settled["reason"]), ("fresh", "no reviewed checkpoint to restore the line to"))
+        self.assertEqual((settled["outcome"], settled["session_id"]), ("resumed", session))
+
+    def test_an_owner_continue_after_a_hold_resumes_the_implementers_session_at_the_reviewed_checkpoint(self):
+        _verdict, held, selected, roots, found = self.owner_started("changes-requested", CITING, ATTACHED, body="Address the review findings.")
+        self.assertEqual(found, self.RETAINED, "the line is at the reviewed checkpoint")
+        self.assert_resumed(held, selected)
+        ClaudeResumeCase.assert_correction_inputs(self, None, selected, roots, self.turn_log[-1][1])
+
+    def test_an_owner_start_after_a_settled_rejected_review_resumes_at_the_rejected_head(self):
+        """PushCoin 02T (Run 623330bc): a rejected review, settled; the owner's implementation Start asking to
+        resubmit unchanged continues the implementer's own session from the rejected checkpoint."""
+        verdict, held, selected, roots, found = self.owner_started("rejected")
+        writer = review_cycles.writer_for_attempt(self.control, attempt_id=selected, generation=generation_of(self.control, selected))
+        line = review_cycles.line_of(self.control, writer["line_id"])
+        self.assertEqual(writer["based_checkpoint_id"], verdict["checkpoint_id"])
+        self.assertEqual(roots["workspace"], line["line_path"])
+        self.assertEqual(found, self.RETAINED, "the line is at the rejected head, not the base")
+        self.assertIsNotNone(review_cycles.correction_basis(self.control, verdict["checkpoint_id"], line["line_id"]))
+        self.assertIsNone(review_cycles.correction_basis(self.control, verdict["checkpoint_id"], "line-other"))
+        self.assert_resumed(held, selected)
+
+    def test_an_owner_start_after_an_accepted_review_is_no_correction_and_runs_fresh(self):
+        """Review r1 (near miss): a Start returning an ACCEPTED checkpoint `correction-ready` is no correction of a
+        settled rejection, so no restore could be proved and the attempt runs fresh with the reason."""
+        verdict, held, selected, roots, found = self.owner_started("accepted")
+        self.assertIsNone(review_cycles.correction_basis(self.control, verdict["checkpoint_id"], verdict["line_id"]))
+        decision = session_continuity.decision_of(self.control, selected)
+        self.assertEqual((decision["mode"], decision["reason"]), ("fresh", "no reviewed checkpoint to restore the line to"))
+
+    def test_a_failed_resume_after_an_owner_start_restores_the_rejected_checkpoint_and_runs_one_fresh_successor(self):
+        """The resume is offered because it can be undone: a refused resume after the owner's Start is discarded,
+        the existing restore puts the line back at the rejected checkpoint, and one fresh successor runs there."""
+        from baton_v12.job_manager import episodes
+        self.behaviour = "refuse"
+        _verdict, held, selected, roots, found = self.owner_started("rejected", edits={"harness.py": "print('never published')\n"})
+        self.assertEqual(session_continuity.decision_of(self.control, selected)["mode"], "resume")
+        record = session_continuity.abandoned_of(self.control, selected)
+        self.assertIsNotNone(record)
+        generation = generation_of(self.control, selected)
+        restored = review_cycles.abandoned_correction_of(self.control, attempt_id=selected, generation=generation)
+        writer = review_cycles.writer_of(self.control, restored["writer_id"])
+        self.assertEqual(restored["checkpoint_id"], writer["based_checkpoint_id"])
+        line = review_cycles.line_of(self.control, restored["line_id"])
+        self.assertEqual(line["current_checkpoint_id"], restored["checkpoint_id"])
+        self.assertEqual(Path(line["line_path"], "harness.py").read_text(), self.RETAINED)
+        self.behaviour = "accept"
+        self.drive(self.job, self.ops, "implementation", "waiting")
+        successor = episodes.live_of(self.job, "job-a/implementation")["attempt_id"]
+        self.assertNotIn(successor, (held, selected))
+        decision = session_continuity.decision_of(self.control, successor)
+        self.assertEqual((decision["mode"], decision["from_attempt"], decision["reason"]),
+                         ("fresh", selected, record["declaration"]))
+
+    def test_an_owner_start_with_a_fresh_session_runs_fresh_for_that_reason_and_opens_no_home(self):
+        """Job 0BS (DESIGN "Context reuse": a stage resumes its own session unless the owner says otherwise). The
+        installed `run start-phase --fresh-session` records the owner's choice on the Start; that attempt's resume
+        decision is fresh with the reason "owner chose a fresh session", before any HOME is opened, and the same
+        request id with another choice is refused."""
+        from baton_v12.job_manager import episodes, owner_phase_start as start, sweep
+        from tests.job_manager import fixtures
+        from tools import job_observation, owner_phase_start as cli
+        self.completed_review("changes-requested", CITING, ATTACHED)
+        held = episodes.episodes_of(self.job, "job-a/implementation")[0]["attempt_id"]
+        chosen = self.select("implementation", "continue-fresh", "Start over in a new session.", extra=["--fresh-session"])
+        selected = chosen["attempt_id"]
+        self.assertIs(chosen["fresh_session"], True)
+        self.assertEqual(start.fresh_session_of(self.job, self.JOB_ID, selected), session_continuity.OWNER_FRESH)
+        self.assertIsNone(start.fresh_session_of(self.job, self.JOB_ID, held))
+        with self.assertRaisesRegex(ContractRefusal, "another --fresh-session choice") as refused:
+            cli.start(self.places["instance"], job_id=self.JOB_ID, phase="implementation", operation_id="continue-fresh",
+                      body="Start over in a new session.", clock=lambda: fixtures.NOW)
+        from baton_v12 import exits
+        [again] = exits.exits_of(refused.exception)
+        self.assertEqual(again["label"], "Start again")
+        self.assertEqual(again["command"][1:3] + again["command"][-4:], ["run", "start-phase", "--request-id", "<fresh-uuid>", "--body", "<guidance>"])
+        # Review r2: a request id QUEUED with other choices is refused the same way, before the queue's collision,
+        # and the exit carries the choice this request asked for.
+        start.enqueue(self.job, self.places["instance"], cli.start_operands(job_id=self.JOB_ID, phase="implementation",
+                                                                             operation_id="queued-plain", body="Queued."))
+        with self.assertRaisesRegex(ContractRefusal, "another --fresh-session choice") as refused:
+            cli.start(self.places["instance"], job_id=self.JOB_ID, phase="implementation", operation_id="queued-plain",
+                      body="Queued.", fresh_session=True, clock=lambda: fixtures.NOW)
+        [again] = exits.exits_of(refused.exception)
+        self.assertEqual(again["command"][-1], "--fresh-session")
+        self.reconnect()
+        opened, spied = transcript_spy()
+        with spied:
+            self.drive(self.job, self.ops, "implementation", "waiting")
+        decision = session_continuity.decision_of(self.control, selected)
+        self.assertEqual((decision["mode"], decision["session_id"], decision["from_attempt"], decision["reason"]),
+                         ("fresh", None, held, "owner chose a fresh session"))
+        self.assertEqual(opened, [], "the old session's HOME is not opened")
+        self.assertEqual(self.turn(self.control, "implementation", selected, self.mounted(self.ops, "implementation", selected),
+                                   edits={"harness.py": "print('fresh')\n"}), 0)
+        for _ in range(4):
+            sweep(self.job, self.ops, now=fixtures.NOW)
+        self.assertIsNone(self.turn_log[-1][0], "the turn resumed nothing")
+        settled = session_continuity.settled_of(self.control, selected)
+        self.assertEqual((settled["outcome"], settled["reason"]), ("fresh", "owner chose a fresh session"))
+        label = session_continuity.label_of(self.control, selected)
+        self.assertNotIn("warning", label)
+        self.assertTrue(job_observation.provider_session_text(label).startswith("context fresh (owner chose a fresh session)"), label)
 
 
 for _name in dir(selection.SelectedHandoffCase) + dir(owner.OwnerPhaseStart):
@@ -2670,6 +3042,89 @@ class CodexRefusedResumeIsDiscarded(CodexResumeCase):
         self.assertEqual(session_continuity.settled_of(held.control, third)["outcome"], "fresh")
 
 
+class CodexFaultedSessionsAreNotResumed(CodexResumeCase):
+    """Job 0BS at the provider boundary: the real worker runs the scripted Codex CLI, whose turn -- or whose inbox
+    catch-up after a good turn -- is rerouted for its content. The next attempt of the stage on the same worker is
+    decided fresh, naming the fault, and never opens the old HOME."""
+
+    REROUTE = b'{"type":"item.completed","item":{"id":"e-1","type":"error","message":"model rerouted: gpt-5.5 -> gpt-5 (HighRiskCyberActivity)"}}\n'
+    rerouted_call = None  # which Codex invocation (1 = the turn, 2 = its catch-up) the provider reroutes
+
+    @property
+    def codex_stdout(self):
+        threaded = self.__dict__.get("_threaded", lambda raw: raw)
+        calls = len([one for one in self.invocations if one[0] == "codex"])
+        if calls != self.rerouted_call:
+            return threaded
+        return lambda raw: threaded(raw).replace(b'{"type":"turn.completed"', self.REROUTE + b'{"type":"turn.completed"')
+
+    @codex_stdout.setter
+    def codex_stdout(self, value):
+        self._threaded = value
+
+    def faulted(self):
+        """The first implementation attempt's turn, its catch-up asked for by a note posted while it runs; answers
+        the next same-worker attempt's decision."""
+        jobs, control, composed, attempt = self.started()
+        with selection.late_note_catchup(self, jobs, composed, "late-0bs") as calls:
+            self.turn(control, "implementation", attempt, self.mounted(composed, "implementation", attempt),
+                      edits={"harness.py": "print('rerouted')\n"})
+        self.assertEqual(len(calls), self.rerouted_call, "the rerouted invocation was the last one")
+        for _ in range(4):
+            self.tick_quietly(jobs, composed)
+        delivery = model_attribution.selection_of(control, attempt)["delivery"]
+        successor = dict(delivery, attempt_id=attempt + "-next")
+        opened, spied = transcript_spy()
+        with spied:
+            decided = session_continuity.decide(control, delivery=successor, phase="implementation", names=[attempt],
+                                                home_root=self.config["provider_home_root"])
+        self.assertEqual(opened, [], "the faulted session's HOME is not opened")
+        return control, attempt, decided
+
+    def tick_quietly(self, jobs, composed):
+        from baton_v12.job_manager import sweep
+        from tests.job_manager import fixtures
+        sweep(jobs, composed, now=fixtures.NOW)
+
+    def test_a_turn_rerouted_for_its_content_is_not_resumed(self):
+        self.rerouted_call = 1
+        control, attempt, decided = self.faulted()
+        self.assertEqual((decided["mode"], decided["session_id"], decided["from_attempt"]), ("fresh", None, attempt))
+        self.assertTrue(decided["reason"].startswith(session_continuity.PROVIDER_FAULT + " ("), decided)
+
+    def test_a_good_turn_whose_catch_up_was_rerouted_is_not_resumed(self):
+        """Review r1 item 5: the failed catch-up ends the attempt before its attribution is recorded, and the settled
+        record keeps the good turn's session; the worker's own record of the failed catch-up is the fault."""
+        self.rerouted_call = 2
+        control, attempt, decided = self.faulted()
+        settled = session_continuity.settled_of(control, attempt)
+        self.assertEqual([(one["kind"], one["ok"]) for one in settled["invocations"]], [("turn", True), ("catchup", False)])
+        self.assertIsNotNone(settled["session_id"], "the good turn's session is kept, so only the fault rule refuses it")
+        self.assertEqual((decided["mode"], decided["session_id"], decided["reason"]),
+                         ("fresh", None, session_continuity.PROVIDER_FAULT + " (the catchup invocation failed)"))
+
+
+class ClaudeFaultedRetryRunsFresh(selection.ProviderFailureRetry):
+    """Job 0BS, review r1 item 7, at the provider boundary: the scripted Claude CLI ends a first writer's turn with
+    an error result; the owner's printed `run start-phase` retries it, and that retry -- which could not resume
+    anyway, its line having no reviewed checkpoint -- is fresh NAMING THE FAULT."""
+
+    def test_a_retry_after_a_provider_error_names_the_fault(self):
+        case, attempt = self.held_failure("API Error: 529 overloaded")
+        selected = case.select("implementation", "retry-after-fault")
+        case.reconnect()
+        case.drive(case.job, case.ops, "implementation", "waiting")
+        decision = session_continuity.decision_of(case.control, selected["attempt_id"])
+        self.assertEqual((decision["mode"], decision["from_attempt"], decision["reason"]),
+                         ("fresh", attempt, "previous turn ended in a provider fault (error: API Error: 529 overloaded)"))
+        case.ops.close()
+
+
+for _name in dir(selection.ProviderFailureRetry):
+    if _name.startswith("test") and _name not in ClaudeFaultedRetryRunsFresh.__dict__:
+        setattr(ClaudeFaultedRetryRunsFresh, _name, None)
+
+
 class ResumeEvidence(TestCase):
     """The host binds every resume claim to the manager's decision AND to the
     worker's durable ledger (reviews r2 F9, r3 F9). One container per attempt:
@@ -2858,9 +3313,12 @@ class ManagerRecords(TestCase):
         return {"event": "outcome", "outcome": outcome, "requested": requested, "reason": reason}
 
     def captured(self):
-        """Mark every ledger captured the way the manager's capture state reads it."""
+        """Mark every ledger captured the way the manager's capture state reads it. J10B: the real answer's other
+        members stand -- its measured `bytes` (0BU reads a captured stdout's last window by it)."""
         from baton_v12.worker_manager import attempt_logs
-        return mock.patch.object(attempt_logs, "capture_state", return_value={"state": "captured", "file": "present"})
+        real = attempt_logs.capture_state
+        return mock.patch.object(attempt_logs, "capture_state",
+                                 side_effect=lambda *args, **kwargs: {**real(*args, **kwargs), "state": "captured", "file": "present"})
 
     def test_only_the_immediately_preceding_attempt_is_a_source(self):
         claude = (SESSION, LINE)
@@ -2878,7 +3336,7 @@ class ManagerRecords(TestCase):
             self.assertEqual((vendor["mode"], vendor["reason"]), ("fresh", "different vendor (codex to claude)"))
             # An intervening attempt with no settled session is fresh too.
             self.attempt("c1", worker="worker-c", events=[self.turn(SESSION)], transcript=claude)
-            self.attempt("c2", worker="worker-c", events=[self.outcome("fresh"), self.turn(None, ok=False)])
+            self.attempt("c2", worker="worker-c", events=[self.outcome("fresh"), self.turn(None)])
             gap = self.decide(self.control, delivery=self.attempt("c3", worker="worker-c", ended=False),
                                             phase="implementation", names=["c1", "c2"], home_root=self.homes)
             self.assertEqual((gap["mode"], gap["reason"]), ("fresh", "previous attempt settled no provider session"))
@@ -2918,6 +3376,18 @@ class ManagerRecords(TestCase):
             after = self.decide(self.control, delivery=self.attempt("f3", worker="worker-f", ended=False),
                                               phase="implementation", names=["f1", "f2"], home_root=self.homes)
             self.assertEqual((after["mode"], after["reason"]), ("fresh", record["declaration"]))
+            # Review r1 (05T, near miss): a WORKER's discard whose reason text equals the manager's never-started
+            # wording is still a discard -- "kept" is the manager's own declaration, never a reason a ledger carries.
+            self.resuming("n", [self.start("probe"), self.turn(SESSION, kind="probe", ok=False),
+                                self.outcome("discarded", SESSION, session_continuity.INTERRUPTED)])
+            record = session_continuity.abandon(self.control, "n2")
+            self.assertEqual(record["declaration"], "resume discarded: " + session_continuity.INTERRUPTED)
+            self.assertEqual(session_continuity.abandoned_of(self.control, "n2"), record)
+            self.assertFalse(session_continuity.kept(record))
+            self.assertEqual(session_continuity.label_of(self.control, "n2")["outcome"], "discarded")
+            after = self.decide(self.control, delivery=self.attempt("n3", worker="worker-n", ended=False),
+                                phase="implementation", names=["n1", "n2"], home_root=self.homes)
+            self.assertEqual((after["mode"], after["from_attempt"], after["reason"]), ("fresh", "n2", record["declaration"]))
 
     def test_a_resume_is_offered_only_when_its_failure_could_be_undone_and_paid_for(self):
         """Design K and review r4 F1. `frozen` is the composition's reason
@@ -3483,9 +3953,8 @@ class ManagerRecords(TestCase):
                     self.attempt(name + "1", worker="wa-" + name, phase=phase, events=[self.turn(CLAUDE_REAL)],
                                  transcript=(CLAUDE_REAL, raw))
                     target = self.attempt(name + "2", worker="wb-" + name, phase=phase, ended=False)
-                    opened, honest = [], provider_home._transcript_digest
-                    with mock.patch.object(provider_home, "_transcript_digest",
-                                           side_effect=lambda *a, **k: opened.append(1) or honest(*a, **k)):
+                    opened, spied = transcript_spy()
+                    with spied:
                         decided = self.decide(self.control, delivery=target, phase=phase, names=[name + "1"],
                                               home_root=self.homes)
                     self.assertEqual((decided["mode"], decided["carry"], decided["reason"]),
@@ -3498,6 +3967,41 @@ class ManagerRecords(TestCase):
                     self.assertNotIn("warning", label)
                     self.assertTrue(view.provider_session_text(label).startswith(
                         "context fresh (worker changed (wa-" + name + " to wb-" + name + "))"), label)
+
+    def test_the_owners_fresh_session_outranks_a_fault_and_a_fault_reason_is_shown_whole(self):
+        """Job 0BS. The owner's fresh session (`OWNER_FRESH`, the composition's `frozen` reason) is fresh for that
+        reason, opening no HOME; any other `frozen` reason yields to a named provider fault (review r1 item 7); a
+        worker-recorded failed invocation is a fault; a fault reason fits the settled record whole (r1 EDGE). The
+        faults themselves are produced at the provider boundary in `CodexFaultedSessionsAreNotResumed` and
+        `ClaudeFaultedRetryRunsFresh`."""
+        view = __import__("tools.job_observation", fromlist=["x"])
+        opened, spied = transcript_spy()
+        failed = [self.turn(SESSION), self.start("catchup"), self.turn(SESSION, kind="catchup", ok=False)]
+        long = [self.turn(SESSION), self.start("catchup"), self.turn(SESSION, kind="catchup", ok=False, status=7)]
+        with self.captured(), spied:
+            for name, events, frozen, reason in (
+                    ("ow", failed, session_continuity.OWNER_FRESH, session_continuity.OWNER_FRESH),
+                    ("fz", failed, session_continuity.UNDOABLE, "previous turn ended in a provider fault (the catchup invocation failed (exit 1))"),
+                    ("ok", [self.turn(SESSION)], session_continuity.UNDOABLE, session_continuity.UNDOABLE),
+                    ("cu", long, None, "previous turn ended in a provider fault (the catchup invocation failed (exit 7))")):
+                with self.subTest(name):
+                    self.attempt(name + "1", worker="worker-" + name, events=events, transcript=(SESSION, LINE))
+                    del opened[:]
+                    decided = self.decide(self.control, delivery=self.attempt(name + "2", worker="worker-" + name, ended=False),
+                                          phase="review", names=[name + "1"], home_root=self.homes, frozen=frozen)
+                    self.assertEqual((decided["mode"], decided["session_id"], decided["reason"]), ("fresh", None, reason))
+                    self.assertEqual(opened, [], "the faulted or set-aside session's HOME is not opened")
+                    label = session_continuity.label_of(self.control, name + "2")
+                    self.assertNotIn("warning", label)
+                    self.assertTrue(view.provider_session_text(label).startswith("context fresh (" + reason + ")"), label)
+            with mock.patch.object(model_attribution, "provider_fault", return_value="error: " + "x" * 400):
+                self.attempt("ln1", worker="worker-ln", events=[self.turn(SESSION)], transcript=(SESSION, LINE))
+                decided = self.decide(self.control, delivery=self.attempt("ln2", worker="worker-ln", ended=False),
+                                      phase="review", names=["ln1"], home_root=self.homes)
+            self.assertEqual((len(decided["reason"]), decided["reason"][-1]), (200, ")"))
+            self.ended(model_attribution.selection_of(self.control, "ln2")["delivery"], [self.outcome("fresh", reason=decided["reason"]),
+                                                                                         self.turn(OTHER)])
+            self.assertEqual(session_continuity.settle(self.control, "ln2")["reason"], decided["reason"])
 
     def test_an_attempt_whose_failed_resume_nothing_undoes_is_never_offered_one(self):
         """Owner ruling 2026-12-24: a MANUAL operation's stage takes the one decision path, with no

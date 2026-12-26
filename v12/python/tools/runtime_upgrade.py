@@ -99,12 +99,12 @@ def blocking(status, *, worker_id=None, inert=None, instance="<instance>"):
     """`(found, held)`: every phase of a durable status document that is, or may be, executing (`_unsettled`'s
     findings, said once per finding), and `held`, {stage_id: hold} of each such phase whose attempt is held for the
     owner's decision -- THE model answer (`job_observation.owner_holds`, its commands naming INSTANCE) that status and
-    `job decisions` show, keyed by its display `phase`. A held phase this check settles (proved inert) is in neither."""
+    `job decisions` show, keyed by its raw stage id. A held phase this check settles (proved inert) is in neither."""
     found, held = [], {}
     for _job, _stage, said, hold in _unsettled(status, worker_id=worker_id, inert=inert, instance=instance):
         found.append(said)
         if hold is not None:
-            held[hold["phase"]] = hold
+            held[_stage.get("stage_id")] = hold  # 0BO: keyed by the raw stage id; `phase` is its display only
     return found, held
 
 
@@ -139,7 +139,8 @@ def _unsettled(status, *, worker_id=None, inert=None, instance="<instance>"):
     reservation is its own attempt's. Without it nothing new is settled.
 
     0BB: `hold` is the phase's `job_observation.owner_hold` answer (its commands naming INSTANCE) when its attempt is
-    held for the owner's decision, else None. Such a phase is never waited out: its state finding says "held for the
+    held for the owner's decision or, 0BO, an open owner question asks about it (Preview first when its runtime is
+    uncertain, then Answer), else None. Such a phase is never waited out: its state finding says "held for the
     owner's decision (<reason>)" and a refusal carries the hold's own exits.
     """
     if type(status) is not dict or status.get("canonical") is not True \

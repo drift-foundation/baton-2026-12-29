@@ -361,7 +361,11 @@ def attempt_runtime_of(store, attempt_id):
                and model_attribution.acceptable_hold(store, attempt_id) is not None else
                {"model_attribution_acceptance": "owner-accepted-unconfirmed"} if account is not None
                and account["outcome"] == model_attribution.ACCEPTED_OUTCOME else {}),
-            **({"provider_failure": failure["kind"]} if selected is not None and account is not None and account["outcome"] == "held"
+            **({"provider_failure": failure["kind"],
+                # 0BU: the provider's own message, its provider and the words that read its raw error, beside the kind.
+                "provider_failure_detail": {"message": failure["detail"], "provider": failure["provider"],
+                                            "raw_error": failure["raw_error"]}}
+               if selected is not None and account is not None and account["outcome"] == "held"
                and (failure := model_attribution.provider_failure(store, attempt_id)) is not None else {}),
             # 05C (SCH-3b): whether the provider reported the model it ran.
             # 08A (D50): with no frozen assessment, the pending text for this attempt's own record.

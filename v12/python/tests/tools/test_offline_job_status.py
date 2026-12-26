@@ -638,12 +638,21 @@ class DecisionCommandAdmission(unittest.TestCase):
         run = next(one for one in document['jobs'] if one['job_id'] == self.case.JOB_ID)
         row = job_observation.shared_job_view(document, dict(job_word='ACTIVE', acting_run=run, observation_state='available',
                                               recovery_endings=document['recovery_endings'], recovery_outputs=document.get('recovery_outputs', {})))
-        # Every faulted attempt gets inspection; none is treated as "no ending".
-        inspect = {action['phase']: action for action in row['next_actions'] if action.get('choice') == 'inspect'}
-        faulted = {stage['stage_id'] for stage in run['stages'] if stage.get('attempt_id') in document['recovery_endings']}
-        self.assertEqual(set(inspect), faulted, row['next_actions'])
-        self.assertIn('Ending record unavailable', inspect[next(iter(faulted))]['reason'])
-        self.assertFalse([action for action in row['next_actions'] if attempt in action['command']], row['next_actions'])
+        # Every faulted attempt gets inspection; none is treated as "no ending". 0BO: except an attempt governed by an
+        # owner act, which keeps the model's exits, as `job decisions` and the deploy refusal. Here both attempts'
+        # ending reads fail: the stopped review is held for the owner and keeps its four choices, its settlement first;
+        # the implementation has no owner act and gets inspection alone.
+        review, implementation = (self.case.JOB_ID + '/review', self.case.JOB_ID + '/implementation')
+        by_phase = lambda phase: [action for action in row['next_actions'] if action['phase'] == phase]
+        faulted = {stage['stage_id']: stage['attempt_id'] for stage in run['stages'] if stage.get('attempt_id') in document['recovery_endings']}
+        self.assertEqual(set(faulted), {review, implementation}, row['next_actions'])
+        self.assertEqual(faulted[review], attempt)
+        self.assertEqual([action.get('choice') for action in by_phase(review)], ['settle', 'answer', 'success', 'failed'], row['next_actions'])
+        self.assertIn('--attempt ' + attempt, by_phase(review)[0]['command'])
+        self.assertEqual([action.get('choice') for action in by_phase(implementation)], ['inspect'], row['next_actions'])
+        self.assertIn('Ending record unavailable', by_phase(implementation)[0]['reason'])
+        # No action settles or acts on the ungoverned faulted attempt.
+        self.assertFalse([action for action in row['next_actions'] if faulted[implementation] in action['command']], row['next_actions'])
 
     def test_held_success_settles_before_mark_done(self):
         from baton_v12.contracts import ContractRefusal

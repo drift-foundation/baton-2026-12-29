@@ -473,6 +473,34 @@ class ADeferredFINALIZATIONIsVisibleToo(SweepCase):
         # `exceptional` would be a worse falsehood than the silence.
         self.assertNotEqual(found["state"], "exceptional")
 
+    def test_a_conclude_waiting_for_the_replaced_rounds_release_is_recorded_as_a_handover(self):
+        """0BY: `episodes._unheld`'s refusal (the round being replaced still holds its worker) is the same closed pair
+        on the wire, and its deferral is recorded under `HANDOVER_DEFERRAL` with its sentence -- a hand-over between
+        phases, which status shows as HANDOFF, never a refusal needing an act. Any other refusal keeps its pair."""
+        from unittest import mock
+        from baton_v12.status_words import HANDOVER_DEFERRAL
+        held = {"assignment_id": "attempt-review", "allocation_state": "reserved"}
+        with mock.patch("baton_v12.job_manager.scheduler.allocation_of", return_value=held), \
+                self.assertRaises(episodes.ReleasePending) as caught:
+            episodes._unheld(self.jobs, {"attempt_id": "attempt-review"}, "review")
+        self.assertIsInstance(caught.exception, ContractRefusal)
+        self.assertEqual((caught.exception.category, caught.exception.code), ("refused", "precondition"))
+        stage_id = self.answering()
+        self.acts.endings[stage_id] = caught.exception   # the fake's conclude raises it (`_exchange_act`)
+        report = sweep(self.jobs, self.acts, now=LATER)
+        spoken = [one for one in report.get("spoken", []) if one["act"] == "conclude"]
+        self.assertEqual([one["outcome"] for one in spoken], ["deferred"])
+        self.assertEqual((spoken[0]["detail"]["category"], spoken[0]["detail"]["code"]), (HANDOVER_DEFERRAL, "release-pending"))
+        found = self.held()
+        self.assertEqual([(one["act"], one["category"], one["code"], one["message"], one["outstanding"]) for one in found],
+                         [("conclude", HANDOVER_DEFERRAL, "release-pending", caught.exception.message, True)])
+        # Released: the next tick performs the act and the hand-over's row is cleared.
+        self.acts.endings[stage_id] = {"ended": True}
+        sweep(self.jobs, self.acts, now=LATER)
+        self.assertIsNone(self.held())
+        # Any other refusal keeps its own closed pair on the deferral.
+        self.assertEqual(manager._deferred_reason(self.REASON), manager._reason(self.REASON))
+
     def test_a_SUCCEEDING_conclude_clears_the_reason(self):
         stage_id = self.answering()
         self.acts.refuse(stage_id, "conclude", self.REASON)

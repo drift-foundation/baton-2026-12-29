@@ -111,7 +111,9 @@ class TierCase(holds.HoldCase):
         view = job_observation.job_view(document, job)
         facts = [fact for phase in view["phases"] for fact in phase["facts"]]
         actions = job_observation.decision_actions(job, view["phases"])
-        return facts, [one["command"] for one in actions if one.get("verbatim")]
+        # J10 (08Z, owner round 4): an exit naming no command (an explanation, e.g. add a worker) is its own action
+        # too, printed by the exits renderer; only the actions of exits that name a command are command lines.
+        return facts, [one["command"] for one in actions if one.get("verbatim") and (one.get("exit") or {}).get("command", True)]
 
     def rejected(self, round_):
         """The changes-requested verdict's round: noted (no-progress count), then corrected."""

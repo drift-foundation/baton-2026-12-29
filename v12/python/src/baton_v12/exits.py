@@ -64,3 +64,44 @@ def carried(error):
 def exits_of(error):
     """The exits an error carries as data (`carried`), each a fresh copy; [] when it carries none."""
     return [_copy(one) for one in carried(error) if type(one) is dict]
+
+
+def shaped(held):
+    """THE ONE shape-checked reader of a held list of exits (a refusal's member, a record's `failure.exits`, a status
+    document's): each a fresh copy in the one shape, or [] when it is not a list of well-formed exits."""
+    if type(held) is not list:
+        return []
+    found = []
+    for one in held:
+        if type(one) is not dict or type(one.get("label")) is not str or type(one.get("text")) is not str:
+            return []
+        command = one.get("command")
+        if command is not None and (type(command) is not list or not command or any(type(word) is not str for word in command)):
+            return []
+        fill = one.get("fill")
+        if fill is not None and (type(fill) is not list or any(type(word) is not str for word in fill)):
+            return []
+        found.append(exit(one["label"], command, one["text"], fill))
+    return found
+
+
+def lines(held, prose=None):
+    """08Z (owner rule 2026-12-21; copilot 2026-12-25: ONE path): THE printed lines of a refusal's or decision's exits,
+    whichever view shows them -- the manager's log, every CLI refusal and batch report, status, `job status`, `job
+    decisions`. HELD is a holder carrying exits (`carried`) or a list of exits in the one shape (`label`, `text`,
+    `command` an argv or a whole printed line, `fill`). Per exit, labelled or not: its prose on one bounded line
+    (`prose(one)`, default `label: text`), then -- when it names a command -- that command whole on its own line under
+    its template warning when it has words to fill, else as a line that runs exactly as shown; a command that is not
+    one printable line is withheld and said to be. Nothing is filtered: every exit is printed."""
+    from . import command_line
+    said = []
+    for one in held if type(held) is list else carried(held):
+        if type(one) is not dict:
+            continue
+        said.append(command_line.one_line(prose(one) if prose else str(one.get("label")) + ": " + str(one.get("text"))))
+        if one.get("command"):
+            shown = command_line.command_text(one["command"])
+            fill = one.get("fill")
+            said.append(command_line.WITHHELD_COMMAND if shown is None
+                        else command_line.command_fact(shown, fill if type(fill) is list and fill else None))
+    return said

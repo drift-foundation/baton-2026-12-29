@@ -127,7 +127,12 @@ class Display:
         return said[0] if said else None
 
     def mail_of(self, work):
-        """Job WORK's `mail` member, the same in `status --json` and the published document."""
+        """Job WORK's `mail` member, the same in `status --json` and the published document; 0C1: its replies owed
+        as their count (`owed_of` gives them whole)."""
+        held = self.owed_of(work)
+        return dict(held, owed=len(held["owed"])) if held and "owed" in held else held
+
+    def owed_of(self, work):
         held = [work_views.works_by_id(one).get(work, {}).get("mail") for one in (self.document, self.published)]
         self.case.assertEqual(held[0], held[1], work)
         return held[1]
@@ -157,7 +162,9 @@ class Display:
         column = job_tui.cells(header[:header.find("MAIL")]) if "MAIL" in header else None
         shown = {}
         for name in self.names():
-            (row,) = [number for number, one in enumerate(painted.lines) if number > titles[0] and " " + name + " " in one]
+            # 0C1: a sub-row (a reply owed names its subject) is not the Job's row.
+            (row,) = [number for number, one in enumerate(painted.lines) if number > titles[0] and " " + name + " " in one
+                      and job_tui.SUB_ROW not in one]
             line = painted.lines[row]
             if column is None:
                 shown[name] = ""
@@ -200,10 +207,11 @@ class Display:
         return lines + heads
 
 
-def member(team, waiting_intake=0, unconfirmed=0, for_us=0, jobs=0, waiting=0):
-    """An instance `mail` member as the shared status read composes it (no bad entries, no held Run)."""
+def member(team, waiting_intake=0, unconfirmed=0, for_us=0, jobs=0, waiting=0, owed=0):
+    """An instance `mail` member as the shared status read composes it (no bad entries, no held Run); 0C1: `owed`
+    only when we owe replies."""
     return dict(team=team, waiting_intake=waiting_intake, bad=0, unconfirmed=unconfirmed, for_us=for_us, jobs=jobs,
-                waiting=waiting, held_unhandled=0)
+                waiting=waiting, held_unhandled=0, **({"owed": owed} if owed else {}))
 
 
 class Instances(test_mail_send.MailCase):
@@ -251,10 +259,11 @@ class Instances(test_mail_send.MailCase):
 class Exchange(Instances):
     def test_five_questions_are_answered_by_one_reply_and_each_side_holds_the_whole_exchange(self):
         # ALPHA ASKS FIVE QUESTIONS: the first send captures its conversation Job, the others continue its thread.
-        first, asked, _ = self.alpha.send("beta", "Five questions", "Q1: which format?")
+        # 0C1: questions ask for answers (--reply-required); only such messages wait and are owed.
+        first, asked, _ = self.alpha.send("beta", "Five questions", "Q1: which format?", "--reply-required")
         (ours,) = self.alpha.mail_jobs()
         thread = derived(first, "thread")
-        questions = [asked] + [self.alpha.send("beta", "Five questions", "Q" + str(number) + "?", "--job", ours,
+        questions = [asked] + [self.alpha.send("beta", "Five questions", "Q" + str(number) + "?", "--job", ours, "--reply-required",
                                                "--thread", thread, at="2026-12-24T10:00:0" + str(number) + ".000Z")[1]
                                for number in range(2, 6)]
         self.assertEqual(sorted(mail.entries(self.beta.mailbox, mail.NEW)), sorted(questions))
@@ -284,20 +293,23 @@ class Exchange(Instances):
         # M4 DISPLAY: five new for us on beta's one Job -- `status`, its `--for-us`, the TUI list, its
         # header, its `f` filter and the Job's Messages tab, each message tagged with its id, its thread and its turn.
         seen = self.display(self.beta)
-        self.assertEqual((seen.member, seen.mail_of(theirs)), (member("beta", for_us=5, jobs=1), dict(total=5, new=5, waiting=0)))
-        self.assertEqual(seen.line(), "team beta; 5 for us in 1 Job; 0 waiting for other teams")
-        self.assertIn("  Mail: 5 messages, 5 new for us\n", seen.text)
+        self.assertEqual((seen.member, seen.mail_of(theirs)), (member("beta", for_us=5, jobs=1, owed=5), dict(total=5, new=5, waiting=0, owed=5)))
+        self.assertEqual(seen.line(), "team beta; 5 for us in 1 Job; 5 replies owed; 0 waiting for other teams")
+        self.assertIn("  Mail: 5 messages, 5 new for us, 5 replies owed\n", seen.text)
+        # 0C1: each reply owed is an act due, among the Job's attention lines.
+        for number in range(1, 6):
+            self.assertEqual(seen.text.count("  reply owed to alpha: Five questions (mail #" + str(number) + ", since "), 1, seen.text)
         self.assertIn("Five questions", seen.status("--for-us"))
-        self.assertEqual(seen.rows(), {"Five questions": "5/5"})
+        self.assertEqual(seen.rows(), {"Five questions": "5/5 REPLY"})
         self.assertIn("· 5 for us |", seen.head())
         self.assertEqual(seen.for_us(), ["Five questions"])
         shown = seen.messages("Five questions")
-        self.assertIn("[1 Phases][2 Messages 5/5]", shown)
+        self.assertIn("[1 Phases][2 Messages 5/5 REPLY]", shown)
         for one in questions:
-            self.assertEqual(sum("from alpha to beta · mail" in line and "Message " + one + " · thread " + thread in line and "Mark: new ·" in line
+            self.assertEqual(sum("from alpha to beta · mail" in line and "Message " + one + " · thread " + thread in line and "Mark: REPLY mail #" in line
                                  for line in shown), 1, (one, shown))
         # ONE REPLY ANSWERS ALL FIVE, from beta's Job.
-        _, reply, _ = self.beta.send("alpha", "Five questions", "Answers to all five", "--job", theirs,
+        _, reply, _ = self.beta.send("alpha", "Five questions", "Answers to all five", "--job", theirs, "--reply-required",
                                      *[word for one in questions for word in ("--reply-to", one)],
                                      at="2026-12-24T11:00:00.000Z")
         # Alpha's Job still counts 5/0 until alpha receives the reply, which waits as alpha's intake.
@@ -306,8 +318,8 @@ class Exchange(Instances):
         # PUBLISHED AND LIVE (MAIL.md "Published and live counts"; 0AF: the TUI reads only the snapshot): until the next
         # publication the list, header, `f` and the Messages tab all still read the published 5/5; the next publication
         # says the reply answered all (Messages T/N: the Job's MAIL total/new).
-        self.assertEqual((seen.rows(), seen.for_us()), ({"Five questions": "5/5"}, ["Five questions"]))
-        self.assertIn("[1 Phases][2 Messages 5/5]", seen.messages("Five questions"))
+        self.assertEqual((seen.rows(), seen.for_us()), ({"Five questions": "5/5 REPLY"}, ["Five questions"]))
+        self.assertIn("[1 Phases][2 Messages 5/5 REPLY]", seen.messages("Five questions"))
         seen = self.display(self.beta)
         self.assertEqual((seen.rows(), seen.for_us()), ({"Five questions": "6/0"}, []))
         self.assertIn("[1 Phases][2 Messages 6/0]", seen.messages("Five questions"))
@@ -333,16 +345,16 @@ class Exchange(Instances):
         # M4 DISPLAY, BOTH SIDES AGREE: the reply is new for alpha; beta's is answered and its
         # reply waits for alpha; each Messages tab says which questions were answered.
         seen = self.display(self.alpha)
-        self.assertEqual((seen.member, seen.mail_of(ours)), (member("alpha", for_us=1, jobs=1), dict(total=6, new=1, waiting=0)))
-        self.assertEqual(seen.line(), "team alpha; 1 for us in 1 Job; 0 waiting for other teams")
-        self.assertIn("  Mail: 6 messages, 1 new for us\n", seen.text)
-        self.assertEqual(seen.rows(), {"Five questions": "6/1"})
+        self.assertEqual((seen.member, seen.mail_of(ours)), (member("alpha", for_us=1, jobs=1, owed=1), dict(total=6, new=1, waiting=0, owed=1)))
+        self.assertEqual(seen.line(), "team alpha; 1 for us in 1 Job; 1 reply owed; 0 waiting for other teams")
+        self.assertIn("  Mail: 6 messages, 1 new for us, 1 reply owed\n", seen.text)
+        self.assertEqual(seen.rows(), {"Five questions": "6/1 REPLY"})
         self.assertIn("· 1 for us |", seen.head())
         self.assertEqual(seen.for_us(), ["Five questions"])
         shown = seen.messages("Five questions")
-        self.assertIn("[1 Phases][2 Messages 6/1]", shown)
+        self.assertIn("[1 Phases][2 Messages 6/1 REPLY]", shown)
         self.assertEqual(sum("from alpha to beta · mail" in line and "Mark: answered" in line for line in shown), 5, shown)
-        self.assertEqual(sum("from beta to alpha · mail" in line and "Message " + reply + " · thread " + thread in line and "Mark: new ·" in line
+        self.assertEqual(sum("from beta to alpha · mail" in line and "Message " + reply + " · thread " + thread in line and "Mark: REPLY mail #" in line
                              for line in shown), 1)
         seen = self.display(self.beta)
         self.assertEqual((seen.member, seen.mail_of(theirs)), (member("beta", waiting=1), dict(total=6, new=0, waiting=1)))
@@ -375,14 +387,14 @@ class Exchange(Instances):
         # 0BK: the Messages tab opens on the newest message new for us -- the closing reply -- in full below the list.
         shown = seen.messages("Five questions")
         self.assertEqual(sum(line.startswith("Message " + closing + " · thread " + thread) for line in shown), 1, shown)
-        self.assertEqual(sum(line.startswith("Mark: new · closes the thread") for line in shown), 1, shown)
+        self.assertEqual(sum(line.startswith("Mark: new · fyi · closes the thread") for line in shown), 1, shown)
         # Views read nothing: the displays above left it new. `mail show --job` reads it.
         self.assertEqual(self.display(self.beta).mail_of(theirs), dict(total=7, new=1, waiting=0))
         self.assertIn(closing, self.beta.mail("show", "--job", theirs))
         seen = self.display(self.beta)
         shown = seen.messages("Five questions")      # 0BK: opens on the newest message, the closing reply, now read
         self.assertEqual(sum(line.startswith("Message " + closing + " · thread " + thread) for line in shown), 1, shown)
-        self.assertEqual(sum(line.startswith("Mark: read · closes the thread") for line in shown), 1, shown)
+        self.assertEqual(sum(line.startswith("Mark: fyi · closes the thread") for line in shown), 1, shown)
         # Join 0BG+0BK: a read mark is bookkeeping in the thread, never listed as a message.
         self.assertFalse(any("baton.mail-read" in line or line.startswith("8 ") or line.startswith("> 8 ") for line in shown), shown)
         self.assertEqual((seen.member, seen.mail_of(theirs)), (member("beta"), dict(total=7, new=0, waiting=0)))
@@ -391,6 +403,94 @@ class Exchange(Instances):
         self.assertTrue(all(mail.turn(side.records(work, thread))["closed"]
                             for side, work in ((self.alpha, ours), (self.beta, theirs))))
         self.assertEqual(self.alpha.records(ours, thread)[-1]["message_id"], closing)
+
+    @staticmethod
+    def named_jobs(team):
+        """{title: Job} of TEAM's mail Jobs."""
+        with Authority.open_readonly(team.store) as authority:
+            return {authority.work_capture(work)["display_name"]: work for work in team.mail_jobs()}
+
+    def decisions(self, team, work):
+        """`job decisions J` on TEAM's instance, as installed: its JSON answer."""
+        code, out, err = test_terminal_job_archive.installed_command("job", "decisions", work, "--instance", team.selector)
+        self.assertEqual(code, 0, err)
+        return json.loads(out)
+
+    def test_an_fyi_read_owes_nothing_and_a_reply_required_message_is_owed_until_answered(self):
+        """0C1 (owner 2026-12-25): every message is FYI (the default) or REPLY NEEDED (`--reply-required`). An FYI is
+        new for its receiver until read, then nothing, and waits for nobody on its sender; a reply-required message is
+        owed by its receiver -- an act due: status's attention lines, `job decisions` with its exact reply, the TUI
+        row's sub-row, `REPLY` in the MAIL cell and the Messages mark -- read or not, until a reply of ours answers it,
+        and waits on its sender until then."""
+        from tools import job_viewer, status_wait
+        _, tip, _ = self.alpha.send("beta", "A tip", "Use --jobs 4.")
+        _, question, _ = self.alpha.send("beta", "Which format", "JSON or CSV?", "--reply-required", at="2026-12-24T10:00:01.000Z")
+        named = self.named_jobs(self.alpha)
+        tip_job, ours = named["A tip"], named["Which format"]
+        seen = self.display(self.alpha)
+        self.assertEqual((seen.member, seen.mail_of(tip_job), seen.mail_of(ours)),
+                         (member("alpha", waiting=1), dict(total=1, new=0, waiting=0), dict(total=1, new=0, waiting=1)))
+        before = status_wait.facts(job_viewer.Snapshot(self.display(self.beta).published, received_at=0.0))
+        said = self.beta.receive()
+        self.assertIn(tip + "  recorded  from alpha on new parked Job", said)
+        # `mail receive` follows each message with its head, opening with its kind (exact lines).
+        lines = said.splitlines()
+        for ident, word, subject in ((tip, "FYI", "A tip"), (question, "REPLY NEEDED", "Which format")):
+            at = next(number for number, one in enumerate(lines) if one.startswith("message " + ident + "  recorded  "))
+            self.assertEqual(lines[at + 1:at + 4], ["    " + word, "    Subject: " + subject, "    From alpha to beta"])
+        jobs = self.named_jobs(self.beta)
+        theirs = jobs["Which format"]
+        seen = self.display(self.beta)
+        # `status --until-change` wakes on the new reply-required message as on any new mail.
+        self.assertIn("mail_new", [one["what"] for one in status_wait.changes(before, status_wait.facts(job_viewer.Snapshot(seen.published, received_at=0.0)))])
+        self.assertEqual((seen.member, seen.mail_of(jobs["A tip"]), seen.mail_of(theirs)),
+                         (member("beta", for_us=2, jobs=2, owed=1), dict(total=1, new=1, waiting=0), dict(total=1, new=1, waiting=0, owed=1)))
+        self.assertEqual(seen.rows(), {"A tip": "1/1", "Which format": "1/1 REPLY"})
+        # BETA READS BOTH (`mail show --job`): the head of each says its kind on its first line.
+        for name, word in (("A tip", "FYI"), ("Which format", "REPLY NEEDED")):
+            (thread,) = json.loads(self.beta.mail("show", "--job", jobs[name]))["threads"]
+            (shown,) = thread["messages"]
+            self.assertEqual((shown["kind"], shown["header"].split("\n")[0]), (word, word))
+        # The FYI read is nothing on either side; the reply-required one is still owed, read or not.
+        seen = self.display(self.beta)
+        self.assertEqual((seen.member, seen.mail_of(jobs["A tip"]), seen.mail_of(theirs)),
+                         (member("beta", for_us=1, jobs=1, owed=1), dict(total=1, new=0, waiting=0), dict(total=1, new=1, waiting=0, owed=1)))
+        since = self.alpha.envelope(mail.SENT, question)["created_at"]
+        line = "reply owed to alpha: Which format (mail #1, since " + since + ")"
+        self.assertIn("\n  " + line + "\n", seen.text)
+        self.assertEqual(seen.rows(), {"A tip": "1/0", "Which format": "1/1 REPLY"})
+        painted = seen.frame().lines
+        self.assertEqual(sum(one.strip() == job_tui.SUB_ROW + line for one in painted), 1, painted)
+        marks = seen.messages("Which format")
+        self.assertTrue(any("Message " + question in one and "Mark: REPLY mail #" in one for one in marks), marks)
+        tip_marks = self.display(self.beta).messages("A tip")
+        self.assertTrue(any("Message " + tip in one and "Mark: fyi ·" in one for one in tip_marks), tip_marks)
+        decided = self.decisions(self.beta, theirs)
+        self.assertEqual([one["line"] for one in decided["replies_owed"]], [line])
+        self.assertIn(line, decided["due"])
+        # Review r1: the reply IS the owner's act here, never "no owner act is due" beside it.
+        self.assertEqual(decided["owner_action"], "owner-decision")
+        self.assertTrue(decided["due"].startswith("Job " + decided["job"]["display_id"] + " owes 1 reply owed: "), decided["due"])
+        (command,) = [one["command"] for one in decided["reply_exits"]]
+        self.assertEqual(command[command.index("--reply-to") + 1], question)
+        self.assertEqual((command[command.index("--to") + 1], command[command.index("--job") + 1]), ("alpha", decided["job"]["display_id"]))
+        self.assertNotIn("--reply-required", command)
+        self.assertNotIn("replies_owed", self.decisions(self.beta, jobs["A tip"]))
+        seen = self.display(self.alpha)
+        self.assertEqual((seen.mail_of(tip_job), seen.mail_of(ours)), (dict(total=1, new=0, waiting=0), dict(total=1, new=0, waiting=1)))
+        # BETA ANSWERS IT (an FYI reply on that message): nothing is owed any more; alpha waits until it receives it.
+        _, answer, _ = self.beta.send("alpha", "Which format", "JSON.", "--job", theirs, "--reply-to", question, at="2026-12-24T11:00:00.000Z")
+        seen = self.display(self.beta)
+        self.assertEqual((seen.member, seen.mail_of(theirs), seen.rows()),
+                         (member("beta"), dict(total=2, new=0, waiting=0), {"A tip": "1/0", "Which format": "2/0"}))
+        self.assertNotIn("reply owed", seen.text)
+        self.assertNotIn("replies_owed", self.decisions(self.beta, theirs))
+        self.assertEqual(self.display(self.alpha).mail_of(ours), dict(total=1, new=0, waiting=1))
+        self.assertIn(answer + "  recorded  from beta on Job ", self.alpha.receive())
+        seen = self.display(self.alpha)
+        self.assertEqual((seen.member, seen.mail_of(ours)), (member("alpha", for_us=1, jobs=1), dict(total=2, new=1, waiting=0)))
+        self.alpha.mail("show", "--job", ours)
+        self.assertEqual(self.display(self.alpha).member, member("alpha"))
 
     def test_an_idle_team_is_registered_when_its_manager_starts_serving_and_then_receives(self):
         place = os.path.join(self.config_root, "mail", "registry")
@@ -437,15 +537,16 @@ class Exchange(Instances):
         # M4 DISPLAY: alpha's Job already holds the message, and its mailbox says the publication is not confirmed.
         (ours,) = self.alpha.mail_jobs()
         seen = self.display(self.alpha)
-        self.assertEqual((seen.member, seen.mail_of(ours)), (member("alpha", unconfirmed=1, waiting=1), dict(total=1, new=0, waiting=1)))
-        self.assertEqual(seen.line(), "team alpha; 0 for us in 0 Jobs; 1 waiting for other teams; 1 publication not confirmed")
+        # 0C1: an FYI waits for nobody.
+        self.assertEqual((seen.member, seen.mail_of(ours)), (member("alpha", unconfirmed=1), dict(total=1, new=0, waiting=0)))
+        self.assertEqual(seen.line(), "team alpha; 0 for us in 0 Jobs; 0 waiting for other teams; 1 publication not confirmed")
         self.assertEqual(self.display(self.beta).member, member("beta"))
         self.assertIn("no message waits for team beta", self.beta.receive())
         # The rerun, an hour later, publishes the recorded bytes into beta's new/ and records nothing twice.
         self.alpha.send("beta", "Interrupted", "Kept before publication", request=request, at="2026-12-24T11:00:00.000Z")
         self.assertEqual(self.beta.file(mail.NEW, message_id), kept)
         self.assertEqual(self.alpha.mail_jobs(), [ours])
-        self.assertEqual(self.display(self.alpha).member, member("alpha", waiting=1))
+        self.assertEqual(self.display(self.alpha).member, member("alpha"))
         self.assertEqual(self.display(self.beta).member, member("beta", waiting_intake=1))
         thread = mail.parse_envelope(kept, mail_command._team_name)["thread_id"]
         self.assertEqual([one["message_id"] for one in self.alpha.records(ours, thread)], [message_id])
@@ -474,7 +575,7 @@ class Exchange(Instances):
         self.assertEqual(mail.entries(self.alpha.mailbox, mail.OUTGOING), [])
         # M4 DISPLAY: each message counted once on each side.
         seen = self.display(self.alpha)
-        self.assertEqual((seen.member, seen.mail_of(ours), seen.rows()), (member("alpha", waiting=2), dict(total=2, new=0, waiting=2),
+        self.assertEqual((seen.member, seen.mail_of(ours), seen.rows()), (member("alpha"), dict(total=2, new=0, waiting=0),
                                                                           {"Interrupted": "2/0"}))
         self.assertIn("[1 Phases][2 Messages 2/0]", seen.messages("Interrupted"))
         seen = self.display(self.beta)
@@ -570,13 +671,13 @@ class Move(Instances):
         self.assertEqual(self.alpha.envelope(mail.DONE, reply)["from"], {"team": "beta", "job": before})
         # M4 DISPLAY after the reply: answered on the moved instance, new on alpha's.
         seen = self.display(moved)
-        self.assertEqual((seen.member, seen.mail_of(before)), (member("beta", for_us=2, jobs=2, waiting=1), dict(total=2, new=0, waiting=1)))
+        self.assertEqual((seen.member, seen.mail_of(before)), (member("beta", for_us=2, jobs=2), dict(total=2, new=0, waiting=0)))
         self.assertEqual(seen.rows(), {"Recorded": "2/0", "Unrecorded": "1/1", "Waiting": "1/1"})
         self.assertEqual(sorted(seen.for_us()), ["Unrecorded", "Waiting"])
         self.assertIn("[1 Phases][2 Messages 2/0]", seen.messages("Recorded"))
         seen = self.display(self.alpha)
-        self.assertEqual((seen.member, seen.mail_of(ours)), (member("alpha", for_us=1, jobs=1, waiting=2), dict(total=2, new=1, waiting=0)))
-        self.assertEqual(seen.line(), "team alpha; 1 for us in 1 Job; 2 waiting for other teams")
+        self.assertEqual((seen.member, seen.mail_of(ours)), (member("alpha", for_us=1, jobs=1), dict(total=2, new=1, waiting=0)))
+        self.assertEqual(seen.line(), "team alpha; 1 for us in 1 Job; 0 waiting for other teams")
         self.assertEqual(seen.rows(), {"Recorded": "2/1", "Unrecorded": "1/0", "Waiting": "1/0"})
         self.assertEqual(seen.for_us(), ["Recorded"])
 
@@ -664,6 +765,8 @@ class HeldAndMidTurn(running.Posting, composed_fixture.HandoffJobCase):
         self.assertEqual(calls[1][calls[1].index("--resume") + 1], "session-mail")
         self.assertIn("Mid-turn: also log the totals.", calls[1][-1])
         self.assertIn(arrived[0], calls[1][-1])
+        # 0C1: the catch-up carries the message with its head, opening with its kind (`mail.presented`).
+        self.assertIn(json.dumps("\nFYI\nSubject: Mid-turn\n")[1:-1], calls[1][-1])
 
 
 class UrgentReplacement(running.Posting, unittest.TestCase):
@@ -713,7 +816,7 @@ class UrgentReplacement(running.Posting, unittest.TestCase):
         shown = seen.messages("B")
         self.assertIn("[1 Phases][2 Messages 1/1]", shown)
         self.assertEqual(sum("from alpha to beta · mail" in line and "Message " + urgent + " · thread " + thread in line
-                             and "Mark: new · delivered to 1" in line for line in shown), 1, shown)
+                             and "Mark: new · fyi · delivered to 1" in line for line in shown), 1, shown)
         # The cancelled Run owes no mail: its message was delivered by its replacement.
         run, actions = self.status(case.job)
         self.assertNotIn("mail", run)

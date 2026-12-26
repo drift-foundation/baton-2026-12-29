@@ -107,22 +107,12 @@ def verification(candidate, materials, *, actor):
 
 
 def provider_workers(store, stage, provider):
-    """Use the scheduler's profile and hard-independence rules before selection."""
-    from . import scheduler, profile_choices
-    pool = scheduler.active_pool_document(store)
-    if not pool:
+    """0CM: the workers of PROVIDER the scheduler's ONE filter pass leaves this stage (`scheduler.hard_eligible`:
+    profile with its image upgrade, image hold, independence, provider diversity), never a second computation."""
+    from . import scheduler
+    if not scheduler.active_pool_document(store):
         refuse('provider nomination requires an active worker pool')
-    required = scheduler.effective_stage(stage, pool)
-    change = pool.get('stage_image_upgrades', {}).get(stage['stage_id'], {})
-    providers = {w['worker_id']: w.get('provider') for w in pool['workers']}
-    workers = [w for w in scheduler.pool_workers(store) if providers.get(w['worker_id']) == provider
-        and scheduler.worker_serves(w, scheduler.stage_record(store, stage))
-        and scheduler.upgrade_allows(change, w['worker_id'], w['profile_name'], w['profile_digest'])
-        and profile_choices.matches(required, w['profile_name'], w['profile_digest'])]
-    ids, participants, principals = scheduler._exclusions(store._connection, stage, None)
-    _, hard = scheduler.provider_ranking(store, stage, workers)
-    eligible = [w for w in workers if w['worker_id'] not in ids | hard
-        and w['participant'] not in participants and w['canonical_principal'] not in principals]
+    eligible = scheduler.hard_eligible(store, stage, provider=provider)
     if not eligible:
         refuse('selected provider has no eligible independent worker for this phase')
     return eligible

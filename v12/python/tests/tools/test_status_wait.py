@@ -9,11 +9,12 @@ import io
 import json
 import os
 import tempfile
+import time
 import unittest
 from unittest import mock
 from pathlib import Path
 
-from tools import job_tui, job_viewer, stack, status_wait
+from tools import job_status, job_tui, job_viewer, stack, status_wait
 from tests.tools import test_job_tui as tui_tests
 from baton_v12.job_manager import work_views
 
@@ -184,6 +185,38 @@ class UntilChange(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(argparse.ArgumentTypeError):
                 status_wait.seconds(bad)
 
+    def test_a_poll_naming_the_publication_already_read_reads_nothing(self):
+        """0C6: the source's change token (`mark`) unchanged, a poll neither reads nor compares; a new mark reads and
+        tells the change; a source without a mark (a live read) reads every poll."""
+        before, after = works_doc(), works_doc(run_state="running")
+        source = Fed(before, after)
+        reads = []
+        counted = lambda: reads.append(1) or source()     # noqa: E731
+        marks = iter([1, 1, 1, 1, 2])
+        counted.mark = lambda: next(marks)
+        code, out, now = waited(source=counted)
+        self.assertEqual((code, len(reads), now), (status_wait.CHANGED, 2, 4 * status_wait.POLL_SECONDS))
+        self.assertEqual(out, "0RR: %s -> %s\n" % (word(before, "work-r"), word(after, "work-r")))
+        unmarked, reads[:] = Fed(before, before, before, after), []
+        code, _, _ = waited(source=lambda: reads.append(1) or unmarked())
+        self.assertEqual((code, len(reads)), (status_wait.CHANGED, 4))
+
+    def test_an_unchanged_mark_still_ends_at_the_timeout(self):
+        source = Fed(works_doc())
+        source.mark = lambda: "same"
+        self.assertEqual(waited(source=source, timeout=10)[:2], (status_wait.TIMEOUT, "no change in 10 s\n"))
+
+    def test_the_snapshot_file_mark_moves_with_each_publication(self):
+        """0C6: `--snapshot` waits over the file itself (`stack._snapshot_mark`, `durable.file_mark`): every
+        `write_live` moves its mark."""
+        from baton_v12.job_manager import job_archive
+        with tempfile.TemporaryDirectory() as root:
+            self.assertIsNone(stack._snapshot_mark(root))
+            job_archive.write_live(stack.snapshot_path(root), {"jobs": []})
+            first = stack._snapshot_mark(root)
+            job_archive.write_live(stack.snapshot_path(root), {"jobs": [], "observed_at": "later"})
+            self.assertNotIn(stack._snapshot_mark(root), (None, first))
+
     def test_an_unreadable_reading_raises_for_the_callers_exit_2(self):
         """Review r1 D: every read failure goes through the viewers' refresh, whatever it raises."""
         from baton_v12.contracts import ContractRefusal
@@ -192,6 +225,12 @@ class UntilChange(unittest.TestCase):
                 waited(bad)
         with self.assertRaises(status_wait.Unreadable):
             waited(works_doc(), OSError("gone"))
+
+
+def publish(root, document, started):
+    """A publication as the publisher lands it: the document and the instant its read started."""
+    from baton_v12.job_manager import job_archive
+    job_archive.write_live(stack.snapshot_path(root), dict(document, read_started_ns=started))
 
 
 class StatusCommand(unittest.TestCase):
@@ -233,6 +272,93 @@ class StatusCommand(unittest.TestCase):
                         self.assertEqual(self.run_status(root, *operands), (3, "no change in 0.03 s\n"))
             finally:
                 status_wait.POLL_SECONDS = original
+
+    def plain(self, root, *, may_run, fresh_seconds=10.0, publisher=None):
+        """`status --json` with a live reader that counts; `publisher` (a thread target) answers requests."""
+        import threading
+        reads, out, err = [], io.StringIO(), io.StringIO()
+        with mock.patch.object(stack, "publisher_may_run", return_value=may_run), mock.patch("sys.stderr", err):
+            answering = threading.Thread(target=publisher) if publisher else None
+            if answering:
+                answering.start()
+            stack.status(root, stream=out, environ={}, as_json=True, fresh_seconds=fresh_seconds,
+                         reader=lambda: reads.append(1) or works_doc(run_state="running"))
+            if answering:
+                answering.join(10)
+        return json.loads(out.getvalue()), len(reads), err.getvalue()
+
+    def test_plain_status_prints_the_first_publication_whose_read_started_after_it(self):
+        """0C6 (owner 2026-12-25): while a publisher runs, plain `status` leaves a request and prints the publication
+        of the first read that started after it -- the older one, though readable, is never printed; no live read."""
+        with tempfile.TemporaryDirectory() as root:
+            publish(root, works_doc(), time.time_ns() - 10 ** 9)
+
+            def publisher():
+                while not os.path.isdir(stack.requests_path(root)) or not os.listdir(stack.requests_path(root)):
+                    time.sleep(0.01)
+                publish(root, works_doc(run_state="running"), time.time_ns())
+            printed, reads, err = self.plain(root, may_run=True, publisher=publisher)
+            self.assertEqual((word(printed, "work-r"), reads, err), (word(works_doc(run_state="running"), "work-r"), 0, ""))
+            self.assertEqual(os.listdir(stack.requests_path(root)), [])
+
+    def test_with_no_publisher_or_nothing_published_status_reads_the_stores_itself(self):
+        for may_run, published in ((False, True), (True, False)):
+            with self.subTest(publisher=may_run, published=published), tempfile.TemporaryDirectory() as root:
+                if published:
+                    publish(root, works_doc(), time.time_ns())
+                printed, reads, err = self.plain(root, may_run=may_run)
+                self.assertEqual((word(printed, "work-r"), reads, err), (word(works_doc(run_state="running"), "work-r"), 1, ""))
+                self.assertFalse(stack.requests_path(root).exists(), "no request is left without a publisher to answer")
+
+    def test_a_publisher_that_does_not_answer_in_time_is_said_and_the_stores_are_read(self):
+        """0C6: never a silent stale answer, never a hang: one line (stderr beside --json, first in the text)."""
+        with tempfile.TemporaryDirectory() as root:
+            publish(root, works_doc(), time.time_ns() - 10 ** 9)
+            printed, reads, err = self.plain(root, may_run=True, fresh_seconds=0.2)
+            self.assertEqual((word(printed, "work-r"), reads), (word(works_doc(run_state="running"), "work-r"), 1))
+            line = "status: the publisher did not publish a fresh read within 0.2 s; this is this command's own live read\n"
+            self.assertEqual(err, line)
+            self.assertEqual(os.listdir(stack.requests_path(root)), [])
+            out = io.StringIO()
+            with mock.patch.object(stack, "publisher_may_run", return_value=True):
+                stack.status(root, stream=out, environ={}, fresh_seconds=0.1, reader=lambda: works_doc(run_state="running"))
+            self.assertEqual(out.getvalue().splitlines()[0], line.strip().replace("0.2 s", "0.1 s"))
+
+    def test_until_change_wakes_on_the_next_publication_and_reads_nothing_between(self):
+        """0C6: a watcher reads each NEW publication only (the publisher is the one reader): the change a fresh read
+        published -- ADMITTED -> IN PROGRESS from an exchange file, or a deadline judged -- wakes it."""
+        import threading
+        before, after = works_doc(), works_doc(run_state="running")
+        reads = []
+        real = status_wait._read
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(status_wait, "POLL_SECONDS", 0.01), \
+                mock.patch.object(status_wait, "_read", lambda *a, **k: reads.append(1) or real(*a, **k)):
+            publish(root, before, time.time_ns())
+            later = threading.Timer(0.3, lambda: publish(root, after, time.time_ns()))
+            later.start()
+            code, out = self.run_status(root, "--until-change", "--timeout", "10")
+            later.join()
+        self.assertEqual((code, out), (0, "0RR: %s -> %s\n" % (word(before, "work-r"), word(after, "work-r"))))
+        self.assertEqual(len(reads), 2, "the baseline and the one new publication, across ~30 polls")
+
+    def test_without_a_publisher_a_quiet_watch_reads_the_stores_at_most_every_30_s(self):
+        """0C6 r5: no publisher running, `--until-change` does its own live read -- the baseline -- and no other within
+        `LIVE_WATCH_SECONDS`, however often it polls; plain `status` still reads at once (above)."""
+        reads = []
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(stack, "publisher_may_run", return_value=False), \
+                mock.patch.object(stack, "configured", lambda environ: {}), \
+                mock.patch.object(job_status, "read", lambda settings: reads.append(1) or works_doc()):
+            code = stack.main(["--root", root, "status", "--until-change", "--timeout", "6"], stream=io.StringIO(),
+                              environ={"PATH": os.environ.get("PATH", ""), stack.REQUIRED[0]: "set"})
+        self.assertEqual((code, len(reads)), (status_wait.TIMEOUT, 1))
+        self.assertEqual(stack.LIVE_WATCH_SECONDS, 30.0)
+
+    def test_one_rule_answers_a_fresh_read_request(self):
+        """0C6 r5 (D): `stack.answered`, the one rule the publisher and the waiting `status` share."""
+        self.assertTrue(stack.answered(None, None))
+        self.assertTrue(stack.answered(10, 10))
+        self.assertFalse(stack.answered(10, 9))
+        self.assertFalse(stack.answered(10, None))
 
     def test_an_infinite_timeout_is_refused_by_the_parser(self):
         with tempfile.TemporaryDirectory() as root, self.assertRaises(SystemExit) as raised, \

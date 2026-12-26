@@ -155,7 +155,39 @@ def _design_input(jobs, control, rows, stage, line=None):
     return dict(checkpoint_id=checkpoint['checkpoint_id'], producer=producer['attempt_id'])
 
 
-def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=None, evidence=(), provider=None, clock):
+def start_operands(*, job_id, phase, operation_id, body=None, candidate=None, evidence=(), provider=None, fresh_session=False):
+    """THE ONE encoding of a Start's caller operands, for its journalled request and its queued one: an optional
+    operand (`provider`, Job 0BS `fresh_session`) is present only when given, so a Start recorded before it existed
+    replays unchanged."""
+    return dict(job_id=job_id, phase=phase, operation_id=operation_id, body=body, candidate=candidate, evidence=list(evidence),
+                **({'provider': provider} if provider is not None else {}), **({'fresh_session': True} if fresh_session else {}))
+
+
+def same_choices(jobs, held, *, job_id, phase, selector, provider, fresh_session):
+    """Job 0BS: refuse a Start whose request id already carries another provider or fresh-session choice. HELD is
+    what the id holds -- its journalled selection or its queued operands (`start_operands`) -- or None. The exit is
+    the Start under a fresh request id WITH the choices now requested, so filling its template asks for them."""
+    if held is None:
+        return
+    for what, given, original in (('another provider', provider, held.get('provider')),
+                                  ('another --fresh-session choice', fresh_session, held.get('fresh_session', False))):
+        if given != original:
+            from baton_v12 import exits
+            from baton_v12.job_manager import job_words, stage_roles
+            words = owner.start_words(stage_roles.job_stages(jobs, job_id), job_id, phase, selector, body='<guidance>')
+            words += (['--provider', provider] if provider is not None else []) + (['--fresh-session'] if fresh_session else [])
+            raise exits.refusal('refused', 'precondition', 'Start operation was already used with ' + what, [
+                job_words.word_exit('Start again', words, 'start the phase under a fresh request id with the choices '
+                                    'this request asked for')])
+
+
+def _queued_operands(jobs, operands):
+    """The operands a queued Start under this request id holds, or None."""
+    row = jobs.operation_record(owner.request_identity(operands))
+    return None if row is None else json.loads(row['result'])['operands']
+
+
+def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=None, evidence=(), provider=None, fresh_session=False, clock):
     selected = instance.read(selector_path)
     with stack.admission(Path(selected['state'])), ExitStack() as opened:
         instance.verify(selected)
@@ -185,9 +217,11 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
         work = authority.project_work(stage['work_id'])
         if not authority.holds_capability(actor['participant'], 'start-phase', scope=work['scope']):
             owner.refuse("the installed owner needs the start-phase capability in this Job's scope")
-        requested = dict(job_id=job_id, phase=phase, operation_id=operation_id,
-                         body=body, candidate=candidate, evidence=list(evidence), **({'provider': provider} if provider is not None else {}))
-        if jobs.operation_record(owner.request_identity(requested)) is not None:
+        requested = start_operands(job_id=job_id, phase=phase, operation_id=operation_id, body=body, candidate=candidate,
+                                   evidence=evidence, provider=provider, fresh_session=fresh_session)
+        queued = _queued_operands(jobs, requested)
+        same_choices(jobs, queued, job_id=job_id, phase=stage['kind'], selector=selector_path, provider=provider, fresh_session=fresh_session)
+        if queued is not None:
             owner.enqueue(jobs, selector_path, requested)  # enforce the queued original operands after restart too
         # Replay is selected solely by stable caller operands, before reading
         # mutable runtime, line or input files. Retained input text is journalled.
@@ -199,8 +233,7 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
             original_candidate = record['candidate']
             refs = original_candidate if original_candidate is None or manual_direction.adopting(original_candidate) else dict(original_candidate, correction={key: original_candidate['correction'][key] for key in ('path', 'digest')})
             original_evidence = [{key: item[key] for key in ('path', 'digest')} for item in record['evidence']]
-            if record.get('provider') != provider:
-                owner.refuse('Start operation was already used with another provider')
+            same_choices(jobs, record, job_id=job_id, phase=stage['kind'], selector=selector_path, provider=provider, fresh_session=fresh_session)
             if (record['phase'], record['body'], refs, original_evidence, record['actor']) != (phase, body, candidate, list(evidence), actor):
                 owner.refuse('Start operation was already used with different operands')
             if old is not None:
@@ -262,7 +295,8 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
                     _hand_in_refusal(jobs, job_id, stage['kind'], selector_path, str(error), error)
                 raise
             selection = owner.request(jobs, authority, job_id, phase, operation_id=operation_id, actor=actor,
-                                      body=body, candidate=candidate, evidence=evidence, provider=provider, design_input=design_input)
+                                      body=body, candidate=candidate, evidence=evidence, provider=provider, design_input=design_input,
+                                      fresh_session=fresh_session)
         try:
             start_withdrawal.require_active(jobs, selection)
             # Pending replay is still a new admission: current gates precede
@@ -435,17 +469,20 @@ def _failed_input(configuration, jobs, control, authority, selection):
         operations.close()
 
 
-def start(selector_path, *, job_id, phase, operation_id, body=None, candidate=None, evidence=(), provider=None, clock):
+def start(selector_path, *, job_id, phase, operation_id, body=None, candidate=None, evidence=(), provider=None, fresh_session=False, clock):
     """Perform under the instance guard, or ask its serving owner to perform."""
     from baton_v12.worker_manager import workspaces
-    operands = dict(job_id=job_id, phase=phase, operation_id=operation_id,
-                    body=body, candidate=candidate, evidence=list(evidence), **({'provider': provider} if provider is not None else {}))
+    operands = start_operands(job_id=job_id, phase=phase, operation_id=operation_id, body=body, candidate=candidate,
+                              evidence=evidence, provider=provider, fresh_session=fresh_session)
     try:
         return _start(selector_path, **operands, clock=clock)
     except workspaces.ManagerActive:
         pass
     selected = instance.read(selector_path)
     with JobStore.open(selected['job_store'], authority_uuid=selected['authority_uuid'], incarnation='owner-start-client', clock=clock) as jobs:
+        # Job 0BS: a request id queued with other choices is refused with its exit, before the queue's own collision.
+        same_choices(jobs, _queued_operands(jobs, operands), job_id=job_id, phase=phase, selector=selector_path,
+                     provider=provider, fresh_session=fresh_session)
         request = owner.enqueue(jobs, selector_path, operands)
         import time
         until = time.monotonic() + 30
@@ -503,6 +540,9 @@ def operands(argv):
     command_errors.request_id(parser, dest='operation', required=True)
     parser.add_argument('--body')
     parser.add_argument('--provider', help='eligible configured provider for this declared phase')
+    parser.add_argument('--fresh-session', action='store_true',
+                        help="start this phase's attempt in a fresh provider session on its worker instead of resuming "
+                             "its own (recorded as the resume decision's reason; the old transcript is left untouched)")
     parser.add_argument('--candidate', help='JSON exact retained attempt/base/head; with correction null a review re-reviews it, adopts a verification-failed producer, or hands in a settled writer that never published (timed out)')
     parser.add_argument('--verification', help='owner-verification JSON file; retain its exact bytes and digest as evidence')
     parser.add_argument('--evidence', action='append', default=[], help='JSON path/digest reference (repeatable)')
@@ -514,7 +554,7 @@ def operands(argv):
         path = Path(args.verification).absolute()
         evidence.append(dict(path=str(path), digest=digest_of_bytes(path.read_bytes())))
     return dict(instance=args.instance, job_id=args.job, phase=args.phase, operation_id=args.operation, body=args.body,
-                candidate=candidate, evidence=evidence, provider=args.provider)
+                candidate=candidate, evidence=evidence, provider=args.provider, fresh_session=args.fresh_session)
 
 
 def _settle_prior(configuration, jobs, control, rows, selected):

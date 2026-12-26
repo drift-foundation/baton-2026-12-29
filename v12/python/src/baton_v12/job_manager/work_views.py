@@ -167,20 +167,47 @@ def conversation_exits(work, discussion, job, selector):
     return no_run_exits(job, selector) if conversation_settled(work, held) else []
 
 
+REPLY = 'REPLY'
+
+
 def mail_cell(held):
-    """092 M4 (owner 2026-12-23): THE MAIL cell of a Job, `total/new` (e.g. 3/1); blank without mail."""
-    return '%d/%d' % (held['total'], held.get('new') or 0) if held else ''
+    """092 M4 (owner 2026-12-23): THE MAIL cell of a Job, `total/new` (e.g. 3/1); blank without mail. 0C1 (owner
+    2026-12-25): `3/1 REPLY` while we owe a reply (`replies_owed`), in the attention word's capitals like BLOCKED."""
+    return ('%d/%d' % (held['total'], held.get('new') or 0) + (' ' + REPLY if replies_owed(held) else '')) if held else ''
+
+
+def replies_owed_words(count):
+    """0C1: THE WORDS of a count of replies owed, "1 reply owed" / "3 replies owed" (status's mail line, a Job's
+    `Mail:` line, `job decisions`)."""
+    return '%d repl%s owed' % (count, 'y' if count == 1 else 'ies')
+
+
+def replies_owed(held):
+    """0C1: the replies a Job's published mail (`mail_of`) says we owe, each `{message_id, team, subject, created_at,
+    number}` (`mail.summary`); [] for none."""
+    owed = held.get('owed') if isinstance(held, dict) else None
+    return [one for one in owed if isinstance(one, dict)] if isinstance(owed, list) else []
+
+
+def owed_lines(work):
+    """0C1 (owner 2026-12-25): THE ATTENTION LINES of the replies a Job (its published Work record) owes, an act due
+    like an owner decision: one "reply owed to <team>: <subject> (mail #n, since <time>)" each (`mail.owed_line`). Status
+    prints them under the Job, the TUI as its row's sub-row; only our reply on the message (or the thread closing)
+    clears one, never reading."""
+    from .. import mail
+    return [mail.owed_line(one) for one in replies_owed(mail_of(work))]
 
 
 def mail_words(held):
     """092 M4: a Job's mail in words: "3 messages, 1 new for us, 1 waiting for the other team"."""
-    total, new, waiting = held['total'], held.get('new') or 0, held.get('waiting') or 0
+    total, new, waiting, owed = held['total'], held.get('new') or 0, held.get('waiting') or 0, len(replies_owed(held))
     return ('%d message%s' % (total, '' if total == 1 else 's') + (', %d new for us' % new if new else '')
+            + (', ' + replies_owed_words(owed) if owed else '')
             + (', %d waiting for the other team' % waiting if waiting else ''))
 
 
 def for_us(document):
-    """092 M4: the Jobs (work ids) with new mail for us -- incoming messages no outgoing one answers yet."""
+    """092 M4: the Jobs (work ids) with new mail for us -- incoming messages not read yet, or (0C1) a reply owed."""
     return {work.get('work_id') for work in document.get('works') or () if (mail_of(work) or {}).get('new')}
 
 
@@ -192,7 +219,7 @@ def works_by_id(document):
 def mail_member(document, mailbox=None):
     """092 M4: THE instance `mail` member of a status document, composed once by the shared status read
     (`reading.read_status`) before any filter: `{team, waiting_intake, bad, unconfirmed, for_us, jobs, waiting,
-    held_unhandled}` -- `for_us` the new messages, `jobs` the Jobs holding them, `waiting` ours no other team has
+    held_unhandled, owed}` -- `for_us` the new messages (0C1: `owed` of them reply-required, a reply we owe), `jobs` the Jobs holding them, `waiting` ours no other team has
     answered yet, `held_unhandled` the Runs held before INTEGRATE by mail they never handled, beside this instance's
     `mailbox` (`tools/mail_command.mailbox_state`: None when mail is not set up, else its `team` and entry counts).
     When either cannot be read -- the mailbox (`unavailable` in it) or the Jobs (no Job snapshot) -- the member is
@@ -209,7 +236,8 @@ def mail_member(document, mailbox=None):
     if not rows and not held and not mailbox:
         return None
     return dict(mailbox or {}, for_us=sum(one.get('new') or 0 for one in rows), jobs=sum(1 for one in rows if one.get('new')),
-                waiting=sum(one.get('waiting') or 0 for one in rows), held_unhandled=held)
+                waiting=sum(one.get('waiting') or 0 for one in rows), held_unhandled=held,
+                **({'owed': owed} if (owed := sum(len(replies_owed(one)) for one in rows)) else {}))
 
 
 def mail_unknown(document):
@@ -286,6 +314,7 @@ def view(document, work):
         details.append('Creation request: ' + fact['request_id'] + ' (recorded ' + str(fact['recorded_at']) + ')')
     if mail_of(work):
         details.append('Mail: ' + mail_words(mail_of(work)))
+        details += owed_lines(work)
     if elsewhere:
         details += ["Outcome: satisfied-elsewhere", "Delivery evidence: " + str(work.get("delivery_evidence")),
                     "Rationale: " + str(work.get("rationale"))]

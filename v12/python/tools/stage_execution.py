@@ -1561,9 +1561,11 @@ class StageSessions:
         # never offered a resume its allowance could not also replace.
         # Design K: nor is an attempt whose line could not be put back at a
         # reviewed checkpoint if the resume failed (a first writer).
-        from baton_v12.job_manager import job_control
+        from baton_v12.job_manager import job_control, owner_phase_start
         jobs, control, attempt_id = self.deployment.jobs, self.deployment.control, stage["attempt_id"]
-        frozen = None if job_control.resume_permitted(jobs, stage["job_id"]) else "allowance frozen before 05K"
+        # Job 0BS: the owner's Start said otherwise (`--fresh-session`): fresh, that the reason, no HOME opened.
+        frozen = owner_phase_start.fresh_session_of(jobs, stage["job_id"], attempt_id) or (
+            None if job_control.resume_permitted(jobs, stage["job_id"]) else "allowance frozen before 05K")
         if frozen is None and session_continuity.decision_of(control, attempt_id) is None:
             frozen = session_continuity.unrestorable(control, attempt_id, self.deployment.generation_of(attempt_id))
         if frozen is None and session_continuity.decision_of(control, attempt_id) is None:
@@ -1723,8 +1725,10 @@ class StageComposition:
 
     def resume_interrupted(self, worker, stage):
         """Round 9 (review r8 item 4; owner ruling 2026-12-16, split): END
-        the attempt whose resume was decided by a manager that died before it
-        started, so the next attempt runs fresh. `None` for every other
+        the attempt whose resume was decided by a manager that died (or was
+        stopped) before it started; Job 05T/0AC: its session was never used,
+        so the resume is KEPT and the next attempt re-decides it over the same
+        source (`session_continuity.decide`). `None` for every other
         attempt, which this leaves exactly as it was. Round 10 (B2): when
         the attempt IS such a resume but its writer is not proved ended, the
         answer is the hold and its exits (`resume_unproved`), and nothing is
@@ -1734,8 +1738,8 @@ class StageComposition:
         preparation window with neither a completion nor a release, a
         partly composed input root, and no runtime -- none was ever asked
         for. Nothing can continue that window (its writer is gone and an
-        input root is never completed by another process), so until Job 05T
-        the attempt is ended and its one fresh successor opened.
+        input root is never completed by another process), so the attempt is
+        ended never started and its one successor opened, which resumes.
 
         THE PROOF, all of it positive and none of it a deadline:
 
@@ -1753,19 +1757,20 @@ class StageComposition:
             one live manager only.
 
         THE ENDING is existing owners' acts, each replayed from its record:
-        the manager's abandonment record ("resume discarded: interrupted by
-        restart"), the pre-attach fence and the never-started settlement
-        (the assignment ended at the Authority, the line writer revoked as
-        never-started so the line is back at the checkpoint it held, the
-        gate discharged), the dead writer's window closed, the episode ended
-        `resume-discarded` and the Run's reservation consumed. A cut
-        anywhere re-enters here from the abandonment record.
+        the manager's ending record ("resume kept for the next attempt: not
+        started before a restart"), the pre-attach fence and the never-started
+        settlement (the assignment ended at the Authority, the line writer
+        revoked as never-started so the line is back at the checkpoint it
+        held, the gate discharged), the dead writer's window closed, the Run's
+        reservation released (nothing of it was spent; the successor reserves
+        its own) and then the episode ended. A cut anywhere re-enters here
+        from the ending record.
 
         Answers the ending; the caller reports it and starts nothing. Any
         stage's (owner ruling 2026-12-24); a review's never-started settlement
         has no line to return."""
-        from baton_v12.job_manager import episodes, job_control
-        from baton_v12.worker_manager import session_continuity, workspaces
+        from baton_v12.job_manager import episodes
+        from baton_v12.worker_manager import intake, session_continuity, workspaces
         deployment = self.deployment
         control, attempt_id = deployment.control, stage["attempt_id"]
         decision = session_continuity.decision_of(control, attempt_id)
@@ -1783,20 +1788,68 @@ class StageComposition:
                     or [ordinal for ordinal, _found in standing if manager_cessation(session_continuity.preparer_of(control, attempt_id, ordinal)) not in ("ended",)]):
                 return self.resume_unproved(stage)
             held = session_continuity.abandon_interrupted(control, attempt_id)
-        elif held["reason"] != session_continuity.INTERRUPTED or runtime is None or runtime["runtime_id"] is not None:
+        elif not session_continuity.kept(held) or runtime is None or runtime["runtime_id"] is not None:
             return None
         if runtime["execution_runtime"] == "not-started":
             worker.fence_unstarted_attempt(stage, reason=held["declaration"])
+        else:
+            # Review r1 finding 4: a death between the committed declaration and the Authority's answer.
+            worker.refence_unstarted_attempt(stage)
+        if attempt_runtime_of(control, attempt_id)["cleanup"] == "pending":
+            # Review r1 finding 2: a review's attachment is ended first (the fenced settlement refuses one).
+            intake.release_prelaunch_review(control, attempt_id=attempt_id)
         settled = worker.settle_unstarted_attempt(stage)
         workspaces.release_ceased_preparation(
             control, worker.given["workspace_storage"], attempt_id,
             f"{held['declaration']}: the manager process that was preparing attempt {attempt_id} is proved "
             f"ended and the attempt never started")
+        # Released BEFORE the episode ends, so a death between the two never reads the ended episode as consumed.
+        _resume_released(deployment.jobs, stage)
         ended = episodes.discard_resumed(deployment.jobs, control, stage_id=stage["stage_id"], attempt_id=attempt_id)
-        job_control.reconcile_resume(deployment.jobs, attempt_id, job_control.RESUME_CONSUMED)
         return {"attempt_id": attempt_id, "outcome": review_driver.RESUME_DISCARDED,
                 "resume_discarded": held["reason"], "never_started": True,
                 "lines": settled["lines"], "episode": ended["episode"]}
+
+    def resume_lost(self, worker, stage, exchange):
+        """Job 05T (copilot rule, round 3): THE ONE RECONCILIATION OF A RESUME
+        WHOSE WORKER WAS RESTARTED INSIDE ITS TURN, on the path the production
+        worker takes: a re-entered worker program finds its receipt and no
+        terminal and returns without dispatching (`baton_worker.serve_exchange`),
+        and its container exits. Asked by the serving runtime read
+        (`refresh_runtime`) after Docker's answer is recorded; `None` for every
+        attempt it does not end, which keeps exactly what it had.
+
+        POSITIVE EVIDENCE ONLY: the attempt was decided to resume its stage's
+        own session; its exchange holds the receipt and no terminal
+        (`working`); Docker's answer is recorded as the runtime having ended
+        (`quiescent` or `destroyed`); this manager ordered no stop for it
+        (owner, round 4: a cancellation or a temp-space stop,
+        `manager_stop_ordered`); its Run is not cancelled. Everything else -- an
+        ordinary cancellation, a provider loss or a pre-turn fault (the worker
+        answers a terminal), a non-resume attempt -- keeps today's outcome.
+
+        THE ENDING is the failed-resume ending (`resume_abandoned`) behind the
+        manager's record "resume kept for the next attempt: resume
+        interrupted" (`session_continuity.abandon_lost`): the attempt is
+        abandoned, its line restored, its episode ended, and exactly one
+        successor opens, decided over the same session on the same worker."""
+        from baton_v12.job_manager import cancellation
+        from baton_v12.worker_manager import attempts, session_continuity
+        control, attempt_id = self.deployment.control, stage["attempt_id"]
+        held = session_continuity.abandoned_of(control, attempt_id)
+        if held is None:
+            runtime = attempt_runtime_of(control, attempt_id)
+            if (session_continuity.requested_of(control, attempt_id) is None
+                    or type(exchange) is not dict or exchange.get("state") != "working"
+                    or runtime is None or runtime["runtime_id"] is None
+                    or runtime["execution_runtime"] not in attempts.ENDED_RUNTIMES
+                    or worker.manager_stop_ordered(attempt_id)
+                    or (stage.get("job_id") and cancellation.fence_of(self.deployment.jobs, stage["job_id"]) is not None)):
+                return None
+            held = session_continuity.abandon_lost(control, attempt_id)
+        elif held["reason"] != session_continuity.LOST:
+            return None
+        return self.resume_abandoned(worker, stage, attempts.assignment_of(control, attempt_id))
 
     def resume_unproved(self, stage):
         """Round 10 (review r9 B2, owner decision A): THE HOLD OF A DECIDED

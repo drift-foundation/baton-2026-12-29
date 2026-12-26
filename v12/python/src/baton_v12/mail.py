@@ -26,7 +26,10 @@ READ_SCHEMA = "baton.mail-read/1"
 MARK_MEMBERS = ("schema", "thread_id", "message_id")
 REGISTRY_SCHEMA = "baton.mail-registry/1"
 CONFIG_SCHEMA = "baton.mail-config/1"
-READS = (SCHEMA,)
+# 0C1: a reader of the message kind (`reply_required`) also advertises this, so a sender asks a reply only of a team
+# whose instance reads it (an older instance refuses the unknown member; an FYI carries none and reads everywhere).
+READS_KIND = SCHEMA + "+reply_required"
+READS = (SCHEMA, READS_KIND)
 
 # A post is one Work discussion post (`authority.discussion.MAX_BODY_BYTES`, 16 384 bytes encoded): a record line of
 # at most 1 024 bytes, a newline, a header of at most 512 bytes, a blank line, then the body.
@@ -60,7 +63,11 @@ SENDER_STATE = {OUTGOING: "publication not confirmed", SENT: "sent"}
 
 MEMBERS = {"schema", "message_id", "thread_id", "in_reply_to", "from", "to", "subject", "regarding", "created_at",
            "body"}
-OPTIONAL = {"closes"}
+OPTIONAL = {"closes", "reply_required"}
+# 0C1 (owner 2026-12-25): every message has its kind, chosen by the sender: REPLY NEEDED (`reply_required`) or FYI
+# (the default, the member absent; so every earlier message reads as FYI). The words open the message's head.
+REPLY_NEEDED, FYI = "REPLY NEEDED", "FYI"
+KIND = "reply_required"
 RECORD_MEMBERS = ("schema", "message_id", "thread_id", "dir", "team", "in_reply_to", "closes", "created_at")
 DIRECTIONS = ("in", "out")
 
@@ -197,7 +204,7 @@ def check_envelope(document, team_name):
     missing, extra = MEMBERS - set(document), set(document) - MEMBERS - OPTIONAL
     if missing or extra:
         raise MailRefusal("an envelope has exactly the members " + ", ".join(sorted(MEMBERS)) + " and optionally "
-                          "closes; " + ("missing " + ", ".join(sorted(missing)) if missing else "")
+                          "closes and reply_required; " + ("missing " + ", ".join(sorted(missing)) if missing else "")
                           + ("; " if missing and extra else "") + ("unknown " + ", ".join(sorted(extra)) if extra else ""))
     if document["schema"] != SCHEMA:
         raise MailRefusal("this build reads " + SCHEMA + ", not " + repr(document["schema"]))
@@ -221,6 +228,10 @@ def check_envelope(document, team_name):
     check_regarding(document["regarding"], team_name)
     if "closes" in document and document["closes"] is not True:
         raise MailRefusal("closes, when present, is true")
+    if KIND in document and document[KIND] is not True:
+        raise MailRefusal("reply_required, when present, is true")
+    if document.get("closes") and document.get(KIND):
+        raise MailRefusal(CLOSING_ASKS_NOTHING)
     from .authority.errors import Refusal
     from .authority.identity import check_timestamp
     try:
@@ -231,13 +242,16 @@ def check_envelope(document, team_name):
     return document
 
 
+CLOSING_ASKS_NOTHING = "a message that closes its thread asks nothing, so it is never reply-required"
+
+
 def envelope(*, message_id, thread_id, in_reply_to, sender, sender_job, receiver, subject, regarding, closes,
-             created_at, body, team_name):
+             created_at, body, team_name, reply_required=False):
     """One checked envelope document."""
     document = {"schema": SCHEMA, "message_id": message_id, "thread_id": thread_id, "in_reply_to": list(in_reply_to),
                 "from": {"team": sender, "job": sender_job}, "to": {"team": receiver}, "subject": subject,
                 "regarding": [dict(one) for one in regarding], "created_at": created_at, "body": body,
-                **({"closes": True} if closes else {})}
+                **({"closes": True} if closes else {}), **({KIND: True} if reply_required else {})}
     return check_envelope(document, team_name)
 
 
@@ -263,7 +277,8 @@ def record(document, direction, team):
         raise MailRefusal("a post record's dir is in or out")
     held = {"schema": POST_SCHEMA, "message_id": document["message_id"], "thread_id": document["thread_id"],
             "dir": direction, "team": team, "in_reply_to": list(document["in_reply_to"]),
-            "closes": bool(document.get("closes")), "created_at": document["created_at"]}
+            "closes": bool(document.get("closes")), "created_at": document["created_at"],
+            **({KIND: True} if document.get(KIND) else {})}
     line = canonical(held)
     if len(line) > MAX_RECORD_BYTES:
         raise MailRefusal("the post record is " + str(len(line)) + " bytes; it is at most " + str(MAX_RECORD_BYTES))
@@ -283,12 +298,25 @@ def header(document):
     return text
 
 
+def kind(record):
+    """0C1: the kind of one message (its envelope or post record): REPLY_NEEDED or FYI (no member: every earlier one)."""
+    return REPLY_NEEDED if isinstance(record, dict) and record.get(KIND) is True else FYI
+
+
+def head(record, header):
+    """0C1 (owner 2026-12-25): THE HEAD a reader sees of one message: its kind on the first line, then its header.
+    Derived from the record, never stored, so an earlier message reads `FYI` (`post_parts`: `mail show --job`, worker
+    delivery and the TUI all take it from there)."""
+    return kind(record) + "\n" + header
+
+
 def message_facts(record, header):
     """0BK: `{sender, receiver, subject}` of one mail post (`post_parts`' record and header): the SENDING and the
     RECEIVING team and the subject as `header` wrote them. A header that does not say keeps the record's other side
     (`team`, by `dir`) and None for what is not known. The participant that recorded the post is neither."""
     lines = header.split("\n") if type(header) is str else []
-    subject = lines[0][len(SUBJECT):] if lines and lines[0].startswith(SUBJECT) else None
+    # 0C1: the head's first line is the kind (`head`); the subject is the first `Subject: ` line.
+    subject = next((line[len(SUBJECT):] for line in lines[:2] if line.startswith(SUBJECT)), None)
     named = FROM_TO.match(lines[-1]) if lines else None
     if named:
         return dict(sender=named.group(1), receiver=named.group(2), subject=subject)
@@ -307,9 +335,9 @@ def objective(document):
     return header(document) + "\n\n" + document["body"]
 
 
-def _line_one(thread, body, schema, members):
-    """The canonical JSON object on line 1 of a post in a `mail-*` thread with exactly `members` and schema `schema`
-    whose thread_id names that thread, else None (`post_record` and `_mark` read it)."""
+def _line_one(thread, body, schema, members, optional=()):
+    """The canonical JSON object on line 1 of a post in a `mail-*` thread with exactly `members` (and any of
+    `optional`) and schema `schema` whose thread_id names that thread, else None (`post_record` and `_mark` read it)."""
     if type(thread) is not str or not thread.startswith(THREAD_PREFIX) or type(body) is not str:
         return None
     line = body.split("\n", 1)[0].encode("utf-8")
@@ -319,7 +347,7 @@ def _line_one(thread, body, schema, members):
         held = loads(line, "a post record")
     except MailRefusal:
         return None
-    if (tuple(sorted(held)) != tuple(sorted(members)) or held["schema"] != schema or not is_uuid(held["message_id"])
+    if (set(held) - set(optional) != set(members) or len(held) != len(set(held)) or held["schema"] != schema or not is_uuid(held["message_id"])
             or not is_uuid(held["thread_id"]) or thread != THREAD_PREFIX + held["thread_id"]):
         return None
     from .contracts import ContractRefusal
@@ -332,8 +360,8 @@ def _line_one(thread, body, schema, members):
 def post_record(thread, body):
     """THE CLASSIFICATION (r2 EDGE): a post is mail only when it is in a `mail-*` thread AND its line 1 is a valid
     `baton.mail-post/1` record of that thread; then its record, else None. Anything else is ordinary discussion."""
-    held = _line_one(thread, body, POST_SCHEMA, RECORD_MEMBERS)
-    if held is None or (held["dir"] not in DIRECTIONS or type(held["team"]) is not str or type(held["in_reply_to"]) is not list
+    held = _line_one(thread, body, POST_SCHEMA, RECORD_MEMBERS, (KIND,))
+    if held is None or (held.get(KIND, True) is not True or held["dir"] not in DIRECTIONS or type(held["team"]) is not str or type(held["in_reply_to"]) is not list
                         or not all(is_uuid(one) for one in held["in_reply_to"]) or len(held["in_reply_to"]) > MAX_REPLIES
                         or type(held["closes"]) is not bool or type(held["created_at"]) is not str):
         return None
@@ -365,18 +393,29 @@ def read_text(thread_id, message_id):
                       "message_id": _uuid(message_id, "message_id")}).decode("utf-8") + "\nRead by this team: message " + message_id
 
 
+def presented(thread, body):
+    """0C1: THE TEXT a reader is given of one mail post: its record line, then its head (`head`: the kind first),
+    then its body -- `post_parts` joined again; a post that is no mail is returned as it is. Worker delivery during a
+    turn carries it (`worker_inbox`), so the catch-up and a redelivery open the head with the kind as a launch does."""
+    parts = post_parts(thread, body)
+    if parts is None:
+        return body
+    return body.split("\n", 1)[0] + "\n" + parts[1] + "\n\n" + parts[2]
+
+
 def post_parts(thread, body):
-    """092 M3: (record, header, text) of a mail post (`post_text`'s three parts), or None for a post that is no mail."""
+    """092 M3: (record, head, text) of a mail post (`post_text`'s three parts), or None for a post that is no mail.
+    0C1: the head is the stored header under the message's kind (`head`)."""
     held = post_record(thread, body)
     if held is None:
         return None
     rest = body.split("\n", 1)[1] if "\n" in body else ""
     header, _, text = rest.partition("\n\n")
-    return held, header, text
+    return held, head(held, header), text
 
 
 def send_words(instance, *, to=None, subject=None, body_file=None, body=None, thread=None, job=None, reply_to=(),
-               regarding=(), closes=False, request_id):
+               regarding=(), closes=False, reply_required=False, request_id):
     """THE ONE argv words of `mail send` after the installed executable, `--instance` included (`mail send`'s own
     rerun steps and the launch hold's close-with-a-summary exit)."""
     words = ["mail", "send", "--instance", instance]
@@ -387,7 +426,7 @@ def send_words(instance, *, to=None, subject=None, body_file=None, body=None, th
     for flag, values in (("--reply-to", reply_to), ("--regarding", regarding)):
         for value in values or ():
             words += [flag, value]
-    return words + (["--closes"] if closes else []) + ["--request-id", request_id]
+    return words + (["--closes"] if closes else []) + (["--reply-required"] if reply_required else []) + ["--request-id", request_id]
 
 
 def setup_words(instance, **extra):
@@ -433,27 +472,32 @@ def owes(work):
 
 
 def turn(rows, owed=True, read=()):
-    """THE TURN STATE of one thread (plan 2.3), derived on read from its records in publication order:
-    `for_us` the incoming messages we have not read -- no later outgoing record answers them and none is marked read
-    (`read`, the ids `read_marks` found in the thread) -- whether or not the thread is closed; `read` the incoming ones
-    marked read and not answered (0BG: a closing message is new for its receiver until read); `waiting` the outgoing ones no incoming
-    record answers, none while the thread is closed, whichever side closed it (0B0); `closed` when the last record
-    closes the thread, `reopened_by` the message after the last closing one, from which a closed thread's waiting
-    counts again. 092 M4, THE ONE OUTSTANDING POLICY: on a Job that does not owe its mail (`owed` False: a closed
-    Job, whose thread continues on a new Job holding a copy of its history) nothing is for us or waiting; every view
-    reads it here."""
+    """THE TURN STATE of one thread (plan 2.3), derived on read from its records in publication order. 0C1 (owner
+    2026-12-25): every message is REPLY NEEDED or FYI (`kind`), and only a reply-required one is owed an answer.
+    `owed` the incoming reply-required messages no later outgoing record answers (`in_reply_to`), read or not -- none
+    while the thread is closed, whichever side closed it; `for_us` the incoming messages we have not read -- not
+    answered and none marked read (`read`, the ids `read_marks` found in the thread; 0BG: a closing message is new for
+    its receiver until read) -- and every owed one; `read` the incoming ones marked read, not answered and not owed;
+    `waiting` the outgoing reply-required ones no incoming record answers, none while the thread is closed (0B0); an
+    FYI never waits; `answered` the messages, either way, a record of the other side answers; `closed` when the last record closes the thread, `reopened_by` the message after the last
+    closing one, from which a closed thread's owed and waiting count again. 092 M4, THE ONE OUTSTANDING POLICY: on a
+    Job that does not owe its mail (`owed` False: a closed Job, whose thread continues on a new Job holding a copy of
+    its history) nothing is for us, owed or waiting; every view reads it here."""
     shut = [number for number, row in enumerate(rows) if row["closes"]]
     closed = bool(rows) and rows[-1]["closes"]
-    state = dict(for_us=[], waiting=[], read=[], closed=closed,
+    state = dict(for_us=[], waiting=[], read=[], owed=[], answered=[], closed=closed,
                  reopened_by=rows[shut[-1] + 1]["message_id"] if shut and shut[-1] + 1 < len(rows) else None)
     if not owed:
         return state
     side = {row["message_id"]: row["dir"] for row in rows}
     answered = {one for row in rows for one in row["in_reply_to"] if side.get(one, row["dir"]) != row["dir"]}
-    seen = answered | set(read)
-    return dict(state, for_us=[row["message_id"] for row in rows if row["dir"] == "in" and row["message_id"] not in seen],
-                read=[row["message_id"] for row in rows if row["dir"] == "in" and row["message_id"] in set(read) - answered],
-                waiting=[] if closed else [row["message_id"] for row in rows if row["dir"] == "out" and row["message_id"] not in answered])
+    seen, asked = answered | set(read), {row["message_id"] for row in rows if kind(row) == REPLY_NEEDED} - answered
+    due = set() if closed else asked
+    return dict(state, owed=[row["message_id"] for row in rows if row["dir"] == "in" and row["message_id"] in due],
+                answered=[row["message_id"] for row in rows if row["message_id"] in answered],
+                for_us=[row["message_id"] for row in rows if row["dir"] == "in" and (row["message_id"] not in seen or row["message_id"] in due)],
+                read=[row["message_id"] for row in rows if row["dir"] == "in" and row["message_id"] in set(read) - answered - due],
+                waiting=[row["message_id"] for row in rows if row["dir"] == "out" and row["message_id"] in due])
 
 
 def recorded(authority, thread_id, message_id, direction):
@@ -494,29 +538,70 @@ def read_marks(posts):
 
 def counts(discussion, owed=True):
     """092 M4 (owner 2026-12-23): THE COUNT of one Work's conversation, over its discussion (`records`; a post's
-    line 1 is enough): `total` every mail post of its `mail-*` threads, in and out; `new` the incoming messages no
-    later outgoing one answers and none marks read ("for us": not read yet, closed thread or not, `turn`) and
-    `waiting` the outgoing ones no incoming one answers, none of a closed thread, as message ids in publication
-    order. The Jobs list's MAIL column, the TUI's Messages tab and `status` all read this; `owed` as `turn` says
-    (False for a closed Job)."""
+    line 1 is enough): `total` every mail post of its `mail-*` threads, in and out; `new` the messages for us (`turn`:
+    not read yet, closed thread or not, and every reply-required one we owe an answer) and `waiting` our
+    reply-required ones no incoming one answers, none of a closed thread, as message ids in publication order; 0C1:
+    `owed`, present when there is any, the reply-required ones we owe. The Jobs list's MAIL column, the TUI's Messages
+    tab and `status` all read this; `owed` as `turn` says (False for a closed Job)."""
     discussion = discussion if isinstance(discussion, dict) else {"posts": []}
     marks, threads = read_marks(discussion["posts"]), records(discussion)
     turns = [turn(rows, owed, marks.get(name, ())) for name, rows in threads.items()]
+    due = [one for held in turns for one in held["owed"]]
     return dict(total=sum(len(rows) for rows in threads.values()), new=[one for held in turns for one in held["for_us"]],
-                waiting=[one for held in turns for one in held["waiting"]])
+                waiting=[one for held in turns for one in held["waiting"]], **({"owed": due} if due else {}))
 
 
 def summary(discussion, owed=True):
-    """092 M4: a Work's published mail member `{total, new, waiting}` (numbers, `counts`), or None without mail."""
+    """092 M4: a Work's published mail member `{total, new, waiting}` (numbers, `counts`), or None without mail. 0C1:
+    with `owed` when we owe replies: one `{message_id, team, subject, created_at, number}` per owed message, `number`
+    its place among the Job's mail messages (`numbers`), `subject` None when the post's
+    head was not read (a post's record and head are enough: `read_snapshot` keeps both)."""
     held = counts(discussion, owed)
-    return dict(total=held["total"], new=len(held["new"]), waiting=len(held["waiting"])) if held["total"] else None
+    if not held["total"]:
+        return None
+    result = dict(total=held["total"], new=len(held["new"]), waiting=len(held["waiting"]))
+    if held.get("owed"):
+        posts = (discussion or {}).get("posts") or ()
+        numbered, found = numbers(posts), {}
+        for post in posts:
+            parts = post_parts(post.get("thread"), post.get("body"))
+            if parts is not None and parts[0]["dir"] == "in" and parts[0]["message_id"] in held["owed"]:
+                record = parts[0]
+                found.setdefault(record["message_id"], dict(message_id=record["message_id"], team=record["team"],
+                                                            subject=message_facts(record, parts[1])["subject"],
+                                                            created_at=record["created_at"], number=numbered[record["message_id"]]))
+        result["owed"] = [found[one] for one in held["owed"] if one in found]
+    return result
+
+
+def numbers(posts, parts_of=None):
+    """0C1: THE NUMBER of each mail message of one Job, {message id: n}: its place among the Job's mail posts in
+    publication order, 1 the first, as `total` counts them (owner posts and read marks are not mail). A reply owed
+    names it (`owed_line`, "mail #n") and the TUI's Messages tab marks the same number on that message. `parts_of` as
+    `threads` takes it (a caller that already split its posts)."""
+    held = {}
+    for post in posts or ():
+        parts = parts_of(post) if parts_of is not None else post_parts(post.get("thread"), post.get("body"))
+        record = parts[0] if parts is not None else None
+        if record is not None:
+            held.setdefault(record["message_id"], len(held) + 1)
+    return held
+
+
+def owed_line(one):
+    """0C1 (owner 2026-12-25): THE WORDS of one reply we owe (`summary`'s `owed` entry), an act due like an owner
+    decision: "reply owed to <team>: <subject> (mail #n, since <time>)", n its mail number (`numbers`), never the
+    position of a list that also holds owner posts."""
+    return ("reply owed to " + str(one.get("team")) + ": " + str(one.get("subject") or "(subject not read)") + " (mail #"
+            + str(one.get("number")) + ", since " + str(one.get("created_at")) + ")")
 
 
 def threads(discussion, parts_of=None, owed=True):
     """092 M4: THE CONVERSATION of one Work's discussion, thread by thread in first-post order: `{thread_id, team,
-    closed, reopened_by, for_us, waiting, messages: [{record, header, body}]}` (`turn`, `post_parts`). `mail show
-    --job` prints it and the TUI's Messages tab tags each message from it. `parts_of(post)` reads one post's parts
-    (default `post_parts`; a caller that already split its posts passes its own); `owed` as `turn` says."""
+    closed, reopened_by, for_us, owed, waiting, read, answered, messages: [{kind, record, header, body}]}` (`turn`,
+    `post_parts`; 0C1: each message's `kind` and its head, the kind on its first line). `mail show --job` prints it
+    and the TUI's Messages tab tags each message from it. `parts_of(post)` reads one post's parts (default
+    `post_parts`; a caller that already split its posts passes its own); `owed` as `turn` says."""
     held, posts = {}, (discussion or {}).get("posts") or () if isinstance(discussion, dict) else ()
     for post in posts:
         parts = parts_of(post) if parts_of is not None else post_parts(post.get("thread"), post.get("body"))
@@ -526,8 +611,9 @@ def threads(discussion, parts_of=None, owed=True):
     for name, rows in held.items():
         state = turn([one[0] for one in rows], owed, marks.get(name, ()))
         result.append(dict(thread_id=name[len(THREAD_PREFIX):], team=rows[-1][0]["team"], closed=state["closed"],
-                           reopened_by=state["reopened_by"], for_us=state["for_us"], waiting=state["waiting"], read=state["read"],
-                           messages=[dict(record=record, header=header, body=body) for record, header, body in rows]))
+                           reopened_by=state["reopened_by"], for_us=state["for_us"], owed=state["owed"], waiting=state["waiting"],
+                           read=state["read"], answered=state["answered"], messages=[dict(kind=kind(record), record=record, header=header, body=body)
+                                                         for record, header, body in rows]))
     return result
 
 
@@ -547,8 +633,9 @@ def mark_read(authority, owner, work_id, message_ids):
     settles nothing (no Run's mail hold, no integration, no worker delivery). Returns the ids marked now."""
     from .authority.identity import derived
     discussion = authority.work_discussion(work_id)
-    unread = counts(discussion)["new"]
-    marked = [one for one in unread if one in set(message_ids)]
+    # 0C1: a reply-required message we read stays for us until answered; it is marked read once, like any other.
+    done = {one for held in read_marks(discussion["posts"]).values() for one in held}
+    marked = [one for one in counts(discussion)["new"] if one in set(message_ids) and one not in done]
     for one in marked:
         name = received_thread(discussion, one)
         authority.post_work_discussion(owner, work=work_id, thread=name, body=read_text(name[len(THREAD_PREFIX):], one),

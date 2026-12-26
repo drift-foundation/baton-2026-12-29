@@ -376,6 +376,12 @@ class BrokerAccountsTest(unittest.TestCase):
     def new_claude(self):
         return dict(claude_doc(T0 + 86400), claudeAiOauth=dict(claude_doc(T0 + 86400)["claudeAiOauth"], refreshToken="new-" + SECRET))
 
+    def new_codex(self):
+        return dict(codex_doc(T0 + 864000, T0), tokens=dict(codex_doc(T0 + 864000, T0)["tokens"], refresh_token="new-" + SECRET))
+
+    def new_login(self, provider):
+        return self.new_claude() if provider == "claude" else self.new_codex()
+
     def test_login_runs_exact_argv_in_empty_staging_only_where_needed(self):
         self.account("claude-ok", claude_doc(T0 + 86400))
         missing = self.account("claude-gone")
@@ -385,8 +391,7 @@ class BrokerAccountsTest(unittest.TestCase):
         missing.chmod(0o755)
         code, text = self.run_tool("login", "claude-gone", "claude-ok", env=self.login_env("claude", self.new_claude()))
         self.assertEqual(code, 0, text)
-        fresh_codex = dict(codex_doc(T0 + 864000, T0), tokens=dict(codex_doc(T0 + 864000, T0)["tokens"], refresh_token="new-" + SECRET))
-        code, text = self.run_tool("login", "codex-marked", env=self.login_env("codex", fresh_codex))
+        code, text = self.run_tool("login", "codex-marked", env=self.login_env("codex", self.new_codex()))
         self.assertEqual(code, 0, text)
         calls = [line.split("|") for line in self.cli_calls()]
         self.assertEqual([(one[0], one[1]) for one in calls], [
@@ -491,6 +496,97 @@ class BrokerAccountsTest(unittest.TestCase):
         self.assertEqual(code, 0, text)
         self.assertEqual(json.loads((source / ".credentials.json").read_text()), self.new_claude())
 
+    def login_only(self, argv, env, document=None):
+        """A fake interactive login (`argv[0]` names the provider) that leaves `document`, by default a new healthy
+        login, in its staging directory."""
+        provider = Path(argv[0]).name
+        spec = broker_accounts.PROVIDERS[provider]
+        (Path(env[spec["env"]]) / spec["file"]).write_text(json.dumps(document or self.new_login(provider)))
+        return 0
+
+    # 0CA: every shape that is no well-formed login object for its provider. The OAuth members are otherwise those of a
+    # login whose access token is due for refresh, so only the login validation keeps `refresh` from acting on them.
+    MALFORMED = [("claude", "[]", "not a JSON object"), ("codex", "null", "not a JSON object"),
+                 ("claude", "", "not valid JSON"),
+                 ("claude", '{"claudeAiOauth": []}', "claudeAiOauth is not a JSON object"),
+                 ("codex", '{"tokens": []}', "tokens is not a JSON object"),
+                 ("claude", json.dumps({"claudeAiOauth": dict(claude_doc(T0 + 60)["claudeAiOauth"], refreshToken=[])}),
+                  "claudeAiOauth.refreshToken is not a string"),
+                 ("codex", json.dumps(dict(codex_doc(T0 + 60, T0), OPENAI_API_KEY=1)), "OPENAI_API_KEY is not a string"),
+                 ("claude", json.dumps(claude_doc(T0 + 60))[:-1] + ', "claudeAiOauth": {}}', "not valid JSON")]
+
+    def test_a_source_that_is_no_well_formed_login_object_needs_force_on_every_path(self):
+        """0CA: each MALFORMED source, with no marker, an in-flight marker or a relogin record, is UNREADABLE on every
+        path: status (with and without the broker lock) names `--force`; `refresh` skips it with that fix and makes
+        no grant; an unforced `login` and the under-lock replacement leave it; only `--force` of it replaces it."""
+        for index, ((provider, text, why), marker) in enumerate(
+                [(case, marker) for case in self.MALFORMED for marker in (None, ".broker-inflight", ".broker-relogin")]):
+            with self.subTest(source=text, marker=marker):
+                name = f"{provider}-shape{index}"
+                source = self.account(name) / broker_accounts.PROVIDERS[provider]["file"]
+                source.write_text(text)
+                source.chmod(0o600)
+                if marker:
+                    Path(str(source) + marker).touch()
+                account = broker_accounts.Account(source.parent)
+                for locked in (False, True):
+                    self.assertEqual(account.login_state(locked=locked), (broker_accounts.UNREADABLE, why))
+                code, out = self.run_tool("status", name)
+                self.assertIn(f"[{name}] cannot read saved login: {why}; fix: `", out)
+                self.assertIn("--force", out)
+                refresher = FakeRefresher()
+                code, out = self.run_tool("refresh", name, refresher=refresher)
+                self.assertEqual((code, refresher.calls, source.read_text()), (1, [], text), out)
+                self.assertIn(f"[{name}] skipped: cannot read saved login: {why}; fix: `", out)
+                code, out = self.run_tool("login", name, env=self.login_env(provider, self.new_login(provider)))
+                self.assertEqual((code, source.read_text()), (1, text), out)
+                said = io.StringIO()
+                with mock.patch("subprocess.call", self.login_only), contextlib.redirect_stdout(said):
+                    self.assertFalse(broker_accounts.login_one(account))
+                self.assertIn("its login is not replaced: " + why, said.getvalue())
+                self.assertEqual(source.read_text(), text)
+                code, out = self.run_tool("login", name, "--force", name, env=self.login_env(provider, self.new_login(provider)))
+                self.assertEqual(code, 0, out)
+                self.assertEqual(json.loads(source.read_text()), self.new_login(provider))
+                self.assertFalse(any(Path(str(source) + one).exists() for one in (".broker-inflight", ".broker-relogin")))
+
+    def test_well_formed_logins_keep_their_decisions_and_a_malformed_new_login_is_never_installed(self):
+        """0CA: a well-formed login with a marker is LOGIN REQUIRED; a Codex API-key-only login (`tokens` null) is a
+        login for an interactive home only. A new login the broker could use but whose fields are malformed (a
+        numeric OPENAI_API_KEY) is not installed, so a login never reports success for a source status rejects."""
+        healthy = self.account("claude-wellformed", claude_doc(T0 + 86400))
+        Path(str(healthy) + ".broker-inflight").touch()
+        self.assertEqual(broker_accounts.Account(healthy.parent).login_state(locked=True),
+                         (broker_accounts.REQUIRED, "in-flight marker present (RELOGIN)"))
+        key_only = self.account("codex-key", {"tokens": None, "OPENAI_API_KEY": "sk-" + SECRET})
+        self.assertEqual(broker_accounts.Account(key_only.parent).login_state()[0], broker_accounts.REQUIRED)
+        self.assertEqual(broker_accounts.Account(key_only.parent).login_state(broker=False), (None, None))
+        before = key_only.read_bytes()
+        said = io.StringIO()
+        with mock.patch("subprocess.call", lambda argv, env: self.login_only(argv, env, dict(self.new_codex(), OPENAI_API_KEY=1))), \
+                contextlib.redirect_stdout(said):
+            self.assertFalse(broker_accounts.login_one(broker_accounts.Account(key_only.parent), force=True))
+        self.assertIn("the new login is not a usable broker source (OPENAI_API_KEY is not a string); markers kept", said.getvalue())
+        self.assertEqual(key_only.read_bytes(), before)
+
+    def test_a_forced_login_with_the_malformed_sources_own_refresh_token_is_the_same_login(self):
+        """0CA round 4 (owner): an invalid field (a numeric OPENAI_API_KEY) makes the source UNREADABLE but never
+        discards its valid refresh token, so a forced login carrying that SAME token is the old login, as before 0CA:
+        nothing is installed and both markers stay."""
+        source = self.account("codex-same", dict(self.new_codex(), OPENAI_API_KEY=1))
+        for marker in (".broker-inflight", ".broker-relogin"):
+            Path(str(source) + marker).touch()
+        before = source.read_bytes()
+        account = broker_accounts.Account(source.parent)
+        self.assertEqual(account.login_state(locked=True), (broker_accounts.UNREADABLE, "OPENAI_API_KEY is not a string"))
+        self.assertEqual(account.facts.refresh_token, "new-" + SECRET)
+        said = io.StringIO()
+        with mock.patch("subprocess.call", self.login_only), contextlib.redirect_stdout(said):
+            self.assertFalse(broker_accounts.login_one(account, force=True))
+        self.assertIn("[codex-same] the login carries the old refresh token; markers kept", said.getvalue())
+        self.assertEqual(source.read_bytes(), before)
+        self.assertTrue(all(Path(str(source) + one).exists() for one in (".broker-inflight", ".broker-relogin")))
+
     def test_the_replacement_itself_keeps_a_login_that_became_healthy_meanwhile(self):
         """06Q review r3: eligibility is decided again under the broker lock right before writing,
         so a login completed concurrently (here, during the interactive login) is kept."""
@@ -510,16 +606,12 @@ class BrokerAccountsTest(unittest.TestCase):
         self.assertIn("not installed: it now holds a healthy login, which was kept", out.getvalue())
         self.assertEqual(json.loads((directory / ".credentials.json").read_text()), healthy)
         # Unforced, an unreadable source is never replaced either; forced, even a healthy one is.
-        def login_only(argv, env):
-            (Path(env["CLAUDE_CONFIG_DIR"]) / ".credentials.json").write_text(json.dumps(self.new_claude()))
-            return 0
-
         (directory / ".credentials.json").write_text("{not json")
-        with mock.patch("subprocess.call", login_only), contextlib.redirect_stdout(out):
+        with mock.patch("subprocess.call", self.login_only), contextlib.redirect_stdout(out):
             self.assertFalse(broker_accounts.login_one(account))
         self.assertEqual((directory / ".credentials.json").read_text(), "{not json")
         (directory / ".credentials.json").write_text(json.dumps(healthy))
-        with mock.patch("subprocess.call", login_only), contextlib.redirect_stdout(out):
+        with mock.patch("subprocess.call", self.login_only), contextlib.redirect_stdout(out):
             self.assertTrue(broker_accounts.login_one(account, force=True))
         self.assertEqual(json.loads((directory / ".credentials.json").read_text()), self.new_claude())
 
@@ -579,13 +671,13 @@ class BrokerAccountsTest(unittest.TestCase):
         holder = threading.Thread(target=finish)
         holder.start()
         try:
-            self.assertIsNone(account.login_reason())
+            self.assertEqual(account.login_state(), (None, None))
         finally:
             holder.join()
             os.close(lock)
         # A marker that outlives its lock holder still means RELOGIN.
         Path(str(source) + ".broker-inflight").write_text("")
-        self.assertEqual(account.login_reason(), "in-flight marker present (RELOGIN)")
+        self.assertEqual(account.login_state(), (broker_accounts.REQUIRED, "in-flight marker present (RELOGIN)"))
 
     def test_same_root_instances_serialize_through_broker_lock(self):
         source = self.account("claude-race", claude_doc(T0 + 60))

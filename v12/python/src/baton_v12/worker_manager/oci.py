@@ -2159,6 +2159,22 @@ def _absent_prose(engine, stderr, runtime_id):
     return False
 
 
+def _vanished_after_listing(engine, answer, runtime_id):
+    """True only when an inspect of a JUST-LISTED container exited non-zero
+    and its COMPLETE stderr (read in full, never truncated on the path), with
+    at most one trailing newline, EQUALS `Error response from daemon: No such
+    container: <the listed id>`.
+
+    0BZ (PushCoin 02L): host-wide scans list every container and then inspect
+    each one; on a shared host another instance may remove one in between.
+    Docker is the source of truth: a container it says no longer exists can
+    write nothing, so the scan skips it. Any other inspect failure -- another
+    sentence, another id, or extra text around the sentence -- still refuses.
+    """
+    sentence = "Error response from daemon: No such container: " + runtime_id
+    return engine == "docker" and answer["status"] != 0 and answer.get("stderr") in (sentence, sentence + "\n")
+
+
 def _named_runtime(document):
     """The one identity an inspection document names, or `None`.
 
@@ -3975,6 +3991,8 @@ class OciAdapter:
             if not re.fullmatch("[0-9a-f]{64}", runtime):
                 refuse("container inventory returned an unknown identity")
             raw = self.run([self.engine, "inspect", "--type", "container", "--format", "{{json .Mounts}}", runtime], seconds=30)
+            if _vanished_after_listing(self.engine, raw, runtime):
+                continue
             try:
                 mounts = json.loads(raw["stdout"])
             except ValueError:

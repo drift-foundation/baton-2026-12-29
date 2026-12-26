@@ -1224,7 +1224,9 @@ class AnExcludedAnswerReviewerIsNamedAsExcluded(TwoReviewersCase):
         with self.assertRaises(Exception) as caught:
             scheduler._eligible_workers(
                 held.job, stage, excluded={"participants": [self.SECOND]})
-        self.assertIn("excluded by the independence rules", str(caught.exception))
+        # 0CM: an exclusion the serving deployment gives is named as the deployment's, never as independence.
+        self.assertIn("excluded by the serving deployment's recorded exclusions", str(caught.exception))
+        self.assertNotIn("independence", str(caught.exception))
         self.assertNotIn("configure", str(caught.exception))
 
 

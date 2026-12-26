@@ -1906,13 +1906,16 @@ def _status(store, operations, *, observed_at, job_ids=None, holders=()):
             if entry.get("delivery_review"):
                 delivered[job["job_id"]] = row["kind"]
             if entry["state"] == "queued" and entry.get("attempt") and not entry.get("allocation") and not entry.get("cancellation"):
-                stage["capacity_wait"] = bound_worker_wait(store, scheduler.capacity_wait(store, entry["attempt"]), held)
+                # 0CM: ONE eligibility read per ready phase (`scheduler.eligibility`), its WAIT and its DECISION both
+                # read off it.
+                passed = scheduler.eligibility(store, entry["attempt"])
+                stage["capacity_wait"] = bound_worker_wait(store, scheduler.capacity_wait(store, entry["attempt"], passed=passed), held)
                 # 05B (owner 2026-12-16): A READY STAGE NO WORKER CAN EVER
                 # TAKE AS FROZEN is a decision, not a queue. Derived on read
                 # from the frozen stage and the active pool, so a Run stored
                 # before this build is classified with no migration.
                 if stage["capacity_wait"] is None:
-                    impossible = scheduler.admission_impossible(store, entry["attempt"])
+                    impossible = scheduler.admission_impossible(store, entry["attempt"], passed=passed)
                     if impossible is not None:
                         stage["admission_impossible"] = impossible
                     else:
@@ -1979,6 +1982,17 @@ def _status(store, operations, *, observed_at, job_ids=None, holders=()):
                 exits = _temp_space_exits(store, entry["attempt"]["attempt_id"], entry["observed"]) if entry["state"] == "exceptional" else None
                 if exits is not None and "temp_space_exits" not in stage:
                     stage["temp_space_exits"] = exits
+                # 08Z (owner rule 2026-12-21): any other recorded ending's remedy is the record's own exits (the ones
+                # the launch report carried, `manager._remedied`), so status prints the commands the refusal named.
+                # 08Z (review r1, r2): never a mail launch hold's, whose exits are asked NOW while it stands (`_mail_facts`:
+                # RULE D) and are obsolete once its Run is cancelled or superseded: they are not replayed from the record.
+                elif entry["state"] == "exceptional" and "temp_space_exits" not in stage:
+                    from . import mail_delivery
+                    from .manager import recorded_exits
+                    recorded = recorded_exits(entry["observed"])
+                    if recorded and not any(one.get("attempt_id") == entry["attempt"]["attempt_id"]
+                                            for one in mail_delivery.held_of(store, job["job_id"])):
+                        stage["recorded_exits"] = recorded
                 # Round 7: and what the enforcement journal says of it --
                 # unresolved measurements, the stop, the final measurement
                 # and any bytes a release left behind.
@@ -2465,7 +2479,7 @@ def _stage_status(entry, held):
         runtime={"runtime_id": runtime.get("runtime_id"),
                  **({"model_attribution": runtime["model_attribution"]} if "model_attribution" in runtime else {}),
                  **({"model_attribution_hold": runtime["model_attribution_hold"]} if "model_attribution_hold" in runtime else {}),
-                 **{key: runtime[key] for key in ("model_attribution_acceptance", "provider_failure", "model_identity", "kept_work") if key in runtime},
+                 **{key: runtime[key] for key in ("model_attribution_acceptance", "provider_failure", "provider_failure_detail", "model_identity", "kept_work") if key in runtime},
                  "execution_runtime": runtime.get("execution_runtime"),
                  "cleanup": runtime.get("cleanup"),
                  "assignment": runtime.get("assignment"),

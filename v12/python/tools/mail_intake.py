@@ -301,8 +301,8 @@ def republish(authority, config, message_id):
         target = mail_command.registered(config, document["to"]["team"])
         if target is None:
             return "kept", "team " + document["to"]["team"] + " is no longer registered: publication not confirmed"
-        if mail_command.unread(target):
-            return "kept", ("team " + document["to"]["team"] + " no longer reads " + ", ".join(mail_command.unread(target))
+        if mail_command.unread(target, bool(document.get(mail.KIND))):
+            return "kept", ("team " + document["to"]["team"] + " no longer reads " + ", ".join(mail_command.unread(target, bool(document.get(mail.KIND))))
                             + ": publication not confirmed")
         published = mail.publish(target["mailbox"], message_id, payload)
         mail.settle_sent(mailbox, message_id)
@@ -382,21 +382,38 @@ def mark_listed(selector, results):
     recorded post (`mail.recorded`, from its done/ envelope's thread), so an identical redelivery already in done/ is
     read too (`mail.mark_read`)."""
     from baton_v12 import mail
-    from tools import instance, job_capture_command, mail_command
-    mailbox = mail_command._configured(selector, instance.read(instance.selector_path(selector)))["mailbox"]
+    from tools import job_capture_command
+    held = listed(selector, results)
+    if not held:
+        return
     _, owner, opened = job_capture_command._open(selector)
     with opened as authority:
-        for kind, message_id, state, _ in results:
-            if kind != "in" or state not in ("recorded", "already"):
-                continue
-            try:
-                payload = mail.read_file(os.path.join(mailbox, mail.DONE, mail.message_file(message_id)), mail.MAX_ENVELOPE_BYTES)
-                document = mail.parse_envelope(payload, _team_name) if payload is not None else None
-            except mail.MailRefusal:
-                continue
-            found = mail.recorded(authority, document["thread_id"], message_id, "in") if document else None
+        for message_id, document in held:
+            found = mail.recorded(authority, document["thread_id"], message_id, "in")
             if found is not None:
                 mail.mark_read(authority, owner, found[0], [message_id])
+
+
+def listed(selector, results):
+    """0BG/0C1: THE MESSAGES an intake's `results` received -- each incoming one recorded or already received -- as
+    [(message id, its envelope)] read from done/ (an unreadable one is skipped). `mail receive` prints each one's head
+    (`mail_command.said_received`) and reads it (`mark_listed`)."""
+    from baton_v12 import mail
+    from tools import instance, mail_command
+    wanted = [message_id for kind, message_id, state, _ in results if kind == "in" and state in ("recorded", "already")]
+    if not wanted:
+        return []
+    mailbox = mail_command._configured(selector, instance.read(instance.selector_path(selector)))["mailbox"]
+    held = []
+    for message_id in wanted:
+        try:
+            payload = mail.read_file(os.path.join(mailbox, mail.DONE, mail.message_file(message_id)), mail.MAX_ENVELOPE_BYTES)
+            document = mail.parse_envelope(payload, _team_name) if payload is not None else None
+        except mail.MailRefusal:
+            continue
+        if document is not None:
+            held.append((message_id, document))
+    return held
 
 
 def serving_intake(config_path=None, *, clock=None, stream=None):

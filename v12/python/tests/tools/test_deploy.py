@@ -1763,6 +1763,8 @@ class ADeployRefusesBeforeStopping(DeployFixture):
         self.assertNotIn("job-a/implementation is answering", said)
         # 0BBJ: in 0BN's one working order, under its own group, the hold's exits in place of a generic settle.
         self.assertIn("not settled: held for the owner's decision: Job job-a implementation (provider failure: exited 143; "
+                      "raw error: Template, not runnable as shown; first replace <launch-home>/logs: `baton-v12-stack attempt logs "
+                      "--logs '<launch-home>/logs' --attempt attempt-1 read --stream provider.stdout --text`; "
                       "not acceptable work; owner start-phase settles the stopped runtime as non-work and retries the phase)", said)
         self.assertNotIn("to settle:", said)
         self.assertIn("never by waiting", said)

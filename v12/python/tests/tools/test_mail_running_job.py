@@ -97,7 +97,9 @@ class MailInTheInbox(Posting, fixture.HandoffCase):
         first = entries[0]
         self.assertEqual(first["origin"], {"kind": "mail", "work_id": WORK_A, "thread": mail.thread_name(THREAD),
                                            "team": OTHER, "message_id": question["message_id"]})
-        self.assertEqual(first["body"], mail.post_text(question, "in"))
+        # 0C1: delivered with its head, the kind on its first line (`mail.presented`); line 1 stays the record.
+        self.assertEqual(first["body"], mail.presented(mail.thread_name(question["thread_id"]), mail.post_text(question, "in")))
+        self.assertTrue(first["body"].split("\n")[1] == "FYI")
         delivery = exchange.materialize(os.path.join(self.root, "mail-exchange"), attempt_id="mail-attempt",
                                         workspace_group=self.group)
         worker_inbox.exchange_tick(self.jobs, self.authority, "job-a", delivery)

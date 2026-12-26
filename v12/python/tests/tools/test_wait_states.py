@@ -743,7 +743,8 @@ class BoundWorkerWait(scheduling.PoolCase, tui.Case):
                 mock.patch.object(job_finish, "run_state", lambda *args: (None, "phases that have not finished")), \
                 mock.patch.object(job_finish, "correction_hold_of", lambda *args: None), \
                 mock.patch.object(work_show, "_read", read or (lambda selected, runs, clock: doc)), contextlib.redirect_stdout(out):
-            self.assertEqual(job_finish.decisions(pin, [], authority=None, selector=selector, clock=lambda: tui.NOW), 0)
+            self.assertEqual(job_finish.decisions(pin, [], authority=fixtures.no_mail_authority(), selector=selector,
+                                                  clock=lambda: tui.NOW), 0)
         return json.loads(out.getvalue())["run"]
 
     def row(self, published, job_id, columns):

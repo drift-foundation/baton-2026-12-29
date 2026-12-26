@@ -46,7 +46,7 @@ __all__ = ["CORRECT_KIND", "CORRECTION_DISPOSITION", "EXCLUSION_ENDING",
            "OPEN_KIND", "END_KIND", "RESTART_KIND",
            "advance_correction", "attempting", "correction_operation_id", "discard_resumed",
            "end_episode", "episode_by_offer", "episode_of", "episodes_of",
-           "identities", "live_of", "open_next", "open_first",
+           "identities", "live_of", "open_next", "open_first", "ReleasePending",
            "restart_abandoned_correction", "restart_operation_id"]
 
 OPEN_KIND = "episode.open"
@@ -551,6 +551,12 @@ def _live_episode(store, stage, what):
     return live
 
 
+class ReleasePending(ContractRefusal):
+    """0BY: `_unheld`'s refusal -- the round being replaced still holds its worker. The same closed pair; its type
+    tells the Job manager the owed act waits for the scheduler's release (a hand-over,
+    `status_words.HANDOVER_DEFERRAL`), never a refusal needing an act."""
+
+
 def _unheld(store, episode, what):
     """Refuse while a worker is still allocated to the episode being ended.
 
@@ -569,7 +575,7 @@ def _unheld(store, episode, what):
     from . import scheduler
     held = scheduler.allocation_of(store, episode["attempt_id"])
     if held is not None and held["allocation_state"] in _HOLDING:
-        raise ContractRefusal(
+        raise ReleasePending(
             "refused", "precondition",
             f"the {what} episode's allocation "
             f"{name_value(held['assignment_id'])} is still "

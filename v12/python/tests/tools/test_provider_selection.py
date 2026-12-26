@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import unittest
+from contextlib import contextmanager
 from unittest import mock
 
 from baton_v12 import provider_policy as policy
@@ -2807,42 +2808,55 @@ class OwnerStartRefreshedCredential(unittest.TestCase):
         self.assertEqual(len(case.engine.starts), launches + 1)
 
 
+@contextmanager
+def late_note_catchup(case, jobs, composed, operation_id, later=None):
+    """THE late-note trigger (shared, Job 0BS): while the provider writes its FIRST response the owner posts a note and
+    the inbox ticks, so the worker continues the turn with an inbox catch-up; `later(cwd)` runs after every later
+    response. Yields the list of response directories, one per provider invocation."""
+    from baton_v12.job_manager import main_thread
+    from baton_v12.authority import Authority
+    import worker_inbox as inbox
+    original, calls = case.write_provider_response, []
+
+    def respond(cwd, edits):
+        original(cwd, edits)
+        calls.append(cwd)
+        if len(calls) == 1:
+            with Authority.open_readonly(case.authority_path, expected_authority_uuid=case.config['authority_uuid']) as authority:
+                actor = dict(authority_uuid=authority.authority_uuid, participant='baton.slaw',
+                             principal=authority.principal_of('baton.slaw'), uid=os.getuid())
+                main_thread.note(jobs, authority, 'job-a', 'apply this late note', actor=actor, operation_id=operation_id)
+            composed._inbox_tick()
+        elif later is not None:
+            later(cwd)
+    with mock.patch.object(inbox, 'available', side_effect=lambda: Path(inbox.roots()[0], '.inbox.json').is_file()), \
+            mock.patch.object(case, 'write_provider_response', side_effect=respond):
+        yield calls
+
+
 class SelectedInboxCatchup(unittest.TestCase):
     def exercise(self, case_type):
-        from baton_v12.job_manager import main_thread
-        from baton_v12.authority import Authority
         import worker_inbox as inbox
         import claude_agent
         case = case_type()
         case.setUp()
         self.addCleanup(case.doCleanups)
         jobs, control, composed, attempt = case.started()
-        original = case.write_provider_response
-        calls = []
-        def respond(cwd, edits):
-            original(cwd, edits)
-            calls.append(cwd)
-            if len(calls) == 1:
-                with Authority.open_readonly(case.authority_path, expected_authority_uuid=case.config['authority_uuid']) as authority:
-                    actor = dict(authority_uuid=authority.authority_uuid, participant='baton.slaw',
-                                 principal=authority.principal_of('baton.slaw'), uid=os.getuid())
-                    main_thread.note(jobs, authority, 'job-a', 'apply this late note', actor=actor, operation_id='late-selected')
-                composed._inbox_tick()
-            else:
-                page = inbox.fetch(0)
-                self.assertEqual(inbox.fetch(page['last_sequence'])['entries'], [])
-                root = Path(claude_agent.worker_response.ROOT)
-                report = dict(last_sequence_read=page['last_sequence'], last_ruling_sequence_read=0,
-                    entries=[dict(sequence=entry['sequence'], disposition='applied', reason='candidate incorporates the note') for entry in page['entries']])
-                (root / 'attachments').mkdir(exist_ok=True)
-                (root / inbox.CATCHUP_ATTACHMENT).write_text(json.dumps(report))
-                response = json.loads((root / 'response.json').read_text())
-                if inbox.CATCHUP_ATTACHMENT not in response['attachments']:
-                    response['attachments'].append(inbox.CATCHUP_ATTACHMENT)
-                (root / 'response.json').write_text(json.dumps(response))
+
+        def answer(cwd):
+            page = inbox.fetch(0)
+            self.assertEqual(inbox.fetch(page['last_sequence'])['entries'], [])
+            root = Path(claude_agent.worker_response.ROOT)
+            report = dict(last_sequence_read=page['last_sequence'], last_ruling_sequence_read=0,
+                entries=[dict(sequence=entry['sequence'], disposition='applied', reason='candidate incorporates the note') for entry in page['entries']])
+            (root / 'attachments').mkdir(exist_ok=True)
+            (root / inbox.CATCHUP_ATTACHMENT).write_text(json.dumps(report))
+            response = json.loads((root / 'response.json').read_text())
+            if inbox.CATCHUP_ATTACHMENT not in response['attachments']:
+                response['attachments'].append(inbox.CATCHUP_ATTACHMENT)
+            (root / 'response.json').write_text(json.dumps(response))
         terminal = fake.terminal
-        with mock.patch.object(inbox, 'available', side_effect=lambda: Path(inbox.roots()[0], '.inbox.json').is_file()), \
-             mock.patch.object(case, 'write_provider_response', side_effect=respond), \
+        with late_note_catchup(case, jobs, composed, 'late-selected', later=answer) as calls, \
              mock.patch.object(fake, 'terminal', side_effect=lambda *args, **kw: terminal(*args, session_id='session-1', **kw)):
             self.assertEqual(case.turn(control, 'implementation', attempt, case.mounted(composed, 'implementation', attempt),
                 edits={'harness.py': "print('catch-up candidate')\n"}), 0)
@@ -3267,6 +3281,96 @@ class ProviderFailureRetry(unittest.TestCase):
     def test_limit_failure_retries_with_start_phase(self):
         self.retried("Claude usage limit reached; your limit will reset at 5pm", 'limit')
 
+    def test_a_content_refusal_is_its_own_kind_with_its_message_and_raw_error(self):
+        """0BU (Drift 2026-12-25): the provider's content refusal is classified as its own kind, never `error`; its
+        message and the words that read its raw error are published beside it; status offers settle, then another
+        provider or another worker, never the same provider again. Simulated Claude provider, real owners."""
+        message = "Claude Code is unable to respond to this request, which appears to violate our Usage Policy"
+        case, attempt = self.held_failure(message)
+        failure = model_attribution.provider_failure(case.control, attempt)
+        self.assertEqual((failure['kind'], failure['detail'], failure['provider']), ('content refusal', message, 'claude'))
+        self.assertEqual(failure['raw_error'][:3], ['attempt', 'logs', '--logs'])
+        self.assertEqual(failure['raw_error'][4:], ['--attempt', attempt, 'read', '--stream', 'provider.stdout', '--text'])
+        actions = self.decided(case)
+        self.assertEqual([one['label'].split(':')[0] for one in actions], ['Settle', 'Start', 'Reassign', 'Cancel'])
+        self.assertIn('provider failure: content refusal: ' + message, actions[0]['reason'])
+        self.assertIn('raw error: `baton-v12-stack attempt logs --logs ' + failure['raw_error'][3], actions[0]['reason'])
+        self.assertIn('a provider other than claude', actions[0]['reason'])
+        # Review r1 2: the manager's diagnostic (`stack status`, the viewer) names the raw-error read too.
+        case.reconnect()
+        self.assertIn('raw error: `baton-v12-stack attempt logs --logs ' + failure['raw_error'][3],
+                      model_attribution.diagnostic_of(case.control, attempt))
+        case.ops.close()
+
+    def test_codex_content_refusal_is_read_from_its_error_event(self):
+        """0BU: Codex reports the refusal in an `error` event and then `turn.failed` (Drift's two reviews); an earlier
+        reconnect notice never reclassifies an ordinary failure."""
+        refused = "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request."
+        lines = [{"type": "thread.started", "thread_id": "t"}, {"type": "turn.started"},
+                 {"type": "error", "message": refused}, {"type": "turn.failed", "error": {"message": "turn failed"}}]
+        raw = "\n".join(json.dumps(one) for one in lines).encode()
+        self.assertEqual(model_attribution.terminal_failure(raw, "codex"), {"kind": "content refusal", "detail": refused})
+        lines[2]["message"] = "Reconnecting... 1/5 (429 Too Many Requests)"
+        raw = "\n".join(json.dumps(one) for one in lines).encode()
+        self.assertEqual(model_attribution.terminal_failure(raw, "codex"), {"kind": "error", "detail": "turn failed"})
+        self.assertIsNone(model_attribution.terminal_failure(b'{"type":"turn.completed"}', "codex"))
+
+    def test_a_refusal_ending_a_log_longer_than_the_attribution_bound_is_still_read(self):
+        """0BU (review r1 1): the same refusal ending is classified at 64 KiB and at 64 KiB + 1: a captured stdout over
+        the bound is read from its end, by its last whole lines."""
+        from tests.manager.test_attempt_logs import LogRoom
+        from baton_v12.provider_policy import attribution
+        from baton_v12.worker_manager import attempt_logs
+        room = LogRoom('made')
+        self.addCleanup(room.doCleanups)
+        room.setUp()
+        refused = "This content was flagged for possible cybersecurity risk."
+        ending = ("\n".join(json.dumps(one) for one in ({"type": "error", "message": refused},
+                                                       {"type": "turn.failed", "error": {"message": "turn failed"}})) + "\n").encode()
+        head = (json.dumps({"type": "thread.started", "thread_id": "t"}) + "\n").encode()
+        for extra in (0, 1):
+            with self.subTest(extra=extra):
+                delivery = room.made("attempt-" + str(extra))
+                filler = attribution.MAX_OUTPUT + extra - len(head) - len(ending)
+                pad = b'{"type":"item.completed","pad":"' + b"x" * (filler - 35) + b'"}\n'
+                room.wrote(delivery, "provider.stdout", head + pad + ending)
+                attempt_logs.record_capture(delivery, "provider.stdout", "finished")
+                self.assertEqual(attempt_logs.capture_state(delivery, "provider.stdout")["bytes"], attribution.MAX_OUTPUT + extra)
+                found = model_attribution._terminal_failure({"logs_root": room.root}, delivery.attempt_id, "codex")
+                self.assertEqual(found, {"kind": "content refusal", "detail": refused})
+        # Review r2 EDGE: a stdout longer than one read is named from its last window (`--from-byte`).
+        from baton_v12.status_words import attempt_logs as words
+        big = room.made("attempt-big")
+        room.wrote(big, "provider.stdout", b"x" * (attempt_logs.MAX_READ + 10) + b"\n" + ending)
+        attempt_logs.record_capture(big, "provider.stdout", "finished")
+        with unittest.mock.patch.object(model_attribution, "selection_of", lambda *a: {
+                "logs_root": room.root, "delivery": {"contract": {"selection": {"provider": "codex"}}}}):
+            failure = model_attribution._provider_failure(None, big.attempt_id)
+        size = attempt_logs.capture_state(big, "provider.stdout")["bytes"]
+        self.assertEqual(failure["raw_error"], words(room.root, big.attempt_id, "read", "--stream", "provider.stdout", "--text",
+                                                     "--from-byte", str(size - attempt_logs.MAX_READ)))
+        self.assertEqual(failure["kind"], "content refusal")
+
+    def test_near_misses_at_the_provider_boundary(self):
+        """0BU (review r2 EDGE): through the simulated Claude provider's stdout (its `result` terminal): a message that
+        only mentions a policy is no refusal, and a refusal whose request id holds 429 stays a refusal."""
+        def terminal(message):
+            return model_attribution.terminal_failure(json.dumps({"type": "result", "subtype": "success", "is_error": True,
+                                                                  "result": message}).encode(), "claude")["kind"]
+        self.assertEqual(terminal("Cannot load usage policy"), "error")
+        self.assertEqual(terminal("This request appears to violate our Usage Policy (request id req_a429bc)"), "content refusal")
+        self.assertEqual(terminal("API Error: 429 rate limit"), "limit")
+
+    def test_classification_edges(self):
+        """0BU (review r1 EDGEs): a limit that mentions a policy is a limit; a generic terminal policy line never
+        replaces the detailed refusal before it."""
+        self.assertEqual(model_attribution._kind("429 Too Many Requests: rate limit, see our usage policy"), "limit")
+        detailed = "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing."
+        lines = [{"type": "thread.started", "thread_id": "t"}, {"type": "turn.started"}, {"type": "error", "message": detailed},
+                 {"type": "turn.failed", "error": {"message": "content policy violation"}}]
+        raw = "\n".join(json.dumps(one) for one in lines).encode()
+        self.assertEqual(model_attribution.terminal_failure(raw, "codex"), {"kind": "content refusal", "detail": detailed})
+
 
 def episodes_live(job):
     from baton_v12.job_manager import episodes
@@ -3340,6 +3444,26 @@ class OwnerDecisionsAreDue(unittest.TestCase):
         # Settled: no second Settle; answer (a fresh review), mark the Job done, or cancel.
         self.assertEqual(self.labels(self.document(review)), [['Answer', 'Mark done', 'Cancel']])
 
+    def test_a_content_refusal_offers_settle_then_another_provider_or_worker(self):
+        """0BU: the provider refused the content, so retrying it on the same provider is not offered."""
+        document = self.held_states()['content refusal, stopped']
+        self.assertEqual(self.labels(document), [['Settle', 'Start', 'Reassign', 'Cancel']])
+        decided = ProviderFailureRetry.job_decisions(self, document)
+        self.assertEqual([one['command'].split()[1:3] for one in decided['actions']],
+                         [['run', 'settle-attempt'], ['run', 'start-phase'], ['run', 'reassign-worker'], ['job', 'cancel']])
+        self.assertIn("--provider '<other-provider>'", decided['actions'][1]['command'])
+        self.assertIn('--expected-worker w-1', decided['actions'][2]['command'])
+        self.assertIn('This content was flagged for possible cybersecurity risk.', decided['due'])
+        self.assertIn('raw error: ', decided['due'])
+        self.assertEqual(self.held(self.document(document['jobs'][0]['stages'][0], cancellation=dict(requested_at='t')))[0]['exits'][0][0], 'Settle')
+        # Review r1: settled custody (allocation released, cleanup done) is not settled again.
+        import copy
+        settled = copy.deepcopy(document['jobs'][0]['stages'][0])
+        settled['runtime'].update(execution_runtime='destroyed', cleanup='complete')
+        settled['allocation']['allocation_state'] = 'released'
+        self.assertEqual(self.labels(self.document(settled)), [['Start', 'Reassign', 'Cancel']])
+        self.assertNotIn('settle this attempt', self.held(self.document(settled))[0]['reason'])
+
     def test_a_cancelling_run_offers_no_start_and_no_second_cancel(self):
         failed = self.stage(runtime=dict(execution_runtime='quiescent', model_attribution_hold='model-attribution-missing',
                                          provider_failure='exited 143'))
@@ -3365,6 +3489,11 @@ class OwnerDecisionsAreDue(unittest.TestCase):
         return {
             'provider failure, stopped': self.document(self.stage(runtime=failed)),
             'provider failure, running': self.document(self.stage(runtime=dict(failed, execution_runtime='running'))),
+            # 0BU: a content refusal settles, then starts on another provider or reassigns the phase.
+            'content refusal, stopped': self.document(self.stage(
+                runtime=dict(failed, provider_failure='content refusal',
+                             provider_failure_detail=dict(message='This content was flagged for possible cybersecurity risk.', provider='codex')),
+                allocation=dict(worker_id='w-1', assignment_id='attempt-1', allocation_state='reserved'))),
             'attribution hold': self.document(self.stage(runtime=dict(execution_runtime='quiescent',
                                                                       model_attribution_hold='model-attribution-missing'))),
             'held ending': self.document(self.stage(deferral=[ending])),
@@ -3397,27 +3526,102 @@ class OwnerDecisionsAreDue(unittest.TestCase):
         """Copilot round 3 rule 3: for every held state the status JSON's actions (`shared_job_view`'s `next_actions`,
         what `status --json` and `project_jobs` publish) are exactly `job decisions`' actions -- one model answer
         (`held_for_owner`, `escalations`), each command the installed command's complete argv; a step said to run
-        exactly as shown names no placeholder (rule 2); the deploy refusal's exits are the same commands."""
+        exactly as shown names no placeholder (rule 2); the deploy refusal's exits are the same commands.
+
+        0BO: every row also with its attempt's ending record unreadable (the model's exits stand, never inspection
+        alone), and with identities that need escaping when shown -- a non-ASCII Run id and stage id, a stage id
+        with a control byte (copilot rule: identities compare raw; escaping happens only when rendered): no exit
+        is duplicated and JSON == decisions == deploy refusal."""
+        import copy, shlex
         from tools import job_observation, runtime_upgrade
-        for name, document in self.held_matrix():
+        unreadable = dict(recovery_endings={'attempt-1': dict(availability='unavailable', reason='unreadable')})
+        identities = (('', 'job-a', 'job-a'), (' / non-ASCII ids', 'café-run', 'café'), (' / control-byte stage id', 'café-run', 'bell\x07'))
+        rows = [(name + ending + label, document, extra, run_id, prefix) for name, document in self.held_matrix()
+                for ending, extra in (('', {}), (' / unreadable ending', unreadable)) for label, run_id, prefix in identities]
+        for name, original, extra, run_id, prefix in rows:
             with self.subTest(name):
+                document = copy.deepcopy(original)
                 run = document['jobs'][0]
-                shown = job_observation.shared_job_view(document, dict(job_word='ACTIVE', acting_run=run, observation_state='available'))
-                decided = ProviderFailureRetry.job_decisions(self, document)
+                run['job_id'] = run_id
+                for stage in run['stages']:
+                    stage['stage_id'] = prefix + '/' + stage['stage_id'].split('/', 1)[1]
+                shown = job_observation.shared_job_view(document, dict(job_word='ACTIVE', acting_run=run, observation_state='available', **extra))
+                decided = ProviderFailureRetry.job_decisions(self, document, run=run_id)
                 self.assertTrue(decided['actions'], name)
                 self.assertEqual(shown['next_actions'], decided['actions'], name)
+                commands = [one['command'] for one in decided['actions']]
+                self.assertEqual(len(commands), len(set(commands)), name)
+                self.assertNotIn('inspect', [one.get('choice') for one in shown['next_actions']], name)
                 for one in decided['actions']:
                     self.assertTrue(one['command'].startswith('baton-v12-stack '), one)
                     self.assertTrue(one.get('label'), one)
                     if 'job cancel' in one['command'] or 'job mark-done' in one['command']:
-                        self.assertIn(' --run job-a ', one['command'])
+                        self.assertIn(' --run ' + shlex.quote(run_id) + ' ', one['command'])
                 for fact in job_observation.action_facts(decided['actions']):
                     if fact.startswith(job_observation.COMMAND_FACT):
                         self.assertNotIn('<', fact, name)
-                held = runtime_upgrade.blocking(document)[1]
-                if not name.startswith('open escalation'):
-                    self.assertEqual([one['command'] for one in runtime_upgrade.owner_exits(held)],
-                                     [__import__('shlex').split(one['command']) for one in decided['actions']], name)
+                found, held = runtime_upgrade.blocking(document)
+                if name.startswith('open escalation') and ' confirmed ' in name:
+                    # 0BO: its runtime destroyed, the asked phase is settled and blocks no deploy (nothing to refuse).
+                    self.assertEqual(found, [], name)
+                    continue
+                # 0BO: escalation rows included -- the deploy refusal's exits are decisions' exits, keyed by the raw id.
+                self.assertEqual(list(held), [run['stages'][0]['stage_id']], name)
+                self.assertEqual([one['command'] for one in runtime_upgrade.owner_exits(held)],
+                                 [shlex.split(one['command']) for one in decided['actions']], name)
+
+    def test_an_uncertain_open_escalation_refuses_a_deploy_with_preview_and_answer(self):
+        """0BO (0BB review r5): an open owner question whose runtime is uncertain refuses a runtime upgrade in the one
+        working order (`settle_refusal`) carrying exactly its decisions exits -- Preview, then Answer -- never a generic
+        settle-attempt."""
+        import copy
+        from tools import runtime_upgrade
+        document = copy.deepcopy(self.held_states()['open escalation'])
+        document['jobs'][0]['stages'][0]['runtime']['execution_runtime'] = 'uncertain'
+        decided = ProviderFailureRetry.job_decisions(self, document)
+        self.assertEqual([one['label'].split(':')[0] for one in decided['actions']], ['Preview', 'Answer'])
+        with self.assertRaises(runtime_upgrade.UpgradeRefusal) as refused:
+            with mock.patch.object(runtime_upgrade, '_inert_reader', lambda document: lambda one: False), \
+                 mock.patch.object(runtime_upgrade.instance, 'settings', lambda document: {}):
+                runtime_upgrade._quiet({'destination': '/i'}, lambda settings: document)
+        self.assertIn("held for the owner's decision: Job ", str(refused.exception))
+        self.assertIn('Which base?', str(refused.exception))
+        self.assertNotIn('to settle:', str(refused.exception))
+        self.assertEqual([one['label'].split(' Job ')[0] for one in refused.exception.exits],
+                         ['1. Prepare stop', '1. Confirm the stop', '2. Preview', '2. Answer', '3. Again', '4. Resume execution',
+                          '4. Resume admissions'])
+        places = runtime_upgrade.instance.layout('/i')
+        self.assertEqual([one['command'] for one in refused.exception.exits[2:4]],
+                         [one['command'] for one in runtime_upgrade.owner_exits(runtime_upgrade.blocking(
+                             document, instance=places['instance'])[1], lambda words: [places['command'], *words])])
+        self.assertFalse(any('settle-attempt' in ' '.join(one['command'] or ()) for one in refused.exception.exits))
+
+    def test_a_non_ascii_held_stage_keeps_one_answer_and_raw_operands(self):
+        """0BO (review r1 4, 7, K): a stage id or question phase with no plain display spelling (`café`) is classified
+        once per stage (`stage_owner_act`), never matched back by its escaped display: with an unreadable ending the
+        status JSON still equals decisions and the deploy refusal, and the Answer names the phase raw, as Preview."""
+        import copy, shlex
+        from tools import job_observation, runtime_upgrade
+        unreadable = dict(recovery_endings={'attempt-1': dict(availability='unavailable', reason='unreadable')})
+        attribution = self.document(self.stage(stage_id='café/implementation',
+                                               runtime=dict(execution_runtime='quiescent', model_attribution_hold='model-attribution-missing')))
+        question = dict(state='open', kind='escalation', destination='owner', phase='café', question='Which base?',
+                        request_id='req-1', checkpoint_id='cp-1')
+        asked = self.document(self.stage(stage_id='café/café', kind='café', state='awaiting-answer',
+                                         runtime=dict(execution_runtime='uncertain')), owner_questions=[question])
+        for name, document in (('attribution hold', attribution), ('uncertain escalation', asked)):
+            with self.subTest(name):
+                run = document['jobs'][0]
+                shown = job_observation.shared_job_view(document, dict(job_word='ACTIVE', acting_run=run, observation_state='available', **unreadable))
+                decided = ProviderFailureRetry.job_decisions(self, document)
+                self.assertTrue(decided['actions'], name)
+                self.assertEqual(shown['next_actions'], decided['actions'], name)
+                self.assertNotIn('inspect', [one.get('choice') for one in shown['next_actions']], name)
+                self.assertEqual([one['command'] for one in runtime_upgrade.owner_exits(runtime_upgrade.blocking(document)[1])],
+                                 [one['argv'] for one in decided['actions']], name)
+        answer = next(one['argv'] for one in job_observation.owed_actions(asked, asked['jobs'][0]) if one['label'].startswith('Answer'))
+        self.assertEqual(answer[answer.index('--phase') + 1], 'café')
+        self.assertNotIn('\\u00e9', ' '.join(answer))
 
     def test_job_status_names_the_held_attempts_exits(self):
         """EDGE (review r2): `job status`'s reason carries the held attempt's exits, as a correction hold's."""

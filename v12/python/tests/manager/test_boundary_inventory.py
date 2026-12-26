@@ -2274,6 +2274,9 @@ HANDOFF_OPERANDS = {
     "offers.py:settlement_expiry_of": ("offer_id", "offers.py:settlement_expiry_of"),
     "provider_context.py:contexts": ("control", "provider_context.py:contexts"),
     "review_cycles.py:current_verdict": ("checkpoint_id", "review_cycles.py:current_verdict"),
+    # 0CL: `checkpoint_id` is read through `current_verdict`; `line_id` is only compared with the verdict's or the
+    # journalled owner Start's own line, and read through `line_of` only after it matched one.
+    "review_cycles.py:correction_basis": ("checkpoint_id line_id", "review_cycles.py:current_verdict"),
     "review_cycles.py:end_retained_review": ("attempt_id", "review_cycles.py:end_retained_review"),
     "review_cycles.py:end_uncertain_review": ("attempt_id", "review_cycles.py:end_uncertain_review"),  # 09V
     "review_cycles.py:end_discarded_review": ("attempt_id", "review_cycles.py:end_discarded_review"),
@@ -5231,7 +5234,7 @@ STAGE_C_STATED = {
         "a history key: `_history(control, context_id)` answers the empty chain for an unknown id and this door refuses `context is absent`",
 
     # -- review_cycles -----------------------------------------------------------------
-    **{("adopted", "review_cycles.py:current_verdict", subject):
+    **{("adopted", "review_cycles.py:_latest_verdict", subject):
        "a key column read (`SELECT verdict_id`), re-read through `verdict_of`'s row owner before any member is used"
        for subject in ("checkpoint_verdicts", "checkpoint_verdicts.verdict_id")},
     **{("adopted", "review_cycles.py:_settled_elsewhere", subject):

@@ -252,7 +252,8 @@ def reassign_line(store, stage, worker_id, selector, *, locks=None, excluded=Non
         return None, f"no open, unlocked worker can take this {role} role, so it cannot be reassigned"
     if selector is None:
         return None, NO_SELECTOR
-    words = ["run", "reassign-worker", stage["job_id"], "--role", role, "--worker", target, "--expected-worker", worker_id]
+    from ..status_words import reassign_worker
+    words = reassign_worker(stage["job_id"], role, target, worker_id)
     return line(selector, words, "binding-revision", binding_revision(store, stage["job_id"], role)), None
 
 

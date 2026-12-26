@@ -1150,6 +1150,10 @@ class NoPublicOperationTakesInternalState(unittest.TestCase):
         # `cutoff` is the caller's callable a verdict asks, once, for the mail acceptance cutoff it records in the
         # verdict's own transaction (`review_cycles.record_verdict`): caller-supplied, like `validate` and `verifier`.
         'cutoff',
+        # 0BU: `model_attribution.terminal_failure` classifies a provider's retained stdout `raw` (bytes) by the
+        # `provider` that wrote it -- the caller's own record and the attempt's selected provider, not traversal state.
+        'raw',
+        'provider',
     })
     OBSERVATION_OPERANDS = {("private_verifier.py:completed_failure", "seen"),
                             ("private_verifier.py:bind_failure", "seen")}

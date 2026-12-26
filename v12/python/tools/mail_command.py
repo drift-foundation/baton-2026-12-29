@@ -37,7 +37,7 @@ VERBS = {
 VERB = "mail send"
 # One request id, one complete request (05Q): the canonical argument set of `mail send` and how a refusal names each.
 FLAGS = dict(to="--to", subject="--subject", body_sha256="--body-file/--body", reply_to="--reply-to", thread="--thread",
-             job="--job", regarding="--regarding", closes="--closes")
+             job="--job", regarding="--regarding", closes="--closes", reply_required="--reply-required")
 # The recording act's own request (one Authority transaction: capture, thread, post), derived from the send's id.
 RECORD_VERB = "mail record"
 RECORD_FLAGS = dict(message_id="the message", job="--job", thread="the thread")
@@ -75,7 +75,11 @@ def parser():
                                                         "titled with the subject is captured (labels mail, later)")
             one.add_argument("--regarding", action="append", default=[], metavar="TEAM/JOB",
                              help="a Job (of any team) this message is about (repeatable, at most 8)")
-            one.add_argument("--closes", action="store_true", help="this message closes the thread")
+            one.add_argument("--closes", action="store_true", help="this message closes the thread (it asks nothing: "
+                             "never with --reply-required)")
+            one.add_argument("--reply-required", action="store_true",
+                             help="REPLY NEEDED: the other team owes an answer (`mail send --reply-to` this message) and "
+                             "sees it as an act due until it replies; without it the message is FYI, new until read")
             command_errors.request_id(one, required=True)
         if verb == "show":
             one.add_argument("message", metavar="MSG", nargs="?", help="the id of a message this team sent")
@@ -301,10 +305,11 @@ def serving_destination(config_path=None):
     return os.path.dirname(os.path.abspath(config_path)) if config_path else None
 
 
-def unread(entry):
-    """The formats this build writes that a registered team does not read (empty: it reads them all)."""
+def unread(entry, reply_required=False):
+    """The formats a message of this build needs that a registered team does not read (empty: it reads them all):
+    `baton.mail/1`, and (0C1) for a reply-required message the kind (`mail.READS_KIND`; an FYI needs no more)."""
     from baton_v12 import mail
-    return [one for one in mail.READS if one not in entry["reads"]]
+    return [one for one in (mail.SCHEMA,) + ((mail.READS_KIND,) if reply_required else ()) if one not in entry["reads"]]
 
 
 def serving_registration(config_path=None, *, clock=None, stream=None):
@@ -401,10 +406,19 @@ def _again(args, selector, **changed):
     """The words of this `mail send` with `changed` operands (None drops one)."""
     given = dict(to=args.to, subject=args.subject, body_file=args.body_file, body=args.body, reply_to=args.reply_to,
                  thread=args.thread, job=args.job, regarding=args.regarding, closes=args.closes,
-                 request_id=args.request_id)
+                 reply_required=args.reply_required, request_id=args.request_id)
     given.update(changed)
     from baton_v12 import mail
     return mail.send_words(_shown(selector), **given)
+
+
+def reply_exits(instance_shown, job, owed):
+    """0C1 (owner 2026-12-25): the exact `mail send --reply-to` exit of each reply Job `job` owes (`mail.summary`'s
+    `owed` entries), for `job decisions`; only that reply clears it."""
+    from baton_v12 import mail
+    return [_step("reply", mail.send_words(instance_shown, to=one["team"], subject="<subject>", body_file="<file>", job=job,
+                                           reply_to=[one["message_id"]], request_id="<new-uuid>"),
+                  "answer it: " + mail.owed_line(one)) for one in owed]
 
 
 def _step(label, words, text):
@@ -474,7 +488,13 @@ def _target(config, team, args, selector):
                        + (", ".join(known) or "none") + ". The other team runs `mail setup` on its instance. Nothing "
                        "was sent.", *[_step("to", _again(args, selector, to=one), "send it to " + one) for one in known],
                        _step("list", ["mail", "list", "--instance", _shown(selector)], "list the registered teams"))
-    missing = unread(entry)
+    missing = unread(entry, bool(getattr(args, "reply_required", False)))
+    if missing == [mail.READS_KIND]:
+        # 0C1: an older instance refuses the kind member; an FYI reaches it, and an upgrade registers the kind.
+        raise _refusal("team " + team + " reads " + ", ".join(entry["reads"]) + ", not reply-required mail ("
+                       + mail.READS_KIND + "); send it as FYI and ask for the answer in its body, or wait until its "
+                       "instance runs a release that reads it (its serving manager registers that by itself). Nothing "
+                       "was sent.", _step("fyi", _again(args, selector, reply_required=False), "send it as FYI"))
     if missing:
         raise _refusal("team " + team + " reads " + ", ".join(entry["reads"]) + ", not " + ", ".join(missing)
                        + "; its instance needs a release that reads it (its owner reruns `mail setup` after the "
@@ -578,7 +598,8 @@ def _kept_envelope(kept, args, selector, authority, request_id, work_id, regardi
                     differs.append(flag + " (the original " + repr(was) + ", this command " + repr(now) + ")")
     for flag, was, now in (("--to", earlier["to"]["team"], args.to), ("--subject", earlier["subject"], args.subject),
                            ("--regarding", earlier["regarding"], [dict(one) for one in regarding]),
-                           ("--closes", bool(earlier.get("closes")), bool(args.closes))):
+                           ("--closes", bool(earlier.get("closes")), bool(args.closes)),
+                           ("--reply-required", bool(earlier.get(mail.KIND)), bool(args.reply_required))):
         if was != now:
             differs.append(flag + " (the original " + repr(was) + ", this command " + repr(now) + ")")
     if earlier["body"] != body:
@@ -590,6 +611,7 @@ def _kept_envelope(kept, args, selector, authority, request_id, work_id, regardi
                         thread=None if original_job is None or earlier["thread_id"] == derived(request_id, "thread")
                         else earlier["thread_id"],
                         reply_to=list(earlier["in_reply_to"]), closes=bool(earlier.get("closes")),
+                        reply_required=bool(earlier.get(mail.KIND)),
                         regarding=[one["team"] + "/" + one["job"] for one in earlier["regarding"]])
         if earlier["body"] != body:
             original.update(body=None, body_file="<file-with-the-original-body>")
@@ -648,6 +670,11 @@ def cmd_send(args, stream, clock):
             _relayed(mail.MailRefusal(str(failure) + ". Nothing was sent."),
                      _step("again", _again(args, selector, **blank), "send it once the operand is fixed"))
     regarding = _regarding(args.regarding, args, selector)
+    if args.closes and args.reply_required:
+        # 0C1 (owner 2026-12-25): a closing message asks nothing.
+        raise _refusal(mail.CLOSING_ASKS_NOTHING + ": drop one. Nothing was sent.",
+                       _step("closes", _again(args, selector, reply_required=False), "close the thread (FYI)"),
+                       _step("ask", _again(args, selector, closes=False), "ask for a reply and keep the thread open"))
     if (args.thread is not None or args.reply_to) and args.job is None:
         raise _refusal("--thread and --reply-to continue a conversation, so they name the Job holding it with --job. "
                        "Nothing was sent.", _step("job", _again(args, selector, job="<job>"), "name the conversation Job"))
@@ -665,7 +692,9 @@ def cmd_send(args, stream, clock):
         work_id = authority.resolve_work(args.job) if args.job is not None else None
         arguments = dict(to=args.to, subject=args.subject, body_sha256=hashlib.sha256(body.encode("utf-8")).hexdigest(),
                          reply_to=list(args.reply_to), thread=args.thread, job=work_id,
-                         regarding=[one["team"] + "/" + one["job"] for one in regarding], closes=bool(args.closes))
+                         regarding=[one["team"] + "/" + one["job"] for one in regarding], closes=bool(args.closes),
+                         # 0C1: present only when asked, so a request bound by an earlier build replays unchanged.
+                         **({"reply_required": True} if args.reply_required else {}))
         request = dict(request_id=request_id, verb=VERB, flags=FLAGS, arguments=arguments)
         binding = owner_request.matched(authority, owner, **request)
         sender_job = work_id or job_capture_command._work_of(authority, derived(request_id, "capture"))
@@ -674,7 +703,7 @@ def cmd_send(args, stream, clock):
             return mail.envelope(message_id=message_id, thread_id=thread_id, in_reply_to=in_reply_to,
                                  sender=config["team"], sender_job=sender_job, receiver=args.to, subject=args.subject,
                                  regarding=regarding, closes=args.closes, created_at=created_at, body=body,
-                                 team_name=_team_name)
+                                 team_name=_team_name, reply_required=args.reply_required)
         name = None
         captured = work_id is None
         state, kept = mail.held(mailbox, message_id)
@@ -786,6 +815,9 @@ def cmd_send(args, stream, clock):
           + message["thread_id"] + ", recorded on " + ("new parked Job " if captured else "Job ") + shown_job + " ("
           + job + ")" + (" labelled mail, later" if captured else ""), file=stream)
     print("Replies come back to Job " + shown_job + " in its thread " + name + ".", file=stream)
+    # 0C1: the kind the sender chose, said plainly.
+    print(mail.kind(message) + (": a reply from team " + args.to + " is asked; this message waits until one answers it"
+                                if message.get(mail.KIND) else ": no reply is asked (send with --reply-required to ask for one)"), file=stream)
     return 0
 
 
@@ -806,11 +838,17 @@ def said_received(selector, results, stream, then=None):
     """`mail receive`'s words for intake `results` (`mail_intake.run`): each item with its state; refused, naming the
     rerun, when an item was left where it is. 0 otherwise. `then` runs once the words are written and flushed, before
     any refusal (0BG: `mail receive` reads what it wrote out; a failed write raises first and reads nothing)."""
-    from tools import instance
+    from baton_v12 import mail
+    from tools import instance, mail_intake
     kept = 0
+    # 0C1: each message received is followed by its head, which opens with its kind (`mail.head`).
+    heads = dict(mail_intake.listed(selector, results))
     for kind, message_id, state, said in results:
         kept += state in ("kept",)
         print(("message " if kind != "registry" else "team ") + message_id + "  " + state + "  " + said, file=stream)
+        if kind == "in" and message_id in heads:
+            for line in mail.head(heads[message_id], mail.header(heads[message_id])).split("\n"):
+                print("    " + line, file=stream)
     if not results:
         print("no message waits for team " + _configured(selector, instance.read(instance.selector_path(selector)))["team"],
               file=stream)
@@ -857,7 +895,7 @@ def cmd_list(args, stream, clock):
                                  mail.MAX_ENVELOPE_BYTES)
         try:
             one = mail.parse_envelope(payload or b"", _team_name)
-            said = "to " + one["to"]["team"] + "  thread " + one["thread_id"] + "  " + one["subject"]
+            said = "to " + one["to"]["team"] + "  thread " + one["thread_id"] + "  " + mail.kind(one) + "  " + one["subject"]
         except mail.MailRefusal as failure:
             said = "unreadable: " + str(failure)
         print("  " + message_id + "  " + mail.SENDER_STATE[directory] + "  " + said, file=stream)
@@ -885,9 +923,10 @@ def cmd_show(args, stream, clock):
     if payload is None:
         raise _refusal("this team sent no message " + args.message + "; list them.",
                        _step("list", ["mail", "list", "--instance", _shown(selector)], "list the messages"))
-    return command_errors.say({"message_id": args.message, "state": mail.SENDER_STATE[directory],
+    envelope = mail.parse_envelope(payload, _team_name)
+    return command_errors.say({"message_id": args.message, "kind": mail.kind(envelope), "state": mail.SENDER_STATE[directory],
                                "file": os.path.join(config["mailbox"], directory, mail.message_file(args.message)),
-                               "envelope": mail.parse_envelope(payload, _team_name)}, stream=stream, ensure_ascii=False)
+                               "envelope": envelope}, stream=stream, ensure_ascii=False)
 
 
 def _show_job(args, selector, stream):

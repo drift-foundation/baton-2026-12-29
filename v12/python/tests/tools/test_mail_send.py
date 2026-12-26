@@ -115,7 +115,7 @@ class Setup(MailCase):
             self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.mine(), name)).st_mode), 0o700, name)
         entry = json.loads(Path(config["registry"], "ours.json").read_bytes())
         self.assertEqual(entry, {"schema": "baton.mail-registry/1", "team": "ours", "mailbox": self.mine(),
-                                 "reads": ["baton.mail/1"], "instance": self.selector,
+                                 "reads": ["baton.mail/1", "baton.mail/1+reply_required"], "instance": self.selector,
                                  "seen_at": "2026-12-23T10:00:00.000Z"})
         self.assertIn("mail is set up for team ours (unchanged)", self.set_up())
 
@@ -385,6 +385,57 @@ class Send(MailCase):
         self.assertEqual((mail.entries(self.mine(), "outgoing"), mail.entries(self.mine(), "sent")), ([], []))
         with Authority.open_readonly(self.owned["authority_store"]) as authority:
             self.assertEqual([one for one in authority.works_with_labels(all_of=("mail",))], [])
+
+
+class TheKindChosenBySender(MailCase):
+    """0C1 (owner 2026-12-25): `mail send` is FYI unless `--reply-required` asks for a reply."""
+
+    def setUp(self):
+        MailCase.setUp(self)
+        self.set_up()
+        self.box = self.other_team()
+
+    def test_reply_required_is_carried_in_the_envelope_and_the_record_and_said(self):
+        request, said = self.send("--body", "Which version?", "--reply-required")
+        message_id = derived(request, "mail")
+        envelope = mail.parse_envelope(self.file(self.box, "new", message_id + ".json"), mail_command._team_name)
+        self.assertIs(envelope["reply_required"], True)
+        held = self.discussion(envelope["from"]["job"])[0]
+        record = mail.post_record(held["posts"][0]["thread"], held["posts"][0]["body"])
+        self.assertIs(record["reply_required"], True)
+        self.assertIn("REPLY NEEDED: a reply from team other is asked", said)
+        # The same request without the flag is another request: refused, naming the operand.
+        refusal = self.refused("send", "--to", "other", "--subject", "Export format", "--body", "Which version?",
+                               "--request-id", request)
+        self.assertIn("--reply-required", str(refusal))
+        # Review r1: adding the flag to an FYI's id names the flag, never "another owner".
+        request, said = self.send("--body", "A tip")
+        refusal = self.refused("send", "--to", "other", "--subject", "Export format", "--body", "A tip", "--reply-required",
+                               "--request-id", request)
+        self.assertIn("--reply-required (not named when recorded, this command names it)", str(refusal))
+        self.assertNotIn("another owner", str(refusal))
+        self.assertNotIn("reply_required", mail.parse_envelope(self.file(self.box, "new", derived(request, "mail") + ".json"),
+                                                               mail_command._team_name))
+        self.assertIn("FYI: no reply is asked", said)
+
+    def test_a_closing_message_asks_nothing_and_an_older_receiver_gets_fyi_only(self):
+        refusal = self.refused("send", "--to", "other", "--subject", "S", "--body", "b", "--closes", "--reply-required",
+                               "--request-id", str(uuid4()))
+        self.assertIn("a message that closes its thread asks nothing", str(refusal))
+        self.assertEqual([("--closes" in one["command"], "--reply-required" in one["command"]) for one in refusal.exits],
+                         [(True, False), (False, True)])
+        # A receiver whose instance reads no kind (an older release): a reply-required send is refused with the FYI
+        # send as its exit, and an FYI still goes.
+        place = os.path.join(self.config_root, "mail", "registry", "other.json")
+        entry = mail.loads(mail.read_file(place), place)
+        mail.write_document(place, dict(entry, reads=["baton.mail/1"]))
+        refusal = self.refused("send", "--to", "other", "--subject", "S", "--body", "b", "--reply-required",
+                               "--request-id", str(uuid4()))
+        self.assertIn("not reply-required mail (baton.mail/1+reply_required); send it as FYI", str(refusal))
+        self.assertNotIn("--reply-required", refusal.exits[0]["command"])
+        self.assertEqual((mail.entries(self.mine(), "outgoing"), mail.entries(self.mine(), "sent")), ([], []))
+        self.send("--body", "b")
+        self.assertEqual(len(os.listdir(os.path.join(self.box, "new"))), 1)
 
 
 class ServingRegistration(MailCase):

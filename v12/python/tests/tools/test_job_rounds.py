@@ -473,23 +473,25 @@ ASKED_ID = "22222222-2222-4222-8222-222222222222"
 ANSWER_ID = "33333333-3333-4333-8333-333333333333"
 
 
-def _mail(message_id, at, direction, body, replies=()):
-    """One mail post as `mail.post_text` writes it into the Job's `mail-<thread>` thread."""
+def _mail(message_id, at, direction, body, replies=(), asks=False):
+    """One mail post as `mail.post_text` writes it into the Job's `mail-<thread>` thread; `asks` (0C1): REPLY NEEDED."""
     from baton_v12 import mail
     sender, receiver = ("Drift", "Baton") if direction == "in" else ("Baton", "Drift")
     document = {"message_id": message_id, "thread_id": THREAD_ID, "in_reply_to": list(replies), "created_at": at,
-                "from": {"team": sender, "job": None}, "to": {"team": receiver}, "subject": "Export path", "body": body}
+                "from": {"team": sender, "job": None}, "to": {"team": receiver}, "subject": "Export path", "body": body,
+                **({"reply_required": True} if asks else {})}
     return {"seq": 0, "thread": mail.thread_name(THREAD_ID), "author": "baton.mail", "body": mail.post_text(document, direction),
             "recorded_at": at}
 
 
 def conversation(answered=False, posts=(), inherited=()):
     """09R: the Run's Job's posts (an owner post during the first implementation, mail between the rounds) and its
-    main thread (a ruling during the second review); answered, our reply to the mail follows it."""
+    main thread (a ruling during the second review); answered, our reply to the mail follows it (0C1: then both ask a
+    reply, so the question is answered and ours waits; unanswered, the question is an FYI, new until read)."""
     held = [dict(seq=1, thread="main", author="baton.slaw", body="Mind the export path.", recorded_at="2026-11-26T10:05:00.000Z", operation_id="op-1"),
-            _mail(ASKED_ID, "2026-11-26T10:17:00.000Z", "in", "Can you also cover the export path?")]
+            _mail(ASKED_ID, "2026-11-26T10:17:00.000Z", "in", "Can you also cover the export path?", asks=answered)]
     if answered:
-        held.append(_mail(ANSWER_ID, "2026-11-26T10:18:00.000Z", "out", "Yes, in round two.", [ASKED_ID]))
+        held.append(_mail(ANSWER_ID, "2026-11-26T10:18:00.000Z", "out", "Yes, in round two.", [ASKED_ID], asks=True))
     discussion = {"work_id": "work-9", "threads": [], "posts": held + list(posts), "inherited": list(inherited)}
     thread = {"job_id": RUN, "entries": [{"message_id": "main-1", "author": "baton.slaw", "recorded_at": "2026-11-26T10:31:00.000Z",
                                           "kind": "ruling", "body": "Keep the old flag."}]}
@@ -559,18 +561,18 @@ class DetailsTabs(tui.Case):
         rows = [" ".join(line.split()) for line in frame.lines[3:7]]
         self.assertEqual(rows, ["# WHEN FROM → TO MARK SUBJECT",
                                 "1 11-26 10:05 baton.slaw → main between phases Mind the export path.",
-                                "> 2 11-26 10:17 Drift → Baton new · delivered to 3 Export path",
+                                "> 2 11-26 10:17 Drift → Baton new · fyi · delivered t… Export path",
                                 "3 11-26 10:31 baton.slaw → main during 4 · review Keep the old flag."])
         self.assertEqual(frame.selected, 5)
         self.assertTrue(frame.lines[7].startswith("-"))
         self.assertEqual(frame.lines[8:15], ("#2 2026-11-26 10:17 · from Drift to Baton · mail", "Subject: Export path",
                                              "Message " + ASKED_ID + " · thread " + THREAD_ID + " · recorded by baton.mail",
-                                             "Mark: new · delivered to 3", "", "  Can you also cover the export path?", ""))
+                                             "Mark: new · fyi · delivered to 3", "", "  Can you also cover the export path?", ""))
         self.assertTrue(all(len(line) <= 120 for line in frame.lines))
         self.assertEqual(each_message(session), [
             "#1 2026-11-26 10:05 · from baton.slaw to main · post Message op-1 · thread main · recorded by baton.slaw Mark: between phases Mind the export path.",
             "#2 2026-11-26 10:17 · from Drift to Baton · mail Subject: Export path Message " + ASKED_ID + " · thread " + THREAD_ID
-            + " · recorded by baton.mail Mark: new · delivered to 3 Can you also cover the export path?",
+            + " · recorded by baton.mail Mark: new · fyi · delivered to 3 Can you also cover the export path?",
             "#3 2026-11-26 10:31 · from baton.slaw to main · ruling Message main-1 · thread main · recorded by baton.slaw Mark: during 4 · review Keep the old flag."])
         # 80 columns: every row and the pane fit; a long subject is cut in the list and whole in the pane.
         narrow = session.frame(24, 80)
@@ -599,7 +601,7 @@ class DetailsTabs(tui.Case):
         session = self.opened(*conversation(), exchange=exchange, shaped=shaped)
         session.key("tab-2")
         said = each_message(session)
-        self.assertIn("Mark: new · not handled by this Run (holds " + job_observation.INTEGRATE + ") · between phases", said[1])
+        self.assertIn("Mark: new · fyi · not handled by this Run (holds " + job_observation.INTEGRATE + ") · between phases", said[1])
         self.assertEqual(" ".join(said).count("not handled by this Run"), 1)
         session = self.opened(*conversation())
         session.key("tab-2")
@@ -626,8 +628,8 @@ class DetailsTabs(tui.Case):
         session = self.opened(*conversation(answered=True, posts=[closing, reopen]))
         session.key("tab-2")
         flat = " ".join(each_message(session))
-        self.assertIn("Mark: new · closes the thread ·", flat)
-        self.assertIn("Mark: new · reopens the thread ·", flat)
+        self.assertIn("Mark: new · fyi · closes the thread ·", flat)
+        self.assertIn("Mark: new · fyi · reopens the thread ·", flat)
 
     def test_the_count_is_the_published_mail_member(self):
         """0AF (owner 2026-12-24): the TUI has no role in mail: its Messages tab count is the Job's published mail
@@ -695,7 +697,7 @@ class DetailsTabs(tui.Case):
         self.assertEqual([cells[number][3] for number in (1, 2, 3, 4)], ["—"] * 4)
         session.key("tab-2")
         flat = " ".join(each_message(session))
-        self.assertIn("Message " + ASKED_ID + " · thread " + THREAD_ID + " · recorded by baton.mail Mark: new · delivered to 3", flat)
+        self.assertIn("Message " + ASKED_ID + " · thread " + THREAD_ID + " · recorded by baton.mail Mark: new · fyi · delivered to 3", flat)
         self.assertIn("ruling Message main-1 · thread main · recorded by baton.slaw Mark: between phases", flat)
         self.assertNotIn("during", flat)
         # No worker or time on record: "—"; a provider time the pane shows fills TOOK (`provider ran 3m30s`).

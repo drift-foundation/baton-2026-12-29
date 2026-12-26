@@ -390,6 +390,10 @@ def create_main(argv, *, prog='baton-v12-stack job create', stream=None):
             continue
         if result['state'] == 'refused':
             print('refused ' + result['request_id'] + ' (' + result['title'] + '): ' + result['reason'], file=stream)
+            # 08Z (owner rule 2026-12-21): then the commands the refusal carries, each whole on its own line.
+            from types import SimpleNamespace
+            from baton_v12 import exits
+            command_errors.print_exits(exits.attach(SimpleNamespace(), result.get('exits', [])), stream)
         else:
             print(_line(result['state'], result['receipt'], selector_path) + _tier_fit_text(result['receipt']), file=stream)
     if args.json:

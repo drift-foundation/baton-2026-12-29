@@ -83,7 +83,8 @@ import stat
 from urllib.parse import unquote, urlsplit
 
 from ..contracts import ContractRefusal, check_no_durable_secret, digest, digest_of_bytes
-from ..contracts.errors import name_value
+from ..contracts.errors import MESSAGE_LIMIT, name_value
+from ..status_words import attempt_logs as attempt_logs_words
 from . import attempts as _attempts
 from . import boundaries, documents, manifests, output, schema, tokens
 from .store import manager_signature
@@ -1202,16 +1203,22 @@ def _preparation_cause(attempt, record):
     }
 
 
-def _preparation_fact(record, member):
+def _preparation_fact(record, member, owner="preparation"):
     # Read only the owner's typed failure, never the whole journal document.
+    # 0C5: the same reading serves a failed START (`owner="start"`), whose
+    # typed failure is the launcher's own error and was published only as a
+    # boolean, so status could say "runtime start failed" and never why.
     value = (record or {}).get("failure", {}).get(member)
     if not isinstance(value, str):
-        return _unknown("no preparation failure " + member + " was recorded")
+        return _unknown("no " + owner + " failure " + member + " was recorded")
     try:
-        check_no_durable_secret(value, what="a preparation diagnostic")
+        check_no_durable_secret(value, what="a " + owner + " diagnostic")
     except ContractRefusal:
-        return _unknown("the preparation diagnostic is withheld by the secret boundary")
-    return _known(value, "attempts.attempt_preparation_failure_of.failure." + member)
+        return _unknown("the " + owner + " diagnostic is withheld by the secret boundary")
+    # 0C5 r2: a message is the refusal's own prose, bounded where it is raised (`MESSAGE_LIMIT`), not a
+    # 512-character identity; every other member keeps the identity bound.
+    return _known(value, "attempts.attempt_" + owner + "_failure_of.failure." + member,
+                  bound=MESSAGE_LIMIT if member == "message" else FIELD_BOUND)
 
 
 def _members_of(held, names, missing, zeroable=()):
@@ -1867,8 +1874,11 @@ def raw_logs_of(store, attempt_id):
         selected = model_attribution.selection_of(store, attempt_id)
         if not selected or not selected.get("logs_root"):
             return "raw logs availability unknown: no retained log delivery locator"
-        command = "; inspect: " + shlex.join(["baton-v12-stack", "attempt", "logs", "--logs", selected["logs_root"], "--attempt", attempt_id, "locators"])
+        command = "; inspect: " + shlex.join(["baton-v12-stack", *attempt_logs_words(selected["logs_root"], attempt_id, "locators")])
         found = attempt_logs.locators(attempt_logs.AttemptLogs(root=selected["logs_root"], attempt_id=attempt_id))
+        if found.get("room") == "absent":
+            # 0C5: one fact, not eight streams read as damaged evidence.
+            return "raw logs unavailable: " + attempt_logs.NO_ROOM + command
         unavailable = [one for one in found["streams"] if one["state"] in ("absent", "inaccessible", "failed", "corrupt")]
         native = found["native"]
         if native["state"] in ("absent", "inaccessible"):
@@ -1913,7 +1923,7 @@ def log_files_of(store, attempt_id):
             return {"root": _unknown("no retained absolute log delivery locator"), "streams": []}
         delivery = attempt_logs.AttemptLogs(root=root, attempt_id=attempt_id)
         found = attempt_logs.locators(delivery)
-        command = ["baton-v12-stack", "attempt", "logs", "--logs", root, "--attempt", attempt_id]
+        command = ["baton-v12-stack", *attempt_logs_words(root, attempt_id)]
         streams = []
         for one in found["streams"]:
             present = one.get("file") == "present"
@@ -1922,7 +1932,11 @@ def log_files_of(store, attempt_id):
                             "path": (_known(one["place"], source, bound=16384) if present else _unknown(one["state"])),
                             "follow": (_known(shlex.join(command + ["follow", "--stream", one["stream"]]), source, bound=32768)
                                        if present else _unknown(one["state"]))})
-        return {"root": _known(root, source, bound=16384), "streams": streams}
+        # 0C5 r2: whether the room exists, and for an absent one its one sentence (`attempt_logs.NO_ROOM`).
+        room = {"room": _known(found.get("room"), source)} if found.get("room") else {}
+        if found.get("room") == "absent":
+            room["room_why"] = _known(attempt_logs.NO_ROOM, source, bound=1024)
+        return {"root": _known(root, source, bound=16384), "streams": streams, **room}
     except (OSError, ValueError, KeyError, TypeError, ContractRefusal):
         return {"root": _unknown("retained log delivery could not be inspected"), "streams": []}
 
@@ -2112,6 +2126,11 @@ def _attempt_failure_cause_of(store, attempt_id):
             and start_failure.get("runtime_id") is not None else
             _unknown("this manager recorded no failed start naming a runtime "
                      "for this attempt")),
+        # 0C5: AND WHAT THE START FAILED WITH. `kind` is `refusal` (with its
+        # closed pair) or `fault` (with the exception class in `fault`); the
+        # message is the launcher's own, through the same secret boundary.
+        **{"start_failure_" + member: _preparation_fact(start_failure, member, "start")
+           for member in ("kind", "category", "code", "fault", "message")},
         "preparation_failure_recorded": _known(
             preparation is not None,
             "attempts.attempt_preparation_failure_of"),

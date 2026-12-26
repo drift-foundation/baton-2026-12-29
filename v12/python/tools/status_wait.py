@@ -136,6 +136,10 @@ def wait(source, *, timeout=None, as_json=False, project=None, archive="visible"
     # The last reading starts a tenth of a poll (or of a shorter wait) before the deadline, so a wait shorter than
     # one poll still looks once, and that reading can end in time.
     final = None if deadline is None else deadline - min(interval, timeout) / 10
+    # 0C6: a poll whose source names the same publication as the last reading (`mark`, the published file's change
+    # token) reads nothing -- the same document tells the same facts; a source without one (a live read) reads every poll.
+    marking = getattr(source, "mark", None) or (lambda: None)
+    mark = marking()
     held = _read(viewer, deadline, clock, **chosen)
     while held is not None:
         if deadline is None:
@@ -146,6 +150,10 @@ def wait(source, *, timeout=None, as_json=False, project=None, archive="visible"
                 sleep(max(0.0, deadline - at))
                 break
             sleep(min(interval, final - at))
+        seen = marking()
+        if seen is not None and seen == mark:
+            continue
+        mark = seen
         now = _read(viewer, deadline, clock, **chosen)
         if now is None:
             break

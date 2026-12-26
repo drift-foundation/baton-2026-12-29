@@ -857,6 +857,14 @@ def fresh_attempt_row(store, job_id, prior_job_id, *, submission_id=None, work_i
          NOW if state == "admitted" else None))
 
 
+def no_mail_authority():
+    """The Authority reads `job decisions` makes of a Job with no mail (0C1: ONE read of the Job and its discussion),
+    for tests that simulate the Run's state readers; the installed verb always passes the real Authority."""
+    from types import SimpleNamespace
+    return SimpleNamespace(project_work=lambda work_id: dict(work_id=work_id),
+                           work_discussion=lambda work_id: dict(work_id=work_id, posts=[]))
+
+
 def installed_selector(root, authority_uuid):
     """Retain a real selector for a source-run, simulated installed fixture."""
     from pathlib import Path

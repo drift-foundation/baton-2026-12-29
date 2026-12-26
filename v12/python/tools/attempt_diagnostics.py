@@ -52,6 +52,7 @@ and says so here and in `report()`.
 
 import json
 import sys
+from baton_v12.contracts.errors import MESSAGE_LIMIT
 from tools import command_errors
 
 
@@ -170,6 +171,12 @@ AXIS_MEMBERS = (
     ("completion", (bool,)),
     ("start_failure_recorded", (bool,)),
     ("start_failure_runtime_id", (str,)),
+    # 0C5: what the failed start was, the launcher's error included.
+    ("start_failure_kind", (str,)),
+    ("start_failure_category", (str,)),
+    ("start_failure_code", (str,)),
+    ("start_failure_fault", (str,)),
+    ("start_failure_message", (str,)),
     ("preparation_failure_recorded", (bool,)),
     ("preparation_failure_kind", (str,)),
     ("preparation_failure_category", (str,)),
@@ -413,9 +420,15 @@ def _fact(held, name, kinds, source):
     # THE SOURCE THE PRODUCER NAMED, kept where it is a name and replaced by
     # this report's own only where the producer named none. Per-fact
     # provenance is the obligation; inventing it would defeat it.
-    if isinstance(value, str) and (len(value) > 512 or any(ord(c) < 32 for c in value)):
+    # 0C5: a recorded failure MESSAGE is a refusal's prose, bounded where it is raised (`MESSAGE_LIMIT`), as the
+    # producer bounds it; every other text member is an identity-sized value.
+    bound = MESSAGE_LIMIT if name in _MESSAGE_MEMBERS else 512
+    if isinstance(value, str) and (len(value) > bound or any(ord(c) < 32 for c in value)):
         return _unknown(name + " is not a bounded diagnostic value")
     return _known(list(value) if isinstance(value, tuple) else value, source)
+
+
+_MESSAGE_MEMBERS = ("start_failure_message", "preparation_failure_message")
 
 
 def _typed(held, name, kinds, source):
@@ -858,6 +871,8 @@ def _row(stage, job=None):
         "worker_declaration": _worker_declaration(diagnostic),
         "worker_fault": _worker_fault(diagnostic, stage),
         **({"git_range": history} if (history := job_viewer.job_observation.git_turn_range(stage)) else {}),
+        # 08Z (review r1): the recorded failed start or preparation's exits, read by the one status reader of exits.
+        **({"exits": shown} if (shown := job_viewer.job_observation.shown_exits((stage if isinstance(stage, dict) else {}).get("recorded_exits"))) else {}),
         "completeness": _completeness(cause, diagnostic, refused),
         # THIS ROW'S OWN JOB'S CEILINGS, requested beside effective, with the
         # units, the scope and the origin of each. See _execution_limits: the

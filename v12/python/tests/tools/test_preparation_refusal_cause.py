@@ -13,7 +13,12 @@ Covered:
     than `cause unknown`;
 (c) the manager writes one line naming the Job, attempt, kind and message to
     its log stream (stderr, which a stack lands in `manager.log`) when the
-    refusal is recorded, and later idle ticks do not repeat it.
+    refusal is recorded, and later idle ticks do not repeat it;
+(d) 08Z (owner rule 2026-12-21): a refusal that carries exits (the real
+    line-ceiling refusal, `workspaces._line_ceiling`) has them printed, each
+    command whole on its own line, in the manager's log and in status, the
+    view and the TUI detail -- the same lines `command_errors.exit_lines` prints
+    -- and, labelled, in `job status J`, `job decisions J` and the diagnostics.
 
 The fixture module is imported as a module and every inherited test is nulled,
 so only the cases below run here.
@@ -21,7 +26,9 @@ so only the cases below run here.
 import contextlib
 import io
 import json
+import shlex
 import unittest
+from unittest import mock
 
 from tests.tools import test_owner_phase_start as _owner
 
@@ -109,6 +116,80 @@ class PreparationRefusalCause(_owner.OwnerPhaseStart):
         self.assertNotIn('preparation refused:', later.getvalue())
 
 
+class PreparationRefusalExits(_owner.OwnerPhaseStart):
+    """08Z (d): the recorded refusal's exits reach every text that shows it."""
+    for _name in [n for n in dir(_owner.OwnerPhaseStart) if n.startswith('test')]:
+        locals()[_name] = None
+    del _name
+
+    def refused(self):
+        """Work 030's live shape, the implementation's preparation refused by the real line-ceiling refusal."""
+        from baton_v12.worker_manager import workspaces
+        from tools import single_worker
+        actual = single_worker.layout_delivery
+        raised = []
+
+        def refuse_implementation(given, group):
+            if given.get('launch_role') == 'implementation':
+                try:
+                    workspaces._line_ceiling('fixture ceiling of 1 file', 'harness.py')
+                except Exception as refusal:
+                    raised.append(refusal)
+                    raise
+            return actual(given, group)
+        stderr = io.StringIO()
+        self.reconnect()
+        with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.object(single_worker, 'layout_delivery', side_effect=refuse_implementation):
+            self.drive(self.job, self.ops, 'implementation', 'exceptional')
+        self.ops.close()
+        self.reconnect()
+        from baton_v12.job_manager import status as projected
+        document = json.loads(json.dumps(projected(self.job, self.ops, observed_at=_owner.fixtures.NOW)))
+        job = next(one for one in document['jobs'] if one['job_id'] == self.JOB_ID)
+        stage = next(one for one in job['stages'] if one['stage_id'] == PHASE)
+        self.assertEqual(stage['state'], 'exceptional')
+        self.assertTrue(raised)
+        return raised[0], document, job, stage, stderr.getvalue()
+
+    def test_d_the_manager_log_status_view_and_tui_print_the_exits(self):
+        from tools import command_errors, job_observation, job_viewer
+        refusal, document, job, stage, said = self.refused()
+        carried = refusal.exits
+        self.assertEqual([one['label'] for one in carried], ['cancel', 'replace'])
+        commands = [shlex.join(one['command']) for one in carried]
+        # The manager's log: the refusal line, then exactly the lines the CLI renderer prints for it, in order.
+        logged = said.splitlines()
+        at = next(index for index, line in enumerate(logged) if line.startswith('preparation refused:'))
+        printed = command_errors.exit_lines(refusal)
+        self.assertEqual(logged[at + 1:at + 1 + len(printed)], printed)
+        for command in commands:
+            self.assertTrue(any(line.endswith(command) for line in printed), (command, printed))
+        # Status carries them as data, and every view prints exactly these lines (`exits.lines`: each command whole
+        # under its template warning), each ONCE (review r2): status and the TUI detail, `job status J`, `job decisions J`.
+        from baton_v12 import exits
+        from tools import attempt_diagnostics, job_status
+        self.assertEqual(stage['recorded_exits'], carried)
+        expected = exits.lines(carried)
+        self.assertEqual(printed, expected)
+        self.assertTrue(all(job_observation.template_label(one['fill']) in expected[2 * at + 1] for at, one in enumerate(carried)))
+        view = job_observation.job_view(document, job)
+        snapshot = job_viewer.read_snapshot(json.dumps(document).encode(), received_at=1000.0)
+        detail = [line.strip() for line in job_viewer.render_detail(snapshot, self.JOB_ID, now=1000.0)]
+        _word, reason = job_status.run_words(document, {self.JOB_ID})[self.JOB_ID]
+        decided = job_observation.action_facts(job_observation.owed_actions(document, job))
+        for name, lines in (('status', [fact for phase in view['phases'] for fact in phase['facts']]), ('detail', detail),
+                            ('job decisions', decided)):
+            for line in expected:
+                self.assertEqual(lines.count(line), 1, (name, line, lines))
+        for line in expected:
+            self.assertEqual(reason.count('; ' + line), 1, (line, reason))
+        # ... and the diagnostics export carries them.
+        row = next(one for one in attempt_diagnostics.rows_of(json.dumps(document).encode())
+                   if one['stage']['stage_id']['value'] == PHASE)
+        self.assertEqual([one['command'] for one in row['exits']], commands)
+
+
 class LoggedRefusalSecretBoundary(unittest.TestCase):
     """The logged line carries the record's message only past the secret boundary."""
 
@@ -133,6 +214,21 @@ class LoggedRefusalSecretBoundary(unittest.TestCase):
         self.assertNotIn(secret, said)
         self.assertIn('message withheld by the secret boundary', said)
         self.assertEqual(len(said.splitlines()), 1)
+
+    def test_a_recorded_exit_is_logged_whole_after_the_line_and_a_malformed_one_is_not(self):
+        from baton_v12 import exits
+        from tools import command_errors
+        held = [exits.exit('cancel', ['baton-v12-stack', 'job', 'cancel', 'job-a', '--reason', 'x' * 3000], 'cancel it')]
+        said = self.said({'kind': 'refusal', 'category': 'integrity', 'code': 'limit', 'message': 'over', 'exits': held})
+        lines = said.splitlines()
+        self.assertEqual(lines[1:], command_errors.exit_lines(exits.attach(type('Held', (), {})(), held)))
+        self.assertTrue(lines[2].endswith(shlex.join(held[0]['command'])))  # never cut, whatever its length
+        # Near miss: an exit whose command is not an argv is no remedy; only the refusal line is logged.
+        said = self.said({'kind': 'refusal', 'category': 'integrity', 'code': 'limit', 'message': 'over',
+                          'exits': [dict(held[0], command='job cancel')]})
+        self.assertEqual(len(said.splitlines()), 1)
+        from baton_v12 import command_line
+        self.assertEqual(command_errors.MAX_DIAGNOSTIC, command_line.MAX_LINE)
 
     def test_a_multiline_message_stays_one_line_and_a_missing_record_logs_nothing(self):
         said = self.said({'kind': 'refusal', 'category': 'integrity', 'code': 'path',

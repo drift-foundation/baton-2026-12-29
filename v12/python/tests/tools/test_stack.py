@@ -622,7 +622,9 @@ class Publication(Fixture):
         from baton_v12 import durable
         self.assertEqual([target for _, target in seen], ["status.json"])
         self.assertTrue(durable.is_staging(seen[0][0]), seen)
-        self.assertEqual(json.loads(stack.snapshot_path(self.root).read_bytes()), {"jobs": []})
+        published = json.loads(stack.snapshot_path(self.root).read_bytes())
+        self.assertIs(type(published.pop("read_started_ns")), int, "0C6: the read's start is published beside it")
+        self.assertEqual(published, {"jobs": []})
 
     def test_a_failed_status_leaves_the_previous_snapshot_in_place(self):
         stack.snapshot_path(self.root).write_text(json.dumps({"jobs": ["previous"]}))
@@ -654,7 +656,9 @@ class Publication(Fixture):
         # waits a cycle); the one held at the end is stopped.
         self.assertEqual(len(started), 2)
         self.assertEqual([one.stopped for one in started], [False, True])
-        self.assertEqual(json.loads(stack.snapshot_path(self.root).read_bytes()), {"jobs": []})
+        published = json.loads(stack.snapshot_path(self.root).read_bytes())
+        self.assertIs(type(published.pop("read_started_ns")), int)
+        self.assertEqual(published, {"jobs": []})
 
     def test_the_publisher_observes_read_only(self):
         """It reads with the OBSERVING factory, never the serving one."""
@@ -2949,8 +2953,10 @@ class TheReRenderEqualsAFullReadAtTheSameInstant(_PublisherStores):
         expected, _archived = job_archive.split(json.loads(self.full_read("2026-12-14T18:04:00.000Z")))
         expected = json.loads(job_archive.compact(expected))
         for document in (rendered, expected):
-            # The publisher's own mark of the stores, set beside the read.
+            # The publisher's own mark of the stores, set beside the read; 0C6: and the instant its read started,
+            # which a re-render keeps (it is not a new read, so it answers no later fresh-read request).
             document.pop("data_version", None)
+            document.pop("read_started_ns", None)
         self.assertIsNotNone(rendered["jobs"][0]["control"], "the fixture Job is controlled")
         self.assertEqual(rendered, expected)
 
@@ -2969,6 +2975,71 @@ class _FakeRead:
 
     def stop(self):
         self.stopped = True
+
+
+class AManualBudgetExpiresWithNoStoreWrite(_PublisherStores):
+    """0C6 r5 (owner 2026-12-25): a MANUAL Job's selected phase charges its budget by the clock, so it turns BUDGET
+    EXHAUSTED at its deadline with no store write. The publisher never re-renders a MANUAL Job (whichever member,
+    `mode` or `control_mode`, says so), and both plain `status` and `--until-change` show the expiry after the next
+    publication. NOT A SIMULATION of the read: the publisher's child is the real shared status read
+    (`job_status.read`) over real stores at the cycle's instant; only the child process is replaced by that call."""
+
+    def setUp(self):
+        super().setUp()
+        from tests.job_manager import fixtures
+        from baton_v12.job_manager import manual
+        jobs = fixtures.JobStore.open(self.jobs_path, authority_uuid=fixtures.UUID, incarnation="manual", clock=lambda: fixtures.NOW)
+        self.addCleanup(jobs.close)
+        fixtures.admitted_manual(jobs, "research", {"scope": ["docs"], "wall_seconds": 20})
+        manual.add_phase(jobs, "research", "routing", {
+            "kind": "research", "statement": "Inspect the scoped findings.", "scope": ["docs/routing"], "depends_on": [],
+            "work_id": "work-routing", "profile_name": "researcher", "profile_digest": "sha256:" + "a" * 64,
+            "input_digest": "sha256:" + "b" * 64, "policy_digest": "sha256:" + "c" * 64})
+        manual.start_phase(jobs, "research", "routing")          # selected at NOW: the deadline is NOW + 20 s
+
+    def child(self, *_args, **_kwargs):
+        from tools import job_status
+        self.reads.append(self.instants[-1])
+        document = job_status.read(self.settings, clock=lambda: self.instants[-1])
+        return subprocess.CompletedProcess([], 0, stdout=json.dumps(document), stderr="")
+
+    @staticmethod
+    def at(seconds):
+        from tests.job_manager.test_job_control import at
+        return at(seconds)
+
+    def word(self, document):
+        from tools import status_wait, job_viewer
+        return status_wait.facts(job_viewer.read_snapshot(document, received_at=0.0))[0]["work-routing"]["status"]
+
+    def test_plain_status_and_until_change_show_the_expiry_after_the_next_publication(self):
+        from tools import status_wait
+        before = self.cycle(at=self.at(5))
+        self.assertEqual(self.word(before), "QUEUED")
+        self.cycle(at=self.at(10))
+        self.assertEqual(len(self.reads), 2, "a MANUAL Job is read every cycle, never re-rendered")
+        # --until-change, through `stack.main`: it wakes on the next publication.
+        out, codes = io.StringIO(), []
+        with mock.patch.object(status_wait, "POLL_SECONDS", 0.01):
+            watcher = threading.Thread(target=lambda: codes.append(stack.main(
+                ["--root", str(self.root), "status", "--until-change", "--timeout", "20"], stream=out,
+                environ={"PATH": os.environ.get("PATH", "")})))
+            watcher.start()
+            time.sleep(0.3)
+            self.cycle(at=self.at(25))                          # past the deadline; nothing was written
+            watcher.join(20)
+        self.assertEqual((codes, out.getvalue()), ([0], "work-routing: QUEUED -> BUDGET EXHAUSTED\n"))
+        # plain `status --json`: its request is answered by the next full read, never by the reader it holds.
+        printed, lives = io.StringIO(), []
+        with mock.patch.object(stack, "publisher_may_run", return_value=True):
+            caller = threading.Thread(target=lambda: stack.status(self.root, stream=printed, environ={}, as_json=True,
+                                                                  reader=lambda: lives.append(1) or {}))
+            caller.start()
+            while not stack.requests_path(self.root).exists() or not os.listdir(stack.requests_path(self.root)):
+                time.sleep(0.01)
+            self.cycle(at=self.at(30))
+            caller.join(20)
+        self.assertEqual((self.word(json.loads(printed.getvalue())), lives), ("BUDGET EXHAUSTED", []))
 
 
 class TheFullReadRunsBesideTheCycle(_PublisherStores):
@@ -3023,6 +3094,49 @@ class TheFullReadRunsBesideTheCycle(_PublisherStores):
         document = self.step()
         self.assertEqual(self.age(document), 0.0, "unchanged while it ran: stamped now")
         return document
+
+    def probing(self, probe):
+        """SIMULATION: the fake read answers `probe(instant)` as the status its read judged -- a fact no store write
+        moves (an exchange file the observation reads, or a deadline the read compares with its instant)."""
+        def child():
+            done = _PublisherStores.child(self)
+            document = dict(json.loads(done.stdout), probe=probe(self.instants[-1]))
+            return subprocess.CompletedProcess([], 0, stdout=json.dumps(document), stderr="")
+        self.child = child
+
+    def test_0C6_concurrent_status_requests_are_answered_by_one_full_read_never_a_rerender(self):
+        """0C6 (owner 2026-12-25): an idle store is re-rendered, so an exchange-file-only change (ADMITTED -> IN
+        PROGRESS) would stay hidden; two plain `status` calls each leave a request (`fresh_publication`), the next cycle
+        starts ONE full read for both, and each is answered by the first publication whose read started after it."""
+        world = ["ADMITTED"]
+        self.probing(lambda _instant: world[0])
+        first = self.first_document()
+        self.assertEqual((self.step()["probe"], len(self.started)), ("ADMITTED", 1), "idle: re-rendered, not read")
+        world[0] = "IN PROGRESS"
+        self.assertEqual(self.step()["probe"], "ADMITTED", "no store write: a re-render cannot see it")
+        answers = []
+        with mock.patch.object(stack, "publisher_may_run", return_value=True):
+            callers = [threading.Thread(target=lambda: answers.append(stack.fresh_publication(self.root, timeout=30, poll=0.01)))
+                       for _ in range(2)]
+            for one in callers:
+                one.start()
+            while len(os.listdir(stack.requests_path(self.root))) < 2:
+                time.sleep(0.01)
+            self.assertTrue(self.publisher.pending())
+            self.assertEqual(self.publisher.pause(), stack.PUBLISH_FLOOR_SECONDS, "a request is taken up at the floor")
+            self.step()
+            self.assertEqual(len(self.started), 2, "one read for both requests")
+            self.assertFalse(self.publisher.pending(), "a read started after both answers both")
+            self.started[-1].finished = True
+            document = self.step()
+            for one in callers:
+                one.join(10)
+        self.assertEqual(answers, [True, True])
+        self.assertEqual(document["probe"], "IN PROGRESS")
+        self.assertGreater(stack.read_started(document), stack.read_started(first))
+        self.assertEqual(os.listdir(stack.requests_path(self.root)), [], "each caller removes its own request")
+        self.step()
+        self.assertEqual(len(self.started), 2, "answered: the cycle goes back to re-rendering")
 
     def test_a_slow_read_on_unchanged_marks_never_ages_the_document_past_one_cycle(self):
         first = self.first_document()

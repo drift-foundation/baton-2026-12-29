@@ -375,7 +375,7 @@ def _all_busy(store, workers):
             and not any(row["allocation_state"] == "recovery-required" and occupied(worker, row) for row in live for worker in workers))
 
 
-def observed(store, stage, excluded=None):
+def observed(store, stage, excluded=None, *, passed=None):
     """The WAITING observation of a ready stage a pause holds, or None.
 
     Round 3: also when unpaused candidates exist and every one is busy. The
@@ -394,12 +394,12 @@ def observed(store, stage, excluded=None):
         return None
     if admission_drain.drain_state(store)["open"] and not _underway(store, stage["job_id"]):
         return None
-    if excluded is None:
-        excluded = scheduler.recorded_exclusions(store, stage)
-    try:
-        _, _, eligible, _, tiering = scheduler._eligible_workers(store, stage, excluded)
-    except ContractRefusal:
+    # 0CM: PASSED is the request's one eligibility read (`scheduler.eligibility`), read here and never run again.
+    if passed is None:
+        passed = scheduler.eligibility(store, stage, excluded)
+    if "refusal" in passed:
         return None
+    _, _, eligible, _, tiering = passed["pass"]
     candidates = _candidates(store, stage, eligible, bool((tiering or {}).get("rebind")))
     holding = applying(store, paused)
     held = [worker["worker_id"] for worker in candidates or () if worker["worker_id"] in holding]

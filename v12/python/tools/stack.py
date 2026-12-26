@@ -109,6 +109,11 @@ PUBLISH_SECONDS = 5
 # once and the next one starts a floor later, so the published age stays
 # about one read time rather than a read time plus a whole interval.
 PUBLISH_FLOOR_SECONDS = 0.5
+# 0C6 (owner 2026-12-25): how long plain `status` waits for the publisher to publish a read that STARTED after its
+# request (`fresh_publication`) before it reads the stores itself and says so.
+FRESH_READ_SECONDS = 30.0
+# 0C6: with no publisher running, `status --until-change` reads the stores itself at most this often.
+LIVE_WATCH_SECONDS = 30.0
 # How long `start` waits for POSITIVE acknowledgement that the stack came up.
 # It has to cover a real composition: the manager opens the Job, control,
 # Authority and integration stores, mints and authorizes five sessions,
@@ -147,6 +152,42 @@ def _record(root, name):
 def snapshot_path(root):
     """The status document the publisher writes and the viewer reads."""
     return Path(root) / "status.json"
+
+
+def requests_path(root):
+    """0C6: where plain `status` leaves its fresh-read requests (`fresh_publication`), one file each, named by the
+    request's wall instant in nanoseconds; the publisher answers them all with one full read (`requested`)."""
+    return Path(root) / "status-requests"
+
+
+def requested(root):
+    """0C6: the latest pending fresh-read request instant (ns), or None. Unreadable names are not requests."""
+    try:
+        names = os.listdir(requests_path(root))
+    except OSError:
+        return None
+    instants = []
+    for name in names:
+        try:
+            instants.append(int(name.split("-")[0]))
+        except ValueError:
+            continue
+    return max(instants, default=None)
+
+
+def read_started(document):
+    """0C6: the wall instant (ns) the full read behind a published document started; re-renders keep it."""
+    found = document.get(READ_STARTED) if isinstance(document, dict) else None
+    return found if type(found) is int else None
+
+
+READ_STARTED = "read_started_ns"
+
+
+def answered(request, started):
+    """0C6: THE rule for a fresh-read request (wall ns): answered by a read that STARTED at or after it (`started`,
+    `read_started`); no request is answered, and a read with no known start answers none."""
+    return request is None or (started is not None and started >= request)
 
 
 def log_path(root, name):
@@ -589,10 +630,8 @@ def _reap(child):
 
 
 def _snapshot_mark(root):
-    try:
-        return snapshot_path(root).stat().st_mtime_ns
-    except OSError:
-        return None
+    from baton_v12 import durable
+    return durable.file_mark(snapshot_path(root))
 
 
 def acknowledged(record):
@@ -1320,7 +1359,7 @@ def _print_job_outcomes(published, stream):
         seen = work_views.view(published["document"], work)
         print("Job " + (seen["work_display"] + " " if seen.get("work_display") else "") + seen["job_name"] + " | "
               + seen["project_name"] + " | " + seen["team_name"] + ": " + seen["headline"], file=stream)
-        for line in job_observation.work_row_said(seen):  # 0B2: the model's sentence and its fix commands
+        for line in list(job_observation.work_row_said(seen)) + work_views.owed_lines(work):  # 0B2; 0C1: replies we owe
             print("  " + line, file=stream)
         if work_views.mail_of(work):
             print("  Mail: " + work_views.mail_words(work_views.mail_of(work)), file=stream)
@@ -1343,7 +1382,8 @@ def _print_job_outcomes(published, stream):
         row = job_viewer.run_row(published["document"], job, observed)
         print("Job " + (row["display"] + " " if row["display"] else "") + observed["job_name"] + " | " + observed["project_name"]
               + " | " + observed["team_name"] + ": " + row["words"], file=stream)
-        for line in row["detail"]:
+        # 0C1 (owner 2026-12-25): a reply we owe is an act due, among the Job's attention lines.
+        for line in list(row["detail"]) + work_views.owed_lines(works.get(job_archive.run_work(job))):
             print("  " + line, file=stream)
         if earlier.get(job.get("job_id")):
             print("  " + job_archive.earlier_line(earlier[job["job_id"]]), file=stream)
@@ -1383,10 +1423,13 @@ def _print_mail(member, stream):
     if not member:
         return
     from baton_v12 import mail
+    from baton_v12.job_manager import work_views
     words = ["team " + member["team"]] if member.get("team") else []
     if "for_us" in member:
-        words += ["%d for us in %d Job%s" % (member["for_us"], member["jobs"], "" if member["jobs"] == 1 else "s"),
-                  "%d waiting for other teams" % member["waiting"]]
+        words += ["%d for us in %d Job%s" % (member["for_us"], member["jobs"], "" if member["jobs"] == 1 else "s")]
+        # 0C1: of them, the replies we owe (reply-required, not answered yet); read or not.
+        words += [work_views.replies_owed_words(member["owed"])] if member.get("owed") else []
+        words += ["%d waiting for other teams" % member["waiting"]]
         if member["held_unhandled"]:
             words.append("%d Run%s held by mail it never handled" % (member["held_unhandled"], "" if member["held_unhandled"] == 1 else "s"))
     words += ["%d %s" % (member[key], name) for key, name in (("waiting_intake", "waiting intake"), ("bad", "bad"),
@@ -1396,8 +1439,53 @@ def _print_mail(member, stream):
     print("mail       " + "; ".join(words), file=stream)
 
 
+def fresh_publication(root, *, timeout=FRESH_READ_SECONDS, clock=time.monotonic, sleep=time.sleep, poll=0.1):
+    """0C6 (owner 2026-12-25, ONE READER PER INSTANCE): leave a fresh-read request and wait until the publisher
+    publishes a document whose full read STARTED after it (`read_started`) -- every input and every clock-judged fact
+    as of then -- answering True; False when none came within `timeout` or the publisher stopped. Requests that
+    arrive together are answered by one read (`Publisher.pending`). Reads nothing but the published file, and only
+    when it changed."""
+    place = requests_path(root)
+    instant = time.time_ns()
+    mine = place / ("%d-%d" % (instant, os.getpid()))
+    try:
+        place.mkdir(exist_ok=True)
+        mine.touch(exist_ok=False)
+    except OSError:
+        return False
+    try:
+        deadline, seen = clock() + timeout, None
+        while True:
+            mark = _snapshot_mark(root)
+            if mark != seen:
+                seen = mark
+                try:
+                    started = read_started(json.loads(snapshot_path(root).read_bytes()))
+                except (OSError, ValueError):
+                    started = None
+                if answered(instant, started):
+                    return True
+            if clock() >= deadline or not publisher_may_run(root):
+                return False
+            sleep(poll)
+    finally:
+        try:
+            mine.unlink()
+        except OSError:
+            pass
+
+
 def status(root, *, stream=sys.stdout, environ=None, now=None, reader=None, as_json=False, project=None, archive="visible", retired=None,
-           for_us=False):
+           for_us=False, fresh_seconds=FRESH_READ_SECONDS):
+    # 0C6 (owner 2026-12-25): while a publisher may run and has published, `status` and `--json` print the first
+    # publication whose read started after this call (`fresh_publication`) -- exact, and N callers cost one read; with
+    # no publisher, nothing published yet, or no answer in time (said on one line), this call reads the stores itself.
+    if reader is not None and publisher_may_run(root) and snapshot_path(root).exists():
+        if fresh_publication(root, timeout=fresh_seconds):
+            reader = None
+        else:
+            print("status: the publisher did not publish a fresh read within %g s; this is this command's own live read"
+                  % fresh_seconds, file=sys.stderr if as_json else stream)
     answer, snapshot_read = _status_observation(root, now=now, environ=environ)
     if reader is not None:
         # 08B: a live read prints what the publisher would publish: each Job objective as its summary.
@@ -1469,12 +1557,25 @@ def status(root, *, stream=sys.stdout, environ=None, now=None, reader=None, as_j
 def _until_change(root, taken, environ, stream):
     """0AX: `status --until-change [--timeout S]` over the source the TUI reads (`job_status.source`: the published
     snapshot, a live read only when no publisher runs; with --snapshot or without an instance configuration, the snapshot
-    file). `--timeout` alone implies the wait; `--for-us` watches only the Jobs with new mail for us."""
+    file). `--timeout` alone implies the wait; `--for-us` watches only the Jobs with new mail for us.
+    0C6 (owner 2026-12-25, one reader per instance): while it reads the published file it wakes on each NEW publication
+    (`_snapshot_mark`) and reads nothing in between -- the publisher is the one full reader, however many wait."""
     from tools import job_status, job_viewer, status_wait
-    if not taken.snapshot and any(environ.get(name) for name in REQUIRED):
+    live = not taken.snapshot and any(environ.get(name) for name in REQUIRED)
+    if live:
         source = job_status.source(configured(environ), published=snapshot_path(root), publisher=lambda: publisher_may_run(root))
     else:
         source = job_viewer._source_from(snapshot_path(root))
+    last = []
+
+    def mark():
+        if not live or publisher_may_run(root):
+            return _snapshot_mark(root)
+        # 0C6: no publisher: the same live reading stands until `LIVE_WATCH_SECONDS` after the last one.
+        if not last or time.monotonic() - last[-1] >= LIVE_WATCH_SECONDS:
+            last.append(time.monotonic())
+        return ("live", last[-1])
+    source.mark = mark
     try:
         return status_wait.wait(source, timeout=taken.timeout, as_json=taken.json, project=taken.project, archive=taken.archive,
                                 for_us=taken.for_us, stream=stream)
@@ -1595,7 +1696,7 @@ class PublisherGate:
         held = self._cached
         if held is None or marks is None or marks != held["marks"]:
             return False
-        if any(job.get("control_mode") == "MANUAL" for job in held["live"].get("jobs") or ()
+        if any("MANUAL" in (job.get("control_mode"), job.get("mode")) for job in held["live"].get("jobs") or ()
                if isinstance(job, dict)):
             return False
         return not self._live(settings["BATON_V12_CONTROL_STORE"])
@@ -1708,12 +1809,13 @@ def publish_once(root, settings, *, runner=subprocess.run, environ=None, gate=No
         # 047c: READ BEFORE THE READ, so a commit landing during it moves the
         # live mark past this one and the next cycle reads again.
         marks = _gate_marks(gate, settings)
-        if gate.reusable(marks, settings):
+        if gate.reusable(marks, settings) and not _unanswered(root, gate):
             job_archive.write_live(snapshot_path(root), gate.render(settings))
             return True
+    started = time.time_ns()                    # 0C6: BEFORE the read, so a request after it is not answered by it
     done = runner(command, cwd=str(DISTRIBUTION), env=child_environment(environ),
                   capture_output=True, text=True)
-    return _land(root, done, gate, marks)
+    return _land(root, done, gate, marks, started)
 
 
 def _status_command(settings):
@@ -1739,7 +1841,12 @@ def _status_command(settings):
         "--observe", "tools.stage_execution:observing_factory"] + catalog_args)
 
 
-def _land(root, done, gate, marks):
+def _unanswered(root, gate):
+    """0C6: a fresh-read request newer than the read behind the cached document (`requested`, `read_started`)."""
+    return not answered(requested(root), read_started(gate._cached["live"]) if gate._cached is not None else None)
+
+
+def _land(root, done, gate, marks, started=None):
     """Publish one finished full read, derived at `marks` (read before it began)."""
     from baton_v12.job_manager import job_archive
     if done.returncode != 0:
@@ -1765,6 +1872,8 @@ def _land(root, done, gate, marks):
         return False
     if gate is not None and marks is not None:
         document["data_version"] = _published_mark(marks)
+    if started is not None:
+        document[READ_STARTED] = started        # 0C6: what plain `status` waits for (`fresh_publication`)
     live, _archived = job_archive.publish(snapshot_path(root), document)
     if gate is not None:
         gate.remember(marks, live)
@@ -2014,14 +2123,19 @@ class Publisher:
         self._was_retry = False
         self.read = None
         self._read_marks = self._read_at = None
+        self._read_started = self._landing = None   # 0C6: wall ns the latest read started (`pending`)
 
     def _due(self):
         return (self._read_at is None or self._retry_failed
                 or self.gate._monotonic() - self._read_at >= self.interval - 1e-9)
 
+    def pending(self):
+        """0C6: a fresh-read request newer than the latest read's start: the next read starts now, never a re-render."""
+        return not answered(requested(self.root), self._read_started)
+
     def pause(self):
         """How long the loop sleeps before the next cycle."""
-        return self.floor if self.read is not None or self.eager else self.interval
+        return self.floor if self.read is not None or self.eager or self.pending() else self.interval
 
     def _rerender(self):
         """Write the cached document re-rendered now, at most once per interval."""
@@ -2038,7 +2152,7 @@ class Publisher:
         answer = self._cycle(gate, marks)
         # Every document needs a read (a live runtime, a MANUAL Job, a
         # pending change): cycle at the floor so the next read starts soon.
-        self.eager = gate._cached is None or not gate.current(marks, self.settings)
+        self.eager = gate._cached is None or not gate.current(marks, self.settings) or self.pending()
         return answer
 
     def _cycle(self, gate, marks):
@@ -2052,7 +2166,7 @@ class Publisher:
         retry = False
         if self.read is not None and self.read.done():
             finished, read_marks, self.read = self.read, self._read_marks, None
-            landed = _land(self.root, finished.result(), gate, read_marks)
+            landed = _land(self.root, finished.result(), gate, read_marks, self._landing)
             if landed:
                 self._written = gate._monotonic()
             if landed and marks == read_marks:
@@ -2073,10 +2187,11 @@ class Publisher:
                     self._rerender()
                 return True
         if self.read is None:
-            if not self._retry_failed and gate.reusable(marks, self.settings):
+            fresh = self.pending()
+            if not fresh and not self._retry_failed and gate.reusable(marks, self.settings):
                 self._rerender()
                 return True
-            if not self._due():
+            if not fresh and not self._due():
                 # 04B review: live stores commit constantly, so "read again
                 # now" would read back to back (a core). The next read starts
                 # at the LATER of the previous read's start + `interval` and
@@ -2089,6 +2204,7 @@ class Publisher:
                 return False
             self._was_retry, self._retry_failed = self._retry_failed, False
             self._read_marks, self._read_at = marks, gate._monotonic()
+            self._read_started = self._landing = time.time_ns()
             self.read = self._start(command, cwd=str(DISTRIBUTION), env=child_environment(self.environ))
         if self._restampable(marks):
             self._rerender()
@@ -2191,7 +2307,14 @@ def publish(root, *, environ=None, interval=PUBLISH_SECONDS, should_continue=Non
             publisher.cycle()
             if not should_continue():
                 break
-            sleep(publisher.pause())
+            # 0C6: in floor-sized steps, so a fresh-read request is taken up within a floor, not an interval.
+            pause = publisher.pause()
+            while True:
+                step = min(pause, publisher.floor)
+                sleep(step)
+                pause -= step
+                if pause <= 0 or not should_continue() or publisher.pending():
+                    break
     finally:
         # 048: a running read is stopped and reaped before the publisher exits.
         publisher.close()

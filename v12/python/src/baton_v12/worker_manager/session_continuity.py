@@ -90,8 +90,16 @@ ABANDON_MEMBERS = ("schema", "attempt_id", "requested", "reason", "declaration",
 DISCARDED = "resume discarded: "
 # A decided resume whose preparing manager is PROVED ended before the attempt started (`abandon_interrupted`).
 # Job 0AE: never read from a worker's ledger -- an unanswered invocation start proves no restart (a worker can
-# return without logging an invocation). Stopgap until Job 05T reconciles such an attempt itself.
-INTERRUPTED = "interrupted by restart"
+# return without logging an invocation). Job 05T/0AC: nothing of its session was used, so it is NOT discarded:
+# the attempt ends never started and its successor re-decides the resume over the same source (`decide`).
+INTERRUPTED = "not started before a restart"
+# Job 05T (copilot rule, round 3): a resumed attempt whose worker was restarted inside its turn -- a receipt and no
+# terminal, and Docker reports its container exited or gone, with no stop ever requested -- ends with this reason
+# (`abandon_lost`) through the one failed-resume ending, and its successor resumes the same session.
+LOST = "resume interrupted"
+# The declaration of those two endings: the session is kept for the next attempt, never "resume discarded".
+KEPT = "resume kept for the next attempt: "
+KEPT_REASONS = (INTERRUPTED, LOST)
 # Job 0AE: a decided resume whose worker completed its turn(s) and wrote no outcome line. It dispatched no resume
 # (no probe), so it ran the fresh vector: a fresh attempt whose results are kept; context reuse just did not happen.
 UNREPORTED = "the worker reported no resume outcome"
@@ -347,6 +355,26 @@ NOT_RESUMED = "context not resumed"
 WORKER_CHANGED = "worker changed"
 # Neither a line restore nor an attachment ending undoes this attempt's failed resume.
 UNDOABLE = "a failed resume of this attempt could not be undone"
+# Job 0BS (DESIGN "Context reuse"): the owner's Start said otherwise (`run start-phase --fresh-session`).
+OWNER_FRESH = "owner chose a fresh session"
+# Job 0BS: a session whose last turn ended in a provider fault is not resumed (`model_attribution.provider_fault`).
+PROVIDER_FAULT = "previous turn ended in a provider fault"
+
+
+def _fault(control, attempt, settled):
+    """Job 0BS: why the attempt's last provider turn ended in a provider fault, as the decision's whole reason, or
+    None. The host's reading of its provider output (`model_attribution.provider_fault`), else a turn, repair or
+    inbox catch-up its settled session record says the worker saw fail -- a catch-up the provider faulted or rerouted
+    ends the attempt before any attribution of it is recorded, while the record keeps the turn's earlier session.
+    Bounded to the settled record's reason bound (`_reason`), so status shows it whole."""
+    found = model_attribution.provider_fault(control, attempt)
+    last = next((one for one in reversed(settled["invocations"]) if one["kind"] != "probe"), None) if settled else None
+    if found is None and last is not None and not (last["completed"] and last["ok"]):
+        found = "the " + last["kind"] + " invocation failed" + (
+            " (exit " + str(last["status"]) + ")" if last["status"] not in (None, 0) else "")
+    if found is None:
+        return None
+    return PROVIDER_FAULT + " (" + found[:200 - len(PROVIDER_FAULT) - 3] + ")"
 
 
 def _unproved_reason(check, detail):
@@ -387,29 +415,40 @@ def decide(control, *, delivery, phase, names, home_root=None, excluded=(), froz
     previous = earlier[-1] if earlier else None
     if previous is None:
         return _write(control, DECISION_KIND, attempt, _fresh(document, "first attempt"))
+    # Job 05T/0AC: an attempt whose decided resume ended NEVER STARTED (its manager stopped or died before
+    # starting it) used nothing of the session, so its successor is decided over the same source it was.
+    previous = _kept_source(control, previous) or previous
     document["from_attempt"] = previous
     if frozen is not None:
         # Review r3 F1: this Run's allowances cannot pay for a discarded
         # resume AND its fresh successor, so it is never offered one. Design
-        # K: nor is an attempt whose line could not be put back.
-        return _write(control, DECISION_KIND, attempt, _fresh(document, frozen))
+        # K: nor is an attempt whose line could not be put back. Job 0BS: a
+        # provider fault is named first (a first writer's retry is fresh for
+        # both); only the owner's own choice outranks it.
+        fault = None if frozen == OWNER_FRESH or abandoned_of(control, previous) is not None else _fault(
+            control, previous, settle(control, previous))
+        return _write(control, DECISION_KIND, attempt, _fresh(document, fault or frozen))
     selected = model_attribution.selection_of(control, previous)
     if selected is None:
-        # Round 9: an attempt ended before it started (its resume was
-        # interrupted by a manager restart) has no selection; its own
-        # abandonment says why the successor is fresh.
+        # Round 9: an attempt ended before it started has no selection; its
+        # own abandonment, if any, says why the successor is fresh (one whose
+        # kept resume never started was passed over by `_kept_source`).
         abandoned = abandoned_of(control, previous)
         return _write(control, DECISION_KIND, attempt, _fresh(
             document, abandoned["declaration"] if abandoned is not None else "previous attempt had no provider selection"))
     source = selected["delivery"]["home_identity"]
     document["from_worker"] = source["worker_id"]
     settled = settle(control, previous)
+    session = settled["session_id"] if settled is not None else None
     source_provider = selected["delivery"]["contract"]["selection"]["provider"]
     if source["worker_id"] != worker:
         # Before any HOME is opened: the source HOME is another worker's.
         reason = WORKER_CHANGED + " (" + source["worker_id"] + " to " + worker + ")"
     elif source_provider != provider:
         reason = "different vendor (" + source_provider + " to " + provider + ")"
+    elif kept(abandoned_of(control, previous)):
+        # Job 05T: its turn was interrupted by a worker restart; its session is resumed again from its own HOME.
+        reason, session = None, requested_of(control, previous)
     elif settled is None:
         reason = "previous attempt has not settled"
     elif abandoned_of(control, previous) is not None:
@@ -419,6 +458,9 @@ def decide(control, *, delivery, phase, names, home_root=None, excluded=(), froz
     elif settled["outcome"] == "discarded":
         # Never a second try: the successor of a discarded resume is fresh.
         reason = DISCARDED + (settled["reason"] or "the resumed turn failed")
+    elif (fault := _fault(control, previous, settled)) is not None:
+        # Job 0BS: a conversation whose last turn the provider faulted is not continued; the fault is named.
+        reason = fault
     elif settled["session_id"] is None:
         reason = "previous attempt settled no provider session"
     else:
@@ -434,7 +476,7 @@ def decide(control, *, delivery, phase, names, home_root=None, excluded=(), froz
         if root is None or root != home_root:
             raise provider_home.TranscriptUnproved("source HOME", "the source HOME is not under this manager's HOME root")
         found = provider_home._transcript_digest(
-            root, source, provider=provider, session_id=settled["session_id"], holder=previous,
+            root, source, provider=provider, session_id=session, holder=previous,
             previous_runtime=lambda holder: provider_home_cessation_of(control, holder), excluded=excluded)
     except provider_home.TranscriptUnproved as failed:
         return _write(control, DECISION_KIND, attempt, _fresh(document, _unproved_reason(failed.check, str(failed))))
@@ -442,8 +484,18 @@ def decide(control, *, delivery, phase, names, home_root=None, excluded=(), froz
         return _write(control, DECISION_KIND, attempt, _fresh(document, _unproved_reason("source HOME", str(failed) or type(failed).__name__)))
     if reserve is not None and not reserve():
         return _write(control, DECISION_KIND, attempt, _fresh(document, "allowance frozen before 05K"))
-    document.update(mode="resume", session_id=settled["session_id"], transcript_digest=found)
+    document.update(mode="resume", session_id=session, transcript_digest=found)
     return _write(control, DECISION_KIND, attempt, document)
+
+
+def _kept_source(control, attempt):
+    """Job 05T/0AC: the source attempt a never-started interrupted resume was decided over, or None. Only for an
+    attempt this manager ended with `abandon_interrupted` and that never selected a provider (it never started);
+    its own decision names the source, which a chain of such endings keeps naming."""
+    if not kept(abandoned_of(control, attempt)) or model_attribution.selection_of(control, attempt) is not None:
+        return None
+    decision = decision_of(control, attempt)
+    return decision["from_attempt"] if decision is not None and decision["mode"] == "resume" else None
 
 
 def decision_of(control, attempt):
@@ -464,7 +516,10 @@ def unrestorable(control, attempt, generation):
     which returns a CORRECTION's line to the frozen checkpoint the correction
     was based on. So only an attempt whose line writer is based on a frozen
     checkpoint that a changes-requested verdict sent back is offered a
-    resume. A first writer (nothing reviewed to return to) runs fresh.
+    resume. 0CL: so is one an owner Start returned to the frozen checkpoint
+    after a settled review (rejected or changes-requested): the same
+    correction (`review_cycles.correction_basis`). A first writer (nothing
+    reviewed to return to) runs fresh.
 
     A REVIEW writes no line (owner ruling 2026-12-24: it resumes like any
     stage): an attempt attached as the reviewer of a frozen checkpoint, read
@@ -480,12 +535,11 @@ def unrestorable(control, attempt, generation):
             return UNDOABLE
         if writer["state"] != "active" or writer["based_checkpoint_id"] is None:
             return "no reviewed checkpoint to restore the line to"
-        verdict = review_cycles.current_verdict(control, writer["based_checkpoint_id"])
+        # 0CL: the review's own correction round and an owner Start after a settled review are one class.
+        basis = review_cycles.correction_basis(control, writer["based_checkpoint_id"], writer["line_id"])
     except ContractRefusal:
         return "the line's reviewed checkpoint could not be proved"
-    if verdict is None or verdict["disposition"] != "changes-requested" or verdict["line_id"] != writer["line_id"]:
-        return "no reviewed checkpoint to restore the line to"
-    return None
+    return "no reviewed checkpoint to restore the line to" if basis is None else None
 
 
 def reads_only(control, attempt, generation):
@@ -617,16 +671,30 @@ def preparer_of(control, attempt, ordinal):
 
 def abandon_interrupted(control, attempt):
     """Round 9 (review r8 item 4; owner ruling 2026-12-16, split): the
-    abandonment record of an attempt that was DECIDED to resume and whose
-    manager died before it started, or None for an attempt decided no
-    resume. Until Job 05T reconciles such an attempt itself it is ended and
-    the next attempt runs fresh; the reason is `INTERRUPTED`, the same words
-    a resume interrupted inside its turn settles with.
+    ending record of an attempt that was DECIDED to resume and whose
+    manager died (or was stopped) before it started, or None for an attempt
+    decided no resume. Job 05T/0AC: nothing of the session was used, so the
+    resume is KEPT, not discarded: the attempt ends never started (reason
+    `INTERRUPTED`, declared `KEPT`) and its successor re-decides the resume
+    over the same source (`decide`, `_kept_source`).
 
     THE CALLER HOLDS THE PROOF and this only journals the decision: the
     attempt never started, and the manager process that was preparing it is
     proved ended (`StageComposition.resume_interrupted`). A replay answers
     the first record, whatever its reason."""
+    return _kept_record(control, attempt, INTERRUPTED, settled_of(control, attempt))
+
+
+def abandon_lost(control, attempt):
+    """Job 05T (copilot rule, round 3): the ending record of a DECIDED RESUME whose worker was restarted inside its
+    turn, or None for an attempt decided no resume. THE CALLER HOLDS THE PROOF (`StageComposition.resume_lost`):
+    its exchange holds the receipt and no terminal, Docker's answer is recorded as the runtime having ended, and no
+    stop was ever requested for it. Its session is KEPT: the failed-resume ending restores the line and the
+    successor resumes the same session (`decide`). A replay answers the first record."""
+    return _kept_record(control, attempt, LOST, settle(control, attempt))
+
+
+def _kept_record(control, attempt, reason, settled):
     held = abandoned_of(control, attempt)
     if held is not None:
         return held
@@ -635,8 +703,7 @@ def abandon_interrupted(control, attempt):
         return None
     return _write(control, ABANDON_KIND, attempt, {
         "schema": ABANDON_SCHEMA, "attempt_id": attempt, "requested": requested,
-        "reason": INTERRUPTED, "declaration": DISCARDED + INTERRUPTED,
-        "session_record_digest": digest(settled_of(control, attempt))})
+        "reason": reason, "declaration": KEPT + reason, "session_record_digest": digest(settled)})
 
 
 REJECTED = "the resumed turn's model attribution was not accepted by the host ("
@@ -763,6 +830,12 @@ def abandon_rejected(control, attempt, generation, workspace=None):
         "session_record_digest": digest(settled)})
 
 
+def kept(held):
+    """Whether an ending record is the manager's own never-started KEPT ending (`abandon_interrupted`): decided by its
+    declaration, which only that act writes, never by a reason text a worker's ledger could also carry."""
+    return held is not None and held["reason"] in KEPT_REASONS and held["declaration"] == KEPT + held["reason"]
+
+
 def abandoned_of(control, attempt):
     """The manager-made abandonment record of this attempt, or None. A
     present record that is not this manager's whole document refuses."""
@@ -771,7 +844,8 @@ def abandoned_of(control, attempt):
         return None
     if type(held) is not dict or set(held) != set(ABANDON_MEMBERS) or held["schema"] != ABANDON_SCHEMA \
             or held["attempt_id"] != attempt or _reason(held["reason"]) != held["reason"] \
-            or held["declaration"] != DISCARDED + held["reason"]:
+            or held["declaration"] not in (DISCARDED + held["reason"], KEPT + held["reason"]) \
+            or (held["declaration"] == KEPT + held["reason"] and held["reason"] not in KEPT_REASONS):
         raise ContractRefusal("integrity", "schema", "provider resume abandonment record disagrees")
     return held
 
@@ -869,12 +943,14 @@ def _label_of(control, attempt):
             "attempt_id", "phase", "worker_id", "requested", "carried_from", "outcome", "reason",
             "session_id", "usage", "usage_state", "cost_microusd", "cost_state", "elapsed_ms",
             "elapsed_state", "turns")}
-        if label["outcome"] == "resumed":
+        abandoned = abandoned_of(control, attempt)
+        if kept(abandoned):
+            # Job 05T: its turn was interrupted by a worker restart; its session is resumed by the next attempt.
+            label.update(outcome="kept", reason=abandoned["reason"], session_id=None)
+        elif label["outcome"] == "resumed" and abandoned is not None:
             # Round 9: a proved resume this manager then discarded (its
             # attribution was not accepted by the host) is labelled as that.
-            abandoned = abandoned_of(control, attempt)
-            if abandoned is not None:
-                label.update(outcome="discarded", reason=abandoned["reason"], session_id=None)
+            label.update(outcome="discarded", reason=abandoned["reason"], session_id=None)
         return label
     decision = decision_of(control, attempt)
     if decision is None:
@@ -886,12 +962,12 @@ def _label_of(control, attempt):
             "cost_state": "unavailable", "elapsed_ms": None, "elapsed_state": "unavailable", "turns": None}
     if decision["mode"] == "fresh":
         return dict(base, requested=None, carried_from=None, outcome="fresh", reason=decision["reason"])
-    # Round 9: a decided resume this manager ended before it settled (it was
-    # interrupted by a restart before it started) is labelled as that.
+    # Round 9: a decided resume this manager ended before it settled is labelled as that; Job 05T/0AC: one
+    # that never started is `kept` (its successor resumes the session), never discarded.
     abandoned = abandoned_of(control, attempt)
     return dict(base, requested=decision["session_id"],
                 carried_from=decision["from_worker"] if decision["carry"] else None,
-                outcome="requested" if abandoned is None else "discarded",
+                outcome="requested" if abandoned is None else "kept" if kept(abandoned) else "discarded",
                 reason=None if abandoned is None else abandoned["reason"])
 
 

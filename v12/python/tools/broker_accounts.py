@@ -26,6 +26,7 @@ No output names a token value. See docs/BROKER-ACCOUNTS.md.
 """
 
 import argparse
+import collections
 import fcntl
 import json
 import os
@@ -58,11 +59,13 @@ PROVIDERS = {
     "claude": {"file": ".credentials.json", "format": credential_broker.CLAUDE_FORMAT,
                "endpoint": "https://platform.claude.com/v1/oauth/token",
                "client_id": "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
-               "env": "CLAUDE_CONFIG_DIR", "login": ("claude", "auth", "login")},
+               "env": "CLAUDE_CONFIG_DIR", "login": ("claude", "auth", "login"),
+               "holder": "claudeAiOauth", "refresh": "refreshToken", "api_key": None},
     "codex": {"file": "auth.json", "format": credential_broker.CODEX_FORMAT,
               "endpoint": "https://auth.openai.com/oauth/token",
               "client_id": "app_EMoamEEZ73f0CkXaXp7hrann",
-              "env": "CODEX_HOME", "login": ("codex", "login", "--device-auth")},
+              "env": "CODEX_HOME", "login": ("codex", "login", "--device-auth"),
+              "holder": "tokens", "refresh": "refresh_token", "api_key": "OPENAI_API_KEY"},
 }
 
 
@@ -80,6 +83,55 @@ def _present(path):
     except FileNotFoundError:
         return False
     return True
+
+
+# 0CA: what one saved login says: `state` None (a well-formed login object), REQUIRED (none saved) or UNREADABLE;
+# `why`; the `failure` behind UNREADABLE; the validated non-empty `refresh_token` and `api_key` (None when absent).
+LoginFacts = collections.namedtuple("LoginFacts", "state why failure refresh_token api_key", defaults=(None, None, None, None))
+
+
+def _cannot_inspect(failure, path):
+    return "cannot inspect " + (failure.filename or str(path)) + ": " + (failure.strerror or type(failure).__name__)
+
+
+def login_facts(data, provider):
+    """0CA: THE one validation of a parsed login document for `provider` and the one place its fields are
+    selected. Anything but a well-formed login object -- not an object, or a login field of the wrong type --
+    is UNREADABLE. Absent or null fields are well-formed: a lapse, or a Codex API-key-only login (`tokens` null).
+    An invalid field never discards a valid one: an UNREADABLE login still carries every field it validated
+    (notably the refresh token, which `login_one` compares a new login against)."""
+    spec = PROVIDERS[provider]
+    if not isinstance(data, dict):
+        return LoginFacts(UNREADABLE, "not a JSON object", ValueError("not a JSON object"))
+    holder = data.get(spec["holder"])
+    found, invalid = {}, []
+    if holder is not None and not isinstance(holder, dict):
+        invalid.append(spec["holder"] + " is not a JSON object")
+    for field, name, value in (("refresh_token", spec["holder"] + "." + spec["refresh"], holder.get(spec["refresh"]) if isinstance(holder, dict) else None),
+                               ("api_key", spec["api_key"], data.get(spec["api_key"]) if spec["api_key"] else None)):
+        if value is not None and not isinstance(value, str):
+            invalid.append(name + " is not a string")
+        else:
+            found[field] = value or None
+    if invalid:
+        return LoginFacts(UNREADABLE, invalid[0], ValueError(invalid[0]), **found)
+    return LoginFacts(None, **found)
+
+
+def read_login(path, provider):
+    """0CA: THE one reader of a saved login file: absent is REQUIRED; a file that cannot be inspected, is not
+    unambiguous JSON (duplicate members are refused as the broker refuses them, `credential_broker._unique`) or
+    is no well-formed login object (`login_facts`) is UNREADABLE. Every decision path reads through here."""
+    try:
+        if not _present(path):
+            return LoginFacts(REQUIRED, "no saved login")
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle, object_pairs_hook=credential_broker._unique)
+    except OSError as failure:
+        return LoginFacts(UNREADABLE, _cannot_inspect(failure, path), failure)
+    except (ValueError, RecursionError) as failure:
+        return LoginFacts(UNREADABLE, "not valid JSON", ValueError(str(failure)))
+    return login_facts(data, provider)
 
 
 class Account:
@@ -112,40 +164,28 @@ class Account:
         guessed; a surviving in-flight marker and a recorded invalid_grant are known.
         A Codex API key alone is a login for an interactive home only: the broker refreshes
         ChatGPT tokens and refuses a source without them (`credential_broker._Codex.tokens`)."""
-        self.failure = None
+        self.failure = self.facts = None
         if self.mismatch:
             return MISMATCH, ("checked as " + self.provider + " but " + self.name + " is a " + self.mismatch
                               + " account; its " + self.spec["file"] + " is not this account's login")
+        # 0CA: the source is read and validated first (`read_login`); no marker or relogin record bypasses it.
+        facts = self.facts = read_login(self.source, self.provider)
+        if facts.state:
+            self.failure = facts.failure
+            return facts.state, facts.why
         try:
-            if not _present(self.source):
-                return REQUIRED, "no saved login"
-            with open(self.source, encoding="utf-8") as handle:
-                data = json.load(handle)
             if _present(self.marker) and (locked or self._marker_survives_lock()):
                 return REQUIRED, "in-flight marker present (RELOGIN)"
             if _present(self.relogin):
                 return REQUIRED, "refresh refused with invalid_grant"
         except OSError as failure:
             self.failure = failure
-            return UNREADABLE, "cannot inspect " + (failure.filename or self.source) + ": " + (failure.strerror or type(failure).__name__)
-        except ValueError as failure:
-            self.failure = failure
-            return UNREADABLE, "not valid JSON"
-        if not isinstance(data, dict):
-            self.failure = ValueError("not a JSON object")
-            return UNREADABLE, "not a JSON object"
-        holder = data.get("claudeAiOauth" if self.provider == "claude" else "tokens")
-        token = holder.get("refreshToken" if self.provider == "claude" else "refresh_token") if isinstance(holder, dict) else None
-        if isinstance(token, str) and token:
+            return UNREADABLE, _cannot_inspect(failure, self.source)
+        if facts.refresh_token:
             return None, None
-        if self.provider == "codex" and isinstance(data.get("OPENAI_API_KEY"), str) and data["OPENAI_API_KEY"]:
+        if facts.api_key:
             return (REQUIRED, "API key only; the broker needs a ChatGPT login with a refresh token") if broker else (None, None)
         return REQUIRED, "no refresh token"
-
-    def login_reason(self):
-        """Why a login is required, only when a lapse is established (see `login_state`)."""
-        state, why = self.login_state()
-        return why if state == REQUIRED else None
 
     def login_fix(self, state, *, selector=None, broker=True):
         """06Q: THE fix for `state`, labelled: "fix: `...`", "inspect: `...`" or "no fix command: why".
@@ -194,9 +234,10 @@ class Account:
         return "fix: `" + rename + shlex.join([sys.executable, os.path.abspath(__file__), "--root", root, "login", name,
                                                *(["--force", name] if force else [])]) + "`"
 
-    def login_words(self, *, selector=None, broker=True):
-        """06Q: (state, the one status text every surface prints for this account's long-term login)."""
-        state, why = self.login_state(broker)
+    def login_words(self, *, selector=None, broker=True, decided=None):
+        """06Q: (state, the one status text every surface prints for this account's long-term login).
+        `decided`: the (state, why) this caller's `login_state` already returned, so the login is read once."""
+        state, why = decided or self.login_state(broker)
         if state is None:
             return None, "saved login present"
         head = ("LOGIN REQUIRED (" + why + ")" if state == REQUIRED else "PROVIDER MISMATCH (" + why + ")"
@@ -369,9 +410,10 @@ def cmd_refresh(accounts, args, now, refresher=None, opener=None, clock=None, *,
     failed = changed = 0
     print(f"refreshing for a {ceiling.seconds()}-second provider turn ({ceiling.said})")
     for account in accounts:
-        reason = account.login_reason()
-        if reason:
-            print(f"[{account.name}] skipped: needs login ({reason})")
+        # 0CA: the one login decision; an UNREADABLE or mismatched login is never refreshed, it needs its named fix.
+        state, why = account.login_state()
+        if state:
+            print(f"[{account.name}] skipped: " + (f"needs login ({why})" if state == REQUIRED else account.login_words(decided=(state, why))[1]))
             failed += 1
             continue
         remaining = account.remaining(now)
@@ -400,13 +442,6 @@ def cmd_refresh(accounts, args, now, refresher=None, opener=None, clock=None, *,
         print(f"[{account.name}] refreshed")
     print(f"{len(accounts)} accounts, {changed} refreshed, {failed} need attention" + ("" if changed or failed else "; nothing changed"))
     return 1 if failed else 0
-
-
-def old_refresh_token(account, shape):
-    try:
-        return shape.refresh_token(credential_broker._parse(credential_broker._read_locked_source(account.source)))
-    except credential_broker.BrokerRefusal:
-        return None
 
 
 def login_one(account, *, force=False):
@@ -446,9 +481,13 @@ def login_one(account, *, force=False):
         try:
             document = credential_broker._parse(credential_broker._read_locked_source(staged))
             shape.derivative(document)  # the broker's shape check: access and refresh present
-            new_token = shape.refresh_token(document)
         except credential_broker.BrokerRefusal:
             print(f"[{account.name}] the new login is not a usable broker source; markers kept")
+            return False
+        # 0CA: the new login passes the same login validation every status reads it with (`login_facts`).
+        staged_facts = login_facts(document, account.provider)
+        if staged_facts.state:
+            print(f"[{account.name}] the new login is not a usable broker source ({staged_facts.why}); markers kept")
             return False
         lock = os.open(account.source + ".broker-lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         try:
@@ -458,7 +497,7 @@ def login_one(account, *, force=False):
                 said = "it now holds a healthy login, which was kept" if state is None else "its login is not replaced: " + why
                 print(f"[{account.name}] not installed: {said}; markers kept")
                 return False
-            if new_token == old_refresh_token(account, shape):
+            if staged_facts.refresh_token == account.facts.refresh_token:
                 print(f"[{account.name}] the login carries the old refresh token; markers kept")
                 return False
             try:
@@ -493,7 +532,7 @@ def cmd_login(accounts, args, now):
             reason = "forced"
         elif state not in (None, REQUIRED):
             # 06Q: a login that cannot be read, or another provider's, is never replaced unasked.
-            print(f"[{account.name}] {account.login_words(selector=getattr(args, 'selector', None))[1]}")
+            print(f"[{account.name}] {account.login_words(selector=getattr(args, 'selector', None), decided=(state, why))[1]}")
             failed += 1
             continue
         elif state is None:

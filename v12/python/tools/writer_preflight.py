@@ -11,12 +11,15 @@ from baton_v12.worker_manager import oci, writer_trust
 
 def run(argv, *, seconds=5):
     try:
-        answer = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=seconds, check=False)
+        answer = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=seconds, check=False)
     except (OSError, subprocess.SubprocessError):
         writer_trust.unknown()
     if len(answer.stdout) > 4 * 1024 * 1024:
         writer_trust.unknown()
-    return dict(status=answer.returncode, stdout=answer.stdout, stderr='')
+    # stderr is passed whole, never truncated, only so the proof can compare
+    # it with Docker's exact disappearance answer for a just-listed container
+    # (0BZ); it is never printed.
+    return dict(status=answer.returncode, stdout=answer.stdout, stderr=answer.stderr)
 
 
 def main(argv=None):

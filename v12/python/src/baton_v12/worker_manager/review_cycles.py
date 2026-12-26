@@ -4064,7 +4064,8 @@ def _restorable_line(store, writer, what):
     which is the committed provenance, because `grant_writer` admits a
     correction writer ONLY from a `correction-ready` line whose
     `current_checkpoint_id` equals that checkpoint, and a line reaches
-    `correction-ready` ONLY through a `changes-requested` verdict.
+    `correction-ready` ONLY through a `changes-requested` verdict or an owner
+    Start at that checkpoint (`correction_basis`, 0CL).
     """
     line = line_of(store, writer["line_id"])
     if line["state"] != "writing":
@@ -4091,26 +4092,60 @@ def current_verdict(store, checkpoint_id):
     Historical readers still use verdict_of. The custody Start journal fences
     the old outcome even before its replacement review has attached or ended.
     """
-    row = read_rows(store._connection, 'checkpoint_verdicts', columns=('verdict_id',), equal=(('checkpoint_id', checkpoint_id),), order=('-rowid',), limit=1).fetchone()
-    if row is None:
+    verdict = _latest_verdict(store, checkpoint_id)
+    if verdict is None:
         return None
-    verdict = verdict_of(store, row['verdict_id'])
     attachment = review_of(store, verdict['attachment_id'])
-    for record in read_rows(store._connection, 'operations', columns=('result',), equal=(('kind', 'review-line.owner-start'), ('state', 'committed'),), order=('-rowid',)):
-        selected = json.loads(record['result'])
-        if selected.get('line_id') != verdict['line_id']:
-            continue
-        # 084C3: bound by the exact attachment, not by the Start's phase word: only the Start that launched this
-        # verdict's own review attempt leaves it current; any other Start on the checkpoint supersedes it.
-        if selected.get('checkpoint_id') == checkpoint_id and selected.get('attempt_id') != attachment['runtime_attempt_id']:
-            return None
-        break
+    selected = _latest_owner_start(store, verdict['line_id'])
+    # 084C3: bound by the exact attachment, not by the Start's phase word: only the Start that launched this
+    # verdict's own review attempt leaves it current; any other Start on the checkpoint supersedes it.
+    if selected is not None and selected.get('checkpoint_id') == checkpoint_id and selected.get('attempt_id') != attachment['runtime_attempt_id']:
+        return None
     latest = read_rows(store._connection, 'review_attachments', columns=('attachment_id',), equal=(('checkpoint_id', checkpoint_id),), order=('-rowid',), limit=1).fetchone()
     if not latest or latest['attachment_id'] != verdict['attachment_id']:
         return None
     # 00G: no retained-evidence byte read here. Status, TUI and publisher reach
     # this; record_verdict and integration_checkpoint revalidate the bytes.
     return verdict
+
+
+def _latest_verdict(store, checkpoint_id):
+    """The latest verdict recorded on this checkpoint, whether or not an owner Start superseded it, or None."""
+    row = read_rows(store._connection, 'checkpoint_verdicts', columns=('verdict_id',), equal=(('checkpoint_id', checkpoint_id),), order=('-rowid',), limit=1).fetchone()
+    return None if row is None else verdict_of(store, row['verdict_id'])
+
+
+def _latest_owner_start(store, line_id, checkpoint_id=None):
+    """The journalled answer of the latest committed owner Start on this line -- at `checkpoint_id` when one is
+    named -- or None."""
+    for record in read_rows(store._connection, 'operations', columns=('result',), equal=(('kind', 'review-line.owner-start'), ('state', 'committed'),), order=('-rowid',)):
+        selected = json.loads(record['result'])
+        if selected.get('line_id') == line_id and (checkpoint_id is None or selected.get('checkpoint_id') == checkpoint_id):
+            return selected
+    return None
+
+
+def correction_basis(store, checkpoint_id, line_id):
+    """0CL: what sent this line back to `checkpoint_id` for a correction, or None. Reads only.
+
+    Either the current changes-requested verdict on it (the review's own correction round), or the latest owner
+    Start AT this checkpoint, when it returned the line `correction-ready` after a review of it decided
+    changes-requested or rejected (the owner's Start after settling that review). Both are a correction of the same
+    reviewed frozen checkpoint, so a failed resume of its writer is undone by returning the line to it. Bound to the
+    Start at this checkpoint, never the line's latest, so a completed restore still proves after the line moved on
+    (review r1). Not a Start on an accepted or unreviewed checkpoint, nor one whose line carries recovered
+    implementation input: that input is not the checkpoint."""
+    verdict = current_verdict(store, checkpoint_id)
+    if verdict is not None and verdict["disposition"] == "changes-requested" and verdict["line_id"] == line_id:
+        return verdict
+    start = _latest_owner_start(store, line_id, checkpoint_id)
+    if start is None or start.get('state') != 'correction-ready':
+        return None
+    decided = _latest_verdict(store, checkpoint_id)
+    if decided is None or decided["disposition"] not in ("changes-requested", "rejected") or decided["line_id"] != line_id:
+        return None
+    from . import implementation_recovery
+    return start if implementation_recovery.current(store, line_of(store, line_id)) is None else None
 
 
 def _correcting_verdict(store, checkpoint_id, line_id, what):
@@ -4130,10 +4165,14 @@ def _correcting_verdict(store, checkpoint_id, line_id, what):
     `checkpoint_verdicts` is created, which is what `_verdict_row`'s own
     comment is about.
     """
+    basis = correction_basis(store, checkpoint_id, line_id)
+    if basis is not None:
+        return basis
     verdict = current_verdict(store, checkpoint_id)
     if verdict is None:
         raise ContractRefusal('refused', 'precondition',
-                              f"{what}'s based checkpoint has no current verdict")
+                              f"{what}'s based checkpoint has no current verdict and no owner Start returned "
+                              f"its line correction-ready there")
     if verdict["disposition"] != "changes-requested":
         raise ContractRefusal(
             "refused", "precondition",

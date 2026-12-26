@@ -105,8 +105,8 @@ class ProviderTimeoutConclusion(unittest.TestCase):
         from baton_v12.worker_manager import attempts, model_attribution, review_cycles
         from tools import job_observation
         case, (job, control, composed, attempt) = self.timed_out()
-        self.assertEqual(model_attribution.provider_failure(control, attempt),
-                         {"kind": "timeout", "detail": "provider timed out at 7200s"})
+        failure = model_attribution.provider_failure(control, attempt)
+        self.assertEqual({key: failure[key] for key in ("kind", "detail")}, {"kind": "timeout", "detail": "provider timed out at 7200s"})
         writer = case.worker_of(composed, "implementation").stage._prepared[attempt]["writer_id"]
         for _ in range(3):
             report = sweep(job, composed, now=fixtures.NOW)
@@ -619,8 +619,11 @@ class ProviderSignalConclusion(unittest.TestCase):
         case, attempt = _signal_ended_claude(self)
         for _ in range(3):
             sweep(case.job, case.ops, now=fixtures.NOW)
-        self.assertEqual(model_attribution.provider_failure(case.control, attempt),
+        failure = model_attribution.provider_failure(case.control, attempt)
+        self.assertEqual({key: failure[key] for key in ("kind", "detail")},
                          {"kind": "provider exited 143 (SIGTERM)", "detail": "provider exited 143 (SIGTERM)"})
+        # 0BU: and the manager's words that read its raw error.
+        self.assertEqual(failure["raw_error"][4:], ["--attempt", attempt, "read", "--stream", "provider.stdout", "--text"])
         self.assertEqual(model_attribution.hold_refusal(case.control, attempt),
                          "provider failure: provider exited 143 (SIGTERM) is not acceptable work; retry the phase")
         document = status(case.job, case.ops, observed_at=fixtures.NOW)
@@ -634,7 +637,8 @@ class ProviderSignalConclusion(unittest.TestCase):
         self.assertIn("harness.py", Path(kept["patch"]).read_text())
         self.assertIn("partial work kept: collected patch " + kept["patch"], job_observation._ordinary_reason(stage, stage["state"]))
         view = job_observation.job_view(document, job)
-        self.assertIn("conclude: provider failure: provider exited 143 (SIGTERM)", view["wait_reasons"])
+        self.assertTrue(any(one.startswith("conclude: provider failure: provider exited 143 (SIGTERM); raw error: ")
+                            for one in view["wait_reasons"]), view["wait_reasons"])
         self.assertNotIn("bound", " ".join(view["wait_reasons"]))
         declared = job_observation._declared_ending(stage)
         self.assertIn("provider exited 143 (SIGTERM)", declared)

@@ -3228,6 +3228,18 @@ class _SingleWorker:
         if owner is not None and owner.failure(stage["attempt_id"]) is not None:
             self._temp_space_gate(stage["attempt_id"], "reading its result", measure=False, stage=stage)
 
+    def manager_stop_ordered(self, attempt_id):
+        """Job 05T (owner, round 4): whether THIS MANAGER ordered the attempt's runtime stopped, read from the
+        existing records of its stop orders only: a cancellation (`request_cancellation`'s journalled order) or
+        its temp-space failure and stop (`_temp_space_stopped`'s journal). Docker's state is not consulted."""
+        row = attempts._require_attempt(self.control, attempt_id)
+        if self.control.operation_record(attempts._cancel_operation_id(row)) is not None:
+            return True
+        owner = self._temp_owner()
+        if owner is None or owner.reservation(attempt_id) is None:
+            return False
+        return owner.failure(attempt_id) is not None or owner.stop(attempt_id)["intended"] is not None
+
     def _temp_space_enforced(self, attempt_id):
         """05J: THE MANAGER'S MEASUREMENT AND STOP DECISION, on the serving
         loop's runtime read -- and BEFORE that read asks the workspace or
@@ -3704,7 +3716,7 @@ class _SingleWorker:
             # window has no writer left and would otherwise refuse every
             # start for good. An ordinary refusal, not a recorded failure:
             # the attempt has its own ending, and the next tick opens the
-            # fresh successor.
+            # successor, decided over the same session (Job 05T/0AC).
             ended = interrupted(self, stage)
             if ended is not None and ended.get("held"):
                 # Round 10 (review r9 B2, owner decision A): the writer is NOT
@@ -3716,8 +3728,9 @@ class _SingleWorker:
                 raise ContractRefusal(
                     "refused", "precondition",
                     f"attempt {stage['attempt_id']!r} was decided to resume by a manager that ended before "
-                    f"starting it (resume discarded: {ended['resume_discarded']}); it is ended and never "
-                    f"started. Nothing to run: the next attempt of this stage runs fresh")
+                    f"starting it ({ended['resume_discarded']}); it is ended and never started. Nothing to run "
+                    f"here: the next attempt of this stage is decided over the same session and resumes it if "
+                    f"its proof holds")
         # W363066: THE DOCUMENT THIS STAGE IS SERVED UNDER, so the recorded
         # attempt names the runtime input that is actually delivered.
         given = self._given_for(stage)
@@ -4492,6 +4505,11 @@ class _SingleWorker:
             refused = getattr(getattr(self, "stage", None), "mail_refusal", None)
             if refused is not None:
                 refused(stage, self.observed_exchange(stage))
+            # Job 05T: a resume whose worker was restarted inside its turn is reconciled by the stage owner, on
+            # Docker's recorded answer and this attempt's own exchange (`StageComposition.resume_lost`).
+            lost = getattr(getattr(self, "stage", None), "resume_lost", None)
+            if lost is not None:
+                lost(self, stage, self.observed_exchange(stage))
         if enforcement is not None:
             raise enforcement
         return answered

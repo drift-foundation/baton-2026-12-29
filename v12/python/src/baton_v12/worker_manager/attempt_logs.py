@@ -321,6 +321,8 @@ def _declaration(delivery, stream):
     room = None
     try:
         room = _room(delivery)
+    except RoomAbsent:
+        return None     # 0C5: no room, so no declaration -- not a corrupt one
     except ContractRefusal as refusal:
         return {"state": "corrupt", "why": refusal.message}
     try:
@@ -411,6 +413,8 @@ def _measured(delivery, stream):
     try:
         room = _room(delivery)
         held = os.lstat(stream + ".log", dir_fd=room)
+    except RoomAbsent as refusal:
+        return {"state": "absent", "bytes": 0, "why": refusal.message}
     except ContractRefusal as refusal:
         # A ROOM THIS MANAGER CANNOT HOLD IS REPORTED, NOT RAISED. `locators`
         # is the operator's whole picture, and one unreadable room must not
@@ -439,11 +443,28 @@ def _measured(delivery, stream):
     return {"state": "present", "bytes": held.st_size, "why": ""}
 
 
+# 0C5: AN ABSENT ROOM IS A FACT ABOUT THE ATTEMPT, NOT A FAULT IN ITS LOGS. It
+# was reported as `inaccessible` per stream with every declaration `corrupt`,
+# which tells an operator the evidence was damaged when there was none to
+# damage. The room is made just before the container is created
+# (`launch._logs_materialized`), so its absence says no more than this.
+NO_ROOM = ("no log room: none exists at this attempt's log path, and one is "
+           "made just before the attempt's container is created, so either "
+           "the attempt never launched or its room is not at this path")
+
+
+class RoomAbsent(ContractRefusal):
+    """The attempt's log room does not exist (0C5). Still the same refusal
+    to a caller that needs the room; a reader answers `absent` for it."""
+
+
 def _room(delivery):
     """The attempt's own directory, opened no-follow. Closed by the caller."""
     try:
         return os.open(delivery.log_root,
                        os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
+    except FileNotFoundError:
+        raise RoomAbsent("policy", "denied", NO_ROOM) from None
     except OSError as failure:
         _denied(f"this attempt's log room could not be opened "
                 f"({type(failure).__name__}); a room this manager cannot hold "
@@ -471,6 +492,15 @@ def locators(delivery, *, reported=None):
         one["place"] = delivery.place(stream)
         found["streams"].append(one)
     found["native"] = _native(delivery)
+    # 0C5: whether the room itself exists, as one fact a summary can read
+    # rather than re-deriving it from eight streams' prose.
+    try:
+        os.close(_room(delivery))
+        found["room"] = "present"
+    except RoomAbsent:
+        found["room"] = "absent"
+    except ContractRefusal:
+        found["room"] = "inaccessible"
     return found
 
 
@@ -493,6 +523,9 @@ def _native(delivery):
                            "attempt's own room"}
         opened = os.open("native", os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY,
                          dir_fd=room)
+    except RoomAbsent as refusal:
+        return {"state": "absent", "place": delivery.native_root,
+                "entries": [], "why": refusal.message}
     except ContractRefusal as refusal:
         return {"state": "inaccessible", "place": delivery.native_root,
                 "entries": [], "why": refusal.message}

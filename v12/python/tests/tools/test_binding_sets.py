@@ -611,6 +611,17 @@ class AFrozenProfileThePoolCannotRun(Store):
                            if action.get("verbatim")])
             if one.get("fill"):
                 self.assertNotIn(job_observation.COMMAND_FACT + line, facts)
+        # 08Z (review r1 item 9, r2): what `job status J` and `job decisions J` print of the decision: exactly the lines
+        # of the one exits renderer (`exits.lines`) -- every exit, its command under its template warning.
+        from tools import job_status
+        _word, said = job_status.run_words(document, {"job-a"})["job-a"]
+        decided = job_observation.action_facts(actions)
+        for line in carried.lines(raised):
+            self.assertEqual(said.count("; " + line), 1, (line, said))
+            # an explanation (an exit with no command) is said on its pending line (owner, round 4)
+            self.assertEqual(sum(1 for fact in decided if fact == line or fact.endswith("; " + line)), 1, (line, decided))
+        self.assertTrue(any(line.startswith(command_line.TEMPLATE_FACT) for line in carried.lines(raised))
+                        == any(one.get("fill") for one in raised))
         return raised
 
     def test_drift_00d_review_admission_keeps_set_tier_when_the_frozen_reviewers_provider_lacks_only_the_tier(self):
@@ -654,6 +665,21 @@ class AFrozenProfileThePoolCannotRun(Store):
         self.activate([CLAUDE, CODEX], tier_map=dict(MAP, codex={"1": ASTRA, "2": ASTRA}), start_tier=2)
         built, said = self.dispatch("implementation")
         self.assertEqual(role_assignment(self.jobs, "job-a", "review")["worker_id"], "codex-1")
+
+    def test_a_run_awaiting_its_tiers_pool_generation_names_the_restart_in_every_reader(self):
+        """08Z (review r1 item 9): the owner's tier recorded for a pool generation not yet active holds the Run at a
+        DECISION whose exits (the stack's restart) reach status, `job status J` and `job decisions J` (`through`)."""
+        self.submit(PAIR_1)
+        self.activate([CLAUDE, CODEX], root="/i")
+        active = scheduler.active_generation(self.jobs)["generation"]
+        cost_tier.record_owner_tier(self.jobs, work_id=WORK_A, tier=2, request_id="request-await", origin="job create",
+                                    scale=dict(cost_tier.recording_scale(self.jobs), awaits_generation=active + 1))
+        stage = planned(self.jobs, self.attempting(self.jobs, "job-a/implementation"))
+        decision = admission_impossible(self.jobs, stage)
+        self.assertEqual(decision["state"], "DECISION")
+        self.assertIn("was recorded for pool generation " + str(active + 1), decision["cause"])
+        raised = self.through(stage)
+        self.assertTrue(any(one["command"] for one in raised), raised)
 
     def test_the_two_worker_00d_pool_names_the_missing_codex_tier_not_independence(self):
         """Review r1: the pool-wide diagnosis (one Claude worker cannot both produce and review) never masks the

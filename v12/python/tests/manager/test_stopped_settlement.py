@@ -850,6 +850,85 @@ class TrustScopedWriterProof(AttemptCase):
                 self.assertEqual(proof['skipped_containers'], list(containers))
                 self.assertEqual(proof['classifications'], [])
 
+    # 0BZ (PushCoin 02L): another instance on the box removes a listed container before
+    # its inspect. Rule: gone ONLY when the inspect exits non-zero and its COMPLETE stderr,
+    # with at most one trailing newline removed, EQUALS `Error response from daemon: No
+    # such container: <the listed 64-hex id>`. Every near miss refuses as before.
+    GONE = 'b' * 64
+    EXACT = 'Error response from daemon: No such container: ' + GONE
+    VANISHED_ANSWERS = ((EXACT + '\n', False),
+                        (EXACT, False),
+                        ('Error response from daemon: No such container: ' + 'c' * 64 + '\n', True),  # other id
+                        ('Error response from daemon: No such container: ' + GONE[:12] + '\n', True),  # short id
+                        ('Error response from daemon: No such object: ' + GONE + '\n', True),
+                        ('permission denied\n' + EXACT + '\n', True),  # extra text before
+                        (EXACT + ' (permission denied)\n', True),  # extra text after
+                        (EXACT + '\npermission denied\n', True),  # extra line after
+                        (' ' + EXACT + '\n', True),  # padding
+                        (EXACT + '\n\n', True),  # more than one trailing newline
+                        (EXACT.ljust(4096, '\n') + 'permission denied', True),  # r2: past an old 4 KiB cut
+                        (EXACT.ljust(4097), True),  # a 4097-byte answer
+                        ('permission denied while trying to connect to the Docker daemon socket\n', True),
+                        ('Error response from daemon: i/o timeout\n', True),
+                        ('', True))
+
+    def vanishing_engine(self, template, stderr):
+        def engine(argv, **kwargs):
+            if 'ps' in argv:
+                return dict(status=0, stdout=self.runtime + '\n' + self.GONE + '\n', stderr='')
+            if argv[-3] == self.GONE and argv[-1] == template:
+                return dict(status=1, stdout='', stderr=stderr)
+            return self.engine(argv, **kwargs)
+        return engine
+
+    def test_container_vanishing_between_listing_and_inspect_is_skipped(self):
+        for template in ('{{json .Mounts}}', '{{json .Config.Labels}}'):
+            for stderr, refused in self.VANISHED_ANSWERS:
+                with self.subTest(template=template, stderr=stderr), mock.patch.object(self.adapter, 'run', side_effect=self.vanishing_engine(template, stderr)):
+                    if refused:
+                        with self.assertRaisesRegex(ContractRefusal, 'writer proof unknown'):
+                            self.proof()
+                    else:
+                        proof = self.proof()
+                        self.assertEqual(proof['outcome'], 'absent')
+                        self.assertEqual(proof['skipped_containers'], [self.runtime])
+
+    def test_preflight_runner_keeps_the_answer_the_vanished_check_reads(self):
+        # `admin writer-preflight` runs the same proof through its own subprocess runner.
+        import subprocess
+        from tools import writer_preflight
+        for template in ('{{json .Mounts}}', '{{json .Config.Labels}}'):
+            for stderr, refused in self.VANISHED_ANSWERS:
+                engine = self.vanishing_engine(template, stderr)
+                def process(argv, **kwargs):
+                    answer = engine(argv)
+                    return subprocess.CompletedProcess(argv, answer['status'], answer['stdout'], answer['stderr'])
+                with self.subTest(template=template, stderr=stderr), mock.patch.object(writer_preflight.subprocess, 'run', side_effect=process), mock.patch.object(self.adapter, 'run', writer_preflight.run):
+                    if refused:
+                        with self.assertRaisesRegex(ContractRefusal, 'writer proof unknown'):
+                            self.proof()
+                    else:
+                        self.assertEqual(self.proof()['skipped_containers'], [self.runtime])
+
+    def test_legacy_inventory_skips_only_a_container_docker_says_is_gone(self):
+        # The same race in OciAdapter.prove_no_writable_mount (no writer trust configured).
+        from types import SimpleNamespace
+        from baton_v12.worker_manager.oci import OciAdapter
+        for stderr, refused in self.VANISHED_ANSWERS:
+            def engine(argv, **kwargs):
+                if argv[1] == 'ps':
+                    return dict(status=0, stdout=self.runtime + '\n' + self.GONE + '\n', stderr='')
+                if argv[-1] == self.GONE:
+                    return dict(status=1, stdout='', stderr=stderr)
+                return dict(status=0, stdout=json.dumps([dict(Type='bind', Source=str(self.root / 'elsewhere'), RW=True)]), stderr='')
+            adapter = SimpleNamespace(engine='docker', writer_trust=None, run=engine)
+            with self.subTest(stderr=stderr):
+                if refused:
+                    with self.assertRaisesRegex(ContractRefusal, 'container ' + self.GONE + ': mount observation is incomplete'):
+                        OciAdapter.prove_no_writable_mount(adapter, str(self.protected))
+                else:
+                    OciAdapter.prove_no_writable_mount(adapter, str(self.protected))
+
     def test_unrelated_bind_skips_filesystem_qualification_but_owned_mounts_do_not(self):
         source = str(self.root / 'unrelated')
         self.mounts = [dict(Type='bind', Source=source, RW=True)]

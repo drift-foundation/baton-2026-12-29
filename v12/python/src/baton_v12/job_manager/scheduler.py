@@ -806,11 +806,14 @@ def _is_publication(record):
     return record["key"] == PUBLICATION_LANE and pool_lane(record) == PUBLICATION_LANE
 
 
-def _exclusions(connection, stage, excluded):
+def _exclusion_sets(excluded):
+    """(worker ids, participants, principals) an EXCLUDED document names, as sets."""
     excluded = excluded or {}
-    worker_ids = set(excluded.get("worker_ids", ()))
-    participants = set(excluded.get("participants", ()))
-    principals = set(excluded.get("principals", ()))
+    return tuple(set(excluded.get(key, ())) for key in ("worker_ids", "participants", "principals"))
+
+
+def _exclusions(connection, stage, excluded):
+    worker_ids, participants, principals = _exclusion_sets(excluded)
     reader = _ConnectionStore(connection)
     stages = stage_roles.job_stages(reader, stage["job_id"])
     record = stage_record(reader, stage, stages)
@@ -900,17 +903,32 @@ def _still_planned(connection, store, stage, assignment_id):
                    f"view that found it eligible")
 
 
-def hard_eligible(store, stage):
+def hard_eligible(store, stage, *, provider=None):
     """05C review 2: the workers the cost-tier plan chooses among -- every
     hard rule (profile, independence, nominated provider, required
-    diversity) applied, the tier not yet. A read; never refuses on empty."""
-    return _eligible_workers(store, stage, before_tier=True)
+    diversity) applied, the tier not yet. A read; never refuses on empty.
+    0CM: PROVIDER, when given, is the nomination an owner Start is about to make (`manual_direction.provider_workers`),
+    read by the same pass in place of a recorded one."""
+    return _eligible_workers(store, stage, before_tier=True, provider=provider)
 
 
-def _eligible_workers(store, stage, excluded=None, *, before_tier=False, slot_only=False, settled=None):
+def _excluding(rows, workers, participants, principals):
+    """The ROWS no exclusion set (worker ids, participants, canonical principals) names."""
+    return [row for row in rows if row["worker_id"] not in workers and row["participant"] not in participants
+            and row["canonical_principal"] not in principals]
+
+
+def _eligible_workers(store, stage, excluded=None, *, before_tier=False, slot_only=False, settled=None, provider=None):
     """Shared reservation/status eligibility; this read never reserves a worker. SLOT_ONLY (084T): only the facts of
     the stage itself -- lane, profile, image upgrade and independence -- that a binding set's other slots are held to
-    before their stage runs (`cost_tier.narrow`); nothing an attempt or its authors decide."""
+    before their stage runs (`cost_tier.narrow`); nothing an attempt or its authors decide.
+    0CM: THE ONE FILTER PASS. Its filters run in this order, each one's survivors kept (`survivors`), so whoever reads
+    the outcome -- reservation, status's wait or DECISION (`capacity_wait`, `admission_impossible`) and the owner's
+    Start (`manual_direction.provider_workers`) -- names the filter that emptied the set and never computes another:
+    the owner Start's nominated provider (first, so a nominated provider's workers removed by a later filter name that
+    filter), the profile (with the stage's image upgrade, either selector form), the image hold, independence from this
+    Job's producers and reviewers, the deployment's recorded exclusions (EXCLUDED, named as such), the required
+    provider diversity and the tier map."""
     connection = store._connection
     assignment_id = stage.get("attempt_id")
     active = active_generation(store)
@@ -918,43 +936,53 @@ def _eligible_workers(store, stage, excluded=None, *, before_tier=False, slot_on
         raise ContractRefusal("refused", "precondition",
                               "no worker pool generation is active")
     generation = active["generation"]
-    pool = _inherited(store, json.loads(active["document"]))
+    pool = active_pool_document(store)   # J10B: the one reader of the active pool document (the nomination's, before 0CM)
     change = pool.get("stage_image_upgrades", {}).get(stage["stage_id"], {})
-    required = effective_stage(stage, pool) if "worker_ids" in change else stage
+    # 0CM (0BU review r3 D): the upgrade's effective profile for BOTH selector forms -- a single worker's upgrade too
+    # (`effective_stage` returns an already effective stage as it is).
+    required = effective_stage(stage, pool)
     lane = stage_lane(store, stage)
     # 084L (owner Round 12): A CONFIGURED ROLE RESTRICTS NOTHING -- a template stage takes any worker of its lane, a
     # stage worker (no lane) any, whatever kinds it was composed for or whether a tier map is frozen
     # (`worker_serves`); an operation keeps the workers configured for it.
     record = stage_record(store, stage)
-    profiled = [row for row in lane_workers(connection, generation, record)
+    serving = lane_workers(connection, generation, record)
+    # 05B: EACH FILTER'S SURVIVORS, in the order they run, so an empty set
+    # can say which frozen fact emptied it (`admission_impossible`).
+    survivors = []
+    chosen = None
+    if not slot_only:
+        from . import owner_phase_start
+        chosen = (dict(provider=provider) if provider is not None
+                  else owner_phase_start.for_attempt(store, stage['job_id'], assignment_id))
+    nominated = (chosen or {}).get("provider")
+    if nominated is not None:
+        providers = {one["worker_id"]: one.get("provider") for one in pool.get("workers", ())}
+        serving = [row for row in serving if providers.get(row["worker_id"]) == nominated]
+        survivors.append(("nominated-provider", list(serving)))
+    profiled = [row for row in serving
         if upgrade_allows(change, row["worker_id"], row["profile_name"], row["profile_digest"])
         and profile_choices.matches(required, row["profile_name"], row["profile_digest"])]
+    survivors.append(("profile", profiled))
     # 0AS: A WORKER HELD ON ITS STALE TEAM IMAGE IS NOT READY: never a candidate, whatever its binding (after the
     # profile, review r1: a held worker carrying the profile is named as held, never as a missing profile).
     held = image_holds(pool)
     workers = [row for row in profiled if row["worker_id"] not in held]
-    excluded_workers, excluded_participants, excluded_principals = \
-        _exclusions(connection, stage, excluded)
-    eligible = [worker for worker in workers
-                if worker["worker_id"] not in excluded_workers
-                and worker["participant"] not in excluded_participants
-                and worker["canonical_principal"] not in excluded_principals]
-    # 05B: EACH FILTER'S SURVIVORS, in the order they run, so an empty set
-    # can say which frozen fact emptied it (`admission_impossible`).
-    survivors = [("profile", profiled), ("image-hold", list(workers)), ("independence", list(eligible))]
+    survivors.append(("image-hold", list(workers)))
+    # 0CM: independence (this Job's own producers and reviewers) and the deployment's exclusions are two filters, so
+    # an exclusion the serving deployment recorded is never named as independence.
+    eligible = _excluding(workers, *_exclusions(connection, stage, None))
+    survivors.append(("independence", list(eligible)))
+    # 0CM: the deployment's recorded exclusions (EXCLUDED) are a filter of this chain, applied before the tier map
+    # decides a binding set or a rebind (owner 2026-12-25, review r3 item 4).
+    deployment = _exclusion_sets(excluded)
     if slot_only:
-        return eligible
-    from . import owner_phase_start, manual_direction
-    chosen = owner_phase_start.for_attempt(store, stage['job_id'], assignment_id)
-    if chosen and chosen.get('provider') is not None:
-        nominated = {w['worker_id'] for w in manual_direction.provider_workers(store, stage, chosen['provider'])}
-        eligible = [w for w in eligible if w['worker_id'] in nominated]
-        survivors.append(("nominated-provider", list(eligible)))
+        return _excluding(eligible, *deployment)
     ranks, hard_excluded = provider_ranking(store, stage, workers)
     eligible = [worker for worker in eligible if worker["worker_id"] not in hard_excluded]
     survivors.append(("provider-diversity", list(eligible)))
     if before_tier:
-        return eligible
+        return _excluding(eligible, *deployment)
     # 02J (D-ah): AN ANSWER REVIEW RUNS AS THE PARTICIPANT THE REQUEST WAS
     # ADDRESSED TO. Any other reviewer would be delivered the question, spend
     # its turn and then be refused at `native_handoffs.commit_answer`, which
@@ -980,29 +1008,29 @@ def _eligible_workers(store, stage, excluded=None, *, before_tier=False, slot_on
                 from .. import exits as carried_exits
                 carried_exits.attach(refusal, held_exits)
             raise refusal
+        eligible = _excluding(eligible, *deployment)
+        survivors.append(("deployment-exclusion", list(eligible)))
         if not eligible:
-            # SAY WHICH FACT REMOVED IT, in the order the filters ran above.
+            # SAY WHICH FACT REMOVED IT: the first filter of the one pass whose survivors hold no worker of that
+            # participant (0CM: read off `survivors`, never filtered again).
             addressed = lambda rows: [w for w in rows if w["participant"] == destination]
-            pooled = addressed(lane_workers(connection, generation, record))
-            if not pooled:
+            gone, _ = _first_emptied(survivors, addressed)
+            if not addressed(lane_workers(connection, generation, record)):
                 why = (f"no {lane} worker in the active pool serves that "
                        f"participant; configure the native handoff routing "
                        f"reviewer as a {lane} worker")
-            elif not addressed(workers):
+            elif gone == "nominated-provider":
+                why = (f"the owner's start nominated provider "
+                       f"{name_value(nominated)}, which that "
+                       f"participant's worker does not run")
+            elif gone in ("profile", "image-hold"):
                 why = (f"its {lane} worker is not eligible for this stage's "
                        f"kind, image upgrade or profile "
                        f"{name_value(stage['profile_name'])}")
-            elif not [w for w in addressed(workers)
-                      if w["worker_id"] not in excluded_workers
-                      and w["participant"] not in excluded_participants
-                      and w["canonical_principal"] not in excluded_principals]:
-                why = ("it is excluded by the independence rules for this "
-                       "Job's producers or by an explicit exclusion")
-            elif chosen and chosen.get("provider") is not None and not [
-                    w for w in addressed(workers) if w["worker_id"] in nominated]:
-                why = (f"the owner's start nominated provider "
-                       f"{name_value(chosen['provider'])}, which that "
-                       f"participant's worker does not run")
+            elif gone == "independence":
+                why = "it is excluded by the independence rules for this Job's producers"
+            elif gone == "deployment-exclusion":
+                why = "it is excluded by the serving deployment's recorded exclusions for this Job"
             else:
                 why = ("it is excluded by the required provider-diversity "
                        "ranking")
@@ -1017,16 +1045,31 @@ def _eligible_workers(store, stage, excluded=None, *, before_tier=False, slot_on
     # 05C, 084T (SCH-3c): THE BINDING SET AND THE TIER, after the hard rules and the SCH-3b floor and never instead
     # of them (`cost_tier.narrow`). An answer review is addressed, not chosen.
     tiering = None
-    if destination is None and eligible:
+    if destination is None:
         from . import cost_tier
-        eligible, tiering = cost_tier.narrow(store, stage, eligible, settled=settled)
-        survivors.append(("cost-tier", list(eligible)))
+        kept = _excluding(eligible, *deployment)
+        if kept or not eligible:
+            survivors.append(("deployment-exclusion", list(kept)))
+        if kept:
+            # The binding set, the tier and a rebind are decided over the deployment's survivors: a bound worker it
+            # excludes is re-picked (`rebind`), as every reservation reads it.
+            kept, tiering = cost_tier.narrow(store, stage, kept, settled=settled)
+            survivors.append(("cost-tier", list(kept)))
+        elif eligible:
+            # Review r2 item 2: the deployment removed every worker the hard rules left. Its own eligibility reads the
+            # same tier map, so the tier map's verdict on those workers comes first in the chain: a tier map that runs
+            # none of them is the cause (with its setters), else the deployment's exclusion is.
+            mapped, tiering = cost_tier.narrow(store, stage, eligible, settled=settled)
+            survivors.extend([("cost-tier", list(mapped)), ("deployment-exclusion", [])])
+        eligible = kept
     if not eligible:
         # 05B (owner 2026-12-16): AN EMPTY CANDIDATE SET IS NEVER A WAIT. No
         # filter above reads busy capacity, so nothing can free up: only an
         # owner act (a pool change, a cancellation) changes the answer.
         impossible = _emptied(store, stage, lane, generation, survivors, chosen, tiering)
-        if role_assignment(store, stage["job_id"], stage["kind"]) or stage.get("provider_diversity") == "required" or hard_excluded or tiering:
+        if (role_assignment(store, stage["job_id"], stage["kind"]) or stage.get("provider_diversity") == "required"
+                or hard_excluded or tiering or impossible["filter"] == "deployment-exclusion"):
+            # 0CM (review r1): a deployment's recorded set changes with the role's binding: never a durable refusal.
             refusal = ContractRefusal("refused", "precondition", impossible["message"])
         else:
             refusal = ContractRefusal(
@@ -1034,8 +1077,7 @@ def _eligible_workers(store, stage, excluded=None, *, before_tier=False, slot_on
                 f"stage {name_value(stage['stage_id'])} has no eligible "
                 f"{lane} worker for profile "
                 f"{name_value(stage['profile_name'])}/"
-                f"{name_value(stage['profile_digest'])} after hard "
-                f"independence exclusions", durable=True)
+                f"{name_value(stage['profile_digest'])}: {impossible['cause']}", durable=True)
         refusal.impossible = impossible
         if impossible.get("exits"):
             # 09L (review r2): THE RAISED REFUSAL CARRIES THE DECISION'S EXITS, attached once here, so every layer that
@@ -1078,8 +1120,9 @@ def _reopen_fix(worker_id):
 
 
 def _reassign_fix(kind, worker_id):
-    return (f"run reassign-worker <run> --instance <instance> --role {kind} --worker <eligible-worker> "
-            f"--expected-worker {worker_id} --request-id <new-uuid>")
+    from ..status_words import reassign_worker
+    return " ".join(reassign_worker("<run>", str(kind), "<eligible-worker>", str(worker_id), instance="<instance>",
+                                    request_id="<new-uuid>"))
 
 
 def temp_space_wait(store, stage, policy):
@@ -1190,6 +1233,16 @@ def _decision(filter_name, stage_id, cause, fixes, advice=None, exits=None):
                 **({"advice": advice} if advice else {}), **({"exits": exits} if exits else {}), message=message)
 
 
+def _first_emptied(survivors, kept=list):
+    """THE ONE LOOKUP of the one pass's outcome (`_eligible_workers`' SURVIVORS, filter by filter): `(filter, the
+    survivors before it)` of the first filter after which KEPT (the rows that matter, every row by default) is empty;
+    required diversity and the last survivors when none is (only the floor's own ranking emptied it)."""
+    for at, (name, rows) in enumerate(survivors):
+        if not kept(rows):
+            return name, kept(survivors[at - 1][1]) if at else []
+    return "provider-diversity", kept(survivors[-1][1]) if survivors else []
+
+
 def _profiles_of(stage):
     return sorted({p["profile_name"] for p in stage.get("eligible_profiles", [stage])})
 
@@ -1198,9 +1251,8 @@ def _emptied(store, stage, lane, generation, survivors, chosen, tiering=None):
     """05B: which frozen filter emptied this stage's candidate set, as text and fixes."""
     kind, stage_id = stage["kind"], stage["stage_id"]
     profiles = ", ".join(_profiles_of(stage))
-    at = next((index for index, (name, rows) in enumerate(survivors) if not rows), None)
-    emptied = survivors[at][0] if at is not None else "provider-diversity"
-    before = survivors[at - 1][1] if at else survivors[-1][1]
+    provider = (chosen or {}).get("provider")
+    emptied, before = _first_emptied(survivors)
     held_exits = None
     if emptied == "image-hold":
         # 0AS: every worker carrying its profile waits for its team image to be rebuilt; `pool check` names each one's
@@ -1212,15 +1264,30 @@ def _emptied(store, stage, lane, generation, survivors, chosen, tiering=None):
                                                  "it with pool upgrade-image (pool check prints both filled in), or cancel")
     elif emptied == "profile":
         pooled = lane_workers(store._connection, generation, stage_record(store, stage))
-        cause = (f"no {lane} worker in the active pool carries its frozen profile ({profiles})" if pooled
+        # 0CM: under a nominated provider the profile filter ran over that provider's workers only (`_eligible_workers`).
+        of = "" if provider is None else f" of the nominated provider {provider}"
+        cause = (f"no {lane} worker{of} in the active pool carries its frozen profile ({profiles})" if pooled
                  else f"the active pool has no {lane} worker that serves {kind}")
         fixes, advice = [_add_worker_fix(lane), CANCEL_FIX], f"add a {lane} worker carrying profile {profiles}, or cancel"
+    elif emptied == "independence" and stage_roles.is_producer(stage_record(store, stage)):
+        # 0CM (review r1 EDGE): a producer is held independent of its reviewers, never of its own work.
+        cause = (f"every {lane} worker carrying its frozen profile ({profiles}) reviews this Run or shares a "
+                 f"reviewer's participant or principal, and the producer must be independent of its review")
+        fixes, advice = [_add_worker_fix(lane), CANCEL_FIX], f"add an independent {lane} worker carrying profile {profiles}, or cancel"
     elif emptied == "independence":
         cause = (f"every {lane} worker carrying its frozen profile ({profiles}) produced this Run's work or shares a "
                  f"producer's participant or principal, and review must be independent")
         fixes, advice = [_add_worker_fix(lane), CANCEL_FIX], f"add an independent {lane} worker carrying profile {profiles}, or cancel"
+    elif emptied == "deployment-exclusion":
+        # 0CM: the exclusions the serving deployment recorded for this attempt (`record_exclusions`, `reserve`): the
+        # workers it does not serve this Job on, which independence did not remove.
+        cause = (f"the serving deployment's recorded exclusions for this attempt remove every {lane} worker carrying its "
+                 f"frozen profile ({profiles}) that every other filter left: " + ", ".join(row["worker_id"] for row in before))
+        bound = role_assignment(store, stage["job_id"], kind)
+        fixes = ([_reassign_fix(kind, bound["worker_id"])] if bound else []) + [CANCEL_FIX]
+        advice = "move this role to a worker the serving deployment serves this Job on, or cancel"
     elif emptied == "nominated-provider":
-        cause = (f"the owner's Start nominated provider {chosen.get('provider')}, which no eligible {lane} worker runs")
+        cause = f"the owner's Start nominated provider {provider}, which no {lane} worker of the active pool runs"
         fixes, advice = [WITHDRAW_START_FIX, CANCEL_FIX], None
     elif emptied == "cost-tier" and (tiering or {}).get("locked"):
         # 084L4 (review r1 EDGE): only locked or closed workers of another slot could complete the Run: their unlock.
@@ -1262,7 +1329,21 @@ def _emptied(store, stage, lane, generation, survivors, chosen, tiering=None):
     return _decision(emptied, stage_id, cause, fixes, advice, held_exits)
 
 
-def admission_impossible(store, stage, excluded=None):
+def eligibility(store, stage, excluded=None):
+    """0CM: THE ONE ELIGIBILITY READ of one request -- the stage's recorded deployment exclusions (or EXCLUDED) and one
+    run of the filter pass (`_eligible_workers`) -- as `{"excluded", "pass": (generation, lane, eligible, ranks, tiering)}` or
+    `{"excluded", "refusal": its ContractRefusal}` (an empty set's DECISION travels as the refusal's `impossible`). Status reads
+    it once and hands it to every reader of the outcome (`account_pause.observed`, `capacity_wait`,
+    `admission_impossible`); none runs the pass again."""
+    if excluded is None:
+        excluded = recorded_exclusions(store, stage)
+    try:
+        return {"excluded": excluded, "pass": _eligible_workers(store, stage, excluded)}
+    except ContractRefusal as refusal:
+        return {"excluded": excluded, "refusal": refusal}
+
+
+def admission_impossible(store, stage, excluded=None, *, passed=None):
     """05B (owner 2026-12-16): why a ready stage can NEVER be admitted, or None.
 
     QUEUED means waiting for a resource that exists and can free up. This
@@ -1275,16 +1356,17 @@ def admission_impossible(store, stage, excluded=None):
     """
     from . import admission_drain, worker_lock
     # 02Y review R1: THE ELIGIBLE SET RESERVATION USES, deployment exclusions
-    # included (recorded by the serving manager before it reserves).
-    if excluded is None:
-        excluded = recorded_exclusions(store, stage)
-    try:
-        generation, lane, eligible, _, tiering = _eligible_workers(store, stage, excluded)
-    except ContractRefusal as refusal:
+    # included (recorded by the serving manager before it reserves). 0CM: PASSED is that read (`eligibility`).
+    if passed is None:
+        passed = eligibility(store, stage, excluded)
+    if "refusal" in passed:
         # 09L (review r2): the decision's exits are the raised refusal's own (`exits.carried`), never rebuilt.
         from .. import exits as carried_exits
+        refusal = passed["refusal"]
         impossible, held = getattr(refusal, "impossible", None), carried_exits.carried(refusal)
         return dict(impossible, exits=held) if impossible is not None and held else impossible
+    generation, lane, eligible, _, tiering = passed["pass"]
+    excluded = passed["excluded"]
     from .native_handoffs import pending_answer_destination
     locks = worker_lock.applying(store)
     kind, stage_id = stage["kind"], stage["stage_id"]
@@ -1404,13 +1486,25 @@ def _normal_exclusions(excluded):
 def current_exclusions(store, stage_id):
     """(version, set) of this stage's ONE current exclusion record; (0, None) when none was ever recorded.
     A cleared set is a version whose set is None."""
-    version, found = 0, None
-    for row in read_rows(store._connection, "operations", columns=("result",),
+    return _current_exclusions(store, stage_id)[:2]
+
+
+def _current_exclusions(store, stage_id, *, settled=False):
+    """(version, set, attempt id) of the current record; the attempt is None for a record of an earlier build.
+    SETTLED adds the instant the record committed."""
+    version, found, attempt, at = 0, None, None, None
+    for row in read_rows(store._connection, "operations", columns=("result", "settled_at"),
                          equal=(("kind", EXCLUSIONS_KIND), ("state", "committed")), order=("rowid",)):
         held = json.loads(row[0])
         if held.get("stage_id") == stage_id and held["version"] > version:
-            version, found = held["version"], held["excluded"]
-    return version, found
+            version, found, attempt, at = held["version"], held["excluded"], held.get("attempt_id"), row[1]
+    return (version, found, attempt, at) if settled else (version, found, attempt)
+
+
+def _exclusion_operands(stage, version, held):
+    """0CM: a record names the attempt it was decided for (`recorded_exclusions` applies it to that attempt only)."""
+    return dict(stage_id=stage["stage_id"], version=version, excluded=held,
+                **({"attempt_id": stage["attempt_id"]} if stage.get("attempt_id") else {}))
 
 
 def record_exclusions(store, stage, excluded):
@@ -1424,10 +1518,10 @@ def record_exclusions(store, stage, excluded):
     held = _normal_exclusions(excluded)
     stage_id = stage["stage_id"]
     for attempt in range(3):
-        version, current = current_exclusions(store, stage_id)
-        if current == held:
+        version, current, decided = _current_exclusions(store, stage_id)
+        if current == held and decided == stage.get("attempt_id"):
             return version
-        operands = dict(stage_id=stage_id, version=version + 1, excluded=held)
+        operands = _exclusion_operands(stage, version + 1, held)
 
         def perform(connection, version=version):
             if current_exclusions(store, stage_id)[0] != version:
@@ -1451,10 +1545,10 @@ def _publish_within(store, connection, stage, excluded, refusal=None):
     on the write lock, no pass is starved by churn, and an older refusal can
     never overwrite a newer decision's set."""
     held = _normal_exclusions(excluded)
-    version, current = current_exclusions(store, stage["stage_id"])
-    if current == held:
+    version, current, decided = _current_exclusions(store, stage["stage_id"])
+    if current == held and decided == stage.get("attempt_id"):
         return version
-    operands = dict(stage_id=stage["stage_id"], version=version + 1, excluded=held)
+    operands = _exclusion_operands(stage, version + 1, held)
     if refusal is not None:
         operands["refused"] = dict(code=refusal.code, message=refusal.message)
     store.journal_within(connection, "admission-exclusions:" + stage["stage_id"] + ":" + str(version + 1), EXCLUSIONS_KIND,
@@ -1463,8 +1557,19 @@ def _publish_within(store, connection, stage, excluded, refusal=None):
 
 
 def recorded_exclusions(store, stage):
-    """The current journalled exclusions for this stage, or None."""
-    return current_exclusions(store, stage["stage_id"])[1]
+    """The current journalled exclusions for this stage's attempt, or None.
+
+    0CM (Drift, 0BU r3): a set decided for ANOTHER attempt of the stage is not this attempt's -- an owner Start that
+    moved the role to a nominated provider's worker is excluded no longer once the serving manager decides again
+    (it records the new attempt's set with its next reservation). A record of an earlier build names no attempt: it is
+    this attempt's when it committed once this attempt's episode was open (review r2), else an earlier attempt's."""
+    _, found, decided, at = _current_exclusions(store, stage["stage_id"], settled=True)
+    if decided is None and found is not None:
+        from .episodes import live_of
+        live = live_of(store, stage["stage_id"])
+        mine = live is not None and live["attempt_id"] == stage.get("attempt_id") and at >= live["opened_at"]
+        return found if mine else None
+    return found if decided == stage.get("attempt_id") else None
 
 
 def reserve(store, stage, *, excluded=None, publish_exclusions=False, temp_space=None):
@@ -2611,7 +2716,6 @@ def reassign(store, *, operation_id, job_id, role, worker_id, expected_worker_id
         stage = stages[0]
         pool = active_pool_document(store)
         stage = effective_stage(stage, pool)
-        change = pool.get("stage_image_upgrades", {}).get(stage["stage_id"], {})
         # 084T (review r2 7): LANE is already the resolved slot; read it literally.
         binding = slot_assignment(store, job_id, lane)
         if binding is None or binding["worker_id"] != expected_worker_id:
@@ -2619,21 +2723,18 @@ def reassign(store, *, operation_id, job_id, role, worker_id, expected_worker_id
         live = connection.execute("SELECT 1 FROM stage_allocations a JOIN stages s USING (stage_id) WHERE s.job_id=? AND s.kind IN (%s) AND a.allocation_state!='released'" % ", ".join("?" * len(keys)), (job_id, *keys)).fetchone()
         if live:
             _refuse("reassignment requires safe settlement of the old offer or execution")
-        # 084L (owner Round 12): any worker of the stage's lane runs it (`worker_serves`, as `_eligible_workers`).
-        workers = [w for w in pool_workers(store) if w["worker_id"] == worker_id
-                   and worker_serves(w, stage_record(store, stage))
-                   and upgrade_allows(change, worker_id, w["profile_name"], w["profile_digest"])
-                   and profile_choices.matches(stage, w["profile_name"], w["profile_digest"])]
-        ids, participants, principals = _exclusions(connection, stage, excluded)
-        _, hard_excluded = provider_ranking(store, stage, workers)
-        ids.update(hard_excluded)
-        if len(workers) != 1 or workers[0]["worker_id"] in ids or workers[0]["participant"] in participants or workers[0]["canonical_principal"] in principals:
+        # 084L (owner Round 12): any worker of the stage's lane runs it (`worker_serves`). 0CM: the target is one of
+        # the survivors of THE ONE FILTER PASS (`_eligible_workers`: profile with its image upgrade, image hold,
+        # independence, exclusions, required diversity), never a second filtering.
+        eligible = _eligible_workers(store, stage, excluded, before_tier=True)
+        workers = [w for w in eligible if w["worker_id"] == worker_id]
+        if len(workers) != 1:
             _refuse("reassignment target violates eligibility or hard independence")
         # 05Q (review r3), 084T: AND THE BINDING SET, as the next reservation will apply it. A target in no feasible
         # binding set with the Run's other bindings (its provider has no tier map entry for a stage's tier of this
         # slot, or it would put the delivery review on a producer's provider) is refused here, before binding.
         from . import cost_tier
-        kept = cost_tier.fresh_choice(store, stage, _eligible_workers(store, stage, excluded, before_tier=True))
+        kept = cost_tier.fresh_choice(store, stage, eligible)
         if kept is not None and worker_id not in kept:
             pool_facts = cost_tier.facts(store)
             from .. import exits
@@ -2821,7 +2922,7 @@ def _generation_workers(store, generation, digest=None):
     return workers
 
 
-def capacity_wait(store, stage, excluded=None):
+def capacity_wait(store, stage, excluded=None, *, passed=None):
     """Display-only observation of ready work, using reservation eligibility.
 
     Missing eligibility, admission fences and recovery-required capacity are
@@ -2833,22 +2934,23 @@ def capacity_wait(store, stage, excluded=None):
     # resume, over reservation's own eligibility (also for an underway Run
     # during a drain).
     from . import account_pause
-    paused = account_pause.observed(store, stage, excluded)
+    # 0CM: PASSED is this request's one eligibility read (`eligibility`), shared with the pause reading.
+    if passed is None:
+        passed = eligibility(store, stage, excluded)
+    paused = account_pause.observed(store, stage, excluded, passed=passed)
     if paused is not None:
         return paused
     if admission_drain.execution_state(store)["open"] or admission_drain.drain_state(store)["open"]:
         return None
-    if excluded is None:
-        excluded = recorded_exclusions(store, stage)
-    try:
-        _, _, eligible, _, _ = _eligible_workers(store, stage, excluded)
-    except ContractRefusal:
+    if "refusal" in passed:
         return None
+    _, _, eligible, _, tiering = passed["pass"]
     from .native_handoffs import pending_answer_destination
     from .worker_lock import applying
     locks = applying(store)
     eligible = [worker for worker in eligible if worker["worker_id"] not in locks]
-    binding = (None if pending_answer_destination(store, stage) is not None
+    # 0CM (review r1 item 1): a binding the tier re-picks (`rebind`) holds nothing, as `reserve` reads it.
+    binding = (None if pending_answer_destination(store, stage) is not None or (tiering or {}).get("rebind")
                else role_assignment(store, stage["job_id"], stage["kind"]))
     if binding:
         eligible = [worker for worker in eligible if all(worker[key] == binding[key]

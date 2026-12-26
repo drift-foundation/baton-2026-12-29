@@ -55,12 +55,13 @@ class OwnerPhaseStart(native.HandoffJobCase):
             return original_engine(engine, argv, **kwargs)
         self.enterContext(mock.patch.object(type(self.engine), '__call__', engine_run))
 
-    def select(self, phase='implementation', operation='first', body=None, evidence=()):
+    def select(self, phase='implementation', operation='first', body=None, evidence=(), extra=()):
         args = ['start-phase', '--instance', self.places['instance'], '--job', self.JOB_ID, '--phase', phase, '--request-id', operation]
         if body is not None:
             args += ['--body', body]
         for reference in evidence:
             args += ['--evidence', json.dumps(reference)]
+        args += list(extra)
         stream = io.StringIO()
         from contextlib import redirect_stdout
         from tools import stack_command
@@ -1588,14 +1589,17 @@ class OwnerPhaseStart(native.HandoffJobCase):
 
     FINDINGS = "THE REVIEW'S FINDINGS:\n"
 
-    def continued(self, operation, body, edits):
+    def continued(self, operation, body, edits, before=None):
         """The owner's continue, driven through its fresh implementation turn;
-        returns that turn's prompt."""
+        returns that turn's prompt. `before` (Job 0CL), when given, is called
+        with the turn's mounted roots before the turn writes anything."""
         selected = self.select('implementation', operation, body)
         self.reconnect()
         self.drive(self.job, self.ops, 'implementation', 'waiting')
-        self.assertEqual(self.turn(self.control, 'implementation', selected['attempt_id'],
-                                   self.mounted(self.ops, 'implementation', selected['attempt_id']), edits=edits), 0)
+        roots = self.mounted(self.ops, 'implementation', selected['attempt_id'])
+        if before is not None:
+            before(roots)
+        self.assertEqual(self.turn(self.control, 'implementation', selected['attempt_id'], roots, edits=edits), 0)
         return self.prompts[-1]
 
     def test_owner_continue_after_a_hold_is_told_the_held_findings(self):
@@ -4898,12 +4902,14 @@ class RefusalExits(unittest.TestCase):
         phases = [dict(stage_id='run-1/implementation', state='awaiting-answer', live_attempt=None),
                   dict(stage_id='run-1/review', state='exceptional', live_attempt=None)]
         actions = job_observation.decision_actions(dict(job_id='run-1', stages=stages), phases)
+        # J10 (review r1 K): the cancel and the replacement are each their own structured exit, in that order, each
+        # printed whole by the one renderer -- never one chained line.
+        replace = ("baton-v12-stack job replace-run W1 --instance '<instance>' --expect-run run-1 --request-id '<fresh-uuid>' "
+                   "--reason '<reason>'")
         self.assertEqual([one['command'] for one in actions if one['phase'] == 'run-1/review'],
-                         ['job cancel W1 --instance <instance> --reason <reason>; job replace-run W1 --instance <instance> '
-                          '--expect-run run-1 --request-id <fresh-uuid> --reason <reason>'])
+                         ["baton-v12-stack job cancel W1 --run run-1 --instance '<instance>' --reason '<reason>'", replace])
         cancelled = job_observation.decision_actions(dict(job_id='run-1', stages=stages, cancellation=dict(shutdown='complete')), phases)
-        self.assertEqual([one['command'] for one in cancelled if one['phase'] == 'run-1/review'],
-                         ['job replace-run W1 --instance <instance> --expect-run run-1 --request-id <fresh-uuid> --reason <reason>'])
+        self.assertEqual([one['command'] for one in cancelled if one['phase'] == 'run-1/review'], [replace])
 
 
 class TheRecoveredProducerIsReadFromFrozenRecords(unittest.TestCase):

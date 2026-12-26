@@ -206,3 +206,15 @@ def move(source, target, *, source_directory=None, target_directory=None):
     if before != after:
         sync_directory(before)
     return target
+
+
+def file_mark(place):
+    """0C6: THE cheap change mark of the file at `place` -- its identity, size and change times, as a list (equal to
+    itself after a JSON round trip); None when there is no file. Every `replace` moves it (a new inode), and so does
+    every write in place (SQLite's database and its `-wal`), so equal marks are the same bytes as far as the file
+    system can tell without reading them."""
+    try:
+        held = os.stat(place)
+    except OSError:
+        return None
+    return [held.st_dev, held.st_ino, held.st_size, held.st_mtime_ns, held.st_ctime_ns]

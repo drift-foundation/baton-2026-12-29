@@ -5,6 +5,7 @@ attempts have no selected contract and take their original ending unchanged.
 """
 from ..contracts import ContractRefusal, digest, digest_of_bytes
 from .. import provider_policy
+from .. import command_line, status_words
 from ..provider_policy import attribution
 from .store import manager_signature, replayed_as_signed
 from . import attempts, attempt_logs, image_receipts
@@ -162,10 +163,28 @@ _AUTHENTICATION = ("authenticate", "authentication", "oauth", "unauthorized", "4
 CREDENTIAL = "credential"
 
 
+# 0BU: a provider that refused the content for its safety or usage policy did no work either, and its message is the
+# only account of why (Codex 0.178 `{"type":"error","message":"This content was flagged for possible cybersecurity
+# risk ..."}` then `turn.failed`; Claude "... appears to violate our Usage Policy"). Its own kind, never `error`.
+# Review r2 EDGE: refusal phrasing only -- a bare "usage policy" ("Cannot load usage policy") is not a refusal.
+_CONTENT = ("flagged for possible", "cybersecurity risk", "content filter", "content_filter", "safety system",
+            "violate our", "violates our", "violating our", "flagged as potentially")
+CONTENT_REFUSAL = status_words.CONTENT_REFUSAL
+
+
+def _says(lowered, words):
+    """Whether LOWERED says one of WORDS: a status code only as a whole number (review r2 EDGE: request id
+    `req_a429bc` is no 429), a phrase anywhere."""
+    import re
+    return any(re.search(r"(?<![a-z0-9])" + word + r"(?![a-z0-9])", lowered) if word.isdigit() else word in lowered
+               for word in words)
+
+
 def _kind(text):
     lowered = text.lower()
-    return (CREDENTIAL if any(word in lowered for word in _AUTHENTICATION)
-            else "limit" if any(word in lowered for word in _LIMIT) else "error")
+    # A rate or usage limit that mentions a policy is still a limit (review r1 EDGE): limits are read first.
+    return (CREDENTIAL if _says(lowered, _AUTHENTICATION) else "limit" if _says(lowered, _LIMIT)
+            else CONTENT_REFUSAL if _says(lowered, _CONTENT) else "error")
 
 
 def _terminal(value, provider):
@@ -180,6 +199,13 @@ def _terminal(value, provider):
         return None
     if value.get("type") == "result" and value.get("is_error") is True:
         return str(value.get("result") or value.get("subtype") or "")
+    return None
+
+
+def _codex_error(value):
+    """0BU: the message of a Codex top-level `error` event (it precedes `turn.failed`), or None."""
+    if type(value) is dict and value.get("type") == "error" and type(value.get("message")) is str:
+        return value["message"]
     return None
 
 
@@ -199,25 +225,70 @@ def provider_failure(control, attempt):
 
 
 def _provider_failure(control, attempt):
+    """0BU: `{"kind", "detail", "provider", "raw_error"}` -- the provider's own message whole (`safe_detail` bounds and
+    masks it; views never hide it) and the `attempt logs` words that read its raw error."""
     selected = selection_of(control, attempt)
     if selected is None:
         return None
     provider = selected["delivery"]["contract"]["selection"]["provider"]
-    raw = attempt_logs.complete_record(attempt_logs.AttemptLogs(root=selected["logs_root"], attempt_id=attempt),
-                                       "provider.stdout", limit=attribution.MAX_OUTPUT)
-    if type(raw) is not bytes:
+    found = _terminal_failure(selected, attempt, provider) or _declared_timeout(control, attempt)
+    if found is None:
         return None
+    # Review r2 EDGE: a stdout longer than one read is read from its last window, where its terminal records are.
+    try:
+        size = attempt_logs.capture_state(attempt_logs.AttemptLogs(root=selected["logs_root"], attempt_id=attempt),
+                                          "provider.stdout")["bytes"]
+    except (ContractRefusal, OSError):
+        size = 0
+    tail = ("--from-byte", str(size - attempt_logs.MAX_READ)) if size > attempt_logs.MAX_READ else ()
+    return dict(found, provider=provider,
+                raw_error=status_words.attempt_logs(selected["logs_root"], attempt, *status_words.RAW_ERROR, *tail))
+
+
+def _terminal_failure(selected, attempt, provider):
+    delivery = attempt_logs.AttemptLogs(root=selected["logs_root"], attempt_id=attempt)
+    raw = attempt_logs.complete_record(delivery, "provider.stdout", limit=attribution.MAX_OUTPUT)
+    if type(raw) is not bytes:
+        raw = _captured_tail(delivery)
+    return terminal_failure(raw, provider) if type(raw) is bytes else None
+
+
+def _captured_tail(delivery):
+    """0BU (review r1 1): a captured stdout longer than the attribution bound still ends with its terminal records:
+    its last whole lines within the bound, read through the log owner (`attempt_logs.read`), only when the stream is
+    captured and the window reaches its end; None otherwise."""
+    found = attempt_logs.capture_state(delivery, "provider.stdout")
+    if found["state"] != "captured":
+        return None
+    start = max(0, found["bytes"] - attribution.MAX_OUTPUT)
+    window = attempt_logs.read(delivery, "provider.stdout", from_byte=start, limit=attribution.MAX_OUTPUT)
+    if window["state"] != "captured" or not window["at_end"]:
+        return None
+    text = window["text"]
+    return (text.partition("\n")[2] if start else text).encode("utf-8")
+
+
+def terminal_failure(raw, provider):
+    """The `{"kind", "detail"}` of a provider's retained stdout RAW whose terminal record failed, or None."""
     import json
+    from ..fault_detail import safe_detail
+    errors = []
     for line in raw.splitlines():
         try:
             value = json.loads(line)
         except (ValueError, UnicodeError, RecursionError):
             continue
         text = _terminal(value, provider)
-        if text is not None:
-            from ..fault_detail import safe_detail
-            return {"kind": _kind(text), "detail": safe_detail(text)[:200]}
-    return _declared_timeout(control, attempt)
+        if text is None:
+            if provider == "codex" and _codex_error(value) is not None:
+                errors.append(_codex_error(value))
+            continue
+        # 0BU: a content refusal Codex reported in an `error` event names the failure, before a `turn.failed` that
+        # repeats it in other (often generic) words; any other earlier error (a reconnect notice) does not reclassify.
+        refused = next((one for one in [*errors, text] if _kind(one) == CONTENT_REFUSAL), None)
+        said = text if refused is None else refused
+        return {"kind": _kind(said), "detail": safe_detail(said)}
+    return None
 
 
 def _declared_timeout(control, attempt):
@@ -252,6 +323,28 @@ def _declared_timeout(control, attempt):
         return None if exited is None else {"kind": exited, "detail": exited}
     at = str(bound[1]) + "s" if bound[0] and type(bound[1]) is int else "its bound"
     return {"kind": "timeout", "detail": "provider timed out at " + at}
+
+
+# Job 0BS: the attribution outcomes whose provider stream itself shows the turn faulted: an error event of the turn
+# (`faulted`) or the turn rerouted for its content (`rerouted`).
+FAULTED_OUTCOMES = ("faulted", "rerouted")
+
+
+def provider_fault(control, attempt):
+    """Job 0BS: why this attempt's provider turn ended in a provider fault, as text, or None. Its provider failure
+    (`provider_failure`: an error result, a failed turn, a timeout, a signal) or its recorded attribution of a turn
+    whose stream faulted (FAULTED_OUTCOMES). Read-only; the one reader the resume decision asks
+    (`session_continuity.decide`)."""
+    failure = provider_failure(control, attempt)
+    if failure is not None:
+        return failure["kind"] if failure["detail"] == failure["kind"] else failure["kind"] + ": " + failure["detail"]
+    account = _read(control, "provider.attribution", attempt)
+    accepted = account.get("attribution") if type(account) is dict else None
+    outcome = accepted.get("outcome") if type(accepted) is dict else None
+    if outcome in FAULTED_OUTCOMES:
+        return "model-attribution-" + outcome
+    cause = account.get("cause") if type(account) is dict else None
+    return cause if cause in tuple("model-attribution-" + one for one in FAULTED_OUTCOMES) else None
 
 
 def acceptance_of(control, attempt):
@@ -726,7 +819,9 @@ def diagnostic_of(control, attempt):
         # frozen assessment for recovery, but do not project it as another
         # hold (or an acceptance) beside the provider's actual failure.
         requested = selected["delivery"]["contract"]["selection"]["requested_model"]
-        diagnostic = "Provider failure: " + failure["kind"] + " (" + failure["detail"] + "); Requested: " + requested
+        # 0BU: and where its raw error is read, as every status line names it (`status_words.RAW_ERROR_LABEL`).
+        diagnostic = ("Provider failure: " + failure["kind"] + " (" + failure["detail"] + "); " + status_words.RAW_ERROR_LABEL + command_line.inline(failure["raw_error"])
+                      + "; Requested: " + requested)
     return diagnostic + image_text + context + "; Provider home: " + state["state"] + "; worker: " + state["worker_id"] + "; holder: " + (state["holder"] or "unknown")
 
 

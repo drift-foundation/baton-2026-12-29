@@ -2167,6 +2167,26 @@ content-validated transcript (no links, no aliases, opened no-follow) is found; 
 decision carries its digest and the worker resumes only when its HOME holds exactly
 those bytes. The resumed turn's prompt is the fresh turn's, so a resumed review is
 given the new candidate or correction as the next message of its own conversation.
+**The owner says otherwise; a faulted session is not continued — Job 0BS, 2026-12-25.**
+The owner says otherwise with `run start-phase RUN --phase PHASE --request-id ID
+--fresh-session` (an owner Start only): the started phase's own next attempt, on the
+same worker, is decided fresh with the reason "owner chose a fresh session", before
+any HOME is opened. The old transcript is never read, moved or edited, and the choice
+is part of the Start's operands (the same request id with another choice is refused,
+naming the Start under a fresh request id as its exit).
+A review a producer's Start also advances keeps its own rule. Changing worker
+(`reassign-worker`) or vendor (`--provider`) remains "worker changed" or "different
+vendor". By default, a session whose last turn ended in a provider fault is not
+resumed. A fault is the provider's own failure (an error result, a failed turn, a
+timeout or signal) or a turn whose stream faulted or was rerouted for its content
+(`model-attribution-faulted`, `model-attribution-rerouted`), or a turn, repair or inbox
+catch-up the worker's own session record shows failed. The next attempt of the stage
+starts fresh with "previous turn ended in a provider fault (<fault>)", named ahead of
+any other reason it may not resume but the owner's own choice, and bounded so status
+shows it whole -- a
+deliberate decision rather than a WARNING: a conversation the provider broke is
+likely to break again (drift 2026-12-25: two of three resumed reviews faulted again
+within a minute).
 **The transcript proof
 rule — owner rulings 2026-12-24 (supersede the earlier record-type and member-name
 allowlists, which refused every real Claude and Codex transcript, so context reuse never
@@ -2259,11 +2279,20 @@ could not be undone". A MANUAL report takes the same decision by its frozen stag
 but its selection authorizes exactly one episode (no retry or replacement), so it always
 starts fresh as its stage's first attempt.
 
-**Stopgap, owner ruling 2026-12-16; the reconciliation itself is Job 05T.** A resume
-interrupted by a worker or manager restart has no special case. A restarted worker
-never dispatches a second turn and answers the discard, "interrupted by restart". A
-resumed attempt whose runtime is gone without any answer follows the existing owner
-paths for its own ending, like any attempt, and the next attempt runs fresh. Every
+**Restarts, owner ruling 2026-12-16; Jobs 05T and 0AC (2026-12-25).** A decided resume
+is discarded only when its session truly cannot resume, with the reason named. A
+restarted worker never dispatches a second turn: it finds its receipt and no terminal
+and returns. A decided resume of the stage's own session whose worker was restarted
+inside its turn (that receipt and no terminal, Docker's answer recorded as the
+container exited or gone, no stop or cancellation ever requested, the Run not
+cancelled) is reconciled by the manager on its serving runtime read: it ends "resume
+kept for the next attempt: resume interrupted" through the failed-resume ending above
+(abandoned, line restored, episode ended) and exactly one successor runs on the same
+worker, decided over the same session, which it resumes when the transcript proof
+holds. Every other attempt whose runtime is gone without any answer -- a non-resume
+attempt, a cancelled or stopped one -- follows the existing owner paths for its own
+ending, like any attempt; a provider loss or a pre-turn fault is answered by the
+worker and ends as any failed resume does, the next attempt running fresh. Every
 provider invocation's start is persisted before it is dispatched, so a turn that died
 unreported is shown as incomplete, never as a measured total. Two manager deaths are
 ended by the restarted manager itself, because nothing else can end them (review r8,
@@ -2271,8 +2300,12 @@ round 9). A manager that dies after deciding a resume and before starting the at
 leaves a host preparation no process can continue: behind proof that the attempt never
 started (no runtime was ever requested) and that the manager process that was preparing
 it has ended (its kernel identity, recorded before it decided, and the instance guard
-only the one live manager holds), the attempt is ended "resume discarded: interrupted
-by restart", its line returns untouched, and exactly one fresh successor runs. Without
+only the one live manager holds), the attempt is ended never started, "resume kept for
+the next attempt: not started before a restart", its line returns untouched and its
+Run's reservation is released. Nothing of the session was used, so it is not discarded:
+exactly one successor runs and is decided over the same source session, so it resumes
+it when the ordinary proof holds (a planned stop that kills the manager mid-preparation
+is this case; a polite stop finishes the tick in flight). Without
 that proof (the recorded manager is of another PID namespace, is still shown by the
 kernel, or was never recorded) nothing is ended or taken over (owner decision A,
 2026-12-17): the attempt is held, and the hold is never a dead end. Its refusal and

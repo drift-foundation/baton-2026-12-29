@@ -72,7 +72,9 @@ def _work_posts(store, authority, job_id):
                 # valid record line -- is another team's message; every other post stays owner guidance.
                 # 09T: `position` is the post's Authority position (host side only: `_entry` never passes it on),
                 # which the Run's mail cutoff is compared with (`mail_delivery.unhandled`).
-                entry = dict(message_id=identity, author=post["author"], kind=MAIL, body=post["body"],
+                # 0C1: the post as a reader is given it, its head opening with its kind (`mail.presented`); line 1
+                # stays its record (`mail_delivery.mail_publications` reads it). A publication made before keeps its body.
+                entry = dict(message_id=identity, author=post["author"], kind=MAIL, body=mail.presented(post["thread"], post["body"]),
                              origin={"kind": "mail", "work_id": work_id, "thread": post["thread"],
                                      "team": record["team"], "message_id": record["message_id"]},
                              position=post["seq"])

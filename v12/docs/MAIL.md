@@ -49,7 +49,19 @@ baton-v12-stack mail send --instance <instance.json> --to <team> --subject <subj
 
 - **The body.** It comes from `--body-file F`, from `--body TEXT`, or from standard input with `--body -`.
 - **Optional operands.** `--job J`, `--reply-to MSG` (repeatable), `--thread T`, `--regarding TEAM/JOB`
-  (repeatable) and `--closes`.
+  (repeatable), `--closes` and `--reply-required`.
+
+**The kind (owner, 2026-12-25).** Every message is one of two kinds, chosen by the sender:
+- **FYI**, the default: an announcement or a shared tip. It asks nothing. The receiver sees it as new until it is
+  read, then as nothing; the sender never waits on it.
+- **REPLY NEEDED**, with `--reply-required`: the other team owes an answer. Until a reply of theirs answers it
+  (`mail send --reply-to MSG`), it is an act due on their side, read or not, and it waits on ours. A closed thread
+  owes nothing.
+
+A closing message asks nothing, so `--closes` with `--reply-required` is refused, offering each of the two sends.
+A team whose instance does not register the kind (an older release; its registry entry's `reads` lacks
+`baton.mail/1+reply_required`) is sent FYI only: a reply-required send to it is refused with the FYI send as its exit.
+Its serving manager registers the kind by itself once it runs this release. `mail send` says the kind it sent.
 
 **The conversation Job.**
 - `--job J` posts the message in J's `mail-<thread>` thread, and replies come back there:
@@ -146,7 +158,8 @@ manager's registration. A refusal names the owner and `mail setup --instance I -
 4. **Otherwise:** a new parked Job titled with the subject, labelled `mail` and `later`. Its objective is the
    rendered first message.
 
-Messages are recorded in the order their senders wrote them (`created_at`, then publication time).
+Messages are recorded in the order their senders wrote them (`created_at`, then publication time). `mail receive` follows each message it received (recorded
+now or already) with its head, indented, whose first line is its kind (`REPLY NEEDED` or `FYI`).
 
 **One Job and one post.** Each message is recorded in one Authority transaction: the capture when one is needed,
 the copied history, the thread and the `in` post. Its file then moves to `done/`.
@@ -172,39 +185,57 @@ and prints itself to rerun once that is repaired. The manager says it once per r
   send. A copy never recorded is left to its own `mail send` rerun.
 - The registry entry is rewritten, seen now, once it is an hour old.
 
-**Turn state** is derived from a thread's records (`mail.turn`): the messages for us are the incoming ones we have
-not read, that is no later outgoing message answers them (`in_reply_to`) and none is marked read ("What each side
-sees"); the ones waiting are the outgoing ones not answered; the thread is closed when its last message closes it.
-Closing a thread clears only what waits: a closed thread has nothing waiting, whichever side closed it, but a
-message for us stays for us until read, a closing one included. A later message reopens the thread and its waiting
-counts again. M4 shows it ("Seeing the mail").
+**Turn state** is derived from a thread's records (`mail.turn`). The replies we owe are the incoming reply-required
+messages no later outgoing message answers (`in_reply_to`), read or not. The messages for us are the incoming ones
+we have not read (no reply of ours answers them and none is marked read, "What each side sees") and every reply we
+owe. The ones waiting are our reply-required messages not answered; an FYI never waits. The thread is closed when its
+last message closes it. Closing a thread clears what is owed and what waits, whichever side closed it, but a message
+for us stays for us until read, a closing one included. A later message reopens the thread and what is owed and
+waiting counts again. M4 shows it ("Seeing the mail").
 
 ## Seeing the mail
 
 Every Job's mail is counted from its records by one function (`mail.counts`): **total** is every mail post of its
 `mail-*` threads, in and out; **new** is the messages for us (incoming and not read yet: no reply of ours answers
-them and they are not marked read, whether or not the thread is closed). The status
-snapshot copies only line 1 of each mail post, the record, so the count costs no message bodies; each Job with mail
-carries `mail = {total, new, waiting}`. A closed Job's thread continues on a new Job holding a copy of its history, so
+them and they are not marked read, whether or not the thread is closed; and every reply we owe). The status
+snapshot copies only the record and the header of each mail post (up to the blank line before the body), so the
+count costs no message bodies; each Job with mail carries `mail = {total, new, waiting}`, and `owed` when we owe
+replies: one `{message_id, team, subject, created_at, number}` each, `number` its place among the Job's mail
+messages (1 = the first, as `total` counts them). A closed Job's thread continues on a new Job holding a copy of its history, so
 a closed Job keeps its total and counts nothing new or waiting: each message is counted once. Every view (status,
 the TUI list and Messages tab, `mail show --job`) reads this one rule (`mail.owes`).
 
-- **TUI Jobs list.** A `MAIL` column `total/new`, e.g. `3/1`, in the cells the team and project gave back. It is
-  blank for a Job without mail, and it blinks while new > 0 and stops once the messages are read (our reply, `mail show --job`, `mail receive`). The header says
+- **A reply owed is an act due** (owner, 2026-12-25), like an owner decision, and more intrusive than new mail. Each
+  is one line, `reply owed to <team>: <subject> (mail #n, since <time>)` (`mail.owed_line`; `n` the message's mail
+  number, `mail.numbers`: its place among the Job's mail messages, owner posts not counted): `status` prints it among
+  the Job's attention lines, the TUI as the Job row's sub-row (`↳ `), the Job's information in Details, and
+  `job decisions J` lists it (`replies_owed`, and in `due`; where nothing else is due, `owner_action` is
+  `owner-decision`) with the exact reply as a structured exit
+  (`reply_exits`: `mail send --instance I --to TEAM --subject <subject> --body-file <file> --job J --reply-to MSG
+  --request-id <new-uuid>`). Reading never clears it; only our reply on that message, or the thread closing.
+- **TUI Jobs list.** A `MAIL` column `total/new`, e.g. `3/1`, in the cells the team and project gave back, and
+  `3/1 REPLY` while the Job owes a reply, in the capitals of an attention word like BLOCKED, steady. It is blank for
+  a Job without mail; a change of the cell blinks once (0BL), nothing blinks while it stays. An unread FYI counts only
+  in `new`. The header says
   `· N for us` (the new messages of every Job) and `· N waiting intake`, or `mail unknown` when the mail could not
   be read. Key `f` lists only the Jobs with new mail, whatever the label filter;
   `f` again returns to the label filter's list.
 - **TUI Details.** The Messages tab tells the whole conversation, `2 Messages T/N` showing the Job's published MAIL total/new (the TUI counts no mail of its own). Each
-  mail message names its message id (what `mail send --reply-to` takes), its thread and its turn (`for us`,
-  `waiting for TEAM`, `read` (read, not answered), `answered`; none on a closed Job; `closes the thread`, `reopens the thread`) and each attempt it reached: `delivered to N` (at launch), `published to N` (into its exchange
+  mail message names its message id (what `mail send --reply-to` takes), its thread and its mark (`REPLY mail #n`, a
+  reply we owe, steady capitals, `n` the number status names; `new`, not read yet, `new · fyi` for an FYI; `waiting
+  for TEAM`; `fyi`, a read FYI or ours; for a reply-required one `answered`, `read` (read, not answered) or `not
+  answered` (its thread closed first); none on a closed Job; `closes the thread`, `reopens the thread`) and each attempt it reached: `delivered to N` (at launch), `published to N` (into its exchange
   during its turn; its phase-start page is not its turn), `handled by N` (its catch-up report). A received message the Run never handled says `not handled
   by this Run (holds INTEGRATE)`. A Job without a Run says `Mail: 3 messages, 1 new for us` in its information.
 - **`mail show --job J`.** The Job's whole mail conversation as JSON, thread by thread: the thread, the other team,
-  `for_us`, `waiting`, `read`, `closed`, `reopened_by` and every message whole with its record, as they stood when shown.
+  `for_us`, `owed`, `waiting`, `read`, `closed`, `reopened_by` and every message whole with its `kind`, its record
+  and its head, whose first line is its kind (`REPLY NEEDED` or `FYI`), as they stood when shown.
   It reads them: each incoming message it shows that was new is then marked read.
 - **`status`.** One line by the counts, when there is mail or a mailbox is set up:
 
-      mail       team ours; 2 for us in 1 Job; 1 waiting for other teams; 1 waiting intake
+      mail       team ours; 2 for us in 1 Job; 1 reply owed; 1 waiting for other teams; 1 waiting intake
+
+  (`N replies owed` only when there are any.)
 
   It adds `bad` and `publication not confirmed` mailbox entries and the Runs held by mail they never handled, when
   there are any. The instance member `mail` = `{team, waiting_intake, bad, unconfirmed, for_us, jobs, waiting,
@@ -213,6 +244,8 @@ the TUI list and Messages tab, `mail show --job`) reads this one rule (`mail.owe
   no filter changes it. A mailbox change alone (a new intake) makes the publisher read again, like a store write.
   The mailbox is read only while this instance owns its team's mail. When the mailbox or the Jobs cannot be read the
   member is `{team?, unavailable}` with the reason and no count at all. Each Job with mail has a `Mail:` line.
+  The member carries `owed`, the replies owed, only when there are any. `status --until-change` wakes on a new
+  reply-required message as on any new mail (it raises `new`).
   `baton status --for-us` (and the TUI's `f`) lists only the Jobs with new mail; when the mail cannot be read it says
   the mail is unknown, never that there is none. With none, it says `No Jobs with new mail for us`.
 
@@ -224,8 +257,12 @@ the TUI list and Messages tab, `mail show --job`) reads this one rule (`mail.owe
   is read, and a failed write reads nothing. Each read is one durable `baton.mail-read/1` post in the message's own
   thread, on this instance only, recorded once (`mail.mark_read`); a read on a closed Job is recorded too, and is
   copied with the history, so the message is not new again on the Job its thread continues on.
-  `mail settle` also counts as read.
-- **waiting** is a thread where the other side owes a reply; a closed thread has none.
+  `mail settle` also counts as read. An FYI read is then nothing.
+- **reply owed** is a reply-required message delivered to us that no reply of ours answers, read or not. It stays
+  in `new` and shows `REPLY` until our reply on that message, or until the thread is closed.
+- **waiting** is our reply-required message that the other side has not answered; an FYI waits for nobody, and a
+  closed thread has none.
+- Every message sent before this release has no kind and reads as FYI: it waits for nobody and is owed nothing.
 - Reading only clears `new`. It is not settlement: it never releases a Run's mail hold, never touches integration,
   and is never delivered to a worker. A worker getting mail inside its Run is delivery, not this team's read.
 - Views never mark anything read: `status`, `status --json`, `status --until-change`, the publisher's snapshot, the
@@ -237,13 +274,18 @@ nothing):
 
 | Step | Sender's instance | Receiver's instance |
 | --- | --- | --- |
-| Five questions sent | `5/0`; `5 waiting for other teams` | `5 waiting intake`; no Job yet |
-| Received | unchanged | `5/5` blinking; `5 for us in 1 Job` |
-| One reply answering all five | the Job still `5/0`; `1 waiting intake` | `6/0`; `1 waiting for other teams` |
-| The reply received | `6/1` blinking; `1 for us in 1 Job` | unchanged |
-| A reply closing the thread (`--closes`) | `7/0`; nothing waiting | `1 waiting intake` |
-| The closing reply received | unchanged | `7/1` blinking; `1 for us in 1 Job`; nothing waiting |
-| Beta reads it (`mail show --job`) | unchanged | `7/0`; nothing for us or waiting |
+| Five questions sent, `--reply-required` | `5/0`; `5 waiting for other teams` | `5 waiting intake`; no Job yet |
+| Received | unchanged | `5/5 REPLY`; `5 for us in 1 Job; 5 replies owed`; five `reply owed to` lines |
+| Beta reads them (`mail show --job`) | unchanged | still `5/5 REPLY`: reading never clears a reply owed |
+| One reply answering all five, `--reply-required` | the Job still `5/0`; `1 waiting intake` | `6/0`; `1 waiting for other teams` |
+| The reply received | `6/1 REPLY`; `1 for us in 1 Job; 1 reply owed` | unchanged |
+| A reply closing the thread (`--closes`, FYI) | `7/0`; nothing owed or waiting | `1 waiting intake` |
+| The closing reply received | unchanged | `7/1`; `1 for us in 1 Job`; nothing waiting |
+| Beta reads it (`mail show --job`) | unchanged | `7/0`; nothing for us or waiting; its mark `fyi` |
+| An FYI tip sent and received | `1/0`; nothing waiting | `1/1` |
+| The tip read | unchanged | `1/0`; nothing at all |
+
+Each count change blinks the cell once (0BL), never while it stays.
 
 "Waiting intake" counts every entry in the mailbox's `new/`, including one already recorded on a Job whose intake
 stopped before moving it to `done/`. The serving manager receives them, or `mail receive` does while the stack is
@@ -275,7 +317,10 @@ it receives them.
 ## Delivery to workers
 
 A Job's mail reaches the worker running its implementation, design and review stages in two ways, both rendered by
-one renderer (`provider_policy/conversation.py`).
+one renderer (`provider_policy/conversation.py`). Each message's head starts with its kind, `REPLY NEEDED` or `FYI`
+(`mail.head`, derived from the record, so an earlier message says `FYI`). A message published during a turn
+(`mail.message`, and so the harness catch-up) carries the same head after its record line (`mail.presented`); an
+entry published before this release keeps its body.
 
 **At launch.** The assignment context carries a `conversation` member: every mail post of the Run's Works, grouped by
 thread with the other team named, each message with its id, direction, time, header and body. A thread this team
@@ -343,10 +388,16 @@ closed, and a duplicate member is refused.
 | `subject` | one line, 1-200 characters and at most 360 bytes of UTF-8 |
 | `regarding` | list of at most 8 distinct `{team, job}` |
 | `closes` | `true`, present only when the message closes the thread |
+| `reply_required` | `true`, present only when the sender asks for a reply (REPLY NEEDED); absent, the message is FYI. Never with `closes` |
 | `created_at` | UTC time, `YYYY-MM-DDTHH:MM:SS.mmmZ` |
 | `body` | nonblank text, at most 14 800 bytes of UTF-8 |
 
 A team name follows the project-name rule. A Job reference is 1-64 letters, digits, `.`, `_` or `-`.
+
+**Older instances.** An earlier release's envelope has no `reply_required` and parses here as FYI; an FYI composed
+here carries none, so it parses on an earlier release byte for byte as before. An earlier release refuses the member,
+so a reply-required message goes only to a team whose registry entry reads `baton.mail/1+reply_required` ("The
+kind").
 
 **Identities.** Every identity is derived from the request id (`authority.identity.derived`, the one derivation
 `job load` also uses):
@@ -361,8 +412,9 @@ The first message of a thread has `in_reply_to: []`. Every reply copies `thread_
 Each message is one Work discussion post in the thread `mail-<thread_id>` (41 characters), laid out as:
 1. line 1, the record: canonical JSON of at most 1 024 bytes, with members `schema` (`baton.mail-post/1`),
    `message_id`, `thread_id`, `dir` (`in` or `out`), `team` (the other side), `in_reply_to`, `closes` and
-   `created_at`;
-2. a header of at most 512 bytes: `Subject: S` and `From A to B`;
+   `created_at`, and `reply_required: true` only on a reply-required message (absent: FYI);
+2. a header of at most 512 bytes: `Subject: S` and `From A to B`. The kind is not stored in it: every reader shows
+   the head with the kind on its first line (`mail.head`, from the record);
 3. a blank line;
 4. the body.
 
@@ -378,7 +430,7 @@ as mail.
 ### The registry entry and the configuration
 
 - `<registry>/<team>.json` (`baton.mail-registry/1`) holds `{schema, team, mailbox, reads, instance, seen_at}`.
-  - `reads` lists the formats the team reads.
+  - `reads` lists the formats the team reads: `baton.mail/1` and, from the release that added the kind, `baton.mail/1+reply_required`.
   - `instance` is the instance.json reached through the team name (`<folder>/<team>/instance/instance.json`), so it
     stays right across a move. An instance without a team name records its own instance.json.
 - `<instance>/config/mail.json` (`baton.mail-config/1`) holds `{schema, team, registry, mailbox, project}`.

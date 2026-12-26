@@ -318,16 +318,30 @@ class TheValidatorIsTheRuledOne(unittest.TestCase):
                 self.assertIn(name, contracts.__all__)
                 self.assertTrue(callable(getattr(contracts, name)))
 
-    def test_the_schemas_are_proved_valid_at_import_rather_than_trusted(self):
+    def test_the_schemas_are_proved_valid_before_any_document_rather_than_trusted(self):
         # A schema this package SHIPS that is not a valid Draft 2020-12 schema
-        # is a defect in this package, and finding it at import is better than
-        # finding it on the first document. Re-run here so the property is a
-        # case rather than a side effect of importing.
+        # is a defect in this package, found before the first document is
+        # judged (0C6: once per process, not at every import). Re-run here so
+        # the property is a case rather than a side effect of validating.
         import jsonschema
         for name, document in [("worker-control", WORKER_CONTROL),
                                ("agent-session", frozen.AGENT_SESSION)]:
             with self.subTest(schema=name):
                 jsonschema.Draft202012Validator.check_schema(document)
+
+    def test_an_invalid_shipped_schema_refuses_the_first_document(self):
+        # 0C6: the proof moved from import to the first validation; it still
+        # stands before every document, and a failed proof is not remembered.
+        import jsonschema
+        from unittest import mock
+        from baton_v12.contracts import validate as module
+        module._schemas_proved.cache_clear()
+        self.addCleanup(module._schemas_proved.cache_clear)
+        broken = dict(module._WORKER_CONTROL_SCHEMA, type=7)
+        with mock.patch.object(module, "_WORKER_CONTROL_SCHEMA", broken):
+            for _ in range(2):
+                with self.assertRaises(jsonschema.SchemaError):
+                    contracts.validate_worker_control({})
 
 
 if __name__ == "__main__":

@@ -627,10 +627,45 @@ class TheComposedCause(AttemptCase):
             forget_secret(SECRET)
 
     def test_missing_and_oversized_preparation_text_stay_unknown(self):
+        from baton_v12.contracts.errors import MESSAGE_LIMIT
         self.assertFalse(failure_cause.decode(
             failure_cause._preparation_fact(None, "message"))[0])
+        # 0C5 r2: a message is bounded as a refusal's message, so a long one is kept whole and only one over
+        # `MESSAGE_LIMIT` (which no refusal carries) is unknown; an identity member keeps the identity bound.
+        long = "the verifier directory " + "d" * 600 + " is not empty"
+        self.assertEqual(failure_cause.decode(failure_cause._preparation_fact(
+            {"failure": {"message": long}}, "message")), (True, long))
         self.assertFalse(failure_cause.decode(failure_cause._preparation_fact(
-            {"failure": {"message": "x" * (failure_cause.FIELD_BOUND + 1)}}, "message"))[0])
+            {"failure": {"message": "x" * (MESSAGE_LIMIT + 1)}}, "message"))[0])
+        self.assertFalse(failure_cause.decode(failure_cause._preparation_fact(
+            {"failure": {"code": "x" * (failure_cause.FIELD_BOUND + 1)}}, "code"))[0])
+
+    def composed_start_failure(self, failure, expected):
+        """0C5: what the launcher answered -- a refusal's pair or a fault's
+        class, and its message -- travels into the attempt's failure-cause
+        document, so status can say why the start failed rather than only
+        that it did. Driven through the fake adapter's start."""
+        self.claimed()
+        activate_assignment(self.store, self.port, attempt_id=ATTEMPT, expect=self.expect())
+        adapter = Adapter()
+        adapter.start_failure = failure
+        adapter.listing = []
+        with self.assertRaises(type(failure)):
+            request_runtime_start(self.store, adapter, attempt_id=ATTEMPT)
+        composed = failure_cause.attempt_failure_cause_of(self.store, ATTEMPT)
+        self.assertEqual(failure_cause.decode(composed["start_failure_recorded"]), (True, True))
+        for member in ("kind", "category", "code", "fault", "message"):
+            held = failure_cause.decode(composed["start_failure_" + member])
+            self.assertEqual(held, (True, expected[member]) if member in expected else (False, None), member)
+
+    def test_a_refused_start_s_pair_and_whole_message_reach_the_diagnostic(self):
+        message = "the verifier directory " + "d" * 600 + " is not empty"
+        self.composed_start_failure(ContractRefusal("policy", "denied", message),
+                                    {"kind": "refusal", "category": "policy", "code": "denied", "message": message})
+
+    def test_a_faulted_start_s_class_and_message_reach_the_diagnostic(self):
+        self.composed_start_failure(RuntimeError("the driver fell over"),
+                                    {"kind": "fault", "fault": "RuntimeError", "message": "the driver fell over"})
 
     def test_an_UNKNOWN_historical_attempt_NAMES_the_absent_records(self):
         composed = failure_cause.attempt_failure_cause_of(self.store, ATTEMPT)

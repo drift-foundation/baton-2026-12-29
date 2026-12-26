@@ -28,6 +28,7 @@ is admissible, because one cannot reach it.
 """
 
 from collections import OrderedDict
+import functools
 import hashlib
 import json
 from threading import Lock
@@ -50,10 +51,9 @@ __all__ = ["validate_worker_control", "validate_agent_session",
 _SHOWN_FAILURES = 3
 
 # The validators are built ONCE, at import, and their schemas are the frozen
-# package assets. `check_schema` runs here rather than being trusted: a schema
+# package assets. `check_schema` runs rather than being trusted: a schema
 # this package ships that is not a valid Draft 2020-12 schema is a defect in
-# this package, and finding it at import is better than finding it on the first
-# document.
+# this package, found before the first document is judged (`_schemas_proved`).
 # Review [P1]: the validators were built over the SAME dicts exported as
 # `WORKER_CONTROL` and `AGENT_SESSION`, so replacing `WORKER_CONTROL["oneOf"]`
 # rewrote what the runtime enforced -- a caller editing a readable projection
@@ -63,8 +63,14 @@ _SHOWN_FAILURES = 3
 _WORKER_CONTROL_SCHEMA = json.loads(WORKER_CONTROL_BYTES.decode("utf-8"))
 _AGENT_SESSION_SCHEMA = json.loads(AGENT_SESSION_BYTES.decode("utf-8"))
 
-jsonschema.Draft202012Validator.check_schema(_WORKER_CONTROL_SCHEMA)
-jsonschema.Draft202012Validator.check_schema(_AGENT_SESSION_SCHEMA)
+
+@functools.cache
+def _schemas_proved():
+    """0C6: the proof runs ONCE, before the first document is validated, rather than at import: it cost every
+    process that imports this package (every `status` read included) a third of a second of CPU and never
+    validated a document. A schema that fails it still refuses before any document is judged against it."""
+    jsonschema.Draft202012Validator.check_schema(_WORKER_CONTROL_SCHEMA)
+    jsonschema.Draft202012Validator.check_schema(_AGENT_SESSION_SCHEMA)
 
 _WORKER_CONTROL = jsonschema.Draft202012Validator(_WORKER_CONTROL_SCHEMA)
 _AGENT_SESSION = jsonschema.Draft202012Validator(_AGENT_SESSION_SCHEMA)
@@ -243,6 +249,7 @@ def _validate_with(validator, document, *, what="document"):
     use the original -- which is the same "validate one view, execute another"
     defect this cut exists to make impossible.
     """
+    _schemas_proved()
     what = label_of(what)
     owned = own(document, what=what)
     key = _schema_cache_key(validator, owned) if _SCHEMA_CACHE_LIMIT else None

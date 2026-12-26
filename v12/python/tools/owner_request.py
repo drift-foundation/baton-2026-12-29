@@ -36,18 +36,21 @@ def _shown(value):
     return text if type(value) is int else repr(text if len(text) <= 60 else text[:57] + "...")
 
 
-def differences(recorded, given, flags):
+def differences(recorded, given, flags, *, complete=False):
     """How this command's arguments differ from the recorded ones, argument
     by argument (only arguments `recorded` names: a build before bindings
-    did not record every one)."""
+    did not record every one). `complete`: the record names every argument
+    its build knew, so an optional flag it omits (its default) and this
+    command names differs too."""
+    keys = list(recorded) + ([key for key in flags if key not in recorded and given.get(key) not in (None, False, [], "")] if complete else [])
     said = []
-    for key in sorted(recorded, key=lambda one: list(flags).index(one) if one in flags else len(flags)):
-        was, now = recorded[key], given.get(key)
+    for key in sorted(keys, key=lambda one: list(flags).index(one) if one in flags else len(flags)):
+        was, now = recorded.get(key), given.get(key)
         if was == now:
             continue
         flag = flags.get(key, "--" + key.replace("_", "-"))
         said.append(flag + " (" + ("not named when recorded" if was is None else "recorded " + _shown(was)) + ", this command "
-                    + ("omits it" if now is None else "names " + _shown(now)) + ")")
+                    + ("omits it" if now is None else "names it" if now is True else "names " + _shown(now)) + ")")
     return said
 
 
@@ -55,8 +58,9 @@ def _differs(request_id, verb, recorded_verb, recorded, given, flags, *, build="
     if recorded_verb != verb:
         _refuse("request id " + request_id + " is already bound to `" + str(recorded_verb) + "`" + build + ", and this command is `"
                 + verb + "`; one request id names one request. Repeat that command as first given to replay its result, " + FRESH)
+    said = differences(recorded, given, flags, complete=not build)
     _refuse("request id " + request_id + " is already bound to `" + verb + "`" + build + " with other arguments: "
-            + ("; ".join(differences(recorded, given, flags)) or "another owner made it")
+            + ("; ".join(said) or "another owner made it")
             + ". The same id with different arguments refuses: repeat it as first given to replay the original result, " + FRESH)
 
 

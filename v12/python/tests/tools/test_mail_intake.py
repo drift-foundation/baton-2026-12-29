@@ -246,14 +246,15 @@ class Routing(IntakeCase):
         state = mail.turn(self.rows(work, first["thread_id"]))
         self.assertEqual((state["closed"], state["for_us"], state["waiting"]), (True, [], []))
         self.assertEqual(self.snapshot_mail()[work], dict(total=2, new=0, waiting=0))
-        # We reopen it ourselves: our new message waits again.
-        request, _ = self.send("--body", "One more thing", "--job", work, "--reply-to", first["message_id"],
+        # We reopen it ourselves: our new message waits again (0C1: a reply-required one; our closing one asks nothing).
+        request, _ = self.send("--body", "One more thing", "--job", work, "--reply-to", first["message_id"], "--reply-required",
                                at="2026-12-23T10:05:00.000Z")
         state = mail.turn(self.rows(work, first["thread_id"]))
         self.assertEqual((state["closed"], state["reopened_by"], state["for_us"]),
                          (False, derived(request, "mail"), []))
-        self.assertEqual(state["waiting"], [closing, derived(request, "mail")])
-        self.assertEqual(self.snapshot_mail()[work], dict(total=3, new=0, waiting=2))
+        self.assertEqual(state["waiting"], [derived(request, "mail")])
+        self.assertNotIn(closing, state["waiting"])
+        self.assertEqual(self.snapshot_mail()[work], dict(total=3, new=0, waiting=1))
 
     def test_their_closing_answer_is_new_for_us_until_read_and_waits_for_nobody(self):
         """0BG (defect 2026-12-25, PushCoin): an answer sent with `mail send --closes --reply-to` was recorded on our
@@ -263,7 +264,7 @@ class Routing(IntakeCase):
         first = self.arrive()
         self.receive()
         (work,) = self.mail_jobs()
-        request, _ = self.send("--body", "Which one do you need?", "--job", work, "--reply-to", first["message_id"])
+        request, _ = self.send("--body", "Which one do you need?", "--job", work, "--reply-to", first["message_id"], "--reply-required")
         ours = derived(request, "mail")
         self.assertEqual(self.snapshot_mail()[work], dict(total=2, new=0, waiting=1))
         shut = self.arrive(body="Version 3; closing", thread=first["thread_id"], replies=(ours,), closes=True,
@@ -374,8 +375,8 @@ class Routing(IntakeCase):
         (work,) = self.mail_jobs()
         ids = [one["message_id"] for one in questions]
         self.assertEqual(mail.turn(self.rows(work, first["thread_id"]))["for_us"], ids)
-        request, _ = self.send("--body", "Answers to 1-4", "--job", work, *[word for one in ids[:4]
-                                                                          for word in ("--reply-to", one)])
+        request, _ = self.send("--body", "Answers to 1-4", "--job", work, "--reply-required", *[word for one in ids[:4]
+                                                                                              for word in ("--reply-to", one)])
         reply = mail.parse_envelope(self.file(self.box, "new", derived(request, "mail") + ".json"), mail_command._team_name)
         self.assertEqual((reply["thread_id"], reply["in_reply_to"]), (first["thread_id"], ids[:4]))
         state = mail.turn(self.rows(work, first["thread_id"]))
@@ -403,13 +404,15 @@ class Routing(IntakeCase):
         self.assertEqual(self.snapshot_mail()[work], dict(total=3, new=3, waiting=0))
         self.assertIsNone(self.snapshot_mail()[local])
         ids = [one["message_id"] for one in questions]
-        self.send("--body", "Answers to 1-2", "--job", work, "--reply-to", ids[0], "--reply-to", ids[1])
+        self.send("--body", "Answers to 1-2", "--job", work, "--reply-to", ids[0], "--reply-to", ids[1], "--reply-required")
         self.assertEqual(self.snapshot_mail()[work], dict(total=4, new=1, waiting=1))
         with Authority.open_readonly(self.owned["authority_store"]) as authority:
             from baton_v12.authority import read_snapshot
             rows = read_snapshot.load(authority)._core._store._db.tables["work_discussion"]
         self.assertEqual({row["thread"] for row in rows}, {mail.thread_name(first["thread_id"])})
-        self.assertTrue(all("\n" not in row["body"] and mail.post_record(row["thread"], row["body"]) for row in rows))
+        # 0C1: the record and the header, never the body (a reply owed names its subject from them).
+        self.assertTrue(all("\n\n" not in row["body"] and "x" * 100 not in row["body"] and "Answers" not in row["body"]
+                            and mail.post_record(row["thread"], row["body"]) for row in rows))
         # Review r1: a closed Job owes nothing -- its thread continues on another Job with a copy of its history,
         # so only that Job counts what is new and waiting (each message once).
         self.close(work)
@@ -437,7 +440,7 @@ class Routing(IntakeCase):
         beta = self.arrive(subject="Beta", body="Q3")
         self.receive()
         (beta_job,) = self.where(beta)
-        self.send("--body", "Answer 3", "--job", beta_job, "--reply-to", beta["message_id"])
+        self.send("--body", "Answer 3", "--job", beta_job, "--reply-to", beta["message_id"], "--reply-required")
         self.local_job("No mail here")
         self.arrive(subject="Gamma", body="not yet recorded")
         said = self.status_text()

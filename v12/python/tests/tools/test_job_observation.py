@@ -14,6 +14,8 @@ from tools import job_observation as model, job_viewer, stack, worker_visibility
 
 
 NOW = "2026-11-19T18:00:00.000Z"
+# 0BU: every provider failure's status names where its raw error is read; with no manager locator, the template.
+RAW_A = "; raw error: Template, not runnable as shown; first replace <launch-home>/logs: `baton-v12-stack attempt logs --logs '<launch-home>/logs' --attempt attempt-a read --stream provider.stdout --text`"
 EPOCH = datetime.datetime.fromisoformat(NOW.replace("Z", "+00:00")).timestamp()
 
 
@@ -43,6 +45,211 @@ def views(doc):
     return output.getvalue(), "\n".join(job_viewer.render_list(snapshot, now=0, wall_now=EPOCH)), "\n".join(job_viewer.render_detail(snapshot, "job-a", now=0, wall_now=EPOCH))
 
 
+def exit_sets():
+    """08Z (copilot 2026-12-25): THE table of exit sets every view of a refusal's or decision's exits is held to -- a
+    command, a template (its fill warning), a commandless exit beside both, and a command that is not one printable
+    line (withheld). `tests.tools.test_job_capture_command` holds the batch text to the same table."""
+    from baton_v12 import exits
+    cancel = exits.exit("cancel", ["baton-v12-stack", "job", "cancel", "work-a", "--run", "job-a", "--reason", "why"],
+                        "cancel the Run")
+    template = exits.exit("set-tier", ["baton-v12-stack", "pool", "set-tier", "codex", "2", "<model>@<level>"],
+                          "map the tier", ["<model>@<level>"])
+    return {"command": [cancel], "template": [template],
+            "commandless": [exits.exit("none", None, "no command applies to this ending"), cancel, template],
+            "withheld": [exits.exit("cancel", ["baton-v12-stack", "job", "cancel", "a\tb"], "cancel it")]}
+
+
+def recorded_document(held, *, at=0, **stage):
+    """A status DOCUMENT whose Run's phase AT (0 or, round 4, the second of two) ended exceptional on a recorded
+    failure holding the exits HELD; the first phase of two is completed."""
+    doc = document()
+    stages = doc["jobs"][0]["stages"]
+    if at:
+        stages.insert(0, dict(copy.deepcopy(stages[0]), stage_id="design", kind="design", state="completed",
+                              attempt_id="attempt-d", episodes=[{"episode": 1, "attempt_id": "attempt-d"}],
+                              allocation={"episode": 1, "assignment_id": "attempt-d"},
+                              runtime={"execution_runtime": "destroyed"}, exchange={"states": []}))
+    stages[at].update(state="exceptional", recorded_exits=held, runtime={"execution_runtime": "not-started"},
+                      exchange={"states": []}, **stage)
+    return doc
+
+
+PROMISE = "the commands below"
+REFUSAL = "the development line exceeds the ceiling: harness.py; cancel this Run and replace it (" + PROMISE + ")"
+
+
+def refused_document(held, *, at=0):
+    """Review r4 C-a: `recorded_document` whose failure is a RECORDED PREPARATION REFUSAL (its failure-cause
+    diagnostics, as the Worker Manager composes them) promising "the commands below", on a producing phase."""
+    known = lambda value: {"known": True, "value": value, "source": "attempts.attempt_preparation_failure_of"}
+    return recorded_document(held, at=at, stage_kind="produce", attempt_diagnostics={
+        "schema": "baton.v12.attempt-failure-cause/1", "attempt_id": "attempt-a",
+        "preparation_failure_recorded": known(True), "start_failure_recorded": known(False),
+        "preparation_failure_category": known("integrity"), "preparation_failure_code": known("limit"),
+        "preparation_failure_message": known(REFUSAL)})
+
+
+def decision_document(held):
+    """Review r3 item 9: a status DOCUMENT whose Run's one phase is a ready DECISION carrying the exits HELD."""
+    doc = document()
+    doc["jobs"][0]["stages"][0].update(state="queued", runtime={"execution_runtime": "not-started"}, exchange={"states": []},
+                                       admission_impossible={"state": "DECISION", "filter": "cost-tier", "exits": held,
+                                                             "cause": "the owner's tier awaits pool generation 4"})
+    return doc
+
+
+def said_in(lines, line):
+    """How often LINE is said in a view's LINES: whole, or (an explanation, no command) on its pending line."""
+    return sum(1 for one in lines if one == line or one.endswith("; " + line))
+
+
+class EveryViewPrintsEveryExit(unittest.TestCase):
+    """08Z (copilot rule 2026-12-25): every view renders a refusal's or decision's exits through ONE path
+    (`baton_v12.exits.lines`), so each exit set of the table reaches each view whole: every exit labelled or not, its
+    command under its fill warning, a withheld command said to be; no view filters one, and none is printed twice.
+    Owner round 4: the views include the TUI Details pane of the selected phase -- a later phase's failure shows its
+    own exits there -- and a decision's explanations (exits with no command) are never dropped."""
+
+    def views(self, doc, selected, held=None):
+        import contextlib
+        from baton_v12.job_manager import manager
+        from tools import job_status, job_tui
+        job = doc["jobs"][0]
+        found = {}
+        if held is not None:
+            logged = io.StringIO()
+            with contextlib.redirect_stderr(logged):
+                manager._log_preparation_refusal(selected, {"job_id": "job-a", "attempt_id": "attempt-a"},
+                                                 {"failure": {"kind": "refusal", "category": "integrity", "code": "limit",
+                                                              "message": "over", "exits": held}})
+            found["manager log"] = logged.getvalue().splitlines()[1:]
+        snapshot = job_viewer.read_snapshot(doc, received_at=0)
+        phases = model.job_view(doc, job)["phases"]
+        pane = next(phase for phase in phases if phase["stage_id"] == selected)
+        return dict(found, **{
+            "status": [fact for phase in phases for fact in phase["facts"]],
+            "detail": [line.strip() for line in job_viewer.render_detail(snapshot, "job-a", now=0, wall_now=EPOCH)],
+            "job decisions": model.action_facts(model.owed_actions(doc, job)),
+            "job status": job_status.run_words(doc, ["job-a"])["job-a"][1],
+            "TUI phase": [line.strip() for line in job_tui._phase_notes(pane, 1000)]})
+
+    def test_each_exit_set_reaches_every_view_whole_and_once(self):
+        from baton_v12 import exits
+        for name, held in exit_sets().items():
+            expected = exits.lines(held)
+            self.assertEqual(len(expected), len(held) + sum(1 for one in held if one["command"]), name)
+            for at, selected in ((0, "implementation"), (1, "implementation")):
+                for view, lines in self.views(recorded_document(held, at=at), selected, held).items():
+                    with self.subTest(exits=name, phase=at, view=view):
+                        if view == "manager log":
+                            self.assertEqual(lines, expected)
+                            continue
+                        for line in expected:
+                            if view == "job status":  # one reason line: each exit line follows a "; "
+                                self.assertEqual(lines.count("; " + line), 1, (line, lines))
+                            else:
+                                self.assertEqual(said_in(lines, line), 1, (line, lines))
+        said = exits.lines(exit_sets()["template"])[1]
+        self.assertTrue(said.startswith("Template, not runnable as shown; first replace <model>@<level>: "), said)
+        self.assertEqual(exits.lines(exit_sets()["withheld"])[1], model.WITHHELD_COMMAND)
+
+    def test_a_later_phases_recorded_exits_are_on_its_own_pane_not_the_first(self):
+        from baton_v12 import exits
+        held = exit_sets()["commandless"]
+        doc = recorded_document(held, at=1)
+        first, later = (self.views(doc, phase)["TUI phase"] for phase in ("design", "implementation"))
+        for line in exits.lines(held):
+            self.assertEqual(said_in(later, line), 1, (line, later))
+            self.assertEqual(said_in(first, line), 0, (line, first))
+
+    def test_a_refusal_is_shown_in_the_pane_of_the_commands_it_promises(self):
+        """Owner round 5 (review r4 item 5): a recorded preparation refusal promising "the commands below" is shown in
+        the same TUI pane -- plain and full Details -- as those commands, on the phase that recorded it, first or later;
+        no pane promises commands it does not show."""
+        from baton_v12 import exits
+        from tools import job_tui
+        for name, held in exit_sets().items():
+            for at in (0, 1):
+                doc = refused_document(held, at=at)
+                phases = model.job_view(doc, doc["jobs"][0])["phases"]
+                for phase in phases:
+                    for mode, pane in (("plain", job_tui._phase_notes(phase, 1000)), ("full", job_tui._phase_block(phase, True, 1000))):
+                        pane = [line.strip() for line in pane]
+                        with self.subTest(exits=name, failed=at, phase=phase["stage_id"], mode=mode):
+                            promised = any(PROMISE in line for line in pane)
+                            self.assertEqual(promised, phase["stage_id"] == "implementation", pane)
+                            if promised:
+                                self.assertTrue(any(REFUSAL in line for line in pane), pane)
+                                for line in exits.lines(held):
+                                    self.assertGreaterEqual(said_in(pane, line), 1, (line, pane))
+
+    def test_a_decisions_explanations_and_commands_reach_every_view(self):
+        """Review r3 item 9: a DECISION's exits -- explanations with no command among them -- reach every view,
+        the TUI phase pane included (the base showed each explanation; none is dropped)."""
+        from baton_v12 import exits
+        sets = dict(exit_sets(), explanations=[exits.exit(label, None, "explanation " + label) for label in ("stop", "set", "start")])
+        for name, held in sets.items():
+            for view, lines in self.views(decision_document(held), "implementation").items():
+                with self.subTest(exits=name, view=view):
+                    for line in exits.lines(held):
+                        if view == "job status":
+                            self.assertGreaterEqual(lines.count("; " + line), 1, (line, lines))
+                        else:
+                            self.assertGreaterEqual(said_in(lines, line), 1, (line, lines))
+
+    def test_a_commandless_recorded_exit_never_hides_a_failed_reviews_replacement(self):
+        """Review r2 item 5: a failed review whose recorded ending carries an exit with no command keeps the 03P cancel
+        and replace action, as without it; the recorded exit is added beside it."""
+        from baton_v12 import exits
+        reasons = {}
+        for name, held in (("none", []), ("commandless", [exits.exit("none", None, "no command applies to this ending")])):
+            doc = recorded_document(held, stage_id="review", kind="review", stage_kind="review", work_id="work-a")
+            reasons[name] = [one["reason"] for one in model.owed_actions(doc, doc["jobs"][0])]
+        # J10 join: 0C5's decision names why the review failed (the phase's recorded reason, here `cause unknown`).
+        replace = "Review failed: cause unknown; it still holds its review attachment, which no Start replaces; cancel the Run, then replace it"
+        # J10 (review r1 K): its cancel and its replacement are two exits of that one reason.
+        self.assertEqual(reasons["none"].count(replace), 2, reasons)
+        self.assertEqual(reasons["commandless"].count(replace), 2, reasons)
+        self.assertEqual(len(reasons["commandless"]), len(reasons["none"]) + 1, reasons)
+
+    def test_a_later_failed_reviews_recovery_exits_are_structured_and_on_its_own_pane(self):
+        """J10 (review r1 3, 5, K, C-a): a LATER phase's failed review offers cancel, then replace, each a structured
+        exit (argv, template fill) of its one `Review failed: <reason>` decision, printed by the one exit renderer:
+        `job status` and `job decisions` print both commands, and the TUI pane of the review -- plain and full
+        Details -- shows the reason with both, never the first phase's. Cancelled: the replacement alone."""
+        from baton_v12 import command_line, exits
+        from baton_v12.status_words import cancel_run, replace_run
+        from tools import job_status, job_tui
+        words = dict(cancel=cancel_run("work-a", "job-a", "<instance>", reason="<reason>"),
+                     replace=replace_run("work-a", "job-a", "<instance>", request="<fresh-uuid>", reason="<reason>"))
+        for name, held in (("none", []), ("commandless", [exits.exit("none", None, "no command applies to this ending")])):
+            for cancelled in (False, True):
+                doc = recorded_document(held, at=1, stage_id="review", kind="review", stage_kind="review", work_id="work-a")
+                job = doc["jobs"][0]
+                if cancelled:
+                    job["cancellation"] = {"shutdown": "complete"}
+                offered = [one for one in model.owed_actions(doc, job) if one["reason"].startswith("Review failed: cause unknown; ")]
+                labels = ["replace"] if cancelled else ["cancel", "replace"]
+                with self.subTest(exits=name, cancelled=cancelled):
+                    self.assertEqual([one["exit"]["label"] for one in offered], labels, offered)
+                    for one, label in zip(offered, labels):
+                        self.assertEqual(one["argv"], command_line.argv(words[label]))
+                        self.assertEqual(one["exit"]["fill"], command_line.fill_of(words[label]))
+                    expected = exits.lines([one["exit"] for one in offered])
+                    status = job_status.run_words(doc, ["job-a"])["job-a"][1]
+                    decided = model.action_facts(model.owed_actions(doc, job))
+                    for line in expected:
+                        self.assertEqual(status.count("; " + line), 1, (line, status))
+                        self.assertEqual(said_in(decided, line), 1, (line, decided))
+                    for phase in model.job_view(doc, job)["phases"]:
+                        for mode, pane in (("plain", job_tui._phase_notes(phase, 1000)), ("full", job_tui._phase_block(phase, True, 1000))):
+                            pane = [line.strip() for line in pane]
+                            own = phase["stage_id"] == "review"
+                            self.assertEqual(any("Review failed: cause unknown; " in line for line in pane), own, (mode, pane))
+                            for line in expected:
+                                self.assertEqual(said_in(pane, line), 1 if own else 0, (mode, phase["stage_id"], line, pane))
+
+
 class SharedObservation(unittest.TestCase):
     def test_provider_failure_relabels_only_its_own_attribution_deferral(self):
         doc = document()
@@ -52,9 +259,9 @@ class SharedObservation(unittest.TestCase):
                    category="held", code="attribution/model-attribution-missing", message="model-attribution-missing")
         stage["deferral"] = [row]
         before = copy.deepcopy(doc)
-        self.assertEqual(model.outstanding_refusals(stage), ["provider failure: credential"])
+        self.assertEqual(model.outstanding_refusals(stage), ["provider failure: credential" + RAW_A])
         self.assertIn("provider failure: credential", model.deferral_lines(stage)[0])
-        self.assertIn("conclude: provider failure: credential", model.job_view(doc, doc["jobs"][0])["wait_reasons"])
+        self.assertIn("conclude: provider failure: credential" + RAW_A, model.job_view(doc, doc["jobs"][0])["wait_reasons"])
         self.assertEqual(doc, before)
         for changes in (dict(attempt_id="earlier"), dict(code="cleanup/pending"), dict(act="dispatch")):
             with self.subTest(changes=changes):
@@ -63,6 +270,41 @@ class SharedObservation(unittest.TestCase):
         stage["deferral"] = [row]
         del stage["runtime"]["provider_failure"]
         self.assertIn("ending held (attribution/model-attribution-missing)", model.outstanding_refusals(stage)[0])
+
+    def test_a_content_refusal_shows_the_providers_message_and_where_its_raw_error_is_read(self):
+        """0BU (Drift 2026-12-25): a provider's content refusal is its own kind, its message shown whole in every view
+        (status, TUI list and detail, decisions), with the manager's command that reads the raw error; its exits settle,
+        then start the phase on another provider or reassign it to another worker."""
+        doc = document()
+        stage = doc["jobs"][0]["stages"][0]
+        message = ("This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your "
+                   "request. To get authorized for security work, join the Trusted Access for Cyber program.")
+        raw = ["attempt", "logs", "--logs", "/state/launch/w-1/logs", "--attempt", "attempt-a", "read", "--stream", "provider.stdout", "--text"]
+        stage["runtime"].update(execution_runtime="quiescent", model_attribution_hold="model-attribution-faulted",
+                                provider_failure="content refusal",
+                                provider_failure_detail={"message": message, "provider": "codex", "raw_error": raw})
+        stage["allocation"].update(worker_id="w-1", allocation_state="reserved")
+        lead = ("provider failure: content refusal: " + message + "; raw error: `baton-v12-stack attempt logs --logs "
+                "/state/launch/w-1/logs --attempt attempt-a read --stream provider.stdout --text`")
+        self.assertEqual(model._owner_hold(stage), lead)
+        held = model.held_for_owner(stage, doc["jobs"][0], "attempt-a")
+        self.assertTrue(held["reason"].startswith(lead + "; the provider refused the content"), held["reason"])
+        self.assertIn("a provider other than codex", held["reason"])
+        self.assertEqual([label for label, _words, _text in held["exits"]], ["Settle", "Start", "Reassign", "Cancel"])
+        self.assertEqual(held["exits"][1][1][-2:], ["--provider", "<other-provider>"])
+        self.assertEqual(held["exits"][2][1], ["run", "reassign-worker", "job-a", "--instance", "<instance>", "--role", "implementation",
+                                               "--worker", "<eligible-worker>", "--expected-worker", "w-1",
+                                               "--request-id", "<stable-operation-id>"])
+        for rendered in views(doc):
+            self.assertIn("flagged for possible cybersecurity risk", rendered)
+        # Not stopped: nothing is settled yet, and only cancelling is offered.
+        stage["runtime"]["execution_runtime"] = "running"
+        self.assertEqual([one[0] for one in model.held_for_owner(stage, doc["jobs"][0], "attempt-a")["exits"]], ["Cancel"])
+        # Any other provider failure shows its message too, never only its kind.
+        stage["runtime"].update(execution_runtime="quiescent", provider_failure="error",
+                                provider_failure_detail={"message": "stream disconnected", "provider": "codex", "raw_error": raw})
+        self.assertTrue(model._owner_hold(stage).startswith("provider failure: error: stream disconnected; raw error: "))
+        self.assertEqual([one[0] for one in model.held_for_owner(stage, doc["jobs"][0], "attempt-a")["exits"]], ["Start", "Cancel"])
 
     def test_a_provider_exit_leads_any_conclude_refusal_and_names_its_time(self):
         """Job 086 (D44): the first cause, never the 64-preparation bound in its place."""
@@ -75,11 +317,21 @@ class SharedObservation(unittest.TestCase):
         stage["exchange"]["invocation"] = {"ended_at": "2026-12-20T19:05:58Z", "exit_status": 143}
         stage["deferral"] = [dict(act="conclude", attempt_id="attempt-a", outstanding=True, episode=1, category="integrity", code="limit",
                                   message="attempt 'attempt-a' already has 64 recorded preparations")]
-        lead = "provider failure: provider exited 143 (SIGTERM) at 2026-12-20T19:05:58Z"
+        lead = "provider failure: provider exited 143 (SIGTERM) at 2026-12-20T19:05:58Z" + RAW_A
         self.assertTrue(model.outstanding_refusals(stage)[0].startswith(lead + "; "), model.outstanding_refusals(stage))
         self.assertIn("conclude: " + lead, " ".join(model.job_view(doc, doc["jobs"][0])["wait_reasons"]))
         stage["deferral"][0]["act"] = "dispatch"
         self.assertFalse(model.outstanding_refusals(stage)[0].startswith("provider failure"))
+
+    def test_a_live_exit_names_its_published_log_root_for_the_raw_error(self):
+        """0BU (review r1 EDGE): with no manager failure yet, the raw-error read is built on the attempt's published
+        log root (`attempt_diagnostics.log_files`), never the template when the root is known."""
+        stage = document()["jobs"][0]["stages"][0]
+        stage["exchange"]["provider_exit"] = "provider exited 143 (SIGTERM)"
+        stage["attempt_diagnostics"] = {"schema": "baton.v12.attempt-failure-cause/1", "attempt_id": "attempt-a",
+                                        "log_files": {"root": {"known": True, "value": "/state/launch/logs"}, "streams": []}}
+        self.assertEqual(model._provider_failure_text(stage), "provider failure: provider exited 143 (SIGTERM); raw error: "
+                         "`baton-v12-stack attempt logs --logs /state/launch/logs --attempt attempt-a read --stream provider.stdout --text`")
 
     def test_a_cancelled_unfrozen_hold_still_leads_with_the_live_exit(self):
         doc = document()
@@ -91,7 +343,7 @@ class SharedObservation(unittest.TestCase):
         self.assertTrue(model.held_ending(stage).startswith("ending held (cancelled/nothing-frozen): "), model.held_ending(stage))
         # ... and the one first-cause reason leads it.
         said = model.first_cause_reason(stage)
-        self.assertTrue(said.startswith("provider failure: provider exited 143 (SIGTERM); ending held (cancelled/nothing-frozen): "), said)
+        self.assertTrue(said.startswith("provider failure: provider exited 143 (SIGTERM)" + RAW_A + "; ending held (cancelled/nothing-frozen): "), said)
         self.assertIn("/lines/a", said)
         stage["runtime"]["model_attribution_hold"] = "model-attribution-missing"
         self.assertEqual(model._owner_hold(stage), "model-attribution-missing")   # a live exit never relabels a hold
@@ -111,7 +363,7 @@ class SharedObservation(unittest.TestCase):
         seen = model.job_view(doc, job)
         self.assertEqual(seen["headline"], "IN PROGRESS")
         self.assertTrue(seen["headline_reason"].startswith(
-            "provider failure: provider exited 143 (SIGTERM) at 2026-12-20T19:05:58Z; conclude refused: "), seen["headline_reason"])
+            "provider failure: provider exited 143 (SIGTERM) at 2026-12-20T19:05:58Z" + RAW_A + "; conclude refused: "), seen["headline_reason"])
         self.assertEqual(seen["headline_reason"].count("provider failure"), 1)
 
     def test_a_failed_stage_names_where_its_partial_work_is_kept(self):
@@ -220,11 +472,22 @@ class SharedObservation(unittest.TestCase):
         source = ast.parse(Path(model.__file__).read_text())
         imports = {alias.name for node in ast.walk(source) if isinstance(node, ast.Import) for alias in node.names}
         # 082: the one command renderer (`baton_v12.command_line`, pure text) owns the template label.
-        self.assertEqual(imports, {"datetime", "json", "math", "re", "shlex", "baton_v12.command_line"})
+        # 08Z: and the one exits facility (`baton_v12.exits`, which imports nothing at module level) renders every
+        # exit this model prints.
+        self.assertEqual(imports, {"datetime", "json", "math", "re", "shlex", "baton_v12.command_line", "baton_v12.exits"})
         # 08V: the product imports are the shared episode-ending words and (09H) 099's worker-cap arithmetic, modules
         # that themselves import nothing, and (0AM) the shared status words.
         self.assertEqual({node.module for node in ast.walk(source) if isinstance(node, ast.ImportFrom)},
-                         {"baton_v12.episode_endings", "baton_v12.worker_caps", "baton_v12.status_words"})
+                         {"baton_v12.episode_endings", "baton_v12.worker_caps", "baton_v12.status_words",
+                          "baton_v12.fault_detail"})
+        # 0C5 r2: the worker fault sentence is pure text over the standard library -- no I/O, nothing of Baton's.
+        from baton_v12 import fault_detail
+        held = ast.parse(Path(fault_detail.__file__).read_text())
+        self.assertEqual({alias.name for node in ast.walk(held) if isinstance(node, ast.Import) for alias in node.names},
+                         {"json", "re", "sys", "unicodedata"})
+        self.assertFalse(any(isinstance(node, ast.ImportFrom) for node in ast.walk(held)))
+        self.assertTrue({node.func.id for node in ast.walk(held) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
+                        .isdisjoint({"open", "exec", "eval", "__import__"}))
         from baton_v12 import episode_endings, status_words, worker_caps
         for module in (episode_endings, worker_caps, status_words):
             shared = ast.parse(Path(module.__file__).read_text())
@@ -1128,6 +1391,28 @@ class A1Contract(unittest.TestCase):
         self.diagnostic(stage, start_failure_recorded={"known": True, "value": True})
         self.check(doc, ("runtime start failed", "runtime recorded: runtime-a"), ("execution started",))
 
+    def test_15_a_failed_start_says_what_the_launcher_answered(self):
+        """0C5: the recorded start failure's typed facts reach the reason -- the refusal's closed pair or the
+        fault's class, then the launcher's own message; a record without them still reads exactly as before."""
+        def known(value):
+            return {"known": True, "value": value, "source": "attempts.attempt_start_failure_of"}
+        cases = (({"kind": "refusal", "category": "refused", "code": "precondition",
+                   "message": "the engine refused the create"},
+                  "runtime start failed (refused/precondition): the engine refused the create"),
+                 ({"kind": "fault", "fault": "TimeoutError", "message": "the engine did not answer in 30 s"},
+                  "runtime start failed (fault TimeoutError): the engine did not answer in 30 s"))
+        for members, expected in cases:
+            with self.subTest(kind=members["kind"]):
+                doc, stage = self.fixture("exceptional")
+                self.diagnostic(stage, start_failure_recorded=known(True),
+                                **{"start_failure_" + name: known(value) for name, value in members.items()})
+                self.check(doc, (expected,), ("cause unknown",))
+        # Near miss: the members unknown (an older producer, or withheld by the secret boundary).
+        doc, stage = self.fixture("exceptional")
+        self.diagnostic(stage, start_failure_recorded=known(True),
+                        start_failure_message={"known": False, "value": None, "why": "withheld"})
+        self.check(doc, ("runtime start failed",), ("runtime start failed (", "runtime start failed:", "withheld"))
+
     def test_16_acceptance_is_not_start(self):
         # W306793: an accepted command is no running evidence either.
         doc, stage = self.fixture()
@@ -2003,6 +2288,119 @@ class AnExitedAgentIsAHandoff(unittest.TestCase):
                                            runtime={"runtime_id": "runtime-review", "execution_runtime": "destroyed"})
         sentence = "implementation: agent exited 1 min ago; recording its hand-in"
         self.assertEqual(self.seen(doc), ("HANDOFF", sentence, sentence))
+
+    # 0BY: the drift's recorded sentence (12.14.8, Job 0BX): the exited reviewer's allocation not yet released.
+    RELEASE = ("the review episode's allocation attempt-impl is still reserved; a correction round opens "
+               "after the round it replaces has released its worker")
+
+    def released(self, seconds, *, state="answering", refusal=False):
+        doc = self.job(seconds, deferred=True)
+        stage = doc["jobs"][0]["stages"][0]
+        stage["state"] = state
+        row = dict(stage["deferral"][0], category="handover", code="release-pending", message=self.RELEASE)
+        stage["deferral"] = [row] + ([dict(row, act="dispatch", category="refused", code="precondition",
+                                           message=AnObservedAgentExitIsNotProgress.REFUSAL)] if refusal else [])
+        return doc
+
+    def test_a_wait_for_the_replaced_rounds_release_is_HANDOFF_with_its_sentence_however_long(self):
+        """0BY: never BLOCKED, never UNKNOWN; the recorded sentence is the detail on the row's sub-row, the phase's
+        reason and the index reason. As every HANDOFF (0AN), no timer turns it into another word."""
+        for seconds, minutes in ((0, 0), (60, 1), (7200, 120)):
+            with self.subTest(seconds=seconds):
+                doc = self.released(seconds)
+                sentence = "implementation: agent exited %d min ago; %s" % (minutes, self.RELEASE)
+                self.assertEqual(self.seen(doc), ("HANDOFF", sentence, sentence))
+                phase = model.job_view(doc, doc["jobs"][0])["phases"][0]
+                self.assertEqual(phase["reason"], "agent exit observed; " + self.RELEASE)
+                self.assertNotIn("refused", phase["reason"])
+
+    def test_the_08W_window_with_the_release_wait_is_HANDOFF_not_UNKNOWN(self):
+        doc = self.released(60, state="exceptional")
+        sentence = "implementation: agent exited 1 min ago; " + self.RELEASE
+        self.assertEqual(self.seen(doc), ("HANDOFF", sentence, sentence))
+        phase = model.job_view(doc, doc["jobs"][0])["phases"][0]
+        self.assertEqual(phase["reason"], "agent exit observed; " + self.RELEASE)
+        self.assertEqual(phase["row_position"], "agent exited")
+        # Without the recorded wait the window keeps its 08W word.
+        doc["jobs"][0]["stages"][0]["deferral"] = []
+        self.assertEqual(self.seen(doc)[0], "UNKNOWN")
+
+    def test_once_the_allocation_is_released_the_stale_sentence_is_not_shown(self):
+        """0BY review r1: released in the same tick, before the next conclude clears the row: the recorded sentence
+        says "still reserved" and is out of date, so the HANDOFF says what happens next instead."""
+        for allocation in ({"assignment_id": "attempt-impl", "allocation_state": "released", "episode": 1, "worker_id": "worker-a"},):
+            with self.subTest(allocation=allocation):
+                doc = self.released(60)
+                doc["jobs"][0]["stages"][0]["allocation"] = allocation
+                del doc["admission_control"]   # released: no live allocation, so the exit's age is unknown
+                sentence = "implementation: agent exited; recording its hand-in"
+                self.assertEqual(self.seen(doc), ("HANDOFF", sentence, sentence))
+                phase = model.job_view(doc, doc["jobs"][0])["phases"][0]
+                self.assertEqual(phase["reason"], "agent exit observed; this phase has not ended")
+
+    def test_a_released_wait_is_never_said_as_still_reserved_in_detail_or_on_a_sub_row(self):
+        """0BY review r2 (edge): every reader of the row's sentence (Details' deferral line, the wait reasons a running
+        phase's row shows) says the allocation has since been released, the recorded sentence after it."""
+        doc = self.released(60)
+        stage = doc["jobs"][0]["stages"][0]
+        stage["allocation"]["allocation_state"] = "released"
+        del doc["admission_control"]
+        moved = "its allocation has since been released; recorded while reserved: " + self.RELEASE
+        self.assertEqual(model._deferral_text(stage, stage["deferral"][0]), moved)
+        view = model.job_view(doc, doc["jobs"][0])
+        self.assertIn("conclude: " + moved, view["wait_reasons"])
+        for rendered in views(doc):
+            self.assertNotIn(": " + self.RELEASE, rendered.replace("reserved: " + self.RELEASE, ""))
+
+    def test_a_malformed_allocation_state_reads_stale_and_never_raises(self):
+        """0BY review r2 (edge): a list or object allocation state is no allocation word; nothing raises."""
+        for value in (["reserved"], {"state": "reserved"}, None, 7):
+            with self.subTest(value=value):
+                doc = self.released(60)
+                doc["jobs"][0]["stages"][0]["allocation"]["allocation_state"] = value
+                self.assertEqual(model.handover_kind(doc["jobs"][0]["stages"][0], doc["jobs"][0]["stages"][0]["deferral"][0]), "stale")
+                self.assertEqual(self.seen(doc)[0], "HANDOFF")
+                views(doc)
+
+    def test_a_recovery_required_allocation_is_BLOCKED_naming_the_wait(self):
+        """0BY review r1 (edge): a release that needs the owner's recovery is not a hand-over; the snapshot offers
+        the recovery, and the headline is BLOCKED naming the recorded sentence."""
+        doc = self.released(60)
+        doc["jobs"][0]["stages"][0]["allocation"]["allocation_state"] = "recovery-required"
+        # 0BY review r2 (edge): the recorded "still reserved" is said to be out of date, never as the current fact.
+        moved = "its allocation is now recovery-required; recorded while reserved: " + self.RELEASE
+        self.assertEqual(self.seen(doc)[:2], ("BLOCKED", "job-a/implementation: agent exit observed; conclude refused: " + moved))
+        for rendered in views(doc):
+            self.assertNotIn(": " + self.RELEASE, rendered.replace("reserved: " + self.RELEASE, ""))
+
+    def test_the_08W_window_with_a_refusal_beside_the_wait_names_the_refusal_on_the_phase_too(self):
+        """0BY review r1 (edge): the headline's refusal is the phase's reason too, and the phase reads agent exited."""
+        doc = self.released(60, state="exceptional", refusal=True)
+        word, reason, _ = self.seen(doc)
+        self.assertEqual(word, "BLOCKED")
+        phase = model.job_view(doc, doc["jobs"][0])["phases"][0]
+        self.assertIn(AnObservedAgentExitIsNotProgress.REFUSAL, phase["reason"])
+        self.assertEqual(phase["row_position"], "agent exited")
+        self.assertIn(AnObservedAgentExitIsNotProgress.REFUSAL, reason)
+
+    def test_a_recorded_refusal_beside_the_wait_is_still_BLOCKED_naming_only_the_refusal(self):
+        word, reason, _ = self.seen(self.released(60, refusal=True))
+        self.assertEqual(word, "BLOCKED")
+        self.assertIn(AnObservedAgentExitIsNotProgress.REFUSAL, reason)
+        self.assertNotIn("release", model.outstanding_refusals(self.released(60, refusal=True)["jobs"][0]["stages"][0])[0])
+
+    def test_the_TUI_shows_the_release_wait_as_HANDOFF_with_its_sub_row(self):
+        from tools import job_tui
+        from tests.tools import test_job_tui
+        with tempfile.TemporaryDirectory(prefix="v12-0by-") as room:
+            place = os.path.join(room, "status.json")
+            Path(place).write_text(json.dumps(self.released(120)))
+            session = job_tui.Session(job_tui.source_from(place))
+            test_job_tui.read(session)
+            painted = "\n".join(session.frame(24, 200).lines)
+        self.assertRegex(painted, r"impl/1/\?\s+HANDOFF\n +↳ implementation: agent exited 2 min ago; the review episode's")
+        self.assertNotIn("BLOCKED", painted)
+        self.assertNotIn("UNKNOWN", painted)
 
     def test_the_TUI_shows_the_models_word_and_detail(self):
         from tools import job_tui
@@ -2999,6 +3397,170 @@ class EveryAttemptCarriesItsRecordedCause(unittest.TestCase):
         self.rendered(doc, ('Recorded worker fault at work: Baton refusal: WorkerFault: '
                             '"adapter refused the declaration set"',),
                       (model.NO_RECORDED_CAUSE,))
+
+    LONG_LAUNCH = "the verifier directory " + "d" * 600 + " is not empty"
+
+    def fault_sources(self):
+        """0C5: every recorded fault source, as (name, stage changes, the one sentence every view must print)."""
+        def known(value):
+            return {"known": True, "value": value, "source": "fixture"}
+        faulted = {"state": "faulted", "terminal": {"ending": "faulted", "fault_code": "agent"}}
+        timeout = dict(self.fault_detail("attempt-a", "the provider did not answer"), exception_type="TimeoutError",
+                       source="library")
+        label = dict(self.fault_detail("attempt-a", "the context label is not one this worker owns"),
+                     exception_type="TaskRefusal", source="baton", reason_code="context-label-invalid")
+        root = "/scratch/logs"
+        return (
+            ("worker diagnostic", dict(exchange=faulted, attempt_diagnostics=self.diagnostic("attempt-a", worker_fault=timeout)),
+             'Recorded worker fault at work: provider/library message: TimeoutError: "the provider did not answer"'),
+            ("exchange fault detail", dict(exchange=dict(faulted, fault_detail=timeout)),
+             'Recorded worker fault at work: provider/library message: TimeoutError: "the provider did not answer"'),
+            ("pre-provider refusal", dict(exchange=faulted, attempt_diagnostics=self.diagnostic("attempt-a", worker_fault=label)),
+             'Recorded worker fault at work: Baton refusal: TaskRefusal [context-label-invalid]: '
+             '"the context label is not one this worker owns"'),
+            ("manager start error", dict(attempt_diagnostics=self.diagnostic(
+                "attempt-a", start_failure_recorded=known(True), start_failure_kind=known("refusal"),
+                start_failure_category=known("refused"), start_failure_code=known("precondition"),
+                start_failure_message=known(self.LONG_LAUNCH))),
+             "runtime start failed (refused/precondition): " + self.LONG_LAUNCH),
+            ("no log room", dict(exchange=faulted, attempt_diagnostics=self.diagnostic("attempt-a", log_files={
+                "root": known(root), "streams": [], "room": known("absent"),
+                "room_why": known("no log room: none exists at this attempt's log path")})),
+             "raw logs: no log room: none exists at this attempt's log path"))
+
+    def every_view(self, doc):
+        """Each surface's own output for `doc`, through the functions the commands print from: `status` (text) and the
+        monitor list and detail (`views`), `status --json` (the read's annotated Job rows, `project_jobs`), `job status`
+        (`work_show._headlines`, text and JSON), `job decisions` (`owed_actions`, as `job_finish` reads it) and the TUI."""
+        from tools import work_show
+        from tests.tools import test_job_tui as tui
+        out = dict(zip(("status", "monitor list", "monitor detail"), views(doc)))
+        rows = dict(doc, job_rows=[{"job_word": "ACTIVE", "observation_state": "fresh",
+                                    "acting_run": {"reference": "jobs", "job_id": "job-a"}}])
+        out["status --json"] = json.dumps(model.project_jobs(rows))
+        out["job status"] = json.dumps(work_show._headlines(doc, ["job-a"]))
+        out["job decisions"] = json.dumps(model.owed_actions(doc, doc["jobs"][0]))
+        screen = tui.Case()
+        self.addCleanup(screen.doCleanups)
+        session = screen.session(doc)
+        tui.read(session)
+        session.key("open")
+        out["tui"] = screen.text(session, rows=200, columns=4000)
+        return out
+
+    def test_every_recorded_fault_source_is_printed_whole_by_every_view(self):
+        """0C5 (copilot rule): ONE reading (`recorded_fault_sentences`) of every source; every view prints the
+        sentence itself -- never a cross-reference, never `cause unknown` while anything was recorded."""
+        for name, changes, sentence in self.fault_sources():
+            doc, stage = self.failing(stage_kind="review")
+            stage.update(copy.deepcopy(changes))
+            self.assertEqual(model.recorded_fault_sentences(stage, "attempt-a"), [sentence], name)
+            for view, text in self.every_view(doc).items():
+                with self.subTest(source=name, view=view):
+                    if view == "job decisions" and name == "no log room":
+                        continue    # an absent room alone is no failure, so it owes no decision
+                    self.assertIn(json.dumps(sentence)[1:-1] if view in ("status --json", "job status", "job decisions")
+                                  else sentence, text)
+                    self.assertNotIn("cause unknown", text)
+                    self.assertNotIn("see Recorded", text)
+
+    def interrupted_settlement(self):
+        """0C5 r4: a review whose runtime is quiescent (destroyed) and whose settlement removal was interrupted
+        (declared, not confirmed), retaining the worker's pre-provider refusal in its terminal."""
+        doc, stage = self.failing(stage_kind="review", work_id="work:job-a", exchange=None)
+        stage["runtime"]["execution_runtime"] = "destroyed"
+        label = dict(self.fault_detail("attempt-a", "the context label is not one this worker owns"),
+                     exception_type="TaskRefusal", source="baton", reason_code="context-label-invalid")
+        stage["removal"] = {"attempt_id": "attempt-a", "reason": "settlement: M1", "removed": False,
+                            "execution_runtime": "destroyed", "cleanup": None,
+                            "terminal": {"ending": "faulted", "fault_code": "agent", "answered": ["describe"],
+                                         "disposition": None, "manifest_digest": None, "fault_detail": label}}
+        return doc, ('Recorded worker fault at work: Baton refusal: TaskRefusal [context-label-invalid]: '
+                     '"the context label is not one this worker owns"')
+
+    def job_status(self, doc):
+        """`job status J`'s leaf (`work_show.main`) over a simulated instance whose status read is DOC."""
+        import contextlib
+        import io
+        from unittest import mock
+        from baton_v12.job_manager import creation, work_views
+        from tools import instance, item_selector, job_command, work_show
+        authority = mock.Mock()
+        authority.resolve_work.return_value = "work:job-a"
+        authority.work_display_id.return_value = "job-a"
+        for name in ("project_work", "work_capture", "work_selection", "prerequisites", "work_discussion", "work_objective_history"):
+            getattr(authority, name).return_value = None
+        authority.work_tags.return_value = {"tags": []}
+        authority.work_progress.return_value = {"progress": []}
+        authority.job_runs.return_value = {"acting_job_id": "job-a", "selected_job_id": None}
+        out = io.StringIO()
+        with mock.patch.object(instance, "read", lambda path: {"path": path}), mock.patch.object(instance, "verify", lambda selected: None), \
+                mock.patch.object(instance, "read_stores", lambda *args, **kwargs: contextlib.nullcontext((authority, None))), \
+                mock.patch.object(work_views, "job_text", lambda *args: None), mock.patch.object(item_selector, "job", lambda *args: None), \
+                mock.patch.object(job_command, "runless", lambda *args, **kwargs: False), \
+                mock.patch.object(creation, "created_job_of", lambda jobs, run: {"state": "created"}), \
+                mock.patch.object(work_show, "_read", lambda selected, runs, clock: doc), contextlib.redirect_stdout(out):
+            self.assertEqual(work_show.main(["--instance", "/instance.json", "--work", "job-a"]), 0)
+        return json.loads(out.getvalue())
+
+    def job_decisions(self, doc):
+        """`job decisions J` (`job_finish.decisions`) of the live Run whose status read is DOC; the Authority's
+        disposition and the Run's state readers are simulated, as `test_wait_states` does."""
+        import contextlib
+        import io
+        from types import SimpleNamespace
+        from unittest import mock
+        from tools import disposition_command, job_command, job_finish, work_show
+        answer = dict(work=dict(work_id="work:job-a"), owner_action=disposition_command.NO_CANDIDATE, due="")
+        pin = SimpleNamespace(work_id="work:job-a", display_id="job-a", selected_run="job-a")
+        out = io.StringIO()
+        with mock.patch.object(disposition_command, "pending_answer", lambda taken: dict(answer, work=dict(answer["work"]))), \
+                mock.patch.object(job_command, "runs_of", lambda *args, **kwargs: {"stage": ["job-a"]}), \
+                mock.patch.object(job_command, "run_states", lambda *args, **kwargs: {"job-a": (True, False, None)}), \
+                mock.patch.object(job_command, "runless", lambda *args, **kwargs: False), \
+                mock.patch.object(job_finish, "run_state", lambda *args: (None, "phases that have not finished")), \
+                mock.patch.object(job_finish, "correction_hold_of", lambda *args: None), \
+                mock.patch.object(work_show, "_read", lambda selected, runs, clock: doc), contextlib.redirect_stdout(out):
+            # J10 join: 0C1's `decisions` reads the Job and its discussion once; this Job has no mail.
+            from tests.job_manager import fixtures
+            self.assertEqual(job_finish.decisions(pin, [], authority=fixtures.no_mail_authority(), selector=dict(authority_store="a", authority_uuid="u", path="/i"),
+                                                  clock=lambda: NOW), 0)
+        return json.loads(out.getvalue())
+
+    def test_a_retained_fault_of_an_interrupted_settlement_is_FAILED_with_its_decision_in_both_commands(self):
+        """0C5 r4 (owner-approved scope): classification reads the retained worker fault with the shared renderer, so
+        `job status` says FAILED with the fault, never UNKNOWN / `no failure is recorded`, and `job decisions` keeps
+        the review replacement with the `TaskRefusal [context-label-invalid]` sentence."""
+        doc, sentence = self.interrupted_settlement()
+        run, = self.job_status(doc)["runs"]
+        self.assertEqual(run["headline"], "FAILED", run)
+        self.assertIn(sentence, run["reason"])
+        self.assertNotIn("no failure is recorded", run["reason"])
+        decided = self.job_decisions(doc)
+        from tools import disposition_command
+        self.assertEqual(decided["owner_action"], disposition_command.OWNER_DECISION)
+        reasons = [one["reason"] for one in decided["actions"]]
+        self.assertTrue(any(one.startswith("Review failed: ") and sentence in one for one in reasons), reasons)
+        # Near miss: an absent log room alone is still no failure -- the same quiescent Run stays UNKNOWN.
+        doc, _ = self.interrupted_settlement()
+        stage = doc["jobs"][0]["stages"][0]
+        stage["removal"]["terminal"] = None
+        stage["attempt_diagnostics"] = self.diagnostic("attempt-a", log_files={
+            "root": {"known": True, "value": "/scratch/logs", "source": "fixture"},
+            "streams": [], "room": {"known": True, "value": "absent", "source": "fixture"},
+            "room_why": {"known": True, "value": "no log room: none exists at this attempt's log path", "source": "fixture"}})
+        run, = self.job_status(doc)["runs"]
+        self.assertEqual(run["headline"], "UNKNOWN", run)
+        self.assertIn("no log room", run["reason"])
+
+    def test_cause_unknown_only_when_no_source_recorded_anything(self):
+        """Near misses: a fault detail that is another attempt's, and no record at all, keep `cause unknown`."""
+        doc, stage = self.failing()
+        stage["exchange"] = {"state": "faulted", "terminal": {"ending": "faulted", "fault_code": "agent"}}
+        stage["attempt_diagnostics"] = self.diagnostic("attempt-a", worker_fault=self.fault_detail("attempt-other"))
+        self.assertEqual(model.recorded_fault_sentences(stage, "attempt-a"), [])
+        self.rendered(doc, ("agent fault; cause unknown",), ("Recorded worker fault",))
+        self.assertEqual(model.attempt_cause_lines(stage, "attempt-a"), ["exchange terminal: agent fault"])
 
     def test_a_live_healthy_attempt_stays_quiet_and_unrelated_states_are_unchanged(self):
         for state in ("running", "completed", "queued", "changes-requested"):

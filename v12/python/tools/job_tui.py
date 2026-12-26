@@ -123,10 +123,10 @@ BINDINGS = {
            ("p", "go to the previous hit while a search is committed; otherwise show the next project, as P does"),
            (_BACK, "clear the committed search"),
            ("L", "edit the label filter (+include -exclude, each a regex matched against the whole label; Enter commits, Esc cancels)"),
-           ("f", "show only the Jobs with new mail for us (unanswered messages from other teams), whatever the labels; f again: the label filter")),
+           ("f", "show only the Jobs with new mail for us (unread, or a reply we owe), whatever the labels; f again: the label filter")),
     DETAIL: (("1 2 m", "the Phases tab (a list of the Run's phases, the selected one in full below) or the Messages tab (a list "
                      "of the Job's messages in time order -- #, when, from → to (for mail the sending and receiving teams), its "
-                     "mark (new for us, waiting, answered; the phases it met) and subject -- the selected one in full below; it "
+                     "mark (REPLY: a reply we owe; new for us, waiting, answered; fyi: no reply asked; the phases it met) and subject -- the selected one in full below; it "
                      "opens on the newest message new for us, else the newest)"),
              ("↑↓ k j", "in the Phases list: select the previous or next phase (the first row is the Job's information); in the "
                         "Messages list: the previous or next message"),
@@ -370,8 +370,10 @@ HELP = ("d (in a Run's Details): show or hide every diagnostic of the selected p
         "mark, subject; it opens on the newest new for us), the selected message below; Enter reads it, ] [ the next or previous, "
         "/ n N search every message, Esc returns to the list. "
         "Row: > marks the selected row; Job ID; name; labels (whole labels in stored order, +N counts the rest; "
-        "Details lists all); MAIL total/new (every mail message of the Job, in and out / the new ones for us, not yet "
-        "answered; blinks on a change; blank: no mail); progress; tier; M manual (blank: automatic, or no Run); "
+        "Details lists all); MAIL total/new (every mail message of the Job, in and out / the new ones for us: unread, or "
+        "a reply we owe; REPLY after it: we owe a reply, until ours answers it, reading never clears it -- each named on "
+        "the row's sub-row, 'reply owed to TEAM: subject (#n, since time)'; an FYI asks none and counts only while new; "
+        "blinks once on a change; blank: no mail); progress; tier; M manual (blank: automatic, or no Run); "
         "status (its word; under the row, indented: the rest -- reason, evidence, host note). "
         "L labels: +include -exclude, each a regex matched against the whole label (regex, whole label): "
         "14\\..* every 14.x label, pc|drift either. "
@@ -1462,6 +1464,8 @@ def _list_rows(state, view, columns):
             continue
         seen = held[1]
         headline, detail = _row_status(held[2], seen)
+        # 0C1 (owner 2026-12-25): each reply we owe is an act due, on the row's sub-row.
+        detail = "\n".join([detail] * bool(detail) + work_views.owed_lines(_works_of(view.document).get(job_identity(held))))
         name = _row_name(seen, held[2])
         shown_name = _cut(name, name_width)
         progress = seen.get("progress", "")
@@ -2095,20 +2099,28 @@ def _owed(view, held):
 
 
 NEW_FOR_US = "new"      # 0BK: the mark of a message for us (`mail.turn`'s for_us), in the Messages list and pane
+REPLY_OWED = "REPLY"    # 0C1: the mark of a reply-required message we owe an answer (`mail.turn`'s owed), steady capitals
+FYI_MARK = "fyi"        # 0C1: the mark of a message that asks no reply
+NEW_FYI = NEW_FOR_US + " · " + FYI_MARK   # 0C1: an unread FYI: new, and plainly FYI
 
 
 def _mail_states(discussion, owed=True):
-    """09W: {message id: {state, flags}} from the one conversation reading (`mail.threads`): whether it is new for
-    us (not read yet), waiting for the other team, read (0BG: marked read, not answered) or answered (None on a
-    closed Job: no turn), and whether it closes or reopens its thread."""
+    """09W: {message id: {state, flags}} from the one conversation reading (`mail.threads`): whether we owe it a
+    reply (0C1: `REPLY mail #n`, read or not, n its mail number as status names it, `mail.numbers`), it is new for us
+    (not read yet; an FYI `new · fyi`, never hiding its kind), waiting for the other team, an FYI's `fyi` (it asks no
+    reply), or of a reply-required one: answered, read (0BG: marked read, not answered) or `not answered` (its thread
+    closed first); None on a closed Job: no turn; and whether it closes or reopens its thread."""
     from baton_v12 import mail
-    words = {}
+    words, numbered = {}, mail.numbers((discussion or {}).get("posts") if isinstance(discussion, dict) else (), _post_parts)
     for thread in mail.threads(discussion, _post_parts, owed=owed):
         for one in thread["messages"]:
             record = one["record"]
             ident = record["message_id"]
-            state = (NEW_FOR_US if ident in thread["for_us"] else "waiting for " + thread["team"] if ident in thread["waiting"]
-                     else "read" if ident in thread["read"] else "answered")
+            fyi = one.get("kind") != mail.REPLY_NEEDED
+            state = (REPLY_OWED + " mail #" + str(numbered.get(ident)) if ident in thread["owed"]
+                     else NEW_FYI if fyi and ident in thread["for_us"] else NEW_FOR_US if ident in thread["for_us"]
+                     else "waiting for " + thread["team"] if ident in thread["waiting"] else FYI_MARK if fyi
+                     else "answered" if ident in thread["answered"] else "read" if record["dir"] == "in" else "not answered")
             # A closed Job owes nothing (`mail.owes`): its messages name no turn; the thread goes on on another Job.
             words[ident] = dict(state=state if owed else None,
                                 flags=(("closes the thread",) if record["closes"] else ()) + (("reopens the thread",) if thread["reopened_by"] == ident else ()))
@@ -2166,7 +2178,7 @@ def _message_ident(item):
 
 def _message_default(items):
     """0BK (owner 2026-12-25): the message the Messages tab opens on: the newest new for us, else the newest."""
-    fresh = [one for one in items if one["state"] == NEW_FOR_US]
+    fresh = [one for one in items if one["state"] in (NEW_FOR_US, NEW_FYI) or str(one["state"] or "").startswith(REPLY_OWED + " ")]
     return _message_ident((fresh or items)[-1]) if items else None
 
 
@@ -2177,7 +2189,7 @@ MESSAGE_WIDTHS = (3, 11, 26, 24)
 
 
 def _message_mark(item, mark):
-    """0BK: a message's mark in the list: new for us / waiting / answered (mail), then the phases it met."""
+    """0BK: a message's mark in the list: REPLY / new for us / waiting / answered / fyi (mail), then the phases it met."""
     return " · ".join(([item["state"]] if item["state"] else []) + [_message_tag(mark)])
 
 

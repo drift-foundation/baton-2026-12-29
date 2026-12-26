@@ -299,13 +299,20 @@ starts fresh, and status shows `WARNING: context not resumed: transcript unprove
 transcript's location or the transcript itself; a decided resume that the worker's own
 check of the transcript ran fresh is a `WARNING: context not resumed` with the worker's
 reason.
-Stopgap until Job 05T (owner ruling 2026-12-16): an interrupted resume has no special
-case. It is shown as "resume discarded: interrupted by restart" and the next attempt
-runs fresh. A resumed attempt whose runtime is gone without an answer is ended like any
+Restarts (Jobs 05T and 0AC): a resume is discarded only when its session truly cannot
+resume, with the reason. A resume whose turn failed is shown as "resume discarded:
+<reason>" and the next attempt runs fresh. A resume whose worker was restarted inside its
+turn (Docker reports its container exited, no stop was requested) needs no command: it
+is shown as "resume kept for the next attempt: resume interrupted", its line is restored
+and the next attempt resumes the same session on the same worker. Any other attempt
+whose runtime is gone without an answer is ended like any
 other (`run settle-attempt <run> --phase <phase> --attempt <attempt> --request-id <id>`,
-then `run start-phase`). A manager that died after deciding a resume and before starting
-the attempt needs no command: the restarted manager proves the attempt never started and
-its preparing manager process ended, ends it, and the next attempt runs fresh. When that
+then `run start-phase`). A manager that died (or was killed by a stop) after deciding a
+resume and before starting the attempt needs no command: the restarted manager proves the
+attempt never started and its preparing manager process ended, and ends it as "resume kept
+for the next attempt: not started before a restart". Nothing of the session was used, so
+the next attempt is decided over the same session and resumes it when the transcript
+proof above holds. When that
 process cannot be proved ended (it was recorded in another PID namespace, for example a
 manager that ran inside a container) the attempt stays held and status prints the two
 commands that leave the hold, each naming the held Run: `job cancel <job> --run <run>

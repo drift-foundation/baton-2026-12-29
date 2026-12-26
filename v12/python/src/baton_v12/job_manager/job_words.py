@@ -11,21 +11,15 @@ prose.
 """
 from .. import command_line
 from ..exits import exit as _exit, refusal as _refusal
-# `job cancel J --run R`, defined with the status words so the dependency-free status model names it too (0BB).
-from ..status_words import cancel_run  # noqa: F401
+# `job cancel J --run R` and (J10) `job replace-run J --expect-run R`, defined with the status words so the
+# dependency-free status model names them too (0BB).
+from ..status_words import cancel_run, replace_run  # noqa: F401
 
 # `job finish --message` closes the old Job satisfied-elsewhere with this rationale, so it names its successor.
 SUPERSEDED = "Superseded by <new-job>"
 SUCCESSOR = ('new text or a newer base is a new Job: create one that says "supersedes <old id>", then finish this Job naming it '
              '(docs/STACK.md, "Redo work in a new Job"); `job replace-run` reruns only the same text, acceptance '
              'and source')
-
-
-def replace_run(job, run, selector, *, request, reason, tier=None):
-    """`job replace-run J --expect-run R`: a new Run of Job `job` on the same text, acceptance and source."""
-    return ["job", "replace-run", job, "--instance", selector, "--expect-run", run, "--request-id", request,
-            "--reason", reason, *(["--tier", tier] if tier is not None else [])]
-
 
 
 

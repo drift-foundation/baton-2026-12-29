@@ -100,6 +100,15 @@ def for_attempt(store, job_id, attempt_id):
     return next((one for one in selections(store, job_id) if one['attempt_id'] == attempt_id), None)
 
 
+def fresh_session_of(store, job_id, attempt_id):
+    """Job 0BS: the resume decision's reason when the owner's Start of this attempt chose a fresh session
+    (`run start-phase --fresh-session`), else None. Only the started phase's own attempt; the old session's transcript
+    is never touched (`session_continuity.decide` opens no HOME for it)."""
+    from ..worker_manager import session_continuity
+    selection = for_attempt(store, job_id, attempt_id)
+    return session_continuity.OWNER_FRESH if selection is not None and selection.get('fresh_session') is True else None
+
+
 def current_episode(store, stage_id):
     history = episodes.episodes_of(store, stage_id)
     return history[-1] if history else None
@@ -131,7 +140,8 @@ def selected_line(store, job_id, work_id):
     return line_identity(store.authority_uuid, work_id, run_id=run_scope_of(store, job_id))
 
 
-def request(store, authority, job_id, phase, *, operation_id, actor, body=None, candidate=None, evidence=(), provider=None, design_input=None):
+def request(store, authority, job_id, phase, *, operation_id, actor, body=None, candidate=None, evidence=(), provider=None, design_input=None,
+            fresh_session=False):
     """Reserve a deliberate selection once; replay precedes admission guards."""
     actor = main_thread._actor(store, authority, actor)
     boundaries.identity(operation_id, 'Start operation')
@@ -143,6 +153,10 @@ def request(store, authority, job_id, phase, *, operation_id, actor, body=None, 
                     candidate=candidate, evidence=list(evidence))
     if provider is not None:
         operands['provider'] = boundaries.text(provider, 'selected provider')
+    if fresh_session is not False:
+        if fresh_session is not True:
+            refuse('a fresh session is chosen or not')
+        operands['fresh_session'] = True     # Job 0BS: present only when chosen, so earlier Starts replay unchanged
     operation = KIND + ':' + digest(dict(job_id=job_id, operation=operation_id))[7:]
     signature = job_signature(KIND, operands)
     found, previous = store.replay(operation, signature, kind=KIND)

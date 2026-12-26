@@ -848,7 +848,7 @@ def _bindings(store, job_id, keys):
     return {key: slot_assignment(store, job_id, key) for key in keys}
 
 
-def _slot_candidates(store, job_id, key, *, first=True):
+def _slot_candidates(store, job_id, key, *, first=True, besides=None):
     """The worker ids a binding set may bind to the Run's slot KEY: hard-eligible for EVERY stage of the slot
     (`scheduler._eligible_workers(slot_only=True)`: lane, profile, image upgrade, independence) -- the slot being
     reserved included (review r2 8: one worker serves all of a slot's stages) -- and, for a slot not yet bound
@@ -856,7 +856,8 @@ def _slot_candidates(store, job_id, key, *, first=True):
     binding keeps (review r1 8). None when the Run has no stage row of the slot. Job 09C: each row is read AS ITS
     RESERVATION READS IT, through the active pool's image upgrade (`scheduler.effective_stage`): an upgrade
     `worker image-upgrade` records names the stage's original profile, so the raw row would hold every upgraded
-    worker off its own slot."""
+    worker off its own slot. 0CM: BESIDES, the stage whose own filter pass already chose the candidates handed to
+    `narrow`, is not filtered again."""
     from .scheduler import _eligible_workers, active_pool_document, effective_stage, lane_keys
     from .submission import stages_of
     from . import worker_lock
@@ -864,7 +865,7 @@ def _slot_candidates(store, job_id, key, *, first=True):
     held = None
     pool = active_pool_document(store)
     for row in stages_of(store, job_id):
-        if row["kind"] in keys:
+        if row["kind"] in keys and row["stage_id"] != besides:
             ids = {w["worker_id"] for w in _eligible_workers(store, effective_stage(dict(row), pool), slot_only=True)}
             held = ids if held is None else held & ids
     if held is None or not first:
@@ -943,12 +944,22 @@ def narrow(store, stage, eligible, *, fresh=False, order=None, settled=None):
     fixed = {key: one["worker_id"] for key, one in bound.items()
              if one is not None and key != mine and one["worker_id"] in known}
     candidates = {mine: {w["worker_id"] for w in eligible}}
-    every = _slot_candidates(store, stage["job_id"], mine, first=False)
+    # 0CM: this stage's own facts are ELIGIBLE's (the one pass); only the slot's other stages are read here.
+    every = _slot_candidates(store, stage["job_id"], mine, first=False, besides=stage["stage_id"])
     if every is not None:
         candidates[mine] &= every
+    # 0CM: each other slot's facts are read ONCE for this request (`slot_facts`), the first-assignment rule applied
+    # to them where a fresh binding needs it.
+    read_slots = {}
+
+    def slot_facts(key):
+        if key not in read_slots:
+            read_slots[key] = _slot_candidates(store, stage["job_id"], key, first=False)
+        return read_slots[key]
+    from . import worker_lock
     for key in keys:
-        if key != mine and key not in fixed and (held := _slot_candidates(store, stage["job_id"], key)) is not None:
-            candidates[key] = held
+        if key != mine and key not in fixed and (held := slot_facts(key)) is not None:
+            candidates[key] = worker_lock.open_to_first(store, held)
     produced = _produced(store, stage["job_id"])
     diverse = run_diversity(store, stage["job_id"]) == "required"
     # Owner ruling 2026-12-24: a slot bound afresh goes to the worker busy with fewer other Runs among otherwise-equal
@@ -969,8 +980,7 @@ def narrow(store, stage, eligible, *, fresh=False, order=None, settled=None):
         # Review r2 EDGE: EACH ALTERNATIVE IS ONE SET's blocked workers together -- this slot's own locked or closed
         # one included -- so unlocking one alternative admits the Run.
         loose = dict(candidates, **{key: held for key in keys if key != mine and key not in fixed and (
-            held := _slot_candidates(store, stage["job_id"], key, first=False)) is not None})
-        from . import worker_lock
+            held := slot_facts(key)) is not None})
         usable = worker_lock.open_to_first(store, candidates[mine])
         groups = []
         for one in sets_under(loose):
@@ -1008,8 +1018,8 @@ def narrow(store, stage, eligible, *, fresh=False, order=None, settled=None):
                     "needs": needs,
                     **({"never": {"candidate": bool(produced) or stage_roles.is_review(record),
                                   "replace": replace_tiers(stages, workers, held_map, candidates=dict(candidates, **{
-                                      key: held for key in fixed if (held := _slot_candidates(
-                                          store, stage["job_id"], key, first=False)) is not None}), diverse=diverse)}}
+                                      key: held for key in fixed if (held := slot_facts(key)) is not None}),
+                                      diverse=diverse)}}
                        if never else {})}
     chosen = list(dict.fromkeys(one[mine]["worker_id"] for one in sets))
     by_worker = {}

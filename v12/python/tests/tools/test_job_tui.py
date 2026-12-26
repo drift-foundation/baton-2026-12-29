@@ -6592,7 +6592,7 @@ class MailColumn(Case):
         from baton_v12 import mail
         from tests.tools import test_job_rounds
         asked = test_job_rounds._mail(test_job_rounds.ASKED_ID, "2026-11-26T10:17:00.000Z", "in", "Q?")
-        answer = test_job_rounds._mail(test_job_rounds.ANSWER_ID, "2026-11-26T10:18:00.000Z", "out", "A.", [test_job_rounds.ASKED_ID])
+        answer = test_job_rounds._mail(test_job_rounds.ANSWER_ID, "2026-11-26T10:18:00.000Z", "out", "A.", [test_job_rounds.ASKED_ID], asks=True)
         owner = dict(seq=3, thread="main", author="baton.slaw", body="a note", recorded_at="2026-11-26T10:19:00.000Z")
         self.assertEqual(mail.counts(dict(posts=[asked, owner])), dict(total=1, new=[test_job_rounds.ASKED_ID], waiting=[]))
         self.assertEqual(mail.counts(dict(posts=[asked, answer, owner])), dict(total=2, new=[], waiting=[test_job_rounds.ANSWER_ID]))

@@ -18,11 +18,13 @@ import uuid
 
 from ..contracts import digest
 from .answered_recovery import refuse, prospective_regions, overlaps, _mount_table, _regions
+from .oci import _vanished_after_listing
 
 SCHEMA = 'baton.writer-trust/1'
 PROFILE = 'systemd-local-host-observable/1'
 LIMIT = 16384
 SECONDS = 30
+VANISHED = object()  # a listed container Docker says is gone: it can write nothing
 
 
 def unknown():
@@ -471,10 +473,14 @@ class Proof:
         self.adapter, self.config = adapter, config
         self.metadata = metadata or LinuxMetadata()
 
-    def _json(self, endpoint, args, template):
+    def _json(self, endpoint, args, template, listed=None):
+        """`listed`: the just-listed container this inspects; Docker's own
+        answer that it is gone returns VANISHED (0BZ), any other failure is unknown."""
         if time.monotonic() > self.deadline:
             unknown()
         result = self.adapter.run([self.adapter.engine, '--host', 'unix://' + endpoint['socket'], *args, '--format', template], seconds=5)
+        if listed is not None and _vanished_after_listing(self.adapter.engine, result, listed):
+            return VANISHED
         if result['status'] != 0 or len(result['stdout']) > 4 * 1024 * 1024:
             unknown()
         try:
@@ -531,8 +537,10 @@ class Proof:
             for runtime in ids:
                 if len(runtime) != 64 or any(c not in '0123456789abcdef' for c in runtime) or time.monotonic() - started > SECONDS:
                     unknown()
-                mounts = self._json(endpoint, ['inspect', '--type', 'container', runtime], '{{json .Mounts}}')
-                labelled = self._json(endpoint, ['inspect', '--type', 'container', runtime], '{{json .Config.Labels}}')
+                mounts = self._json(endpoint, ['inspect', '--type', 'container', runtime], '{{json .Mounts}}', listed=runtime)
+                labelled = mounts if mounts is VANISHED else self._json(endpoint, ['inspect', '--type', 'container', runtime], '{{json .Config.Labels}}', listed=runtime)
+                if labelled is VANISHED:
+                    continue
                 if not isinstance(mounts, list) or len(mounts) > 256 or (labelled is not None and not isinstance(labelled, dict)):
                     unknown()
                 if any(not isinstance(key, str) or not isinstance(value, str) for key, value in (labelled or {}).items()):

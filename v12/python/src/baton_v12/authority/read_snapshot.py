@@ -8,6 +8,9 @@ TABLES = ('work', 'work_label', 'fenced_generation', 'work_creation',
           'catalog_team', 'catalog_project', 'admission_permits', 'proposal', 'receipt', 'operation', 'assignment_event')
 # 092 M4: one character past a mail record's byte cap (`mail.MAX_RECORD_BYTES`), so a longer line still reads as no record.
 MAIL_LINE = 1025
+# 0C1: the record, its newline and the header (`mail.MAX_HEADER_BYTES`): the head of each mail post, so a reply owed
+# names its subject (`mail.summary`); never the body.
+MAIL_HEAD = MAIL_LINE + 1 + 512
 
 
 def load(authority):
@@ -25,11 +28,12 @@ def load(authority):
             tables['work_progress'] = [dict(row) for row in store._db.execute(
                 'SELECT rowid AS rowid, * FROM work_progress WHERE seq IN '
                 '(SELECT MAX(seq) FROM work_progress GROUP BY work_id) ORDER BY rowid')]
-        # 092 M4: of the discussion, only the posts of `mail-*` threads and of each only line 1, its record
-        # (at most MAIL_LINE characters; a longer line is no record), so every Job's mail count is read here.
+        # 092 M4: of the discussion, only the posts of `mail-*` threads and of each only its record and (0C1) header,
+        # up to the blank line before the body (at most MAIL_HEAD characters; a record line over MAIL_LINE is no
+        # record), so every Job's mail count and each reply owed is read here.
         tables['work_discussion'] = [dict(row) for row in store._db.execute(
-            "SELECT rowid AS rowid, seq, work_id, thread, substr(body, 1, min(instr(body || char(10), char(10)) - 1, ?)) AS body "
-            "FROM work_discussion WHERE thread GLOB 'mail-*' ORDER BY seq", (MAIL_LINE,))] if 'work_discussion' in present else []
+            "SELECT rowid AS rowid, seq, work_id, thread, substr(body, 1, min(instr(body || char(10) || char(10), char(10) || char(10)) - 1, ?)) AS body "
+            "FROM work_discussion WHERE thread GLOB 'mail-*' ORDER BY seq", (MAIL_HEAD,))] if 'work_discussion' in present else []
         return tables
     tables = store.read_snapshot(read)
     detached = type(store)(Records(tables), store._path, store.authority_uuid, readonly=True)

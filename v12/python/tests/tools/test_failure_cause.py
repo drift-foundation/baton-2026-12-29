@@ -148,7 +148,8 @@ unittest.main()
             self.assertIn('raw logs partly readable', failure_cause.raw_logs_of(None, sealed.ATTEMPT))
             shutil.rmtree(self.delivery.log_root)
             line = failure_cause.raw_logs_of(None, sealed.ATTEMPT)
-            self.assertIn('FileNotFoundError', line)
+            # 0C5: a removed room is no log room, said once -- not eight streams' FileNotFoundError.
+            self.assertIn('raw logs unavailable: ' + attempt_logs.NO_ROOM, line)
             self.assertIn('--logs ' + str(self.logs), line)
 
     def test_timeout_is_distinct_from_a_test_failure(self):
@@ -924,10 +925,40 @@ class RawLogGuidance(unittest.TestCase):
         self.assertIn('raw logs readable', line)
         self.assertIn('baton-v12-stack attempt logs --logs /scratch/logs --attempt attempt-fixture locators', line)
 
+    def test_an_absent_log_room_is_one_fact_not_damaged_streams(self):
+        """0C5: the real reader over a root with no room for this attempt."""
+        import shlex
+        root = tempfile.mkdtemp(prefix='v12-0c5-')
+        self.addCleanup(os.rmdir, root)
+        with mock.patch.object(model_attribution, 'selection_of', return_value={'logs_root': root}):
+            line = failure_cause.raw_logs_of(None, 'attempt-fixture')
+        self.assertTrue(line.startswith('raw logs unavailable: ' + attempt_logs.NO_ROOM + '; inspect: '), line)
+        self.assertNotIn('corrupt', line)
+        self.assertNotIn('inaccessible', line)
+        self.assertEqual(shlex.split(line.split('; inspect: ')[1])[-1], 'locators')
+
     def test_missing_selection_never_guesses_a_root(self):
         with mock.patch.object(model_attribution, 'selection_of', return_value=None):
             self.assertEqual(failure_cause.raw_logs_of(None, 'attempt-fixture'),
                              'raw logs availability unknown: no retained log delivery locator')
+
+
+class TheDiagnosticsReportKeepsALaunchMessage(unittest.TestCase):
+    def test_a_long_recorded_launch_message_survives_the_report_and_an_identity_does_not(self):
+        """0C5: `attempt diagnostics` forwards a recorded failure message up to the refusal message limit, as the
+        producer keeps it; an identity member still stops at 512 (near miss)."""
+        from baton_v12.contracts.errors import MESSAGE_LIMIT
+        from tests.tools import test_attempt_diagnostics as fixture
+        from tools import attempt_diagnostics
+        long = "the verifier directory " + "d" * 600 + " is not empty"
+        def wrapped(value):
+            return {"known": True, "value": value, "source": "attempts.attempt_start_failure_of.failure.message"}
+        diagnostic = {"start_failure_message": wrapped(long), "preparation_failure_message": wrapped("x" * (MESSAGE_LIMIT + 1)),
+                      "start_failure_runtime_id": wrapped("r" * 513)}
+        axes = attempt_diagnostics.report(json.dumps(fixture.document(attempt_diagnostics=diagnostic)).encode())["rows"][0]["axes"]
+        self.assertEqual(axes["start_failure_message"]["value"], long)
+        self.assertFalse(axes["preparation_failure_message"]["known"])
+        self.assertFalse(axes["start_failure_runtime_id"]["known"])
 
 
 class PublishedLogPaths(unittest.TestCase):
@@ -974,6 +1005,27 @@ class PublishedLogPaths(unittest.TestCase):
                 self.assertNotIn(delivery.place(stream), text)
         stage['attempt_id'] = 'another-attempt'
         self.assertEqual(observation.model.attempt_log_lines(stage), [])
+
+    def test_an_absent_room_reaches_ordinary_status_without_a_frozen_result(self):
+        """0C5 r2: with no frozen output (so no raw-logs declaration), the published log paths still say the room
+        is absent, once, through the real reader; an existing room says nothing extra."""
+        fixture, delivery = self.room()
+        shutil.rmtree(delivery.log_root)
+        holder = sealed.TheWorkerDeclaredAxisIsComposedFromSEALEDEVIDENCE()
+        holder.setUp()
+        self.addCleanup(holder.doCleanups)
+        holder.attempt()
+        with mock.patch.object(model_attribution, 'selection_of', return_value={'logs_root': fixture.root}):
+            diagnostic = holder.composed()
+        doc = observation.document()
+        stage = doc['jobs'][0]['stages'][0]
+        stage.update(attempt_id=sealed.ATTEMPT, attempt_diagnostics=json.loads(json.dumps(diagnostic)))
+        lines = observation.model.attempt_log_lines(stage)
+        self.assertIn('Log room: absent (' + attempt_logs.NO_ROOM + ')', lines)
+        fixture.made(sealed.ATTEMPT)
+        with mock.patch.object(model_attribution, 'selection_of', return_value={'logs_root': fixture.root}):
+            stage['attempt_diagnostics'] = holder.composed()
+        self.assertFalse(any(line.startswith('Log room') for line in observation.model.attempt_log_lines(stage)))
 
     def test_retained_selection_and_paths_survive_store_restart(self):
         import shlex

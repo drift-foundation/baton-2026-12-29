@@ -10,7 +10,7 @@ import sys
 import traceback
 
 _ACTIVE = ContextVar('installed_command_errors', default=False)
-MAX_DIAGNOSTIC = 2048
+MAX_DIAGNOSTIC = 2048  # = baton_v12.command_line.MAX_LINE, the bound `_line` applies
 
 
 class CommandRefusal(Exception):
@@ -23,11 +23,10 @@ def active():
 
 def _line(message):
     # A message can contain paths or multiline validator diagnostics. Escape
-    # terminal controls as well as newlines, and bound the entire diagnostic.
-    text = str(message)
-    truncated = len(text) > MAX_DIAGNOSTIC
-    text = ''.join(char if char.isprintable() else ascii(char)[1:-1] for char in text[:MAX_DIAGNOSTIC])
-    return text[:MAX_DIAGNOSTIC - 3] + '...' if len(text) > MAX_DIAGNOSTIC or truncated else text
+    # terminal controls as well as newlines, and bound the entire diagnostic
+    # (08Z: by the one rule, `baton_v12.command_line.one_line`, which exit prose uses too).
+    from baton_v12 import command_line
+    return command_line.one_line(message)
 
 
 def diagnostic(message, *, file=None):
@@ -258,29 +257,10 @@ def print_exits(error, stream=None):
 
 
 def exit_lines(error):
-    """The lines printed under a refusal for the commands it carries as data (`exits`).
-
-    Per exit: what it does, in prose (one bounded line), then its command on
-    its own line through the verbatim command renderer status uses. A command
-    line is NEVER cut or escaped, whatever its length, because either would
-    change what a paste runs; one that is not a single printable line is
-    withheld and said to be. Round 4: a TEMPLATE (an exit carrying `fill`) is
-    printed under the template label, which names the words to replace and
-    never says the line runs as shown."""
+    """The lines printed under a refusal for the commands it carries as data (`exits`): THE ONE renderer,
+    `baton_v12.exits.lines` (08Z: there so the manager's own log and every status reader print through it too)."""
     from baton_v12 import exits
-    from tools import job_observation
-    lines = []
-    for one in exits.carried(error):
-        if type(one) is not dict:
-            continue
-        lines.append(_line(str(one.get("label")) + ": " + str(one.get("text"))))
-        argv = one.get("command")
-        shown = job_observation.exit_command_text(argv)
-        if argv:
-            fill = one.get("fill")
-            label = job_observation.template_label(fill) if type(fill) is list and fill else job_observation.COMMAND_FACT
-            lines.append(label + shown if shown is not None else job_observation.WITHHELD_COMMAND)
-    return lines
+    return exits.lines(error)
 
 
 def _request_word(value):

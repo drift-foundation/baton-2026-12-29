@@ -64,6 +64,55 @@ def named(argv, fill=None):
     return (template_label(fill) if fill else "") + "`" + shlex.join([str(word) for word in argv]) + "`"
 
 
+# 08Z: the printed command line of an exit, here in `src/` so the one exits renderer (`baton_v12.exits.lines`) that the
+# manager's own log, every CLI and every status reader print through uses it (`tools.job_observation` reads these names).
+COMMAND_FACT = "Run exactly as shown: "
+# 0BBJ (review r2 C-d): THE notice a reader prints in place of a command that is not one printable line.
+WITHHELD_COMMAND = "(this command is withheld: it is not one printable line)"
+MAX_LINE = 2048
+
+
+def one_line(message):
+    """A bounded diagnostic line: terminal controls and newlines escaped, the whole bounded to `MAX_LINE`."""
+    text = str(message)
+    truncated = len(text) > MAX_LINE
+    text = "".join(char if char.isprintable() else ascii(char)[1:-1] for char in text[:MAX_LINE])
+    return text[:MAX_LINE - 3] + "..." if len(text) > MAX_LINE or truncated else text
+
+
+def verbatim(value):
+    """02Y R2: a printed shell command, VERBATIM -- never escaped, because escaping would change what a paste runs.
+    A value that is not one printable line is withheld instead (None)."""
+    if type(value) is not str or not value or any(ord(char) < 32 or 127 <= ord(char) < 160 for char in value):
+        return None
+    return value
+
+
+def is_argv(value):
+    """Whether VALUE is an exit's command: a non-empty list of words."""
+    return type(value) is list and bool(value) and all(type(word) is str for word in value)
+
+
+def argv_text(argv):
+    """R144: THE ONE printed line of an exit's argv (`shlex.join`, then `verbatim`), or None when it is not an argv
+    or not one printable line."""
+    return verbatim(shlex.join(argv)) if is_argv(argv) else None
+
+
+def command_text(command):
+    """R144 (owner rule 2026-12-21: every place that shows a refusal or a decision prints its exit commands): THE ONE
+    printed line of an exit's `command`, whichever shape its owner published -- an argv (`argv_text`), or a line an
+    older owner journalled whole (a credential hold's, a cost tier nomination's), verbatim -- or None when it names
+    none or is not one printable line. Every status, TUI and CLI reader of exits prints through it."""
+    return argv_text(command) if type(command) is list else verbatim(command)
+
+
+def command_fact(shown, fill=None):
+    """THE ONE printed line of a command a reader is told to run: a template (`fill`, its words to replace) under its
+    template label, else the line that runs exactly as shown (`COMMAND_FACT`)."""
+    return (template_label(fill) if fill else COMMAND_FACT) + shown
+
+
 def inline(words, bundled=None):
     """082: `named` for the installed command with these exact words."""
     return named(argv(words, bundled))
