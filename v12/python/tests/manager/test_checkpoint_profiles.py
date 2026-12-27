@@ -1035,13 +1035,15 @@ class HostGitRunsWithBatonsFixedEnvironment(unittest.TestCase):
             store = os.path.join(outer, "store.git")
             host_git.run(host_git.fresh("init", "-q", "--bare", store), check=True)
             command = host_git.bare(store, "rev-parse", "--git-dir")
-            self.assertEqual(dict(command.env), {"GIT_DIR": store, "GIT_CEILING_DIRECTORIES": outer})
+            self.assertEqual(dict(command.env), {"GIT_DIR": store, "GIT_CEILING_DIRECTORIES": outer,
+                                                 "GIT_ATTR_SOURCE": host_git.EMPTY_TREE["sha1"]})
             self.assertEqual(host_git.run(command, capture_output=True, text=True).stdout.strip(), store)
             # worktree(): pinned to its own `.git`.
             host_git.run(host_git.fresh("init", "-q", line), check=True)
             command = host_git.worktree(line, "rev-parse", "--show-toplevel", "--git-dir")
             self.assertEqual(dict(command.env), {"GIT_DIR": os.path.join(line, ".git"), "GIT_WORK_TREE": line,
-                                                 "GIT_CEILING_DIRECTORIES": outer})
+                                                 "GIT_CEILING_DIRECTORIES": outer,
+                                                 "GIT_ATTR_SOURCE": host_git.EMPTY_TREE["sha1"]})
             shown = host_git.run(command, capture_output=True, text=True)
             self.assertEqual(shown.stdout.split(), [line, os.path.join(line, ".git")])
             # fresh(): init and clone only.
@@ -1103,3 +1105,142 @@ class HostGitRunsWithBatonsFixedEnvironment(unittest.TestCase):
                 profile.head_of(workspace)
         self.assertIn("baton-v12-stack job cancel", str(caught.exception))
         self.assertIn("baton-v12-stack job replace-run", str(caught.exception))
+
+
+class GitArtifactsAreData(unittest.TestCase):
+    """07B (DESIGN FILE-4, SEC-7): Git attributes a worker or project wrote
+    rewrite, filter and merge nothing in host Git; a path Git cannot store is
+    named only on Git's exact answer."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = os.path.realpath(self.temporary.name)
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def git(self, *argv, input=None):
+        """The TEST's own Git (never the product's); attributes read from no tree."""
+        return _spawn(["git", "-c", "user.name=t", "-c", "user.email=t@t", *argv], input=input, capture_output=True,
+                      check=True, env=dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null")).stdout
+
+    def repository(self, name, form="sha1", files=None):
+        place = os.path.join(self.root, name)
+        self.git("init", "-q", "--object-format=" + form, place)
+        for relative, data in (files or {}).items():
+            os.makedirs(os.path.dirname(os.path.join(place, relative)), exist_ok=True)
+            with open(os.path.join(place, relative), "wb") as handle:
+                handle.write(data)
+        return place
+
+    def commit(self, place, files, form="sha1"):
+        for relative, data in files.items():
+            os.makedirs(os.path.dirname(os.path.join(place, relative)), exist_ok=True)
+            with open(os.path.join(place, relative), "wb") as handle:
+                handle.write(data)
+        self.git("-C", place, "--attr-source=" + host_git.EMPTY_TREE[form], "add", "--all")
+        self.git("-C", place, "commit", "-q", "--allow-empty", "-m", "fixture")
+        return self.git("-C", place, "rev-parse", "HEAD").decode().strip()
+
+    def test_every_baton_repository_kind_reads_attributes_from_its_formats_empty_tree(self):
+        """Worktree, beside, bare, descriptor and clone commands name the empty
+        tree of their repository's own object format (a SHA-256 repository is
+        not refused); the owner's repository is read as it is; a raw argv gets
+        it only when `-C` names a repository."""
+        conversions = {".gitattributes": b"* text eol=crlf ident filter=evil\n", "f": b"a\n$Id: x $\n"}
+        for form in ("sha1", "sha256"):
+            with self.subTest(form=form):
+                place = self.repository(form, form, conversions)
+                empty = host_git.EMPTY_TREE[form]
+                self.assertEqual(self.git("-C", place, "hash-object", "-t", "tree", "--stdin", input=b"").decode().strip(), empty)
+                for command in (host_git.worktree(place, "check-attr", "-a", "f"),
+                                host_git.beside(place, place, "check-attr", "-a", "f")):
+                    self.assertEqual(dict(command.env)["GIT_ATTR_SOURCE"], empty)
+                    done = host_git.run(command, capture_output=True)
+                    self.assertEqual((done.returncode, done.stdout, done.stderr), (0, b"", b""))
+                self.assertNotIn("GIT_ATTR_SOURCE", dict(host_git.owner(place, "status").env))
+                self.assertEqual(host_git.environment_for(["git", "-C", place, "check-attr", "-a", "f"])["GIT_ATTR_SOURCE"], empty)
+                self.assertNotIn("GIT_ATTR_SOURCE", host_git.environment_for(["git", "status"]))
+                directory = os.open(place, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    done = host_git.run_at(host_git.here("check-attr", "-a", "f"), directory, capture_output=True)
+                finally:
+                    os.close(directory)
+                self.assertEqual((done.returncode, done.stdout), (0, b""))
+                # A clone checks out its source's bytes, with no conversion.
+                head = self.commit(place, {}, form)
+                clone = os.path.join(self.root, form + "-clone")
+                command = host_git.fresh("clone", "--no-hardlinks", "--no-local", place, clone)
+                self.assertEqual(dict(command.env)["GIT_ATTR_SOURCE"], empty)
+                host_git.run(command, check=True, capture_output=True)
+                with open(os.path.join(clone, "f"), "rb") as handle:
+                    self.assertEqual(handle.read(), b"a\n$Id: x $\n")
+                self.assertEqual(host_git.answer(host_git.worktree(clone, "rev-parse", "HEAD")), head)
+                self.assertEqual(host_git.answer(host_git.worktree(clone, "status", "--porcelain")), "")
+                # A bare store Baton made.
+                store = os.path.join(self.root, form + "-store.git")
+                host_git.run(host_git.fresh("init", "-q", "--bare", "--object-format=" + form, store), check=True)
+                self.assertEqual(dict(host_git.bare(store, "status").env)["GIT_ATTR_SOURCE"], empty)
+
+    def test_a_union_merge_attribute_never_resolves_an_integration_conflict(self):
+        """The integration preparation (the production runner, a bare store as
+        Baton makes it): a `.gitattributes` naming the built-in `merge=union`
+        driver does not union two conflicting changes; the result is held."""
+        from baton_v12.integration.git_profile import GitIntegrationProfile
+        from tools import stage_execution
+        source = self.repository("source", files={})
+        base = self.commit(source, {".gitattributes": b"* merge=union\n", "f": b"a\n"})
+        candidate = self.commit(source, {"f": b"a\nb\n"})
+        self.git("-C", source, "checkout", "-q", "--detach", base)
+        target = self.commit(source, {"f": b"a\nc\n"})
+        store = os.path.join(self.root, "preparation.git")
+        host_git.run(host_git.fresh("init", "-q", "--bare", store), check=True)
+        held = GitIntegrationProfile(stage_execution._git_run).prepare(
+            store, result_id="r-07B", base=base, candidate=candidate, target=target,
+            candidate_source=source, target_source=source)
+        self.assertEqual(held["state"], "held", held)
+        self.assertEqual(sorted(held["conflicts"]), ["f"])
+
+    def test_a_project_full_of_git_artifacts_integrates_as_ordinary_blobs(self):
+        """The fixture project's files (bare repository, `.gitmodules`,
+        `.gitattributes` with drivers and conversions, hooks directories)
+        prepare onto a target as ordinary blobs, each object exactly the
+        candidate's; nothing is a gitlink and no planted hook or filter runs."""
+        from baton_v12.integration.git_profile import GitIntegrationProfile
+        from tools import stage_execution
+        from tests import git_artifacts
+        effect, victim = os.path.join(self.root, "effect"), os.path.join(self.root, "victim")
+        source = self.repository("source", files={})
+        base = self.commit(source, {"README": b"base\n"})
+        stored = git_artifacts.plant(source, effect, victim, gits=False)
+        candidate = self.commit(source, {})
+        self.git("-C", source, "--attr-source=" + host_git.EMPTY_TREE["sha1"], "checkout", "-q", "--detach", base)
+        target = self.commit(source, {"OTHER": b"target\n"})
+        store = os.path.join(self.root, "preparation.git")
+        host_git.run(host_git.fresh("init", "-q", "--bare", store), check=True)
+        profile = GitIntegrationProfile(stage_execution._git_run)
+        prepared = profile.prepare(store, result_id="r-07B", base=base, candidate=candidate, target=target,
+                                   candidate_source=source, target_source=source)
+        self.assertEqual(prepared["state"], "prepared", prepared)
+        content = prepared["prepared"]["content"]
+        self.assertEqual(sorted(content), sorted(list(stored) + ["README", "OTHER"]))
+        for relative, (mode, data) in stored.items():
+            blob = self.git("-C", source, "hash-object", "--no-filters", "--stdin", input=data).decode().strip()
+            self.assertEqual(content[relative], {"mode": mode, "object": blob}, relative)
+        self.assertFalse(os.path.exists(effect))
+
+    def test_only_gits_exact_answer_names_a_path_it_cannot_store(self):
+        """Git's own answer to staging `.GIT/x` names the path; a near miss
+        (another error, an extra line, a different path) names nothing."""
+        from baton_v12.checkpoint_profiles import _unstorable
+        place = self.repository("unstorable", files={".GIT/x": b"x\n", "ok": b"ok\n"})
+        done = host_git.run(host_git.worktree(place, "add", "--all"), capture_output=True)
+        said = done.stderr.decode()
+        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual(_unstorable(said), ".GIT/x")
+        for near in (said.replace("invalid path", "invalid pathspec"),
+                     said + "error: something else\n",
+                     said.replace("unable to add '.GIT/x'", "unable to add '.GIT/y'"),
+                     "fatal: adding files failed\n",
+                     said.replace("\n", "\n\n", 1), "\n" + said, said.rstrip("\n")):
+            self.assertIsNone(_unstorable(near), near)

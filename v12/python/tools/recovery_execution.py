@@ -41,6 +41,7 @@ import os
 import subprocess
 import sys
 
+from baton_v12.provider_policy import SIGNAL_EXIT_BASE, exit_signal, exit_status
 from baton_v12.contracts import ContractRefusal
 from baton_v12.job_manager import retained_verification
 
@@ -75,14 +76,13 @@ TIMEOUT_SIGNAL = 9
 # `128 + N` with the signal BESIDE it, which is the encoding every operator
 # already reads out of a shell and which loses nothing: the two members
 # together say exactly what the child did.
-SIGNAL_BASE = 128
+# Job 0DG: the one shared form (`provider_policy.exit_status`), which provider exits use too.
+SIGNAL_BASE = SIGNAL_EXIT_BASE
 
 
 def _coded(returncode):
     """`(exit_status, signal)` from one `Popen.returncode`."""
-    if returncode < 0:
-        return SIGNAL_BASE + (-returncode), -returncode
-    return returncode, None
+    return exit_status(returncode), (exit_signal(returncode) if returncode < 0 else None)
 
 
 def _refuse(message, *, category="refused", code="precondition"):

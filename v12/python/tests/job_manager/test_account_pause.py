@@ -3077,10 +3077,57 @@ class OneLoginOneRefreshEpoch(_PauseCase):
         document = dict(admission_control=held, jobs=[], works=[])
         row = next(one for one in job_observation.worker_rows(document) if one["worker_id"] == "impl-a")
         said = "shares login claude-team with workers impl-b: they wait for each other when a refresh is due; add a login per worker (account add)"
-        self.assertEqual(row["shared_login"], [said])
+        self.assertEqual(row["shared_login"], [(said, [])])
         page = job_tui._worker_lines(document, 60)
         self.assertTrue(all(len(line) <= 60 for line in page), page)
         self.assertIn(said, " ".join(line.strip() for line in page))
+
+    def test_the_report_names_for_each_extra_worker_on_a_login_its_next_free_login_and_its_rebuild(self):
+        """0CO (owner 2026-12-25): per worker but the first on a shared login, the status document carries the
+        `account add` of the next free login (each worker its own) and the one in-place rebuild onto it, both
+        pasteable argv; the Workers page prints each whole. A freeze naming no rebuild basis (an `account` verb's)
+        keeps the deployment's."""
+        from tools import job_observation, job_tui
+        root = os.path.join(str(self.root), "broker")
+        os.makedirs(os.path.join(root, "claude-team-2"))  # taken: the suggestions are the next free ones
+        team = ["claude-team", os.path.join(root, "claude-team", "credentials.json"), *self.TEAM[2:]]
+        basis = lambda: dict(template="implementation-review/4", roots={team[1]: root})
+        frozen = lambda **more: dict(accounts=["claude-team"], unresolved=[], logins=[team], **more)
+        account_pause.record_identities(self.jobs, {"impl-a": frozen(rebuild=basis()), "impl-b": frozen(rebuild=basis()),
+                                                    "impl-c": frozen(rebuild=basis())}, source="deployment")
+        account_pause.record_identities(self.jobs, {name: frozen() for name in ("impl-a", "impl-b", "impl-c")},
+                                        source="account pause")
+        logins = account_pause.login_report(self.jobs, self.selector)
+        self.assertNotIn("split", logins["impl-a"][0])
+        steps = {worker: logins[worker][0]["split"] for worker in ("impl-b", "impl-c")}
+        executable = worker_lock.executable()
+        self.assertEqual({worker: [one["command"][:4] for one in held] for worker, held in steps.items()},
+                         {"impl-b": [[executable, "account", "add", "claude-team-3"], [executable, "pool", "add-worker", "impl-b"]],
+                          "impl-c": [[executable, "account", "add", "claude-team-4"], [executable, "pool", "add-worker", "impl-c"]]})
+        rebuild = steps["impl-c"][1]
+        # Pasteable as printed: an account-only rebuild keeps the record, so no checkout is named, nothing to fill.
+        self.assertEqual(rebuild["command"][4:], ["--instance", self.selector, "--request-id", rebuild["command"][7],
+                                                  "--template", "implementation-review/4", "--account", "claude-team-4"])
+        self.assertNotIn("fill", rebuild)
+        self.assertEqual(steps["impl-b"][0]["command"][4:6], ["--instance", self.selector])
+        # Printed again, the same commands (pasting twice replays).
+        self.assertEqual(account_pause.login_report(self.jobs, self.selector)["impl-b"][0]["split"], steps["impl-b"])
+        # Unnamed, the instance is the one the store sits in (`worker_lock.selector_of`).
+        self.assertEqual(account_pause.login_report(self.jobs)["impl-b"][0]["split"], steps["impl-b"])
+        worker = dict(worker_id="impl-b", shared_login=logins["impl-b"])
+        (said, shown), = job_observation.login_words(worker)
+        self.assertTrue(said.endswith("add a login per worker: give this one its own (the commands below)"), said)
+        self.assertEqual([command for _prose, command, _fill in shown], [shlex.join(one["command"]) for one in steps["impl-b"]])
+        control, locks = self.control(), worker_lock.state(self.jobs)
+        held = dict(drain=dict(open=None), stop=dict(open=None), requests=[], creation_requests=[], recovery_requests=[],
+                    safety=dict(safe_to_stop=True), switch=dict(ready_to_switch=False), locks=dict(workers={}, accounts={}),
+                    paused_accounts=[], workers=[dict(admission_drain.worker_safety(self.jobs, control, name, locks=locks,
+                                                                                    selector=self.selector),
+                                                      paused=[], shared_login=logins.get(name, []))
+                                                 for name in ("impl-a", "impl-b", "impl-c")])
+        page = job_tui._worker_lines(dict(admission_control=held, jobs=[], works=[]), 400)
+        for one in [*steps["impl-b"], *steps["impl-c"]]:
+            self.assertIn(shlex.join(one["command"]), "\n".join(page))
 
 
 class RecoveryAnalysts(analysis.ProductionCase):

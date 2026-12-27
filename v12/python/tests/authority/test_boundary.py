@@ -299,6 +299,8 @@ class ExportedSurface(unittest.TestCase):
                     # deployment-wide snapshot the starter decides from. Owner
                     # acts and inventory reads; no worker session acts.
                     "reserve_work_job", "activate_work_job",
+                    # 0CW: the owner's withdrawal of a reserved first Run that never started.
+                    "withdraw_work_job",
                     "work_selection", "work_snapshot", "job_runs",
                     # The stable compact operator-facing Work ID. `resolve_work`
                     # translates an operator's spelling -- compact or full --

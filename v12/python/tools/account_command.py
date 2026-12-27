@@ -54,7 +54,9 @@ PROG = "baton-v12-stack account"
 REGISTRY = "credential-sources.json"
 RECEIPTS = "account-requests"
 RECEIPT_SCHEMA = "baton.v12.account-request/1"
-NAME = re.compile(r"(?:claude|codex)-[A-Za-z0-9_.-]{1,57}", re.ASCII)
+# 0CO: the one account-name rule and the one next-login suggestion live with the store's login report
+# (`account_pause`), which builds the shared-login split steps the status document carries.
+from baton_v12.job_manager.account_pause import ACCOUNT_NAME as NAME, next_login  # noqa: E402,F401
 VERBS = {
     "list": "Every account in the instance's broker root: timing, needs-login and whether it is registered here.",
     "check": "Read-only: broker contract, custody guard and timing of this instance's registered accounts.",
@@ -66,27 +68,6 @@ VERBS = {
     "resume": "End this instance's pause of the account; its workers take new attempts again.",
 }
 PAUSE_VERBS = ("pause", "resume")
-
-
-def next_login(account, root):
-    """Owner ruling 2026-12-24: THE ONE SUGGESTED NAME of another login of `account`'s subscription: `<account>-2`,
-    `-3`, ... (a trailing `-N` of `account` itself is replaced), the first that NAME accepts (57 characters after the
-    provider prefix) and that the broker root `root` holds no directory for. None when `account` is no account name."""
-    if not NAME.fullmatch(account or ""):
-        return None
-    prefix = account.split("-", 1)[0] + "-"
-    body = re.sub(r"-\d+$", "", account[len(prefix):]) or account[len(prefix):]
-    try:
-        taken = set(os.listdir(root)) if root else set()
-    except OSError:
-        taken = set()
-    turn = 2
-    while True:
-        suffix = "-" + str(turn)
-        name = prefix + body[:57 - len(suffix)] + suffix
-        if name not in taken:
-            return name
-        turn += 1
 
 
 class AccountRefusal(command_errors.CommandRefusal):
@@ -127,7 +108,10 @@ class Context(Selected):
 
         super().__init__(selector_path)
         self.request = request          # the parsed request, so a refusal's retry is the verb that was run
-        named = broker_custody.instance_registries(self.selector)
+        try:
+            named = broker_custody.instance_registries(self.selector)
+        except broker_custody.NotFollowed as unread:        # 06G r1: a registry behind a retired name is not read
+            raise AccountRefusal(str(unread) + ". Nothing was changed.") from None
         if len(named) > 1:
             raise AccountRefusal(
                 "this instance's workers name " + str(len(named)) + " credential registries (" + ", ".join(named)

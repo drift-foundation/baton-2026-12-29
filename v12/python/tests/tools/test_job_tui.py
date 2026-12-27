@@ -161,6 +161,18 @@ def every_row(session, rows=40, columns=120):
     return lines
 
 
+def every_help_line(session, rows, columns):
+    """J11B: the help page's lines in the order its movement keys bring them on screen -- the first window, then the
+    line each `down` adds -- until its last line (`job_tui._help_lines`) has been painted. 09Q: the body sits under the
+    two header rows and a blank, above the key bar (a fresh snapshot: no freshness line)."""
+    whole = job_tui._help_lines(session.state, columns)
+    seen = list(session.frame(rows, columns).lines[3:-1])
+    for _ in range(max(0, len(whole) - (rows - job_tui.HEADER_ROWS - 2))):
+        session.key("down")
+        seen.append(session.frame(rows, columns).lines[-2])
+    return seen
+
+
 class Case(unittest.TestCase):
     def session(self, first=None, *, diagnostics=True):
         """094: these cases pin the phase diagnostics, which a Run's Details show unchanged with `d`
@@ -2633,7 +2645,7 @@ class ConciseIndexStatus(Case):
                     session.key('archive-filter')
                     session.key('archive-filter')
                     observed = seen(doc, job['job_id'])
-                    self.assertEqual(job_observation.index_status(job, observed)[1], observed['headline_reason'])
+                    self.assertEqual(job_observation.index_status(job, observed)[1], job_observation.row_reason(observed))  # 0D5: the row form
                     self.assertIn(marker, self.selected_line(session, columns=columns))
                     if columns == 220 and observed['headline_reason']:
                         self.assertNotIn(observed['headline_reason'], self.text(session, columns=columns))
@@ -2659,7 +2671,7 @@ class ConciseIndexStatus(Case):
         variants = [({}, 'PARKED'),
                     ({'dependency_view': {'ready': True, 'reason': ''}}, 'prerequisites complete; not nominated'),
                     ({'dependency_view': {'ready': False, 'reason': 'waiting on prerequisite W1'}}, 'waiting on prerequisite W1'),
-                    ({'prerequisites': {'edges': ['W1']}}, 'prerequisite observation unavailable'),
+                    # 04O: a Job WITH a current edge (and so its unknown evidence) is `PrerequisiteDeps`'.
                     ({'job_id': 'pending-job', 'nomination': {'state': 'selected'}}, 'admission incomplete / join pending')]
         for columns in (60, 220):
             for extra, reason in variants:
@@ -2689,7 +2701,9 @@ class ConciseIndexStatus(Case):
                     self.assertIn('Phase: parked', detail)
                     self.assertIn('Gate: owner hold', detail)
                     self.assertIn('Nomination:', detail)
-                    self.assertIn('Prerequisites:', detail)
+                    # 04O: no edges, no prerequisite line (the raw dump is gone; `job prerequisites J` has the rest).
+                    self.assertNotIn('Prerequisites:', detail)
+                    self.assertNotIn('Needs:', detail)
                     if columns == 220:
                         self.assertIn(reason, detail)
                     self.assertEqual(session.snapshot.document, before)
@@ -2712,7 +2726,7 @@ class ConciseIndexStatus(Case):
                 self.assertEqual(seen(doc, job['job_id'])['headline'], 'FAILED')
                 self.assertEqual(session.view.job(job['job_id'])[2], job)
                 observed = seen(doc, job['job_id'])
-                self.assertEqual(job_observation.index_status(job, observed)[1], observed['headline_reason'])
+                self.assertEqual(job_observation.index_status(job, observed)[1], job_observation.row_reason(observed))  # 0D5: the row form
                 self.assertTrue(self.selected_line(session, columns=columns).endswith(job_observation.index_status(job, observed)[0]))
                 index = self.text(session, columns=columns)
                 for marker in ('M FAILED',):
@@ -2735,7 +2749,7 @@ class ConciseIndexStatus(Case):
                 session.key('archive-filter')
                 self.assertEqual(session.view.ids(), [job['job_id']])
                 observed = seen(doc, job['job_id'])
-                self.assertEqual(job_observation.index_status(job, observed)[1], observed['headline_reason'])
+                self.assertEqual(job_observation.index_status(job, observed)[1], job_observation.row_reason(observed))  # 0D5: the row form
                 self.assertTrue(self.selected_line(session, columns=columns).endswith(job_observation.index_status(job, observed)[0]))
                 self.assertEqual(session.snapshot.document, before)
                 self.assertEqual(doc, before)
@@ -2761,7 +2775,7 @@ class ConciseIndexStatus(Case):
                         observed = seen(doc, job['job_id'])
                         self.assertEqual(observed['headline'], headline)
                         self.assertIn(reason, observed['headline_reason'])
-                        self.assertEqual(job_observation.index_status(job, observed)[1], observed['headline_reason'])
+                        self.assertEqual(job_observation.index_status(job, observed)[1], job_observation.row_reason(observed))  # 0D5: the row form
                         session = self.session(doc)
                         self.addCleanup(session.close)
                         read(session)
@@ -2865,16 +2879,18 @@ class IntegratedIndexRows(Case):
             self.assertIn(job['display_name'], line)
             self.assertIn(expected, line)
             self.assertNotEqual(observed['headline'], 'DONE')
-            self.assertEqual(job_observation.index_status(job, observed)[1], observed['headline_reason'])
+            self.assertEqual(job_observation.index_status(job, observed)[1], job_observation.row_reason(observed))  # 0D5: the row form
             if expected == 'INTEGRATE':
                 # 0AM (review r1): the compact word is the column; the model's whole detail -- the candidate and the
                 # command -- is the row's sub-row (0AF), cut only by the width.
-                self.assertTrue(observed['headline_reason'].startswith('Accepted candidate '), observed['headline_reason'])
-                self.assertEqual(job_observation.index_reason(observed), observed['headline_reason'])
+                # 0D5 (owner 2026-12-26): the row reads the sentence and the command; the ids are in Details.
+                self.assertTrue(observed['headline_reason'].startswith('Accepted; write its diff with '), observed['headline_reason'])
+                self.assertEqual(job_observation.index_reason(observed), job_observation.row_reason(observed))
                 row, under = self.selected_rows(session, columns=500)
                 self.assertRegex(row, r'\bINTEGRATE$')
-                self.assertEqual(self.sub_row([under]), observed['headline_reason'])
-                self.assertTrue(self.sub_row([self.selected_rows(session, columns=100)[1]]).startswith('Accepted candidate '))
+                self.assertEqual(self.sub_row([under]), job_observation.row_reason(observed))
+                self.assertNotIn(fixture.CHECKPOINT, under)
+                self.assertTrue(self.sub_row([self.selected_rows(session, columns=100)[1]]).startswith('Accepted; write its diff with '))
             session.key('open')
             self.assertIn(observed['headline_reason'], self.text(session, rows=40, columns=500))
 
@@ -3933,10 +3949,7 @@ class CommandHelp(Case):
                 self.assertEqual(list(first.lines[3:-1]), (whole + [""] * height)[:height])
                 self.assertIsNone(first.selected)
                 limit = max(0, len(whole) - height)
-                seen = list(first.lines[3:-1])
-                for _ in range(limit):
-                    session.key("down")
-                    seen.append(self.painted(session, rows, columns).lines[-2])
+                seen = every_help_line(session, rows, columns)
                 self.assertEqual(seen[:len(whole)], whole)          # every line was shown, in order
                 self.assertEqual(session.state.help_line, limit)
                 session.key("down")                                  # nowhere further
@@ -5088,13 +5101,14 @@ class JobRunWording(Case):
                     # 0AF review r2: the row says the word alone; the evidence (a commit too) is its sub-row.
                     line, under = self.selected_rows(session, columns=columns)
                     self.assertTrue(line.rstrip().endswith('  ' + word), line)
-                    self.assertEqual(under, ' ' * 6 + job_tui.SUB_ROW + (evidence or landed)[:8])
+                    self.assertEqual(under, ' ' * 6 + job_tui.SUB_ROW + job_observation.short_id(evidence or landed))  # 0D5 r2: the builder's short id
                     self.assertNotIn('NOT INTEGRATED', line)
                     session.key('open')
                     detail = self.text(session, rows=40, columns=200)
                     if name == '03Q':
                         self.assertIn('NOT INTEGRATED', detail)
-                        self.assertIn('Owner declined to integrate accepted candidate ' + candidate['head_object'], detail)
+                        self.assertIn('Owner declined to integrate the accepted candidate', detail)
+                        self.assertIn(candidate['head_object'], detail)  # 0D5: the id is in Details
 
         # 05A review: a closed Job whose Run still owes an owner decision, or
         # whose worker phase has an uncertain ending, keeps the Run's headline
@@ -5127,7 +5141,7 @@ class JobRunWording(Case):
                 line, under = self.selected_rows(session, columns=200)
                 line = line.rstrip()
                 self.assertEqual(line.endswith('  SATISFIED'), settled, line)
-                self.assertEqual(under == ' ' * 6 + job_tui.SUB_ROW + commit[:8], settled, under)   # 0AF: the evidence is the sub-row
+                self.assertEqual(under == ' ' * 6 + job_tui.SUB_ROW + job_observation.short_id(commit), settled, under)   # 0AF: the evidence is the sub-row
                 if not settled:
                     self.assertIn('SATISFIED · ', line)
 
@@ -6600,3 +6614,312 @@ class MailColumn(Case):
         self.assertIsNone(mail.summary(dict(posts=[owner])))
         self.assertFalse(hasattr(job_tui, "new_mail"), "0AF: the TUI counts no mail of its own; it reads the published member")
         self.assertEqual(mail.counts(None), dict(total=0, new=[], waiting=[]))
+
+
+def prerequisite_edge(dependent, requires, removed=False):
+    """04O: one Authority prerequisite edge as `authority.prerequisites` publishes it (`works[].prerequisites`)."""
+    return dict(edge_id="edge-" + dependent + "-" + requires, work_id=dependent, requires=requires,
+                removal=dict(at=NOW) if removed else None)
+
+
+def prerequisite_work(work_id, display, name, *edges, done=None, ready=None, entries=()):
+    """04O: a parked Job with its graph and, when DONE is given ({requires: True|False}), its published evaluation
+    (`work_dependencies.evaluate`'s shape), ENTRIES replacing or adding raw entries."""
+    work = dict(progress_work(work_id, name=name), display_id=display, prerequisites=dict(work_id=work_id, revision=len(edges), edges=list(edges)))
+    if done is not None:
+        rows = [dict(work_id=one, display_id=None, done=dict(receipt="r") if met else None,
+                     reason="DONE" if met else "not DONE") for one, met in done.items()] + list(entries)
+        work["dependency_view"] = dict(ready=all(done.values()) if ready is None else ready, reason="", prerequisites=rows)
+    return work
+
+
+class PrerequisiteDeps(Case):
+    """04O (owner 2026-12-15/16): a Job held by an unmet prerequisite shows DEPS -- no column, no extra row text;
+    its Details carry ONE line naming its edges, only when it has some; unknown evidence is never met."""
+
+    def opened(self, doc, key, columns=100):
+        """The selected row (and its sub-row) of the Job KEY (a Work id, or a Run's id), then its Details."""
+        session = self.session(doc)
+        self.addCleanup(session.close)
+        read(session)
+        key = ("authority", key) if key.startswith("work-") else key
+        session.state = dataclasses.replace(session.state, job_id=key)
+        rows = self.selected_rows(session, columns=columns)
+        session.key("open")
+        return rows, self.text(session, rows=40, columns=columns)
+
+    def test_no_edges_row_and_detail_carry_nothing(self):
+        work = dict(progress_work("work-b", name="Bravo"), display_id="05B", prerequisites=dict(work_id="work-b", revision=0, edges=[]))
+        for one in (work, dict(work, prerequisites=dict(work_id="work-b", revision=2, edges=[prerequisite_edge("work-b", "work-a", removed=True)]))):
+            doc = with_works(document(), one)
+            self.assertEqual(job_tui._row_status(one, work_views_view(doc, one)), ("PARKED", ""))
+            (row, under), detail = self.opened(doc, "work-b")
+            self.assertTrue(row.endswith("  PARKED"), row)
+            self.assertEqual(under, "")
+            self.assertNotIn("Needs:", detail)
+            self.assertNotIn("Needed by:", detail)
+            self.assertNotIn("Prerequisites:", detail)
+
+    def test_one_unmet_prerequisite_is_deps_with_one_line(self):
+        alpha = dict(progress_work("work-a", name="Alpha"), display_id="04E")
+        bravo = prerequisite_work("work-b", "05B", "Bravo", prerequisite_edge("work-b", "work-a"), done={"work-a": False})
+        doc = with_works(document(), alpha, bravo)
+        self.assertEqual(job_tui._row_status(bravo, work_views_view(doc, bravo)), ("DEPS", ""))
+        (row, under), detail = self.opened(doc, "work-b")
+        self.assertTrue(row.endswith("  DEPS"), row)
+        self.assertEqual(under, "", "no extra row text")
+        self.assertEqual([line.strip() for line in detail.splitlines() if "Needs:" in line], ["Needs: 04E (open)"])
+        # The prerequisite says who needs it; it is not held itself.
+        (row, _), detail = self.opened(doc, "work-a")
+        self.assertTrue(row.endswith("  PARKED"), row)
+        self.assertIn("Needed by: 05B", detail)
+        self.assertNotIn("Needs:", detail)
+
+    def test_one_met_prerequisite_is_not_deps_and_says_done(self):
+        delta = dict(progress_work("work-d", name="Delta"), display_id="035", phase=None, status="closed", outcome="satisfying")
+        bravo = prerequisite_work("work-b", "05B", "Bravo", prerequisite_edge("work-b", "work-d"), done={"work-d": True})
+        doc = with_works(document(), delta, bravo)
+        self.assertEqual(job_tui._row_status(bravo, work_views_view(doc, bravo)), ("PARKED", ""))
+        (row, _), detail = self.opened(doc, "work-b")
+        self.assertTrue(row.endswith("  PARKED"), row)
+        self.assertIn("Needs: 035 (done)", detail)
+
+    def test_a_chain_names_both_directions(self):
+        alpha = dict(progress_work("work-a", name="Alpha"), display_id="04E")
+        bravo = prerequisite_work("work-b", "05B", "Bravo", prerequisite_edge("work-b", "work-a"), done={"work-a": False})
+        charlie = prerequisite_work("work-c", "05C", "Charlie", prerequisite_edge("work-c", "work-b"), done={"work-b": False})
+        doc = with_works(document(), alpha, bravo, charlie)
+        from baton_v12 import status_words
+        works = {one["work_id"]: one for one in doc["works"]}
+        self.assertEqual(status_words.prerequisite_line(works, bravo), "Needs: 04E (open) · Needed by: 05C")
+        self.assertEqual(status_words.prerequisite_line(works, charlie), "Needs: 05B (open)")
+        self.assertEqual(status_words.prerequisite_line(works, alpha), "Needed by: 05B")
+        unnamed = dict(works, **{"work-a": dict(alpha, display_id=None)})
+        self.assertEqual(status_words.prerequisite_line(unnamed, bravo), "Needs: Job work-a (no display id) (open) · Needed by: 05C")
+        for name in ("work-b", "work-c"):
+            (row, _), _detail = self.opened(doc, name)
+            self.assertTrue(row.endswith("  DEPS"), row)
+        _, detail = self.opened(doc, "work-b")
+        self.assertIn("Needs: 04E (open) · Needed by: 05C", detail)
+
+    def test_unknown_evidence_is_never_met(self):
+        alpha = dict(progress_work("work-a", name="Alpha"), display_id="04E")
+        edge = prerequisite_edge("work-b", "work-a")
+        from baton_v12 import status_words
+        cases = {"no evaluation": prerequisite_work("work-b", "05B", "Bravo", edge),
+                 # Near misses: a ready that is not a boolean, a `done` that is no receipt, an unavailable receipt,
+                 # an aggregate that contradicts its entries -- none is met, each says unknown.
+                 "unreadable ready": prerequisite_work("work-b", "05B", "Bravo", edge, done={"work-a": True}, ready="true"),
+                 "edge not evaluated": prerequisite_work("work-b", "05B", "Bravo", edge, done={}, ready=False),
+                 "ready without the edge": prerequisite_work("work-b", "05B", "Bravo", edge, done={}, ready=True),
+                 "done False": prerequisite_work("work-b", "05B", "Bravo", edge, done={}, ready=True,
+                                                 entries=[dict(work_id="work-a", display_id="04E", done=False, reason="DONE")]),
+                 "receipt unavailable": prerequisite_work("work-b", "05B", "Bravo", edge, done={}, ready=False,
+                                                          entries=[dict(work_id="work-a", display_id="04E", done=None, reason=status_words.RECEIPT_UNAVAILABLE)]),
+                 "not ready yet all DONE": prerequisite_work("work-b", "05B", "Bravo", edge, done={"work-a": True}, ready=False),
+                 # 04O review r2 (4): an entry with no `done`, and an empty one, are unknown -- never DONE, never a crash.
+                 "done absent": prerequisite_work("work-b", "05B", "Bravo", edge, done={}, ready=True,
+                                                  entries=[dict(work_id="work-a", display_id="04E", reason="DONE")]),
+                 "done empty": prerequisite_work("work-b", "05B", "Bravo", edge, done={}, ready=True,
+                                                 entries=[dict(work_id="work-a", display_id="04E", done={}, reason="DONE")])}
+        for label, bravo in cases.items():
+            with self.subTest(label):
+                doc = with_works(document(), alpha, bravo)
+                self.assertEqual(job_tui._row_status(bravo, work_views_view(doc, bravo)), ("DEPS", ""))
+                (_, under), detail = self.opened(doc, "work-b")
+                self.assertEqual(under, "")
+                self.assertIn("Needs: 04E (unknown)", detail)
+                self.assertIn("Reason: DEPS\n", detail, "no reasoning beside the word")
+
+    def test_a_run_held_by_its_gate_is_deps_after_failure_and_decision(self):
+        def doc_of(job):
+            job["stages"][0]["work_id"] = "work-b"
+            # The projection's self-gate carrying the Run's prerequisite state (`projection`, `work_dependency_gate`).
+            job["stages"][0]["gates"] = [dict(stage_id=job["stages"][0]["stage_id"], state="04E: not DONE", open=False)]
+            for stage in job["stages"]:
+                stage.setdefault("work_id", "work-b")
+            job["work_dependencies"] = dict(open=False, state="04E: not DONE", stage_id=job["job_id"], observation=dict(observed_at=NOW))
+            alpha = dict(progress_work("work-a", name="Alpha"), display_id="04E")
+            bravo = prerequisite_work("work-b", "05B", "Bravo", prerequisite_edge("work-b", "work-a"), done={"work-a": False})
+            bravo.update(job_id=job["job_id"], phase="active")
+            return with_works(document(job), alpha, bravo)
+        doc = doc_of(queued_job("run-b"))
+        self.assertEqual((seen(doc, "run-b")["headline"], seen(doc, "run-b")["headline_reason"]), ("DEPS", ""))
+        session = self.session(doc)
+        self.addCleanup(session.close)
+        read(session)
+        session.state = dataclasses.replace(session.state, job_id="run-b")
+        self.assertTrue(self.selected_rows(session)[0].endswith("  DEPS"))
+        session.key("open")
+        session.key("home")  # the Phases list's first row: the Job's information
+        self.assertIn("  Needs: 04E (open)", self.text(session, rows=40, columns=100))
+        # 04O round 4: the phase pane carries no prerequisite reasoning (and no "waiting on prerequisites").
+        session.key("down")
+        pane = self.text(session, rows=40, columns=100)
+        self.assertNotIn("not DONE", pane)
+        self.assertNotIn("prerequisites", pane.split("[2 Messages]", 1)[1])
+        self.assertNotIn("not DONE", job_viewer_text(doc, "run-b"))
+        self.assertIn("  Needs: 04E (open)", job_viewer_text(doc, "run-b"))
+        # DECISION and failure win over DEPS.
+        self.assertEqual(seen(doc_of(held_job("run-h")), "run-h")["headline"], "DECISION")
+        failed = queued_job("run-f")
+        failed["stages"][0]["state"] = "exceptional"
+        self.assertEqual(seen(doc_of(failed), "run-f")["headline"], "FAILED")
+
+    def test_a_closed_gate_without_a_held_prerequisite_reads_as_before(self):
+        """04O review r1 (1, 5, 8): a closed gate with no current edge (a nomination before its first observation) is
+        no DEPS: BLOCKED with the gate's reason, as before; with every edge DONE (awaiting the manager's refresh) it
+        stays DEPS (round 5, owner) -- no sub-row, no explanation."""
+        alpha = dict(progress_work("work-a", name="Alpha"), display_id="04E")
+        for label, bravo, line, expected in (
+                ("no edges", dict(progress_work("work-b", name="Bravo"), display_id="05B"), None,
+                 ("BLOCKED", "prerequisites unobserved; observed unknown")),
+                # 04O round 5 (owner): while the gate still holds the projection it stays DEPS, no explanation.
+                ("DONE before refresh", prerequisite_work("work-b", "05B", "Bravo", prerequisite_edge("work-b", "work-a"), done={"work-a": True}),
+                 "Needs: 04E (done)", ("DEPS", ""))):
+            with self.subTest(label):
+                job = queued_job("run-b")
+                job["stages"][0]["work_id"] = "work-b"
+                job["work_dependencies"] = dict(open=False, state="prerequisites unobserved", stage_id="run-b", observation=None)
+                doc = with_works(document(job), alpha, dict(bravo, job_id="run-b", phase="active"))
+                observed = seen(doc, "run-b")
+                self.assertEqual((observed["headline"], observed["headline_reason"]), expected)
+                if line is not None:
+                    self.assertEqual(observed["wait_reasons"], [])  # no sub-row
+                self.assertEqual(job_observation.run_prerequisite_line(work_views_works(doc), job), line)
+
+    def test_names_come_from_the_evaluation_and_a_closed_prerequisite_says_so(self):
+        """04O review r1 (2, concern): a prerequisite not in this snapshot (archived, filtered) keeps its evaluation's
+        display id; one closed without DONE is `closed`, never `open`."""
+        from baton_v12 import status_words
+        bravo = prerequisite_work("work-b", "05B", "Bravo", prerequisite_edge("work-b", "8f7cc-W1"), prerequisite_edge("work-b", "work-x"),
+                                  done={"8f7cc-W1": True, "work-x": False}, entries=())
+        bravo["dependency_view"]["prerequisites"][0]["display_id"] = "04E"
+        bravo["dependency_view"]["prerequisites"][1].update(display_id="0X1", status="closed")
+        cancelled = dict(progress_work("work-x", name="Xray"), display_id="0X1", status="closed", outcome="cancelled", phase=None)
+        # Review r2: the same words whether the cancelled prerequisite is in the snapshot (all) or not (visible).
+        for works in ({one["work_id"]: one for one in (bravo, cancelled)}, {"work-b": bravo}):
+            self.assertEqual(status_words.prerequisite_line(works, bravo), "Needs: 04E (done), 0X1 (closed)")
+        self.assertEqual(status_words.prerequisites_of(bravo)["state"], status_words.HELD)
+
+    def test_help_explains_deps(self):
+        self.assertIn("DEPS: the Job waits on a prerequisite", job_tui.HELP)
+        self.assertIn("job prerequisites J", job_tui.HELP)
+
+
+class PrerequisiteClassification(Case):
+    """04O round 4 (owner-approved shape): ONE classification (`status_words.prerequisites_of`) behind every view."""
+
+    def test_a_no_edge_nominated_jobs_phase_is_unchanged(self):
+        """A nominated Job with no current edge and a closed gate: its phase detail is exactly what it was before 04O,
+        never rewritten to "waiting on prerequisites"."""
+        job = queued_job("run-n")
+        stage = job["stages"][0]
+        stage.update(work_id="work-n", gates=[dict(stage_id=stage["stage_id"], state="prerequisites unobserved", open=False)])
+        job["work_dependencies"] = dict(open=False, state="prerequisites unobserved", stage_id="run-n", observation=None)
+        work = dict(progress_work("work-n", name="November"), display_id="05N", job_id="run-n", phase="active")
+        doc = with_works(document(job), work)
+        before = job_observation._stage_line(stage, NOW, job)  # the phase as 04O found it: no Job, no classification
+        phase, = job_observation.phase_views(doc, job)
+        self.assertEqual(phase["reason"], before["reason"])
+        self.assertIn("prerequisites unobserved", phase["reason"])
+        self.assertEqual(job_observation.prerequisite_view(doc, job), (job, "absent"))
+
+    def test_one_classification_drives_every_view(self):
+        """Index word, Run headline, pending creation and Details line all follow `prerequisites_of`."""
+        from baton_v12 import status_words
+        from baton_v12.job_manager import creation_requests
+        alpha = dict(progress_work("work-a", name="Alpha"), display_id="04E")
+        bravo = prerequisite_work("work-b", "05B", "Bravo", prerequisite_edge("work-b", "work-a"), done={"work-a": False})
+        request = dict(request_id="creation-request-b", job_id="run-b", recorded_at=NOW, request=dict(source_base="ready"), hold={})
+        for cls, word in ((status_words.HELD, "DEPS"), (status_words.UNKNOWN, "DEPS"), (status_words.SATISFIED, None)):
+            with self.subTest(cls):
+                classified = dict(state=cls, edges=[dict(work_id="work-a", display_id="04E", state=cls, word="x")])
+                with mock.patch.object(status_words, "prerequisites_of", return_value=classified), \
+                        mock.patch.object(job_observation, "prerequisites_of", return_value=classified), \
+                        mock.patch.object(work_views_module(), "prerequisites_of", return_value=classified), \
+                        mock.patch.object(creation_requests, "prerequisites_of", return_value=classified):
+                    doc = with_works(document(), alpha, bravo)
+                    held = word == "DEPS"
+                    self.assertEqual(job_observation.index_status(bravo, {"kind": "work"})[0] == "DEPS", held)
+                    self.assertEqual(work_views_view(doc, bravo)["headline"] == "DEPS", held)
+                    self.assertEqual(creation_requests.job_fact(request, bravo)["word"] == "DEPS", held)
+                    self.assertEqual(status_words.prerequisite_line({}, bravo), "Needs: 04E (x)")
+                    job = queued_job("run-b")
+                    job["stages"][0].update(work_id="work-b", gates=[dict(stage_id=job["stages"][0]["stage_id"], state="04E: not DONE", open=False)])
+                    job["work_dependencies"] = dict(open=False, state="04E: not DONE", stage_id="run-b", observation=None)
+                    run_doc = with_works(document(job), alpha, dict(bravo, job_id="run-b"))
+                    observed = seen(run_doc, "run-b")
+                    # Round 5 (owner): a projection the gate holds is DEPS for every class of a Job with edges.
+                    self.assertEqual((observed["headline"], observed["headline_reason"]), ("DEPS", ""))
+                    phase, = job_observation.phase_views(run_doc, job)
+                    self.assertEqual(phase["reason"], "held: waiting on 04E (x)")
+
+    def test_mark_done_before_the_managers_pass_stays_deps_with_one_and_two_phases(self):
+        """04O round 5 (owner 2026-12-26): the last prerequisite DONE while the projection is still blocked (the
+        manager's next pass not yet run): DEPS, the Needs line all done, no sub-row, never UNKNOWN; each held phase
+        names the prerequisites as the classification does, never "blocker unknown"."""
+        alpha = dict(progress_work("work-a", name="Alpha"), display_id="04E")
+        delta = dict(progress_work("work-d", name="Delta"), display_id="035")
+        bravo = prerequisite_work("work-b", "05B", "Bravo", prerequisite_edge("work-b", "work-a"), prerequisite_edge("work-b", "work-d"),
+                                  done={"work-a": True, "work-d": True})
+        for display, entry in zip(("04E", "035"), bravo["dependency_view"]["prerequisites"]):
+            entry["display_id"] = display
+        for phases in (1, 2):
+            with self.subTest(phases=phases):
+                job = held_job("run-b", hold=None) if phases == 2 else queued_job("run-b")
+                implementation = job["stages"][0]
+                implementation.update(state="blocked", work_id="work-b", attempt_id=None, episode=None, episodes=[], allocation=None,
+                                      gates=[dict(stage_id=implementation["stage_id"], state="04E: not DONE", open=False)])
+                for stage in job["stages"][1:]:
+                    stage["work_id"] = "work-b"
+                job["work_dependencies"] = dict(open=False, state="04E: not DONE", stage_id="run-b", observation=dict(observed_at=NOW))
+                doc = with_works(document(job), alpha, delta, dict(bravo, job_id="run-b", phase="active"))
+                observed = seen(doc, "run-b")
+                self.assertEqual((observed["headline"], observed["headline_reason"], observed["wait_reasons"]), ("DEPS", "", []))
+                self.assertEqual(job_observation.run_prerequisite_line(work_views_works(doc), job), "Needs: 04E (done), 035 (done)")
+                reasons = [phase["reason"] for phase in job_observation.phase_views(doc, job)]
+                self.assertEqual(reasons[0], "held: waiting on 04E (done), 035 (done)")
+                self.assertFalse([one for one in reasons if "blocker unknown" in one or "not DONE" in one], reasons)
+                # No row text under the word (no sub-row).
+                session = self.session(doc)
+                self.addCleanup(session.close)
+                read(session)
+                session.state = dataclasses.replace(session.state, job_id="run-b")
+                row, under = self.selected_rows(session)
+                self.assertTrue(row.endswith("  DEPS"), row)
+                self.assertEqual(under, "")
+
+    def test_a_blocked_phase_with_no_published_gate_names_the_prerequisites(self):
+        """04O round 5 (3): a blocked phase whose gate the projection did not publish says what the classification
+        names, never "held: blocker unknown"; a Job with no edge keeps "blocker unknown" unchanged."""
+        alpha = dict(progress_work("work-a", name="Alpha"), display_id="04E")
+        bravo = prerequisite_work("work-b", "05B", "Bravo", prerequisite_edge("work-b", "work-a"), done={"work-a": False})
+        bravo["dependency_view"]["prerequisites"][0]["display_id"] = "04E"
+        for work, expected in ((bravo, "held: waiting on 04E (open)"), (dict(progress_work("work-b", name="Bravo"), display_id="05B"), "held: blocker unknown")):
+            job = queued_job("run-b")
+            job["stages"][0].update(state="blocked", work_id="work-b")
+            job["work_dependencies"] = dict(open=False, state="04E: not DONE", stage_id="run-b", observation=None)
+            doc = with_works(document(job), alpha, dict(work, job_id="run-b", phase="active"))
+            phase, = job_observation.phase_views(doc, job)
+            self.assertEqual(phase["reason"], expected)
+
+
+def work_views_module():
+    from baton_v12.job_manager import work_views
+    return work_views
+
+
+def work_views_view(doc, work):
+    from baton_v12.job_manager import work_views
+    return work_views.view(doc, work)
+
+
+def work_views_works(doc):
+    from baton_v12.job_manager import work_views
+    return work_views.works_by_id(doc)
+
+
+def job_viewer_text(doc, job_id):
+    """04O: the monitor's Run detail lines for Run JOB_ID (`job_viewer`), joined."""
+    return "\n".join(job_viewer.render_detail(job_viewer.read_snapshot(doc, received_at=0.0), job_id, now=0.0))

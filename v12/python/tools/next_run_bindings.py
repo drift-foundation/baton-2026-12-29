@@ -59,11 +59,12 @@ proposed instead of being asked to approve a hash.
 """
 
 import argparse
-import hashlib
 import json
 import os
 import re
 import sys
+
+from tools import source_identity
 
 __all__ = ["CONTEXT_STATE_PATH", "BOUNDS", "TASK_INSTRUCTIONS",
            "FIXTURE_DOCUMENTS", "compose", "write", "preflight", "main"]
@@ -196,21 +197,13 @@ def choice_problem(selection):
                      "words joined by single hyphens (e.g. high, x-high), the one spelling Baton passes, shows and trails")
 
 
-def _sha256(path):
-    reading = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            reading.update(block)
-    return reading.hexdigest()
-
-
 def _tree(root):
     found = {}
     for base, dirs, names in os.walk(root):
         dirs[:] = [one for one in sorted(dirs) if one != "__pycache__"]
         for name in sorted(names):
             whole = os.path.join(base, name)
-            found[os.path.relpath(whole, root)] = _sha256(whole)
+            found[os.path.relpath(whole, root)] = source_identity.digest_file(whole)
     return found
 
 
@@ -814,7 +807,7 @@ def compose(*, instance, run_root, source_root, base, image_reference,
                          "worker_files": dict(participants["worker_files"])},
         "manager_runtime": {
             "path": instance["runtime_path"],
-            "executable_sha256": _sha256(os.path.join(
+            "executable_sha256": source_identity.digest_file(os.path.join(
                 instance["runtime_path"], "baton-v12-stack")),
             "build_commit": instance["build_commit"]},
         "manager_source": {"path": manager_source,
@@ -822,7 +815,7 @@ def compose(*, instance, run_root, source_root, base, image_reference,
                            "file_count": len(_tree(manager_source)),
                            "files": _tree(manager_source)},
         "supervisor": {"path": supervisor_path,
-                       "sha256": _sha256(supervisor_path)},
+                       "sha256": source_identity.digest_file(supervisor_path)},
         "code_boundary": code_boundary,
         "deployment": {
             "config_path": os.path.join(run_root, "deployment.json"),
@@ -991,10 +984,10 @@ def write(run_root, documents, *, checkout=None):
     # THE PACKET'S OWN DIGESTS, TAKEN FROM WHAT WAS JUST WRITTEN. Composing
     # them earlier would have been hashing a document that did not exist yet.
     packet = documents["PACKET.json"]
-    packet["deployment"]["config_sha256"] = _sha256(places["deployment.json"])
+    packet["deployment"]["config_sha256"] = source_identity.digest_file(places["deployment.json"])
     if "context-profile.json" in documents:
-        packet["context"]["profile_sha256"] = _sha256(places["context-profile.json"])
-    packet["submission"]["sha256"] = _sha256(places["submission.json"])
+        packet["context"]["profile_sha256"] = source_identity.digest_file(places["context-profile.json"])
+    packet["submission"]["sha256"] = source_identity.digest_file(places["submission.json"])
     places["PACKET.json"] = _write(os.path.join(run_root, "PACKET.json"),
                                    packet)
     if packet["schema"] == "baton.single-implementation-packet/2":
@@ -1032,7 +1025,7 @@ def main(argv=None, *, stream=None):
     # runtime will use, so validating against anything else would reproduce
     # exactly the disagreement this composition exists to avoid.
     places = write(taken.run_root, documents)
-    print(json.dumps({name: _sha256(place)
+    print(json.dumps({name: source_identity.digest_file(place)
                       for name, place in sorted(places.items())},
                      indent=2, sort_keys=True), file=stream)
     return 0

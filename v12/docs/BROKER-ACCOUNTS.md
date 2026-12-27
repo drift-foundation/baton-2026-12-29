@@ -108,6 +108,52 @@ accounts, `account list` runs `status` for every account in the root, and
   Stop the stack (`baton-v12-stack instance stop --instance I`) before logging
   in, or accept that deliveries for that account refuse until the login completes.
 
+## One login per worker
+
+A token refresh revokes every other copy of that login's token, for Claude and
+Codex alike. So the broker refreshes a login only while no other worker holds
+a live lease on it, and two workers on one login wait for each other whenever a
+refresh is due (14.6, Job 0CO). Give every worker its own login. Several
+logins of one subscription share its usage limits, not their tokens:
+
+- **Adding refuses a shared login.** `pool add-worker` (composing, or with
+  `--worker DOC`) and `pool compose-worker` refuse a credential whose broker
+  login another current worker of the instance already delivers. Logins are
+  compared by their full source identity, so an alias reference of the same
+  login is refused too. A reference that resolves to no broker login is
+  compared by account name (`claude-<label>`, `codex-<label>`). There is no
+  override. The refusal prints the fix filled in. First comes `account add
+  <account>-N`, the first free `-2`, `-3`, ... within the 57-character label
+  limit that the login's broker root holds no directory for. Then comes the
+  same command naming that login with `--account`. `pool compose-worker
+  --account A` maps A into its provider's credential slot, as `pool add-worker
+  --account` does. `pool add-worker W --worker DOC --account A` adds the
+  document moved onto login A, every other selection as composed, so a refused
+  `--worker DOC` prints that same command as its retry. An account registered
+  only under an alias reference is checked by that reference's login. A login
+  shared in another credential slot than the provider's own keeps its slot:
+  compose-worker's retry maps that slot to the new login, and `--account`,
+  which moves the provider's slot only, is not offered for it.
+- **Moving a worker onto its own login.** `pool add-worker W --template T
+  --account A` on a configured worker W rebuilds it in place with only its
+  account changed. Its image, verifier layout, caps, participant, record and
+  every other selection are kept. Only the provider's own credential slot moves;
+  other mappings stay. A worker bound to a repository record keeps its record
+  binding, so no `--checkout` is needed. A must be a registered account of the
+  worker's own provider whose login no other current worker delivers;
+  otherwise the rebuild is refused with its fix. A template rebuild of a worker
+  that already shares a login is refused the same way, naming the rebuild onto
+  its own login. Any other option on a configured worker is still refused.
+- **A pool already sharing a login keeps serving.** Nothing refuses at `pool
+  check`, deploy or start. `pool check`, `deploy` (after it has deployed) and
+  the Workers page of the viewer print a `SHARED LOGIN` notice. For each worker
+  on the login but the first, they also print two pasteable commands, naming
+  the instance's installed command: the `account add` of its next free login,
+  then its in-place rebuild onto it (`--account`). A deploy that finds the
+  instance already current prints them too. A login shared in another
+  credential slot gets the notice alone. Run the commands with the instance
+  stopped.
+
 ## Pausing an account for one instance
 
 When a subscription shared by
@@ -402,25 +448,48 @@ fix. It reads only these **known locations** and never crawls a home directory:
 - Worker homes named by those workers: `<credential_home>/credentials/*/*` and
   `<provider_home_root>/*/*/{auth.json,.credentials.json}`.
 
+Every path a worker records, and every login a registry names, is reached by
+one rule: no retired name (`current`, a timestamp link) is followed anywhere,
+and no link at all is followed inside an instance directory or below the known
+locations. A link outside them (an aliased instances root, a project's name
+link) is followed. A linked `config` or account directory, or a login that is
+a symlink, is reported as **not followed**, what it names is never read, and
+its fix removes only the link; a login symlink a registry names elsewhere is
+reported too, and its fix is to name the login file itself in that registry or
+remove the entry.
+
+Every removal printed is guarded: it runs only after a process search that ran
+and found nobody naming the path, and only while the path is still what was
+found (a regular file for a copy, a link for a link). For a copy at `<copy>`:
+
+    pgrep -af -- '<copy, regex-escaped>'; [ $? -eq 1 ] && [ -f '<copy>' ] && [ ! -L '<copy>' ] && rm -- '<copy>'
+
+Each operand is printed as one quoted shell word; run the line exactly as the
+check prints it.
+
 Faults:
 
 - **second root**: a registry names a brokered source outside the shared root
   for an account the root also holds (same account directory name, same Codex
   `account_id`, or the same refresh token). Fix:
-  `in <registry> set "broker_root": "<root>" and "path": "<root>/<account>/<file>", then rm -- <copy>`.
+  in `<registry>` set `"broker_root": "<root>"` and
+  `"path": "<root>/<account>/<file>"`, then the guarded removal of the copy.
   A registry naming a refresh-capable login as a plain (unbrokered) source is
-  also a second refresher. Fix:
-  remove that entry from the registry and `rm -- <copy>`, then
-  `baton-v12-stack account add <account> --instance <instance.json> --request-id <new-uuid>`,
+  also a second refresher. Fix: remove that entry from the registry and run the
+  guarded removal of the copy, then
+  `baton-v12-stack account add <account> --instance '<instance.json>' --request-id '<new-uuid>'`,
   which logs it in under the root and registers it brokered.
 - **copy**: a file in a loose-copy or worker-home location that carries a
-  non-empty refresh token. Fix: `rm -- <copy>`; for a worker-home copy,
-  `after the attempt has ended, rm -- <copy>`. A credential slot copy also says
+  non-empty refresh token. Fix: its guarded removal; for a worker-home copy,
+  after the attempt has ended. A credential slot copy also says
   whether its attempt is STILL LIVE or has ended, read from the manager's
   `<credential_home>/credential-state/<attempt>.json` lifecycle record (that one
   JSON file, read-only; no store is opened); for a provider home it says this
   is not recorded there. Access-only derivatives carry no refresh token and are
   never faults.
+- **not followed**: a known location reached through a retired name or a link;
+  nothing behind it was scanned, so it is never reported as clean. Fix: the
+  guarded removal of that link, once nothing uses it.
 
 Interactive homes (`~/.claude`, `~/.codex`) are outside the known locations:
 never log in to a broker account there.

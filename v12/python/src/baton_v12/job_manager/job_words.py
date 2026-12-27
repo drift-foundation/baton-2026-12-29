@@ -55,6 +55,43 @@ def ending_exit(job, run, selector, *, cancelled):
     return word_exit("cancel", cancel_run(job, run, selector, reason="<reason>"), "cancel Run " + run + " first")
 
 
+def set_resources(job, selector, *, cpus=(), memory=(), run=None, request="<new-request-id>"):
+    """0DM: `job set-resources J [--cpus [PHASE=]N]... [--memory [PHASE=]SIZE]... [--run R] --request-id ID`."""
+    return ["job", "set-resources", job, *[word for one in cpus or () for word in ("--cpus", one)],
+            *[word for one in memory or () for word in ("--memory", one)], *(["--run", run] if run else []),
+            "--request-id", request, "--instance", selector]
+
+
+def worker_caps(worker_id, selector, *, caps=None, cpus=None, memory=None):
+    """099 / 0DM: `pool set-resources W --cpus N --memory SIZE --instance I` (a stopped instance): the members of
+    `caps` (possibly partial: a flag left out keeps that cap) spelled exactly, else the words typed, else `<cpus>` /
+    `<size>`."""
+    if caps is not None:
+        from .worker_resources import cpus_word
+        named = [*(["--cpus", cpus_word(caps["cpu_millis"])] if "cpu_millis" in caps else []),
+                 *(["--memory", str(caps["memory_bytes"])] if "memory_bytes" in caps else [])]
+    else:
+        named = ["--cpus", cpus or "<cpus>", "--memory", memory or "<size>"]
+    return ["pool", "set-resources", worker_id, *named, "--instance", selector]
+
+
+def caps_exits(caps, selector, *, lower=None, lane=()):
+    """0DM: the exits of a phase's caps CAPS that no eligible worker holds: raise one worker's (`worker_caps`) or ask
+    for less (LOWER, the asking command's words with lower caps to fill, else in prose). The worker to raise is the
+    one of LANE (each eligible worker's OWN caps, never a lane ceiling) short of CAPS in the fewest members, its real
+    caps shown; each member's target is the most of its current value and the need, so the command names every member
+    that is short and never one already enough. Without a lane, every member of CAPS, and no worker's caps claimed."""
+    from .worker_resources import text
+    short = lambda own: {key: value for key, value in caps.items() if own.get(key, 0) < value}  # noqa: E731
+    closest = min(lane, key=lambda own: len(short(own)), default=None)
+    raised = caps if closest is None else short(closest)
+    named = "" if closest is None else " (the eligible worker now at " + text(closest) + ")"
+    return [word_exit("raise", worker_caps("<worker-id>", selector, caps=raised),
+                      "raise one eligible worker's short caps" + named + " with the instance stopped, then ask again"),
+            word_exit("lower", lower, "or ask for caps an eligible worker holds") if lower is not None
+            else _exit("lower", None, "or ask for caps an eligible worker holds (--cpus/--memory)")]
+
+
 def no_run_exits(job, selector):
     """0AW (owner 2026-12-25): the exits of a Job with no Run -- schedule its first Run (`templates.schedule_words`), or
     finish it without one (`job finish J --message`: closed satisfied-elsewhere and archived). Words to replace are

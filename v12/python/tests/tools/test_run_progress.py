@@ -164,7 +164,7 @@ class AStoreThatCannotAnswer(unittest.TestCase):
         self.assertEqual(run_progress.review_rounds(self.jobs, self.control, 'job-a', []), 1)
 
 
-class CounterViews(unittest.TestCase):
+class CounterViews(tui.Case):            # J11B: its help-page case uses tui.Case's session
     def run_doc(self, episode=1, rounds=0):
         run = tui.running_job('run-1')
         stage = run['stages'][0]
@@ -328,13 +328,21 @@ class CounterViews(unittest.TestCase):
         self.assertIn(wording, job_tui.HELP)
         self.assertEqual(job_tui._NAMED['?'], 'help')
         self.assertIn('? help', job_tui.LIST_KEYS)
-        doc = tui.document(self.run_doc(3, 2))
-        snapshot = job_viewer.Snapshot(doc, received_at=100)
-        frame = job_tui.frame(job_tui.State(message=job_tui.HELP), snapshot, 100, None, 30, 80)
-        shown = ' '.join(' '.join(frame.lines).split())
+        # J11B: the legend is longer than a 30x80 screen; ? opens the help page, which scrolls to every line of it
+        # (views never hide facts). Pressed on the Job list, then moved down to its last line (`tui.every_help_line`).
+        session = self.session(tui.document(self.run_doc(3, 2)))
+        tui.read(session)
+        session.key(job_tui._NAMED['?'])
+        self.assertEqual(session.state.screen, job_tui.HELP_PAGE)
+        whole = job_tui._help_lines(session.state, 80)
+        seen = tui.every_help_line(session, 30, 80)
+        self.assertEqual(len(session.frame(30, 80).lines), 30)
+        self.assertTrue(all(len(line) <= 80 for line in seen))
+        self.assertGreater(len(whole), 26)                    # it does not fit one screen: scrolling is exercised
+        self.assertEqual(seen[:len(whole)], whole)            # every line was painted, in order
+        shown = ' '.join(' '.join(seen).split())
+        self.assertIn(' '.join(job_tui.HELP.split()), shown)  # the whole legend, uncut
         self.assertIn(wording, shown)
-        self.assertEqual(len(frame.lines), 30)
-        self.assertTrue(all(len(line) <= 80 for line in frame.lines))
         stack_doc = (Path(__file__).resolve().parents[3] / 'docs' / 'STACK.md').read_text()
         self.assertIn('phase/attempt/round', stack_doc)
 

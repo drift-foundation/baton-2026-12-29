@@ -4,8 +4,8 @@ A worker is a provider account in an image and carries no tier; the instance's T
 model@level), frozen in the pool generation, names what each assignment runs. A stage runs exactly its own tier, else
 the Job's default (the owner's --tier, else the instance's start tier): no review floor, no nearest-lower fallback, no
 design-proposed tier. The Run's first dispatch binds one worker per kind and provider it uses, chosen only among the
-sets that can run every stage; the delivery review runs on a provider other than every producer's when the Run
-requires provider diversity, and is preferred there otherwise (owner Round 13, 084L2).
+sets that can run every stage; the delivery review runs on a vendor other than every producer's (09D) when the
+Run requires provider diversity, and is preferred there otherwise (owner Round 13, 084L2).
 
 The pure feasibility function (`cost_tier.binding_sets`, `cost_tier.infeasible`) is what the up-front checks call;
 the reservation cases run over a real Job store, a real pool activation and real reservations (`scheduler.reserve`).
@@ -142,6 +142,133 @@ class TheFeasibilityFunction(unittest.TestCase):
         self.assertEqual(cost_tier.stage_tier(DRIFT[3], owner), (2, "owner"))
 
 
+def vendor_worker(worker_id, lane, provider, vendor):
+    """09D: a pool worker of PROVIDER whose frozen identity names VENDOR (two adapters of one vendor are two
+    providers)."""
+    return dict(pool_worker(worker_id, lane, provider), identity={"vendor": vendor, "family": None, "model": None,
+                                                                   "account": None, "worker": worker_id})
+
+
+class DiversityComparesVendors(unittest.TestCase):
+    """09D: required provider diversity compares VENDORS at both sites -- `cost_tier.binding_sets` (and the produced
+    providers it is handed) and the scheduler's vendor floor (`scheduler.vendor_floor_met`) -- so two providers of one
+    vendor are never diverse, and an unknown vendor is never proven to differ."""
+
+    PAIR = [record("implementation", "produce"), record("review", "review", ["implementation"])]
+    MAP = dict(MAP, **{"claude-b": {"1": SONNET}, "other": {"1": GEMINI}})
+
+    def reviews(self, workers, **kept):
+        return [{key: worker["worker_id"] for key, worker in one.items()}
+                for one in cost_tier.binding_sets(self.PAIR, workers, self.MAP, START, diverse=True, **kept)]
+
+    def test_two_providers_of_one_vendor_are_not_diverse_in_binding_sets(self):
+        second = vendor_worker("claude-b-1", "review", "claude-b", "anthropic")
+        workers = [CLAUDE, second]
+        self.assertEqual(self.reviews(workers), [])
+        self.assertIn("of a vendor other than theirs", cost_tier.infeasible(self.PAIR, workers, self.MAP, START,
+                                                                            diverse=True))
+        # Preferred diversity still binds them, the same-vendor review ranked as such.
+        self.assertTrue(cost_tier.binding_sets(self.PAIR, workers, self.MAP, START))
+        # Near miss: a Codex reviewer is another vendor.
+        self.assertEqual(self.reviews([CLAUDE, second, CODEX], fixed={"implementation": "claude-1"}),
+                         [{"implementation": "claude-1", "review": "codex-1"}])
+
+    def test_an_already_produced_vendor_counts(self):
+        second = vendor_worker("claude-b-1", "implementation", "claude-b", "anthropic")
+        reviewer = vendor_worker("claude-b-r", "review", "claude-b", "anthropic")
+        codex_producer = pool_worker("codex-i", "implementation", "codex")
+        # The Run's Anthropic producer was reassigned away: an Anthropic reviewer on another provider is still its vendor.
+        self.assertEqual(self.reviews([codex_producer, reviewer], fixed={"implementation": "codex-i"},
+                                      produced={"anthropic"}), [])
+        self.assertEqual(self.reviews([second, CODEX], fixed={"implementation": "claude-b-1"}, produced={"anthropic"}),
+                         [{"implementation": "claude-b-1", "review": "codex-1"}])
+        # A producer whose vendor is not known: nothing is proven off it.
+        self.assertEqual(self.reviews([second, CODEX], fixed={"implementation": "claude-b-1"}, produced={None}), [])
+
+    def test_an_unknown_vendor_is_never_proven_to_differ(self):
+        unknown = pool_worker("other-1", "review", "other")
+        self.assertEqual(self.reviews([CLAUDE, unknown], fixed={"implementation": "claude-1"}), [])
+        self.assertEqual(self.reviews([CLAUDE, vendor_worker("other-1", "review", "other", "google")],
+                                      fixed={"implementation": "claude-1"}),
+                         [{"implementation": "claude-1", "review": "other-1"}])
+
+    def test_the_scheduler_floor_agrees(self):
+        identity = scheduler.identity_of
+        claude, second = identity(CLAUDE), identity(vendor_worker("claude-b-1", "review", "claude-b", "anthropic"))
+        self.assertFalse(scheduler.vendor_floor_met(second, [claude]))
+        self.assertTrue(scheduler.vendor_floor_met(identity(CODEX), [claude]))
+        self.assertFalse(scheduler.vendor_floor_met(identity(pool_worker("other-1", "review", "other")), [claude]))
+
+    def test_an_addressed_answer_compares_vendors(self):
+        """Review r1 EDGE: an addressed answer under required diversity is judged by `scheduler.independent`, which
+        compares vendors too -- a second Anthropic adapter answering for a Claude producer is refused."""
+        records = self.PAIR
+        second = scheduler.worker_shape({"worker_id": "B", "role": "review", "provider": "claude-b",
+                                         "participant": "baton.B"})
+        workers = [CLAUDE, CODEX, dict(second, identity=vendor_worker("B", "review", "claude-b", "anthropic")["identity"])]
+        job = {"stages": records, "workers": workers, "bound": {"implementation": "claude-1", "review": "codex-1"},
+               "diversity": "required", "tier_map": self.MAP, "default": START, "addressed": "baton.B"}
+        # Review r2 EDGE: an independent same-vendor answerer is refused for its vendor, never as its own production.
+        self.assertIn("its vendor is not known to differ", scheduler.eligible(workers[2], job, records[1])[1])
+        self.assertEqual(scheduler.eligible(workers[2], dict(job, diversity=None), records[1]), (True, None))
+        self.assertFalse(scheduler.independent(workers[2], CLAUDE, "required"))
+        self.assertTrue(scheduler.independent(CODEX, CLAUDE, "required"))
+
+
+def configured(worker_id, provider, model):
+    """A configured worker (a deployment's entry) whose composed selection runs PROVIDER with MODEL."""
+    return {"worker_id": worker_id, "role": None, "deployment": {
+        "participant": "baton." + worker_id, "principal": "principal:" + worker_id, "profile_name": worker_id,
+        "provider_contract": {"selection": {"provider": provider, "requested_model": model}}, "credential_profile": {}}}
+
+
+class OneVendorAnswerEverywhere(unittest.TestCase):
+    """09D review r2 C-a: THE SHARED ACCEPTANCE MATRIX. For each producer/reviewer pair of configured workers under
+    required diversity, creation (`DeploymentDerivation._admissible_review`), configured eligibility
+    (`scheduler.eligible_among`) and the reservation's feasibility over the pool activation freezes
+    (`cost_tier.binding_sets` over `stage_execution.worker_identity`) give ONE answer, in both directions: the
+    vendor each worker's selection resolves to, never its provider id."""
+
+    PAIR = [record("implementation", "produce"), record("review", "review", ["implementation"])]
+    WORKERS = {"claude": ("claude", "claude-sonnet-5-5"), "codex": ("codex", "gpt-6.3-astra"),
+               "adapter": ("claude-b", "claude-sonnet-5-5"), "unknown": ("other", "mystery-1")}
+    # (producer, reviewer) -> admitted under required diversity.
+    MATRIX = {("claude", "codex"): True, ("codex", "claude"): True, ("adapter", "codex"): True,
+              ("codex", "adapter"): True, ("claude", "adapter"): False, ("adapter", "claude"): False,
+              ("unknown", "codex"): False, ("codex", "unknown"): False}
+
+    def answers(self, producer, reviewer):
+        from tools.creation_ports import BindingRefusal, DeploymentDerivation
+        made = configured("p-" + producer, *self.WORKERS[producer]), configured("r-" + reviewer, *self.WORKERS[reviewer])
+        port = object.__new__(DeploymentDerivation)
+        vendor = lambda self, one: model_catalog.release_vendor(
+            one["deployment"]["provider_contract"]["selection"]["provider"],
+            one["deployment"]["provider_contract"]["selection"]["requested_model"])
+        with mock.patch.object(DeploymentDerivation, "_provider_of", vendor):
+            try:
+                created = bool(port._admissible_review(self.PAIR, {"implementation": [made[0]], "review": [made[1]]},
+                                                       {}, "required")["review"])
+            except BindingRefusal:
+                created = False
+        found, _ = scheduler.eligible_among(list(made), self.PAIR, self.PAIR[1],
+                                            bound={"implementation": made[0]["worker_id"]}, diversity="required")
+        pooled = [dict(pool_worker(one["worker_id"], None, one["deployment"]["provider_contract"]["selection"]["provider"]),
+                       identity=stage_execution.worker_identity(one)) for one in made]
+        reserved = bool(cost_tier.binding_sets(self.PAIR, pooled, None, START, fixed={"implementation": made[0]["worker_id"]},
+                                               diverse=True))
+        return created, bool(found), reserved
+
+    def test_creation_configured_eligibility_and_reservation_agree(self):
+        for (producer, reviewer), admitted in self.MATRIX.items():
+            with self.subTest(producer=producer, reviewer=reviewer):
+                self.assertEqual(self.answers(producer, reviewer), (admitted,) * 3)
+
+    def test_a_configured_worker_carries_its_resolved_vendor(self):
+        shaped = scheduler.worker_shape(configured("a", "claude-b", "claude-sonnet-5-5"))
+        self.assertEqual((shaped["provider"], scheduler.identity_of(shaped)["vendor"]), ("claude-b", "anthropic"))
+        self.assertIsNone(scheduler.identity_of(scheduler.worker_shape(configured("u", "other", "mystery-1")))["vendor"])
+
+
 class Store(JobManagerCase):
     """A real Job store with a Drift-shaped Job and a real pool activation."""
 
@@ -164,7 +291,8 @@ class Store(JobManagerCase):
         document = {"schema": POOL_SCHEMA, "variant": "primary", "separation_class": "provider-diverse",
                     "workers": [{"worker_id": one["worker_id"], "lane": one["lane"], "provider": one["provider"],
                                  "participant": one["participant"], "profile_name": "reference",
-                                 "profile_digest": one.get("profile_digest", PROFILE), "eligible_kinds": [one["lane"]]}
+                                 "profile_digest": one.get("profile_digest", PROFILE), "eligible_kinds": [one["lane"]],
+                                 **({"identity": one["identity"]} if "identity" in one else {})}
                                 for one in workers],
                     "catalog": frozen}
         activate_pool(self.jobs, document, {one["participant"]: one["canonical_principal"] for one in workers})
@@ -317,17 +445,21 @@ class TheReservation(Store):
         """Review r1 9: after the producer moves from Claude to Gemini, a Claude reviewer is still a producer's."""
         both = dict(MAP, gemini={"1": GEMINI})
         gemini, claude_review = pool_worker("gemini-1", "implementation", "gemini"), pool_worker("claude-r", "review", "claude")
+        # 09D: diversity compares vendors; a provider the release does not map is proven off another only by the
+        # vendor its frozen identity names.
+        gemini["identity"] = {"vendor": "google", "family": "gemini", "model": "gemini-4-pro@high", "account": None,
+                              "worker": "gemini-1"}
         pair = [record("implementation", "produce"), record("review", "review", ["implementation"])]
         # Required diversity: the delivery review runs on Gemini (084L3: the Claude worker may produce instead).
         self.assertEqual({one["review"]["worker_id"] for one in cost_tier.binding_sets(
-            pair, [gemini, claude_review], both, START, produced={"claude"}, diverse=True)}, {"gemini-1"})
+            pair, [gemini, claude_review], both, START, produced={"anthropic"}, diverse=True)}, {"gemini-1"})
         # Owner Round 13: preferred diversity keeps the Claude reviewer, after any other-vendor one.
-        self.assertTrue(cost_tier.binding_sets(pair, [gemini, claude_review], both, START, produced={"claude"}))
+        self.assertTrue(cost_tier.binding_sets(pair, [gemini, claude_review], both, START, produced={"anthropic"}))
         self.assertTrue(cost_tier.binding_sets(pair, [gemini, claude_review], both, START))
         self.submit(pair)
         self.activate([CLAUDE, gemini, CODEX, claude_review], tier_map=both)
         self.dispatch("implementation")
-        self.assertEqual(cost_tier._produced(self.jobs, "job-a"), {"claude"})
+        self.assertEqual(cost_tier._produced(self.jobs, "job-a"), {"anthropic"})
 
     def test_a_producer_reserved_without_a_selection_still_counts_by_its_generations_provider(self):
         """Review r2 9: an attempt reserved before the map was activated journalled no selection."""
@@ -336,7 +468,20 @@ class TheReservation(Store):
         built, said = self.dispatch("implementation")
         self.assertIsNone(said)
         self.activate([CLAUDE, CODEX])
-        self.assertEqual(cost_tier._produced(self.jobs, "job-a"), {"claude"})
+        self.assertEqual(cost_tier._produced(self.jobs, "job-a"), {"anthropic"})
+
+    def test_a_produced_adapter_keeps_its_frozen_vendor_through_the_review(self):
+        """09D review r1 item 2: a `claude-b` (Anthropic) producer, then a Codex review under required diversity --
+        the vendor its generation froze is what already produced, so the pair that qualified still does."""
+        both = dict(MAP, **{"claude-b": {"1": SONNET}})
+        adapter = vendor_worker("claude-b-1", "implementation", "claude-b", "anthropic")
+        self.submit([record("implementation", "produce"), record("review", "review", ["implementation"])])
+        self.activate([adapter, CODEX], tier_map=both)
+        with mock.patch.object(scheduler, "run_diversity", lambda store, job_id: "required"):
+            built, _ = self.dispatch("implementation")
+            self.assertEqual(cost_tier._produced(self.jobs, "job-a"), {"anthropic"})
+            reviewed, _ = self.dispatch("review")
+        self.assertEqual((built["worker_id"], reviewed["worker_id"]), ("claude-b-1", "codex-1"))
 
     def test_without_a_tier_map_the_owners_tier_dispatches_nothing(self):
         """Review r2 10: an owner `--tier` is a selection only a map applies."""

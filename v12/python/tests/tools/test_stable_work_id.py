@@ -575,8 +575,9 @@ class ThreeCharacterLegacyIndex(StableWorkIdCase):
         self.assertEqual(session.state.job_id, target)
         session.key('open')
         work_detail = '\n'.join(session.frame(40, 220).lines)
-        self.assertIn(self.captures[5]['work_id'], work_detail)
-        self.assertIn('Prerequisites:', work_detail)
+        # 04O: the prerequisite is named on the Job's one line by its display id (the raw `Prerequisites:` dump is gone).
+        self.assertIn('Needs: ' + assigned[self.captures[5]['work_id']] + ' (open)', work_detail)
+        self.assertNotIn('Prerequisites:', work_detail)
         session.key('back')
         # Nominate a previously parked Work BY its upgraded ID.
         self.job = '20000000-0000-4000-8000-000000000002'

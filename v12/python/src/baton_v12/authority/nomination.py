@@ -41,6 +41,9 @@ def reserve_work_job(core, owner, *, capture, source, job_id, request_digest, ro
     # loaded with another Authority's prefix is this one's by its load record; a never-recorded one refuses.
     check_own_work(core, work_id)
     operation = 'work-job-select:' + job_id
+    if core._store.operation_row(WITHDRAWN + job_id) is not None:
+        # 0CW: a withdrawn first Run never comes back by replaying its own selection.
+        raise Refusal('Run ' + job_id + ' was withdrawn by `job cancel` before it started; schedule the Job again as a new request')
     if not isinstance(producers, (tuple, list)) or not producers:
         raise Refusal('nomination requires configured implementation participants')
     operands = dict(capture=capture, source=source, job_id=job_id, request_digest=request_digest,
@@ -87,6 +90,37 @@ def reserve_work_job(core, owner, *, capture, source, job_id, request_digest, ro
         core._store.run('INSERT INTO work_run_state VALUES (?, 1, ?, NULL, NULL, NULL)', work_id, job_id)
         return receipt
     return core._store.replay(operation, signature_of('work-job-select', operands), act, at=at)
+
+
+WITHDRAWN = 'work-job-withdrawn:'
+
+
+def withdraw_work_job(core, owner, *, work_id, job_id, reason):
+    """0CW (owner, no dead-end fences): withdraw Job WORK_ID's first Run JOB_ID while it is only RESERVED -- a
+    `--source-base ready` Run that has not taken its base, so no Run store Job exists and nothing ran. The reservation
+    rows go; this operation's journal keeps the withdrawn selection receipt. The Job is PARKED again, so it is revised
+    and scheduled as a new request. A selection naming another Run, or none, refuses (callers read `work_selection`
+    first), as does an activated one: the Run has started and is cancelled as a Run. Exact replay returns the same
+    receipt."""
+    actor = _owner(core, owner)
+    check_work_id(work_id)
+    _uuid(job_id)
+    check_text(reason, 'withdrawal reason')
+    operation = WITHDRAWN + job_id
+    at = core._now()
+    def act():
+        held = work_selection(core, work_id)
+        if held is None or held['selection']['job_id'] != job_id:
+            raise Refusal('Run ' + job_id + ' is no longer reserved for this Job; read it with `job status`')
+        if held['activation'] is not None or core._work(work_id)['phase'] != 'parked':
+            raise Refusal('Run ' + job_id + ' has started (its selection is activated), so it is not withdrawn')
+        connection = core._store._db
+        connection.execute('DELETE FROM work_run_state WHERE work_id=? AND selected_job_id=? AND acting_job_id IS NULL', (work_id, job_id))
+        connection.execute("DELETE FROM work_run_history WHERE work_id=? AND job_id=? AND disposition='reserved'", (work_id, job_id))
+        connection.execute('DELETE FROM work_job_selection WHERE work_id=? AND job_id=? AND activation IS NULL', (work_id, job_id))
+        return dict(schema='baton.v12.work-job-withdrawal/1', authority_uuid=core.authority_uuid, work_id=work_id, job_id=job_id,
+                    selection=held['selection'], reason=reason, actor=actor, operation_id=operation, at=at)
+    return core._store.replay(operation, signature_of('work-job-withdraw', dict(work_id=work_id, job_id=job_id, reason=reason, actor=actor)), act, at=at)
 
 
 def activate_work_job(core, owner, selection):

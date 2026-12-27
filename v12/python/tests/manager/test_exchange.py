@@ -3529,13 +3529,16 @@ class InvocationTiming(Home):
         """Job 086 (D44): `provider exited 143 (SIGTERM)`, read before anything froze."""
         delivery, fact = self.timing()
         ended = dict(fact, ended_at="2026-09-04T00:00:12.000Z")
-        for status, exited in ((143, "provider exited 143 (SIGTERM)"), (-9, "provider exited -9 (SIGKILL)"), (0, None), (1, None)):
+        # Job 0DG: an older worker's -9 reads in the one recorded form, 137, never negative.
+        for status, recorded, exited in ((143, 143, "provider exited 143 (SIGTERM)"), (-9, 137, "provider exited 137 (SIGKILL)"),
+                                         (0, 0, None), (1, 1, None)):
             with self.subTest(status=status):
                 self.wrote(delivery, exchange.INVOCATION_DOCUMENT, dict(ended, exit_status=status))
                 view = exchange.observation(delivery)
-                self.assertEqual(view["invocation"]["exit_status"], status)
+                self.assertEqual(view["invocation"]["exit_status"], recorded)
                 self.assertEqual(view.get("provider_exit"), exited)
-        for bad in (dict(fact, exit_status=143), dict(ended, exit_status="143"), dict(ended, exit_status=True), dict(ended, exit_status=70000)):
+        for bad in (dict(fact, exit_status=143), dict(ended, exit_status="143"), dict(ended, exit_status=True), dict(ended, exit_status=70000),
+                    dict(ended, exit_status=-65)):
             with self.subTest(bad=bad["exit_status"], ended=bad["ended_at"]):
                 self.wrote(delivery, exchange.INVOCATION_DOCUMENT, bad)
                 view = exchange.observation(delivery)

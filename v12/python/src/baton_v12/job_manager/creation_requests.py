@@ -12,6 +12,7 @@ request asked again with identical operands is queued again. A recorded UUID
 retains its original intent even when the request was refused.
 """
 
+from ..status_words import DEPS, DEPS_CLASSES, prerequisites_of  # 04O: the one classification
 from ..records import read_rows
 import json
 
@@ -56,12 +57,15 @@ def _current(store, row):
     return result
 
 
-def hold(store, held, *, code, message, exits=None):
-    """A changing eligibility observation beside the immutable acceptance, with the fix commands it names (0AK)."""
+def hold(store, held, *, code, message, exits=None, ids=None):
+    """A changing eligibility observation beside the immutable acceptance, with the fix commands it names (0AK) and
+    the ids it names as [label, id] pairs (0D5: never inside the message)."""
     kind = "template_job.request-hold"
     operands = dict(job_id=held["job_id"], request_id=held["request_id"], attempt=held["attempts"], code=code, message=message)
     if exits:
         operands["exits"] = exits
+    if ids:
+        operands["ids"] = [[str(label), str(value)] for label, value in ids]
     def perform(connection):
         row = _row(connection, held["job_id"])
         if row is None or row["state"] != "pending" or row["attempts"] != held["attempts"]:
@@ -228,27 +232,30 @@ READY_QUEUED = "its prerequisites are met; its first Run is created from the dec
 PLAIN_QUEUED = "its creation request is recorded and not yet performed: a serving manager performs it, or repeat the schedule command"
 
 
-def job_fact(held, evaluated=None):
+def job_fact(held, work=None):
     """0B2: THE fact a Job's row shows while its Run is a pending creation request: the status word, the one
     sentence, its fix commands as data (`exits`, all of them, for its Details; `fix`, those its row carries -- a held
-    base's) and the request id (the Job's Details and the JSON status). A `--source-base ready` request is read LIVE:
-    unmet prerequisites (EVALUATED, `work_dependencies.evaluate`) are said by display id (`waiting_sentence`),
-    whatever an older hold said; met ones with a held base say the hold; else the next pass takes it. Any other
+    base's), the ids its hold names (`ids`, 0D5: never in the sentence) and the request id (the Job's Details and the
+    JSON status). A `--source-base ready` request is read LIVE:
+    prerequisites WORK (its published Job) holds (`status_words.prerequisites_of`, 04O: HELD or UNKNOWN) say DEPS and
+    nothing more, whatever an older hold said; met ones with a held base say the hold; else the next pass takes it. Any other
     request says its hold, else that it is recorded and not yet performed."""
     from . import work_dependencies
     hold = held.get("hold") or {}
     ready_base = "source_base" in held["request"]
-    fix = []
-    if ready_base and evaluated is not None and not evaluated["ready"]:
-        word, sentence = "WAITING", work_dependencies.waiting_sentence(evaluated)
+    fix, ids = [], []
+    if ready_base and work is not None and prerequisites_of(work)["state"] in DEPS_CLASSES:
+        # 04O: a Job held by an unmet prerequisite says DEPS (`status_words.DEPS`) and no reasoning: its Details' one
+        # line names the edges, `job prerequisites J` says why.
+        word, sentence = DEPS, ""
         exits = [] if work_dependencies.base_held(hold) else hold.get("exits") or []
     elif hold and (not ready_base or work_dependencies.base_held(hold)):
         word, sentence, exits = "WAITING", hold.get("message"), hold.get("exits") or []
-        fix = exits
+        fix, ids = exits, hold.get("ids") or []
     else:
         word, sentence, exits = "QUEUED", READY_QUEUED if ready_base else PLAIN_QUEUED, []
     return dict(request_id=held["request_id"], job_id=held["job_id"], recorded_at=held["recorded_at"],
-                source_base=held["request"].get("source_base"), word=word, sentence=sentence, exits=exits, fix=fix)
+                source_base=held["request"].get("source_base"), word=word, sentence=sentence, exits=exits, fix=fix, ids=ids)
 
 
 def jobs_facts(store, works):
@@ -261,7 +268,7 @@ def jobs_facts(store, works):
             runs = {((work.get("nomination") or {}).get("selection") or {}).get("job_id"),
                     (work.get("run_history") or {}).get("selected_job_id")}
             if work["work_id"] not in facts and (work["work_id"] == capture or held["job_id"] in runs):
-                facts[work["work_id"]] = job_fact(held, work.get("dependency_view"))
+                facts[work["work_id"]] = job_fact(held, work)
     return facts
 
 

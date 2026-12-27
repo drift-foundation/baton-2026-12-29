@@ -209,6 +209,174 @@ class ResourceCaps(fixtures.JobManagerCase):
             self.assertEqual(override["execution_limits"]["requested"]["worker_resources"]["implementation"]["cpu_millis"], 1000)
 
 
+    # 0DM (owner 2026-12-26): caps chosen at schedule time, raisable on a held Job for its next attempt.
+    def test_0DM_schedule_caps_launch_with_docker_memory(self):
+        import argparse
+        from tools import job_manager
+        taken = argparse.Namespace(task="t", statement="s", source="installed", work_scope=["a"], test_scope=[],
+                                   acceptance=["x"], template="implementation-review/1", job_id=None,
+                                   submission_id=None, provider_turn_seconds=None, control_profile=None, instance=None,
+                                   verification_command_seconds=None, cpus=["implementation=1.5"], memory=["10G"])
+        asked = job_manager._creation_request(taken)["overrides"]["execution_limits"]["worker_resources"]
+        self.assertEqual(asked, {"implementation": {"cpu_millis": 1500, "memory_bytes": 10 * 1024**3},
+                                 "review": {"memory_bytes": 10 * 1024**3}})
+        with self.assertRaisesRegex(ContractRefusal, "exceeds profile ceiling") as refused:
+            self.resolve(asked)  # every eligible worker at 4 GiB
+        self.assertEqual([one["label"] for one in refused.exception.exits], ["raise", "lower"])
+        ceiling = {"cpu_millis": 4000, "memory_bytes": 16 * 1024**3}
+        store = self.store()
+        fixtures.admitted_submit(store, templates.submission_for_admission(self.resolve(asked, ceiling)))
+        self.assertEqual(self.vector_for(store, "implementation", ceiling)[0], ("1.5", 10 * 1024**3))
+        self.assertEqual(self.vector_for(store, "review", ceiling)[0], ("2", 10 * 1024**3))
+
+    def test_0DM_phase_words_are_exact(self):
+        kinds = ["implementation", "review"]
+        self.assertEqual(worker_resources.phase_requests(["4"], ["review=512M"], kinds),
+                         {"implementation": {"cpu_millis": 4000}, "review": {"cpu_millis": 4000, "memory_bytes": 512 * 1024**2}})
+        self.assertEqual(worker_resources.phase_requests(None, None, kinds), {})
+        for cpus, memory, said in ((None, ["reveiw=4G"], "this Job's phases are implementation, review"),
+                                   (None, ["4G", "8G"], "names every phase twice"),
+                                   (["review=1", "review=2"], None, "names phase review twice"),
+                                   (["0.0005"], None, "--cpus is a CPU count"), (None, ["4X"], "--memory is a size"),
+                                   (None, ["0", "implementation=1G", "review=1G"], "memory_bytes must be a positive")):
+            with self.subTest(cpus=cpus, memory=memory), self.assertRaisesRegex(ContractRefusal, said):
+                worker_resources.phase_requests(cpus, memory, kinds)
+
+    def test_0DM_set_resources_reaches_the_next_attempt_only(self):
+        from baton_v12.job_manager import resource_revisions
+        store = self.store()
+        fixtures.admitted_submit(store, templates.submission_for_admission(self.resolve()))
+        large = {"cpu_millis": 4000, "memory_bytes": 16 * 1024**3}
+        # A REVIEW attempt already launched (another phase) keeps its launch bytes whatever the implementation gets.
+        reviewed, review = self.vector_for(store, "review", large)
+        before, context = self.vector_for(store, "implementation", large)
+        self.assertEqual(before, ("2", 4 * 1024**3))
+        attempt = context["attempt_id"]
+        memory = ["implementation=10G"]
+        said = dict(job="0AB", selector="/i/instance.json", run=test_templates.JOB, cpus=None, memory=memory)
+        actor = {"participant": "baton.slaw", "uid": 1000}
+
+        def revise(runtimes, eligible, operation="raise-1", asked=memory):
+            return resource_revisions.record(store, operation_id=operation, job_id=test_templates.JOB, actor=actor,
+                                             held=worker_resources.asked(None, asked),
+                                             runtimes=runtimes, eligible={"implementation": eligible}, said=dict(said, memory=asked))
+        with self.assertRaisesRegex(ContractRefusal, "is running; caps change only between attempts") as running:
+            revise({attempt: "running"}, [large])
+        self.assertEqual([(one["label"], one["command"][1:]) for one in running.exception.exits], [
+            ("status", ["job", "status", "0AB", "--instance", "/i/instance.json"]),
+            ("retry", ["job", "set-resources", "0AB", "--memory", "implementation=10G", "--run", test_templates.JOB,
+                       "--request-id", "raise-1", "--instance", "/i/instance.json"])])
+        self.assertEqual(running.exception.exits[0]["command"][0], "baton-v12-stack")
+        # Only the workers ELIGIBLE for the phase count: a larger worker the Run's bindings exclude is not passed.
+        with self.assertRaisesRegex(ContractRefusal, "no configured implementation worker's own resource bounds hold") as above:
+            revise({attempt: "quiescent"}, [worker_resources.DEFAULT])
+        # The raise remedy names only the member asked above the default: it never lowers a worker's CPUs.
+        self.assertEqual([(one["label"], one["command"][1:], one.get("fill")) for one in above.exception.exits], [
+            ("raise", ["pool", "set-resources", "<worker-id>", "--memory", str(10 * 1024**3),
+                       "--instance", "/i/instance.json"], ["<worker-id>"]),
+            ("lower", ["job", "set-resources", "0AB", "--cpus", "implementation=<cpus>", "--memory",
+                       "implementation=<size>", "--run", test_templates.JOB, "--request-id", "<new-request-id>",
+                       "--instance", "/i/instance.json"], ["implementation=<cpus>", "implementation=<size>", "<new-request-id>"])])
+        self.assertEqual(resource_revisions.revisions(store, test_templates.JOB), [])
+        # A HELD FAILED attempt (stopped): recorded, attributed; every launched attempt keeps its own launch exactly.
+        receipt = revise({attempt: "quiescent", review["attempt_id"]: "running"}, [worker_resources.DEFAULT, large])
+        self.assertEqual((receipt["caps"], receipt["bounds"], sorted(receipt["before"]), receipt["actor"]),
+                         ({"implementation": {"cpu_millis": 2000, "memory_bytes": 10 * 1024**3}}, {"implementation": large},
+                          sorted([attempt, review["attempt_id"]]), actor))
+        self.assertEqual(revise({attempt: "running"}, []), receipt)  # exact retry replays, whatever came since
+        with self.assertRaises(ContractRefusal) as changed:
+            revise({attempt: "quiescent"}, [large], asked=["implementation=12G"])
+        self.assertEqual(changed.exception.code, "operation-collision")
+        self.assertEqual(self.vector_for(store, "implementation", large), (before, context))
+        self.assertEqual(self.vector_for(store, "review", large), (reviewed, review))
+        admitted = submission.admitted_execution_limits_of(store, test_templates.JOB)
+        self.assertEqual(worker_resources.admitted(admitted, "implementation"), worker_resources.DEFAULT)
+        shown = submission.execution_limits_of(store, test_templates.JOB)
+        self.assertEqual(worker_resources.text(worker_resources.admitted(shown, "implementation")), "2 CPUs, 10 GiB")
+        # Its restart (`run start-phase` opens the phase's next episode) launches with the new caps; review keeps its own.
+        stage_id = next(s for s in submission.stages_of(store, test_templates.JOB) if s["kind"] == "implementation")["stage_id"]
+        episodes.end_episode(store, episodes_of(store, stage_id)[-1], "failed", 1)
+        episodes.open_next(store, stage_id, episodes_of(store, stage_id)[-1])
+        restarted, retry = self.vector_for(store, "implementation", large)
+        self.assertNotEqual(retry["attempt_id"], attempt)
+        self.assertEqual(restarted, ("2", 10 * 1024**3))
+        # A WAITING attempt not yet reserved takes a later revision; a worker that cannot hold it refuses launch.
+        episodes.end_episode(store, episodes_of(store, stage_id)[-1], "failed", 1)
+        episodes.open_next(store, stage_id, episodes_of(store, stage_id)[-1])
+        second = revise({attempt: "destroyed", retry["attempt_id"]: "destroyed"}, [large], "raise-2", ["implementation=12G"])
+        self.assertLessEqual({attempt, retry["attempt_id"]}, set(second["before"]))
+        self.assertEqual(self.vector_for(store, "implementation", large)[0], ("2", 12 * 1024**3))
+        launched = submission.job_execution_context(store, test_templates.JOB, attempt_id=retry["attempt_id"],
+                                                    runtime_input_digest=test_templates.INPUT, runtime_policy_digest=test_templates.POLICY)
+        self.assertEqual(launched, retry)
+        with self.assertRaisesRegex(ContractRefusal, "exceeds profile ceiling") as ceiling:
+            self.vector_for(store, "implementation", worker_resources.DEFAULT)
+        self.assertEqual([one["label"] for one in ceiling.exception.exits], ["raise", "lower"])
+
+    def test_0DM_a_revision_starts_from_every_phase_current_caps(self):
+        from baton_v12.job_manager import resource_revisions
+        store = self.store()
+        fixtures.admitted_submit(store, templates.submission_for_admission(self.resolve()))
+        large = {"cpu_millis": 4000, "memory_bytes": 16 * 1024**3}
+        said = dict(job="0AB", selector="/i/instance.json", run=test_templates.JOB, cpus=None, memory=None)
+
+        def revise(operation, cpus=None, memory=None):
+            return resource_revisions.record(store, operation_id=operation, job_id=test_templates.JOB, actor={},
+                                             held=worker_resources.asked(cpus, memory), runtimes={},
+                                             eligible={"implementation": [large], "review": [large]},
+                                             said=dict(said, cpus=cpus, memory=memory))
+        revise("r-1", memory=["implementation=12G"], cpus=["implementation=3"])
+        # An every-phase value sets that member on EVERY phase over the earlier per-phase one; unnamed members stay.
+        receipt = revise("r-2", memory=["6G"])
+        self.assertEqual(receipt["caps"], {"implementation": {"cpu_millis": 3000, "memory_bytes": 6 * 1024**3},
+                                           "review": {"cpu_millis": 2000, "memory_bytes": 6 * 1024**3}})
+        # A phase's own value in the same command wins for that phase.
+        receipt = revise("r-3", cpus=["1", "review=4"])
+        self.assertEqual({kind: one["cpu_millis"] for kind, one in receipt["caps"].items()}, {"implementation": 1000, "review": 4000})
+        shown = submission.execution_limits_of(store, test_templates.JOB)
+        self.assertEqual([worker_resources.text(worker_resources.admitted(shown, kind)) for kind in ("implementation", "review")],
+                         ["1 CPU, 6 GiB", "4 CPUs, 6 GiB"])
+        # Only the Run's phases are accepted; the refusal names them.
+        with self.assertRaisesRegex(ContractRefusal, "name reveiw: this Job's phases are implementation, review"):
+            revise("r-4", memory=["reveiw=4G"])
+        self.assertEqual(len(resource_revisions.revisions(store, test_templates.JOB)), 3)
+
+    def test_0DM_a_job_with_no_run_is_refused_with_its_schedule(self):
+        from tools import job_command
+        place = "/i/instance.json"
+        refusal = job_command.no_run_refusal("0AB", "its caps are chosen when it is scheduled", place,
+                                             ways=[job_command._schedule_with_caps("0AB", place)])
+        # Whatever was typed, the exit is the one `job schedule` line with the caps as placeholders the operator types.
+        [schedule] = refusal.exits
+        self.assertEqual((schedule["label"], schedule["command"][1:4], schedule["command"][-4:]),
+                         ("schedule", ["job", "schedule", "0AB"], ["--cpus", "<cpus>", "--memory", "<memory>"]))
+        self.assertLessEqual({"<cpus>", "<memory>"}, set(schedule["fill"]))
+        self.assertIn("--instance", schedule["command"])
+
+    def test_0DM_the_raise_exit_lifts_only_what_is_short(self):
+        from baton_v12.job_manager import creation, job_words
+        need = {"cpu_millis": 2000, "memory_bytes": 10 * 1024**3}
+        [raised, _] = job_words.caps_exits(need, "/i/instance.json", lane=[{"cpu_millis": 1000, "memory_bytes": 16 * 1024**3}])
+        self.assertEqual(raised["command"][1:], ["pool", "set-resources", "<worker-id>", "--cpus", "2", "--instance", "/i/instance.json"])
+        [both, _] = job_words.caps_exits(need, "/i/instance.json", lane=[{"cpu_millis": 1000, "memory_bytes": 4 * 1024**3}])
+        self.assertEqual(both["command"][4:8], ["--cpus", "2", "--memory", str(10 * 1024**3)])
+        # Two real workers, each short in one member: the exit raises one of them and shows ITS caps, never the
+        # lane's 4 CPUs / 16 GiB, which no worker has.
+        lane = [{"cpu_millis": 1000, "memory_bytes": 16 * 1024**3}, {"cpu_millis": 4000, "memory_bytes": 4 * 1024**3}]
+        with self.assertRaises(ContractRefusal) as refused:
+            creation.fit_one_worker({"implementation": lane}, {"implementation": need}, selector="/i/instance.json")
+        [raised, _] = refused.exception.exits
+        self.assertEqual(raised["command"][4:6], ["--cpus", "2"])
+        self.assertIn("now at 1 CPU, 16 GiB", raised["text"])
+        self.assertNotIn("4 CPUs, 16 GiB", raised["text"])
+        # A lane ceiling (a stage's `resource_bounds`) is no worker: the raise names only what is above it, no caps claimed.
+        with self.assertRaises(ContractRefusal) as ceiling:
+            worker_resources.resolve(need, {"cpu_millis": 4000, "memory_bytes": 4 * 1024**3})
+        [raised, _] = ceiling.exception.exits
+        self.assertEqual(raised["command"][4:6], ["--memory", str(10 * 1024**3)])
+        self.assertNotIn("now at", raised["text"])
+
+
 class InstalledProfiles(unittest.TestCase):
     def test_pool_composition_pins_bounds_and_changes_profile_digest(self):
         from tests.tools import test_pool

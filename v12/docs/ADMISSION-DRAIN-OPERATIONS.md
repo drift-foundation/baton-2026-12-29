@@ -37,6 +37,16 @@ receipt binds the epoch, actor, observation time and both store revisions. Exact
 replay returns that historical event; later resume or work makes its observation
 stale. This command never kills or cancels runtimes.
 
+**The epoch (Job 0CT).** `--epoch` is optional on `instance lossless-stop`,
+`instance resume-execution` and `scheduler resume`: omitted, the command takes
+the open stop epoch (the drain epoch for `scheduler resume`), says which on
+stderr and prints it in its receipt; a retried request id keeps its recorded
+epoch. `status` shows both (`Admission: drained epoch N; execution: stopped
+epoch N`). An accepted prepare-stop says the serving manager opens the epoch at
+its next pass and carries that `status` command. When no epoch is open yet, or
+`--epoch` names another, the refusal says why and carries the commands that
+show it, prepare it (lossless-stop) and retry.
+
 **Before a deploy or upgrade (Job 0BN).** A drain alone is not a stop fence:
 admitted Runs still reserve workers for their next phases, so draining and
 waiting can loop forever. A deploy, `instance upgrade-runtime`, a worker image

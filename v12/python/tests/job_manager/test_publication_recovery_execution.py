@@ -116,7 +116,23 @@ def _worker_source(name):
                                          name))
 
 
-SUPERVISOR = _worker_source("bounded_command.py")
+def _staged_supervisor():
+    """Job 0DG: the supervisor in the images' layout -- `bounded_command.py` with
+    the provider policy package beside it (`/opt/baton`), staged once, removed at exit."""
+    import atexit
+    import shutil
+    import tempfile
+    root = tempfile.mkdtemp(prefix="baton-supervisor-", dir=os.environ.get("TMPDIR"))
+    atexit.register(shutil.rmtree, root, True)
+    staged = os.path.join(root, "bounded_command.py")
+    shutil.copyfile(_worker_source("bounded_command.py"), staged)
+    os.chmod(staged, 0o555)
+    shutil.copytree(os.path.join(os.path.dirname(_worker_source("")), "python", "src", "baton_v12", "provider_policy"),
+                    os.path.join(root, "provider_policy"), ignore=shutil.ignore_patterns("__pycache__"))
+    return staged
+
+
+SUPERVISOR = _staged_supervisor()
 
 
 def _mediated_accounting():
@@ -5336,6 +5352,40 @@ class TheReviewersRequiredVerificationIsSupervisedAndBounded(
         status, record = self.supervised_under_a_clock(0.5)
         self.assertEqual((status, record["outcome"], record["status"]),
                          (0, "exited", 0))
+
+    def test_a_command_a_signal_ended_is_recorded_in_the_shells_form(self):
+        """Job 0DG: the REAL supervisor over a REAL child killed by SIGKILL inside
+        its bound records 137 in its ledger, as it answers, never Python's -9; a
+        child exiting 137 itself (near miss) is the same exit code."""
+        import signal
+        import bounded_command
+        handlers = {number: signal.getsignal(number) for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+        self.addCleanup(lambda: [signal.signal(number, handler) for number, handler in handlers.items()])
+        for label, child, expected in (("killed", "import os, signal; os.kill(os.getpid(), signal.SIGKILL)", 137),
+                                       ("exits-137", "raise SystemExit(137)", 137), ("exits-3", "raise SystemExit(3)", 3)):
+            with self.subTest(label=label):
+                ledger = os.path.join(self.root, "ledger-" + label)
+                os.makedirs(ledger)
+                status = bounded_command.supervise([sys.executable, "-c", child], label=label,
+                                                   seconds=30, deadline=time.monotonic() + 30, ledger=ledger)
+                [record] = bounded_command.account(ledger).values()
+                self.assertEqual((status, record["outcome"], record["status"]), (expected, "exited", expected))
+
+    def test_a_provider_killed_under_the_staged_supervisor_records_137(self):
+        """Job 0DG: the provider as the adapter runs it -- the supervisor in the
+        images' layout, `--exec`, label `provider` -- killed by SIGKILL: the
+        supervisor answers 137 and its ledger records 137, never -9."""
+        import bounded_command
+        ledger = os.path.join(self.root, "ledger-provider-sigkill")
+        os.makedirs(ledger)
+        answered = subprocess.run(
+            [SUPERVISOR, "--exec", "--seconds", "30", "--deadline", str(time.monotonic() + 30),
+             "--label", "provider", "--ledger", ledger, "--",
+             sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"],
+            env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")}, timeout=60, check=False)
+        [record] = bounded_command.account(ledger).values()
+        self.assertEqual((answered.returncode, record["label"], record["outcome"], record["status"]),
+                         (137, "provider", "exited", 137))
 
     def test_a_command_that_ends_after_its_bound_is_a_timeout_not_a_success(
             self):

@@ -162,5 +162,6 @@
   {"module": "job_export", "argv": ["job", "load"]},
   {"module": "job_rounds", "argv": ["job", "rounds"]},
   {"module": "job_finish", "argv": ["job", "complete-run"]},
+  {"module": "job_resources", "argv": ["job", "set-resources"]},
   {"module": "job_command", "argv": ["run", "close"]}
 ]

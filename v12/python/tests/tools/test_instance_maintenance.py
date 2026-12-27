@@ -17,7 +17,7 @@ from baton_v12.job_manager import JobStore, admission_drain
 from baton_v12.worker_manager import ControlStore
 from tests.job_manager import fixtures
 from tests.tools import test_runtime_upgrade
-from tools import instance, instance_maintenance as maintenance, runtime_upgrade, stack, stack_command
+from tools import instance, instance_maintenance as maintenance, runtime_upgrade, source_identity, stack, stack_command
 
 
 class Fixture(test_runtime_upgrade.Fixture):
@@ -167,7 +167,7 @@ class OnlineSnapshot(Fixture):
         readers = []
         original_read = maintenance._readonly
         original_copy = maintenance._copy
-        original_digest = maintenance._digest
+        original_digest = source_identity.digest_file
         def check():
             self.assertTrue(all(not reader.in_transaction for reader in readers))
         def reading(path):
@@ -184,7 +184,7 @@ class OnlineSnapshot(Fixture):
             return original_digest(path)
         with mock.patch.object(maintenance, '_readonly', side_effect=reading), \
              mock.patch.object(maintenance, '_copy', side_effect=copying), \
-             mock.patch.object(maintenance, '_digest', side_effect=digest):
+             mock.patch.object(source_identity, 'digest_file', side_effect=digest):
             self.snapshot()
         self.assertEqual(len(readers), 4)
 

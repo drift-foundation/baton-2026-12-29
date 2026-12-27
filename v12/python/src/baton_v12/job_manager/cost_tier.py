@@ -17,7 +17,7 @@ THE BINDING SET. A stage naming `provider` runs on a worker of that provider; on
 worker for its kind. A Run binds one worker per kind and provider it uses (`slot`), and its first dispatch binds the
 whole set at once, chosen only among the sets that can run EVERY stage (`binding_sets`, the one feasibility function
 the up-front checks call too): each stage's tier has a map entry for its worker's provider; no review's worker is a
-producer's worker; the delivery review's provider differs from every producer's. SCH-3b ranks among them. A bound
+producer's worker; the delivery review's vendor differs from every producer's (09D). SCH-3b ranks among them. A bound
 worker is re-picked only when it is no longer eligible (removed, held, paused, reassigned), and the re-pick keeps
 these rules with the other bindings fixed. With no set, the Run holds DECISION naming the stage, its tier and the
 providers that lack it, and the fix (`pool set-tier`, `pool add-worker`).
@@ -570,15 +570,15 @@ def binding_sets(stages, workers, held_map, default, *, candidates=None, fixed=N
     up-front check). A set is feasible when: each stage's tier (`stage_tier`) has a map entry for its slot worker's
     provider; within one kind, slots of one provider share one worker; no review's worker is a producer's worker
     (worker, participant or principal); and, when DIVERSE (the Run's required diversity, owner Round 13), the delivery
-    review's provider differs from every producer's. CANDIDATES restricts a slot to the given worker ids (the
+    review's vendor differs from every producer's (`_same_vendor`, 09D). CANDIDATES restricts a slot to the given worker ids (the
     hard-eligible ones of the stage being reserved), FIXED pins a slot to one worker id (the Run's other bindings).
-    Sets rank by: PREFER, the slots a set keeps as bound (more first); a delivery review on another provider than the
+    Sets rank by: PREFER, the slots a set keeps as bound (more first); a delivery review on another vendor than the
     producers' (owner Round 13: preferred); then THE ONE ORDER `reserve` uses too (`scheduler.preference`, 084L2):
     SCH-3b's identity distance of each review from the producers, then workers composed for their slots' lanes
     (`scheduler.home_lane`: a preference, never a restriction); then (owner ruling 2026-12-24) LOAD, the other Runs
     each worker is busy with (`scheduler.worker_load`), summed over the slots a set binds afresh (fewer first), so a
     first binding spreads over otherwise-equal workers while a kept binding is never moved; ORDER, ranking a worker id
-    (smaller first). PRODUCED names the providers that already produced in this Run (a producer since
+    (smaller first). PRODUCED names the vendors that already produced in this Run (`_produced`; a producer since
     reassigned away included): the delivery review is compared with those too.
 
     084L (owner round 4): ALSO `scheduler.eligible`'s. HELD_MAP None (a generation that froze no map) checks no
@@ -650,10 +650,12 @@ def _feasible(records, held, held_map, tiers, final, produced=()):
 
 
 def _same_vendor(reviewer, producers, produced):
-    """Whether the delivery review's REVIEWER is not proven off every producer's provider (PRODUCERS, and PRODUCED,
-    the providers that already produced in the Run): no recorded provider, or one of theirs."""
-    provider = reviewer.get("provider")
-    return provider is None or provider in {author.get("provider") for author in producers} | set(produced)
+    """Whether the delivery review's REVIEWER is not proven off every producer's VENDOR (PRODUCERS, and PRODUCED, the
+    vendors that already produced in the Run, `_produced`): 09D, the scheduler's vendor floor (`scheduler.
+    vendor_floor_met`), so two providers of one vendor are never diverse and an unknown vendor never differs."""
+    from .scheduler import identity_of, vendor_floor_met
+    authors = [identity_of(author) for author in producers] + [{"vendor": one} for one in produced]
+    return not vendor_floor_met(identity_of(reviewer), authors)
 
 
 def infeasible(stages, workers, held_map, default, *, candidates=None, fixed=None, diverse=False):
@@ -668,7 +670,7 @@ def infeasible(stages, workers, held_map, default, *, candidates=None, fixed=Non
     final = stage_roles.delivery_review(records)
     return ("no binding set runs every stage: "
             + (f"the delivery review {final['key']} must run on a provider other than every producer's (required "
-               f"provider diversity), and no such pair of workers" + (" has a tier map entry for each stage's tier"
+               f"provider diversity), of a vendor other than theirs, and no such pair of workers" + (" has a tier map entry for each stage's tier"
                                                                       if held_map is not None else " exists")
                if final is not None and diverse else
                "a review's worker must not be a producer's"))
@@ -874,23 +876,23 @@ def _slot_candidates(store, job_id, key, *, first=True, besides=None):
 
 
 def _produced(store, job_id):
-    """The providers this Run's producers already ran, so a delivery review stays off them after a producer is
-    reassigned away (review r1 9): each producer allocation's journalled selection, else -- an attempt reserved
-    without one, e.g. before the map was activated (review r2 9) -- the provider its own pool generation froze for
-    its worker."""
-    from .scheduler import _generation_workers
+    """The VENDORS this Run's producers already ran (09D), so a delivery review stays off them after a producer is
+    reassigned away (review r1 9): each producer allocation's worker as its own pool generation froze it
+    (`scheduler.identity_of`: its frozen identity's vendor, else its provider's), the provider of its journalled
+    selection standing in for a worker that generation no longer names (review r2 9). None for a vendor not known
+    (never proven to differ)."""
+    from .scheduler import _generation_workers, identity_of
     keys = _keys(store, job_id, stage_roles.is_producer)
     found = set()
     for row in _run_allocations(store, job_id, keys):
-        held = (attempt_record(store, row["assignment_id"]) or {}).get("selection")
-        if type(held) is dict:
-            found.add(held["provider"])
-            continue
-        worker = (_generation_workers(store, row["generation"]) or {}).get(row["worker_id"]) or {}
-        if worker.get("provider"):
-            found.add(worker["provider"])
+        worker = (_generation_workers(store, row["generation"]) or {}).get(row["worker_id"])
+        if worker is None:
+            held = (attempt_record(store, row["assignment_id"]) or {}).get("selection")
+            if type(held) is not dict:
+                continue
+            worker = {"provider": held["provider"]}
+        found.add(identity_of(worker)["vendor"])
     return found
-
 
 def unmapped_request(store, stage):
     """Reviews r1/r2 10: WHAT ONLY A TIER MAP CAN APPLY that this Run asks for -- a template stage naming its own tier
@@ -1001,8 +1003,8 @@ def narrow(store, stage, eligible, *, fresh=False, order=None, settled=None):
                 stages, workers, held_map, default, candidates=candidates, diverse=diverse)) or (
             f"no binding set runs every stage with the Run's bound workers ("
             + ", ".join(f"{key}: {worker_id}" for key, worker_id in sorted(fixed.items())) + ") and eligible "
-            f"workers for its other slots" + (f", its delivery review off the providers that already produced "
-                                              f"({', '.join(sorted(produced))})" if produced and diverse else ""))
+            f"workers for its other slots" + (f", its delivery review off the vendors that already produced "
+                                              f"({', '.join(sorted(one or 'an unknown vendor' for one in produced))})" if produced and diverse else ""))
         # Review r2 EDGE: judged over LOOSE, which keeps the Run's locked and closed workers -- reopened, they count.
         never = (held_map is not None and _profiles_carried(store, stage["job_id"], workers)
                  and frozen_never(stages, workers, held_map, default, candidates=loose, fixed=fixed,

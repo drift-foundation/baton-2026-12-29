@@ -777,7 +777,7 @@ def _facts(control, jobs, authority, attempt_id, writer_id, profile_digest, *, l
     if source_pins[-1] != [line["source_device"], line["source_inode"]]:
         _refuse("source object changed")
     identity = {"authority_uuid": jobs.authority_uuid, "job_id": job["job_id"], "work_id": assignment["work_id"], "line_id": line["line_id"], "participant": assignment["participant"], "principal": assignment["principal"], "purpose": CONTEXT_PURPOSE}
-    return {"identity": identity, "attempt_id": attempt_id, "writer_id": writer_id, "assignment": assignment, "stage_id": stage["stage_id"], "episode": episode["episode"], "profile_digest": profile_digest, "job_digest": digest(job), "limits_digest": digest(submission.execution_limits_of(jobs, job["job_id"])), "repo_pin": pins, "source_pin": source_pins, "input_digest": runtime["input_digest"], "policy_digest": runtime["policy_digest"]}
+    return {"identity": identity, "attempt_id": attempt_id, "writer_id": writer_id, "assignment": assignment, "stage_id": stage["stage_id"], "episode": episode["episode"], "profile_digest": profile_digest, "job_digest": digest(job), "limits_digest": digest(submission.admitted_execution_limits_of(jobs, job["job_id"])), "repo_pin": pins, "source_pin": source_pins, "input_digest": runtime["input_digest"], "policy_digest": runtime["policy_digest"]}
 
 
 def admit_context_use(control, jobs, authority, *, attempt_id, writer_id, profile_digest):

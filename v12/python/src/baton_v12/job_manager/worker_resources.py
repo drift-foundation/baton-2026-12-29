@@ -60,6 +60,48 @@ def parsed(cpus=None, memory=None, base=None):
     return caps(held)
 
 
+# 0DM: the key of an owner's caps that names every phase (a --cpus / --memory word without PHASE=).
+EVERY = "*"
+_FLAGS = (("--cpus", "cpu_millis"), ("--memory", "memory_bytes"))
+
+
+def asked(cpus=(), memory=()):
+    """0DM (owner 2026-12-26): THE ONE READER of the caps an owner types on `job schedule`, `job create --schedule`
+    and `job set-resources`: each repeatable --cpus / --memory word is `[PHASE=]VALUE`, every VALUE read and checked
+    by the one parser (`parsed`). `{EVERY or phase: partial caps}`, each flag naming a key at most once."""
+    held = {}
+    for (flag, member), words in zip(_FLAGS, (cpus, memory)):
+        for word in words or ():
+            named, separated, value = str(word).rpartition("=")
+            key = phase(named, f"{flag}'s phase") if separated else EVERY
+            if member in held.get(key, {}):
+                raise ContractRefusal("refused", "precondition", f"{flag} names "
+                                      + ("every phase" if key == EVERY else "phase " + key) + " twice; give it once")
+            held.setdefault(key, {})[member] = parsed(**{flag[2:]: value})[member]
+    return held
+
+
+def resolved(held, kinds):
+    """0DM: owner caps HELD (`asked`'s shape) as each phase of KINDS asks for them, member by member: the every-phase
+    value, then the phase's own. A phase outside KINDS refuses naming them. {phase: partial caps}."""
+    unknown = sorted(set(held) - {EVERY} - set(kinds))
+    if unknown:
+        raise ContractRefusal("refused", "precondition", "--cpus/--memory name " + ", ".join(unknown) + ": this Job's "
+                              "phases are " + ", ".join(kinds) + "; name one of them, or omit the phase for all of them")
+    answer = {kind: dict(held.get(EVERY, {}), **held.get(kind, {})) for kind in kinds}
+    return {kind: entry for kind, entry in answer.items() if entry}
+
+
+def phase_requests(cpus=(), memory=(), kinds=()):
+    """The per-phase request the words ask for over the Job's stage keys KINDS (`resolved(asked(...))`)."""
+    return resolved(asked(cpus, memory), kinds)
+
+
+def cpus_word(millis):
+    """A CPU count as an owner types it (`--cpus`): 2000 -> `2`, 1500 -> `1.5`."""
+    return str(millis / 1000).removesuffix(".0")
+
+
 def requests(value):
     held = boundaries.document(value, "phase resource caps")
     if len(held) > MAX_PHASES:
@@ -85,8 +127,30 @@ def resolve(request=None, ceiling=None, *, generation=3):
     effective = merged(request, generation)
     for key in MEMBERS:
         if effective[key] > bound[key]:
-            raise ContractRefusal("integrity", "limit", f"worker {key} exceeds profile ceiling {bound[key]}")
+            # 0DM: with its exits (raise a worker's caps, or ask for less), as every refusal names its fix. BOUND may
+            # be a lane's ceiling, no real worker's caps: the raise names only the members above it (no worker has
+            # more of those, so it lowers none) and claims no worker's current caps.
+            from .. import command_line, exits
+            from . import job_words
+            above = {name: effective[name] for name in MEMBERS if effective[name] > bound[name]}
+            raise exits.refusal("integrity", "limit", f"worker {key} exceeds profile ceiling {bound[key]}",
+                                job_words.caps_exits(above, command_line.instance()))
     return effective
+
+
+def lane_ceiling(bounds):
+    """02O: THE LANE'S CEILING over its eligible workers' own caps `bounds`: the most any one admits, member by member.
+    It bounds what a Job may REQUEST (a launch's `resource_bounds`); it is never applied to a worker."""
+    return {key: max(bound[key] for bound in bounds) for key in MEMBERS}
+
+
+def fits(request, ceiling):
+    """02O / 0DM: whether ONE worker's own caps `ceiling` hold a phase's `request` (`resolve` does not refuse)."""
+    try:
+        resolve(request, caps(ceiling))
+    except ContractRefusal:
+        return False
+    return True
 
 
 def for_execution(limits, kind, ceiling=None):

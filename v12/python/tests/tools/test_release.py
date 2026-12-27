@@ -24,7 +24,7 @@ from unittest import mock
 _DISTRIBUTION = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_DISTRIBUTION))
 sys.path.insert(1, str(_DISTRIBUTION / "src"))
-from tools import broker_contract, instance, release, release_label, stack_command  # noqa: E402
+from tools import broker_contract, build_stamp, instance, release, release_label, source_identity, stack_command  # noqa: E402
 from tools import installed_worker, worker_image_context, worker_image_install  # noqa: E402
 from tests.tools import release_fixture  # noqa: E402
 
@@ -238,7 +238,7 @@ class TheBuildShipsWorkerImages(Fixture):
         (target / "BUILD.json").write_text(json.dumps(record))
         # Its sums are rewritten as a pre-04T build's would be.
         names = ["BUILD.json", "build.log", release.INSTALL]
-        (target / "SHA256SUMS").write_text("".join("%s  %s\n" % (release._sha256(target / n), n) for n in names))
+        (target / "SHA256SUMS").write_text("".join("%s  %s\n" % (source_identity.digest_file(target / n), n) for n in names))
         import datetime
         self.release(now=lambda: datetime.datetime(2026, 12, 16, tzinfo=datetime.timezone.utc))
         self.assertEqual(len(release.staged_builds(self.base)), 2)
@@ -528,27 +528,26 @@ class OneReleaseCommand(Fixture):
         a malformed, rc or missing file refuses, naming the fix, before tests start."""
         for content in ("13.14.0\n", V + " \n", V + "\n\n", "\n", "", V + "-beta.1\n", RC13 + "\n", "0" + V + "\n",
                         V + "\n" + V2 + "\n"):
-            (self.repository / "v12" / "python" / "VERSION").write_text(content)
+            (self.repository / build_stamp.VERSION_FILE).write_text(content)
             release_fixture.git(self.repository, "commit", "--quiet", "--allow-empty", "-am", "bad version")
             head = release_fixture.git(self.repository, "rev-parse", "HEAD")
             with self.assertRaises(release.ReleaseRefusal) as refused:
                 self.release()
             said = str(refused.exception)
-            self.assertIn("commit " + head[:12] + " has v12/python/VERSION " + repr(content) + ", which is not one line "
+            self.assertIn("commit " + head[:12] + " has " + build_stamp.VERSION_FILE + " " + repr(content) + ", which is not one line "
                           "12.<release>.<patch>", said)
             self.assertTrue(said.endswith("commit it on main, and rerun " + JUST + "release"), said)
-        release_fixture.git(self.repository, "rm", "--quiet", "v12/python/VERSION")
+        release_fixture.git(self.repository, "rm", "--quiet", build_stamp.VERSION_FILE)
         release_fixture.git(self.repository, "commit", "--quiet", "-m", "no version")
         with self.assertRaises(release.ReleaseRefusal) as refused:
             self.release()
-        self.assertIn("has no v12/python/VERSION", str(refused.exception))
+        self.assertIn("has no " + build_stamp.VERSION_FILE, str(refused.exception))
         self.assertEqual(self.run.test_runs, 0)
         self.assertFalse((self.base / "releases").exists())
 
     def test_a_version_file_without_a_final_newline_releases_its_whole_number(self):
         """07J V4 (review r2 concern): one rule -- `build_stamp.one_line` -- so the last digit is never dropped."""
-        from tools import build_stamp
-        (self.repository / "v12" / "python" / "VERSION").write_text(V2)
+        (self.repository / build_stamp.VERSION_FILE).write_text(V2)
         release_fixture.git(self.repository, "commit", "--quiet", "-am", "no final newline")
         self.commit = release_fixture.git(self.repository, "rev-parse", "HEAD")
         target = self.release()
@@ -1060,7 +1059,8 @@ class TheRecipesPassOperandsAsWords(unittest.TestCase):
               "test-one": [EVIL, EVIL], "test-group": [EVIL, EVIL, EVIL], "test-all": [EVIL, EVIL], "setup": [EVIL],
               "build": [EVIL], "release": [EVIL, "--repository", EVIL], "deploy": [EVIL, EVIL], "instance": [EVIL],
               "batch-evidence": [EVIL, EVIL], "channel": [EVIL, EVIL], "bootstrap": [EVIL, EVIL, EVIL, EVIL],
-              "test-bootstrap": [EVIL], "start": [EVIL], "stop": [EVIL], "status": [EVIL], "monitor": [EVIL, EVIL]},
+              "test-bootstrap": [EVIL], "start": [EVIL], "stop": [EVIL], "status": [EVIL], "monitor": [EVIL, EVIL],
+              "engine-images": [EVIL]},
         PYTHON: {"parallel-test": [EVIL], "parallel-gate": [EVIL], "test-group": [EVIL, EVIL, EVIL], "test-one": [EVIL, EVIL],
                  "test-all": [EVIL, EVIL]},
     }
@@ -1175,6 +1175,15 @@ class TheRecipesPassOperandsAsWords(unittest.TestCase):
                 self.assertEqual(self.run_recipe("test-group", "scans", justfile=justfile)[-1][2:],
                                  ["tools/parallel_test.py", "--group", "scans", "--account", "--keep-going"])
 
+    def test_test_all_checks_the_engine_images_lines_before_anything_runs(self):
+        """04P: `test-all` asks `tools.engine_images --check` (its one refusal, the TheEngineImages* cases below) before
+        any identity, build or run; `engine-images` hands its GROUP on as one word."""
+        python = str(_DISTRIBUTION)
+        self.assertEqual(self.run_recipe("engine-images"), [[python, "python", "-m", "tools.engine_images", "--group", "baton-workspace"]])
+        calls = self.run_recipe("test-all", "ev/run.log", justfile=self.PYTHON)
+        self.assertEqual(calls[0], [python, "python", "-m", "tools.engine_images", "--check"])
+        self.assertTrue(any("tools/parallel_test.py" in call for call in calls[1:]), calls)
+
     def test_every_typed_path_resolves_by_its_real_path_where_typed(self):
         """R1: an operand, an override and an environment value alike: `hop/..` is the link target's parent."""
         (self.typed / "deep" / "sub").mkdir(parents=True)
@@ -1275,6 +1284,284 @@ class NoRecipeWritesAnOperandIntoItsSource(unittest.TestCase):
             recipe = TheRecipesPassOperandsAsWords.recipes(place)["recipes"]["r"]
             self.assertEqual(sorted({w for line in recipe["body"] for f in line if isinstance(f, list) for w in self.references(f)}),
                              ["A", "V"])
+
+
+# -- 04P: `just engine-images` (tools.engine_images), without a daemon --------------------------------------------
+#
+# The two image builds are an engine gate (`tools.worker_image.build_worker_image` against a real Docker). Here the
+# builder, the platform probe and the base pull are stand-ins, and the HOST is too: every group, user and id the module
+# reads (`grp`, `pwd`, `os.getuid/getgid/getgroups`) comes from `engine_host`, never from the caller's machine.
+# Commands are asserted as the argv exits carry them; printed text only as `command_errors.exit_lines` renders them.
+
+from types import SimpleNamespace  # noqa: E402
+import contextlib  # noqa: E402
+import tempfile  # noqa: E402
+
+from tools import command_errors, engine_images, worker_image  # noqa: E402
+
+ENGINE_JUSTFILE = str(_DISTRIBUTION.parent / "justfile")
+REFERENCE_ID, PRIVATE_ID = "sha256:" + "a" * 64, "sha256:" + "b" * 64
+
+
+@contextlib.contextmanager
+def engine_host(groups=None, held=(), primary=1000, user="alice", uid=1000):
+    """A fake host: GROUPS {name: gid}, this login's primary gid and supplementary HELD gids, its name and uid."""
+    groups = {"baton-workspace": 4242} if groups is None else groups
+    by_gid = {gid: name for name, gid in groups.items()}
+
+    def getgrnam(name):
+        if name not in groups:
+            raise KeyError(name)
+        return SimpleNamespace(gr_name=name, gr_gid=groups[name])
+
+    def getgrgid(gid):
+        if gid not in by_gid:
+            raise KeyError(gid)
+        return SimpleNamespace(gr_name=by_gid[gid], gr_gid=gid)
+
+    with mock.patch("grp.getgrnam", getgrnam), mock.patch("grp.getgrgid", getgrgid), \
+            mock.patch("pwd.getpwuid", lambda _: SimpleNamespace(pw_name=user)), \
+            mock.patch("os.getgid", lambda: primary), mock.patch("os.getgroups", lambda: [primary, *held]), \
+            mock.patch("os.getuid", lambda: uid):
+        yield
+
+
+def engine_commands(held):
+    return [one["command"] for one in (held if type(held) is list else held.exits)]
+
+
+def engine_recipe(*words):
+    return ["just", "--justfile", ENGINE_JUSTFILE, *words]
+
+
+class TheEngineImagesRecipesAreTheRepositorysOwn(unittest.TestCase):
+    def test_the_two_images_are_the_reference_worker_and_the_private_line_recipe(self):
+        self.assertEqual([variable for variable, *_ in engine_images.IMAGES],
+                         ["BATON_W32577_IMAGE_DIGEST", "BATON_V12_PRIVATE_LINE_IMAGE"])
+        (_, reference_tag, reference_context, reference), (_, private_tag, private_context, private) = engine_images.IMAGES
+        self.assertEqual((reference, reference_context), (_DISTRIBUTION.parent / "worker" / "Dockerfile", _DISTRIBUTION.parent / "worker"))
+        self.assertEqual(private, _DISTRIBUTION / "tests" / "fixtures" / "engine-images" / "Dockerfile.private-line")
+        self.assertEqual(private_context, private.parent)
+        self.assertEqual((reference_tag, private_tag), ("baton-v12-engine-test:reference-worker", "baton-v12-engine-test:private-line"))
+        # What the deadline gate asserts of its image.
+        self.assertIn('ENTRYPOINT ["python3", "/opt/baton/baton_worker.py"]', reference.read_text())
+
+    def test_both_recipes_pin_the_one_reviewed_base_by_digest(self):
+        bases = {worker_image.recipe_base(recipe) for *_, recipe in engine_images.IMAGES}
+        self.assertEqual(len(bases), 1, bases)
+        self.assertRegex(bases.pop(), r"^python@sha256:[0-9a-f]{64}$")
+
+    def test_the_apt_lock_names_one_instant_and_exact_versions_and_the_recipe_installs_only_it(self):
+        lock = (engine_images.FIXTURE / "private-line.apt.lock").read_text().splitlines()
+        body = [line for line in lock if line and not line.startswith("#")]
+        self.assertRegex(body[0], r"^snapshot=\d{8}T\d{6}Z$")
+        packages = dict(line.split("=", 1) for line in body[1:])
+        self.assertEqual(len(packages), len(body) - 1, "one line per package")
+        for name, version in packages.items():
+            self.assertRegex(name + "=" + version, r"^[a-z0-9][a-z0-9.+-]*=[0-9][A-Za-z0-9.+~:-]*$")
+        self.assertIn("git", packages)
+        text = (engine_images.FIXTURE / "Dockerfile.private-line").read_text()
+        self.assertIn("COPY private-line.apt.lock /opt/baton-image/private-line.apt.lock", text)
+        self.assertIn("apt-get install --no-install-recommends -y $(cat /tmp/locked)", text)
+        self.assertIn("if ! diff -u /tmp/locked /tmp/resolved; then", text)
+
+    def test_the_private_line_recipe_has_git_no_volume_and_every_source_at_the_locks_instant(self):
+        text = (engine_images.FIXTURE / "Dockerfile.private-line").read_text()
+        code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+        self.assertNotRegex(code, r"(?m)^\s*VOLUME\b")
+        self.assertIn("apt-get install -s --no-install-recommends -y git ", code)       # what the lock is checked against
+        self.assertEqual(set(re.findall(r"http://snapshot\.debian\.org/archive/(debian(?:-security)?)/\$at#", code)),
+                         {"debian", "debian-security"})
+        self.assertIn("if grep -rq 'deb.debian.org' /etc/apt/; then", code)             # the moving mirror refuses
+        self.assertRegex(code, r"(?m)^USER 65532:65532$")
+
+
+class TheEngineImagesLines(unittest.TestCase):
+    def setUp(self):
+        held = tempfile.TemporaryDirectory()
+        self.addCleanup(held.cleanup)
+        self.state = Path(held.name)
+        self.environ = {"XDG_STATE_HOME": str(self.state), "HOME": "/nonexistent"}
+        self.written = self.state / "baton-v12-engine-images.env"
+
+    def run_main(self, *argv, builder=None):
+        out, err = io.StringIO(), io.StringIO()
+        with engine_host(held=(4242,), uid=os.getuid()), \
+                mock.patch.object(worker_image, "engine_platform", return_value="linux/amd64") as platform, \
+                mock.patch.object(worker_image, "ensure_base", side_effect=lambda engine, recipe: worker_image.recipe_base(recipe)) as base:
+            code = engine_images.main(list(argv), stdout=out, stderr=err, builder=builder, environ=self.environ)
+        return code, out.getvalue(), err.getvalue(), platform, base
+
+    def test_stdout_and_the_file_are_the_four_export_argv_and_the_next_steps_are_exits(self):
+        built = []
+
+        def builder(engine, context, recipe, tag, platform):
+            built.append((engine, context, recipe, tag, platform))
+            return {"baton-v12-engine-test:reference-worker": REFERENCE_ID, "baton-v12-engine-test:private-line": PRIVATE_ID}[tag]
+
+        code, out, err, platform, base = self.run_main(builder=builder)
+        self.assertEqual(code, 0, err)
+        exports = engine_images.environment_argv({"BATON_W32577_IMAGE_DIGEST": REFERENCE_ID, "BATON_V12_PRIVATE_LINE_IMAGE": PRIVATE_ID}, 4242)
+        self.assertEqual(exports, [["export", "BATON_W32577_IMAGE_DIGEST=" + REFERENCE_ID], ["export", "BATON_V12_PRIVATE_LINE_IMAGE=" + PRIVATE_ID],
+                                   ["export", "BATON_V12_INITIAL_ACCESS_ENGINE=1"], ["export", "BATON_V12_WORKSPACE_GROUP=4242"]])
+        self.assertEqual(out, "".join(shlex.join(argv) + "\n" for argv in exports))
+        self.assertEqual(self.written.read_text(), out)
+        self.assertEqual(self.written.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(built, [("docker", context, recipe, tag, "linux/amd64") for _, tag, context, recipe in engine_images.IMAGES])
+        platform.assert_called_once_with("docker")
+        self.assertEqual([call.args for call in base.call_args_list], [("docker", recipe) for *_, recipe in engine_images.IMAGES])
+        steps = engine_images.next_steps(self.written)
+        self.assertEqual(engine_commands(steps), [[".", str(self.written)], engine_recipe("test-all", "<absolute-log>"), engine_recipe("release")])
+        self.assertEqual([one.get("fill") for one in steps], [None, ["<absolute-log>"], None])
+        self.assertTrue(err.endswith("\n".join(command_errors.exit_lines(steps)) + "\n"), err)
+        prose = [line for line in err.splitlines() if line not in command_errors.exit_lines(steps)]
+        self.assertFalse([line for line in prose if "just " in line or line.startswith(". ")], prose)
+
+    def test_the_file_is_never_beside_a_moved_venv(self):
+        """review r2: BATON_V12_VENV may be checkout-local; the lines go to the default state directory regardless."""
+        self.assertEqual(engine_images.env_file({"XDG_STATE_HOME": "/s", "BATON_V12_VENV": str(_DISTRIBUTION / ".venv")}),
+                         Path("/s/baton-v12-engine-images.env"))
+        self.assertEqual(engine_images.env_file({"HOME": "/h"}), Path("/h/.local/state/baton-v12-engine-images.env"))
+
+    def test_a_failed_build_prints_no_lines_keeps_its_cleanup_note_and_carries_the_rerun(self):
+        def builder(*_):
+            failure = AssertionError("docker build failed (1)")
+            failure.add_note("docker refused to remove the staging image t-unnormalized-1: busy")
+            raise failure
+
+        code, out, err, *_ = self.run_main(builder=builder)
+        self.assertEqual((code, out), (1, ""))
+        self.assertFalse(self.written.exists())
+        self.assertIn("error: the engine image build failed: docker build failed (1); docker refused to remove the staging "
+                      "image t-unnormalized-1: busy; fix it and rerun\n", err)
+        rerun = engine_images._rerun("baton-workspace")
+        self.assertEqual(rerun["command"], engine_recipe("engine-images"))
+        self.assertTrue(err.endswith("\n".join(command_errors.exit_lines([rerun])) + "\n"), err)
+
+
+class TheEngineImagesWorkspaceGroup(unittest.TestCase):
+    """Checked FIRST: a refusal starts no engine call. Every branch on a fake host; commands asserted as argv."""
+
+    def refusal(self, value, **host):
+        with engine_host(**host):
+            with self.assertRaises(engine_images.EngineImagesRefusal) as caught:
+                engine_images.workspace_group(value)
+        first = str(caught.exception)
+        self.assertNotIn("sudo", first)
+        self.assertNotIn("just ", first)
+        return caught.exception
+
+    def test_a_named_group_that_does_not_exist_is_created_joined_then_the_recipe_rerun(self):
+        refused = self.refusal("baton-workspace", groups={})
+        self.assertIn("there is no group named 'baton-workspace' on this host", str(refused))
+        self.assertEqual(engine_commands(refused), [["sudo", "groupadd", "--system", "baton-workspace"],
+                                                    ["sudo", "usermod", "-aG", "baton-workspace", "alice"],
+                                                    ["id", "-nG"], engine_recipe("engine-images")])
+
+    def test_another_typed_name_is_rerun_by_the_template_never_by_the_typed_word(self):
+        refused = self.refusal("$(touch x)", groups={})
+        self.assertEqual(refused.exits[-1]["command"], engine_recipe("engine-images", "<group>"))
+        self.assertEqual(refused.exits[-1]["fill"], ["<group>"])
+
+    def test_an_existing_group_not_held_is_joined_not_created(self):
+        refused = self.refusal("baton-workspace", groups={"baton-workspace": 4242}, held=())
+        self.assertIn("this login does not hold workspace group baton-workspace (gid 4242)", str(refused))
+        self.assertEqual(engine_commands(refused), [["sudo", "usermod", "-aG", "baton-workspace", "alice"], ["id", "-nG"],
+                                                    engine_recipe("engine-images")])
+
+    def test_a_gid_with_no_group_joins_the_default_group_when_it_exists(self):
+        refused = self.refusal("4243", groups={"baton-workspace": 4242}, held=())
+        self.assertEqual(engine_commands(refused), [["sudo", "usermod", "-aG", "baton-workspace", "alice"], ["id", "-nG"],
+                                                    engine_recipe("engine-images", "<group>")])
+
+    def test_a_gid_with_no_group_creates_the_default_group_when_it_is_missing(self):
+        refused = self.refusal("4243", groups={}, held=())
+        self.assertEqual(engine_commands(refused), [["sudo", "groupadd", "--system", "baton-workspace"],
+                                                    ["sudo", "usermod", "-aG", "baton-workspace", "alice"], ["id", "-nG"],
+                                                    engine_recipe("engine-images", "<group>")])
+
+    def test_root_and_the_primary_group_are_refused_with_the_same_exits(self):
+        self.assertIn("is root's", str(self.refusal("0")))
+        primary = self.refusal("1000", primary=1000)
+        self.assertIn("is your primary group", str(primary))
+        self.assertEqual(engine_commands(primary)[0], ["sudo", "groupadd", "--system", "baton-workspace"])
+
+    def test_a_held_dedicated_group_is_its_gid(self):
+        with engine_host(held=(4242,)):
+            self.assertEqual(engine_images.workspace_group("baton-workspace"), 4242)
+            self.assertEqual(engine_images.workspace_group("4242"), 4242)
+
+    def test_a_refusal_runs_no_engine_and_prints_its_exits_through_the_one_renderer(self):
+        out, err = io.StringIO(), io.StringIO()
+        builder = mock.Mock()
+        with engine_host(groups={}), mock.patch.object(worker_image, "engine_platform") as platform:
+            code = engine_images.main([], stdout=out, stderr=err, builder=builder, environ={"XDG_STATE_HOME": "/nonexistent"})
+        self.assertEqual((code, out.getvalue()), (2, ""))
+        platform.assert_not_called()
+        builder.assert_not_called()
+        with engine_host(groups={}):
+            with self.assertRaises(engine_images.EngineImagesRefusal) as caught:
+                engine_images.workspace_group("baton-workspace")
+        self.assertEqual(err.getvalue(), "refused: " + str(caught.exception) + "\n"
+                         + "".join(line + "\n" for line in command_errors.exit_lines(caught.exception)))
+
+
+class TheEngineImagesCheck(unittest.TestCase):
+    """`just test-all`'s up-front refusal (`--check`), which python/justfile runs before anything else."""
+
+    FULL = {"BATON_W32577_IMAGE_DIGEST": REFERENCE_ID, "BATON_V12_PRIVATE_LINE_IMAGE": PRIVATE_ID,
+            "BATON_V12_INITIAL_ACCESS_ENGINE": "1", "BATON_V12_WORKSPACE_GROUP": "4242"}
+
+    def setUp(self):
+        held = tempfile.TemporaryDirectory()
+        self.addCleanup(held.cleanup)
+        self.base = {"XDG_STATE_HOME": held.name}
+        self.written = Path(held.name, "baton-v12-engine-images.env")
+
+    def checked(self, environ):
+        err = io.StringIO()
+        return engine_images.main(["--check"], stderr=err, environ={**self.base, **environ}), err.getvalue()
+
+    def test_all_four_set_passes(self):
+        self.assertEqual(self.checked(self.FULL), (0, ""))
+
+    def test_each_missing_or_empty_line_refuses_naming_it_and_carries_the_recipes(self):
+        for name in self.FULL:
+            for environ in ({k: v for k, v in self.FULL.items() if k != name}, {**self.FULL, name: ""}):
+                with self.subTest(name=name, empty=name in environ):
+                    code, said = self.checked(environ)
+                    self.assertEqual(code, 2)
+                    self.assertTrue(said.startswith("refused: " + name + " is not set; build the engine test images"), said)
+                    refusal = engine_images.check({**self.base, **environ})
+                    self.assertEqual(engine_commands(refusal), [engine_recipe("engine-images"), engine_recipe("engine-images", "<group>"),
+                                                                [".", str(self.written)]])
+                    self.assertEqual(said.splitlines()[1:], command_errors.exit_lines(refusal))
+
+    def test_a_file_this_login_wrote_is_offered_to_source_and_a_foreign_or_writable_one_is_not(self):
+        self.written.write_text("export X=1\n")
+        self.written.chmod(0o600)
+        refusal = engine_images.check(self.base)
+        self.assertEqual(engine_commands(refusal), [[".", str(self.written)], engine_recipe("engine-images")])
+        self.written.chmod(0o666)
+        self.assertEqual(engine_commands(engine_images.check(self.base))[0], engine_recipe("engine-images"))
+        self.written.chmod(0o600)
+        with mock.patch("os.getuid", lambda: os.stat(self.written).st_uid + 1):
+            self.assertEqual(engine_commands(engine_images.check(self.base))[0], engine_recipe("engine-images"))
+
+
+class TheEngineImagesBaseIsPulledByDigestOnlyWhenAbsent(unittest.TestCase):
+    RECIPE = _DISTRIBUTION.parent / "worker" / "Dockerfile"
+
+    def test_present_is_not_pulled_and_absent_is_pulled_by_its_digest(self):
+        base = worker_image.recipe_base(self.RECIPE)
+        for present, pulls in ((0, []), (1, [["docker", "pull", base]])):
+            with self.subTest(present=present):
+                pulled = []
+                with mock.patch.object(worker_image.subprocess, "run", return_value=mock.Mock(returncode=present)) as inspect, \
+                        mock.patch.object(worker_image, "_run", side_effect=lambda argv, timeout=900: pulled.append(argv) or ""):
+                    self.assertEqual(worker_image.ensure_base("docker", self.RECIPE), base)
+                self.assertEqual(inspect.call_args.args[0], ["docker", "image", "inspect", "--format", "{{.Id}}", base])
+                self.assertEqual(pulled, pulls)
 
 
 if __name__ == "__main__":                                  # pragma: no cover

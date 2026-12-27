@@ -116,10 +116,12 @@ SOURCE_BASE_READY = "ready"
 class SourceBaseHeld(ContractRefusal):
     """0AK: a `--source-base ready` nomination that cannot take its base yet (prerequisites unmet, no declared base,
     or a base the registered source does not hold). A HOLD, never an answer: the request stays pending and the serving
-    manager asks again; the exits name the fix."""
+    manager asks again; the exits name the fix. 0D5: the ids it names (the declared base) travel in `ids`, a list of
+    [label, id] pairs, never inside the sentence."""
 
-    def __init__(self, message, exits):
+    def __init__(self, message, exits, ids=()):
         super().__init__("refused", "precondition", message, exits=exits)
+        self.ids = [[label, value] for label, value in ids]
 
 
 def _ready_source(store, project_admission, binding, asked, operands, place):
@@ -947,27 +949,30 @@ def _fits_one_worker(derived, resolution):
     lanes = derived.get(WORKER_BOUNDS_MEMBER)
     if lanes is None:
         return
+    fit_one_worker(lanes, (resolution["submission"]["jobs"][0].get(documents.JOB_LIMIT_MEMBER) or {})
+                   .get("worker_resources") or {})
+
+
+def fit_one_worker(lanes, requested, lower=None, selector=None):
+    """02O / 0DM: THE ONE CAP CHECK, for a schedule, a parked Job's caps and a revision alike: each phase's request
+    in REQUESTED (`{phase: caps}`, resolved as it will launch) must be held by ONE worker of its lane in LANES
+    (`{phase or role: [each eligible worker's own caps]}`; a phase with no lane is not judged here). Refused naming
+    its exits (`job_words.caps_exits`; `lower(phase)`, the asking command's words with less, when it has them)."""
     from . import worker_resources
-    requested = ((resolution["submission"]["jobs"][0].get(documents.JOB_LIMIT_MEMBER) or {})
-                 .get("worker_resources") or {})
+    from .stage_roles import assignment_role
     for kind, request in requested.items():
-        from .stage_roles import assignment_role
         # 084B2c (review r3 1): the stage's own lane (one per stage key); a derivation keyed per role, by its role.
         lane = lanes.get(kind) if kind in lanes else lanes.get(assignment_role(kind))
         if lane is None:
             continue
-        fitting = []
-        for bound in lane:
-            try:
-                worker_resources.resolve(request, worker_resources.caps(bound))
-                fitting.append(bound)
-            except ContractRefusal:
-                continue
-        if not fitting:
-            _refuse(f"no configured {kind} worker's own resource bounds hold "
-                    f"this Job's request {name_value(request)}; a Job is "
-                    f"created only when one worker can run each phase",
-                    category="refused", code="precondition")
+        if not any(worker_resources.fits(request, bound) for bound in lane):
+            from .. import command_line, exits
+            from . import job_words
+            raise exits.refusal("refused", "precondition", f"no configured {kind} worker's own resource bounds hold "
+                                f"this Job's request {name_value(request)}; a Job's phase runs only where one "
+                                f"eligible worker can run it",
+                                job_words.caps_exits(worker_resources.merged(request, 3), command_line.instance(selector), lane=lane,
+                                                     lower=None if lower is None else lower(kind)))
 
 
 def _derived(derivation, selection=None):

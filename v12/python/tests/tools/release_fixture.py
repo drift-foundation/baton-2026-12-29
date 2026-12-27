@@ -332,10 +332,8 @@ class Runner:
         return {"Id": image, "Config": {"Entrypoint": ["python3", installed_worker.INSTALLED + "/" + entry]}}, files
 
     def embedded(self, commit):
-        """What a build of `commit` embeds: its v12/python/VERSION (None when it has none)."""
-        done = subprocess.run(["git", "-C", str(self.test.repository), "show", str(commit) + ":" + build_stamp.VERSION_FILE],
-                              capture_output=True, text=True)
-        return done.stdout[:-1] if done.returncode == 0 and done.stdout.endswith("\n") else (done.stdout or None)
+        """What a build of `commit` embeds: its v12/python/VERSION (`build_stamp.committed`; None when it has none)."""
+        return build_stamp.committed(lambda spec: release._git(self.test.repository, "show", spec, exact=True), commit)[1]
 
     @staticmethod
     def ok(stdout=""):

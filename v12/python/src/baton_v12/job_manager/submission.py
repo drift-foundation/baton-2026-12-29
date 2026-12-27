@@ -389,7 +389,16 @@ def job_rows(store):
             for record in read_rows(store._connection, 'jobs', order=('submission_id', 'ordinal')).fetchall()]
 
 
-def execution_limits_of(store, job_id):
+def execution_limits_of(store, job_id, attempt_id=None):
+    """0DM: one Run's execution configuration as its attempts run it: the admitted one
+    (`admitted_execution_limits_of`) with the owner's cap revisions laid over it
+    (`resource_revisions.overlaid`) -- every one for a status read or the next
+    attempt, only those recorded before it launched for attempt `attempt_id`."""
+    from . import resource_revisions
+    return resource_revisions.overlaid(store, job_id, admitted_execution_limits_of(store, job_id), attempt_id)
+
+
+def admitted_execution_limits_of(store, job_id):
     """One Job's admitted execution configuration: what it asked for, and the
     frozen compatibility generation its preserved defaults come from.
 
@@ -442,14 +451,16 @@ def job_execution_context(store, job_id, *, attempt_id,
     frozen generation every time, which is what makes a later default change
     unable to reinterpret it.
     """
-    held = execution_limits_of(store, job_id)
+    held = execution_limits_of(store, job_id, attempt_id)
     episode = read_rows(store._connection, 'episodes', columns=('stage_id',), equal=(('attempt_id', attempt_id),)).fetchone()
     phase = None if episode is None else read_rows(store._connection, 'stages', columns=('kind',), equal=(('stage_id', episode['stage_id']), ('job_id', job_id))).fetchone()
     phase_pins = {}
     if phase is not None and held["compatibility_generation"] >= 3:
         from . import worker_resources
         stage = next(entry for entry in stages_of(store, job_id) if entry["kind"] == phase["kind"])
-        phase_pins = {"stage_kind": phase["kind"], "resource_bounds": stage.get("resource_bounds", worker_resources.defaults(held["compatibility_generation"]))}
+        from . import resource_revisions
+        phase_pins = {"stage_kind": phase["kind"], "resource_bounds": resource_revisions.bound(
+            store, job_id, phase["kind"], attempt_id, stage.get("resource_bounds", worker_resources.defaults(held["compatibility_generation"])))}
     return {**phase_pins, "job_id": boundaries.identity(job_id, "a Job id"),
             "attempt_id": boundaries.identity(attempt_id,
                                               "a runtime attempt id"),

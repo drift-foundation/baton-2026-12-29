@@ -2110,6 +2110,16 @@ stopped, add the worker in one command (04S S4):
   --template implementation-review/4
 ```
 
+Every worker delivers its own login (Job 0CO): `pool add-worker` and `pool
+compose-worker` refuse a login (an alias of it too) that another current worker
+of the instance already delivers. The refusal prints `account add <account>-N`
+(the next free login) and the same command naming it with `--account`, which
+compose-worker takes too. `pool add-worker W --template T --account A` moves a
+configured worker onto login A in place, keeping every other selection and its
+record. A pool that already shares a login keeps serving. `pool check`,
+`deploy` and the viewer's Workers page name, per extra worker, the `account add`
+and that rebuild ([BROKER-ACCOUNTS.md](BROKER-ACCOUNTS.md#one-login-per-worker)).
+
 A worker names no model (owner rulings 2026-12-20/21, Job 084): the tier map
 (`pool set-tier`) names the `model@level` each assignment runs, and `pool
 add-worker` and `pool compose-worker` refuse `--model`, `--requested-model`,

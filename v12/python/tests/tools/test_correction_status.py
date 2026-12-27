@@ -289,11 +289,12 @@ class CorrectionHandoffNeverReadsBlocked(unittest.TestCase):
                 if headline == 'WAITING':
                     # The index says the transition, not a capacity wait it is not.
                     self.assertEqual(model.index_reason(seen), reason)  # 0BI: whole, never cut
-                for rendered in observation.views(doc):
+                for at, rendered in enumerate(observation.views(doc)):
                     if headline != 'BLOCKED':
                         self.assertNotIn('BLOCKED', rendered)
                     if reason:
-                        self.assertIn(reason, rendered)
+                        # 0D5: the status and list rows say the reason in its row form; the detail says it whole.
+                        self.assertIn(reason if at == 2 else model.row_reason(seen), rendered)
 
     def test_superseded_attempts_are_not_open_and_progress_follows_the_last_finished_phase(self):
         for label, doc in _replay_00a():
@@ -408,10 +409,11 @@ class HandoffNeverReadsFailed(unittest.TestCase):
                 self.assertEqual(model.shared_job_view(doc, doc['job_rows'][0])['run_word'], seen['headline'])
                 self.assertEqual(job_status.run_words(doc, ['job-a'])['job-a'], (seen['headline'], seen['headline_reason']))
                 self.assertEqual(model.index_status(doc['job_rows'][0], seen)[0], seen['headline'])
-                for rendered in observation.views(doc):
+                for at, rendered in enumerate(observation.views(doc)):
                     self.assertNotIn('FAILED', rendered)
                     if seen['headline_reason']:
-                        self.assertIn(seen['headline_reason'], rendered)
+                        # 0D5: the status and list rows say the reason in its row form; the detail says it whole.
+                        self.assertIn(seen['headline_reason'] if at == 2 else model.row_reason(seen), rendered)
 
     def test_a_recorded_failure_at_the_same_step_is_FAILED_with_its_reason(self):
         from tools import job_status
@@ -499,6 +501,16 @@ class CorrectionHoldInEveryReader(unittest.TestCase):
         for rendered in observation.views(doc):
             self.assertIn('Correction HOLD', rendered)
             self.assertNotIn('FAILED', rendered)
+        # 0D5 r5 (review r4 EDGE): the hold as the publisher publishes it (`projection._correction_hold`, its exits as
+        # data): `job status` prints each command once, under its template warning.
+        from baton_v12 import command_line
+        from baton_v12.job_manager import projection
+        record = doc['jobs'][0].pop('correction_hold')
+        doc['jobs'][0].update(projection._correction_hold({'owned': {'held': {'stage': {'job_id': 'job-a'}, 'correction_hold': record}}}, 'job-a'))
+        _word, reason = job_status.run_words(doc, ['job-a'])['job-a']
+        for line in lines:
+            self.assertEqual(reason.count(line.partition(' ')[2]), 1, reason)
+        self.assertEqual(reason.count(command_line.TEMPLATE_FACT), 3, reason)
 
     def test_a_run_without_a_hold_carries_no_exits(self):
         from tools import job_status

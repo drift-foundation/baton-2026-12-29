@@ -1076,6 +1076,15 @@ def pool_check_words(selector="<instance.json>"):
     return ["pool", "check", "--instance", str(selector)]
 
 
+def rebuild_words(worker_id, selector, template, *, request_id="<new-uuid>", account=None, checkout=False):
+    """07U, 0CO (owner 2026-12-25): THE ONE in-place rebuild of a configured worker W (`tools.pool.rebuild_exit`, the
+    shared-login split steps): `pool add-worker W --template T`, plus `--account A` to move it onto another registered
+    login with nothing else changed, and `--checkout <checkout>` for a worker bound to a repository record (080)."""
+    return ["pool", "add-worker", str(worker_id), "--instance", str(selector), "--request-id", request_id,
+            "--template", short_name(template), *(["--account", str(account)] if account else []),
+            *(["--checkout", "<checkout>"] if checkout else [])]
+
+
 def add_worker_words(role, selector="<instance.json>", *, template="<template>", worker_id="<worker-id>",
                      request_id="<new-uuid>", document="<document>"):
     """THE ONE `pool add-worker` command adding a new worker (080, review r3 K: every printer -- the pool commands,

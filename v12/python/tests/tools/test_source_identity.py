@@ -160,6 +160,72 @@ class DisposableRepository(unittest.TestCase):
                          self.identity("records/gate/engine-gate.py", "records/context/worker")["content_digest"])
 
 
+class DigestFileIsTheOneFileDigest(unittest.TestCase):
+    """08R (07O D9): `digest_file` is THE file digest -- by path, or by an open
+    descriptor read from its offset and left open for its owner -- and it never
+    holds a file whole (W85497: a candidate artefact may be any size)."""
+
+    def setUp(self):
+        home = tempfile.TemporaryDirectory(prefix="v12-digest-file-")
+        self.addCleanup(home.cleanup)
+        self.place = os.path.join(home.name, "artefact.bin")
+        self.payload = os.urandom(1024) * (3 * 1024)         # 3 MiB
+        with open(self.place, "wb") as writing:
+            writing.write(self.payload)
+
+    def test_a_path_is_the_sha256_of_its_bytes(self):
+        import hashlib
+        self.assertEqual(source_identity.digest_file(self.place), hashlib.sha256(self.payload).hexdigest())
+        self.assertEqual(source_identity.digest_file(pathlib.Path(self.place)), hashlib.sha256(self.payload).hexdigest())
+
+    def test_a_descriptor_is_read_from_its_offset_and_left_open(self):
+        import hashlib
+        descriptor = os.open(self.place, os.O_RDONLY)
+        self.addCleanup(os.close, descriptor)
+        os.lseek(descriptor, 1024, os.SEEK_SET)
+        self.assertEqual(source_identity.digest_file(descriptor), hashlib.sha256(self.payload[1024:]).hexdigest())
+        os.fstat(descriptor)                                  # still open: the caller owns it
+
+    def test_a_missing_path_raises_the_os_error_callers_refuse_on(self):
+        with self.assertRaises(FileNotFoundError):
+            source_identity.digest_file(self.place + ".absent")
+
+    def test_a_large_file_is_never_read_whole(self):
+        """The discriminator is the READ SIZE, not the answer: an unbounded
+        read gives the same digest. This records every read's size."""
+        from unittest import mock
+        sizes = []
+        real = open
+
+        class Counting:
+            def __init__(self, handle):
+                self._handle = handle
+
+            def readable(self):
+                return True
+
+            def readinto(self, buffer):
+                sizes.append(len(buffer))
+                return self._handle.readinto(buffer)
+
+            def read(self, size=-1):
+                sizes.append(size)
+                return self._handle.read(size)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *ignored):
+                self._handle.close()
+                return False
+
+        with mock.patch("builtins.open", lambda *given, **options: Counting(real(*given, **options))):
+            source_identity.digest_file(self.place)
+        self.assertTrue(sizes)
+        self.assertNotIn(-1, sizes, "a whole file was read in one call")
+        self.assertLessEqual(max(sizes), 1 << 20)
+
+
 class TheRealTreesDeclaredInputsExist(unittest.TestCase):
     """The declaration in `tools.parallel_test` names this checkout's actual inputs.
 

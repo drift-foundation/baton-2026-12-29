@@ -254,6 +254,15 @@ def quiescent(observed):
     return runtime.get("execution_runtime") in QUIET_RUNTIME
 
 
+def _settled_integration(observed):
+    """0DR: a COMPLETED integration over a quiescent runtime. Still never
+    cached (04I), but nothing about it can move without a store write, so it
+    does not keep `manager.SweepGate` sweeping every tick."""
+    integration = observed.get("integration") if type(observed) is dict else None
+    return type(integration) is dict and integration.get("state") == "completed" \
+        and quiescent(dict(observed, integration=None))
+
+
 class ObservationCache:
     """Per-attempt canonical observations, keyed by the control store's
     watermark.
@@ -270,6 +279,10 @@ class ObservationCache:
         self._mark = None
         self._observed = {}
         self._attached = None
+        # 0DR: how many acquired observations were NOT cacheable (a live
+        # runtime, an integration stage): `manager.SweepGate` sweeps the next
+        # tick whenever a sweep moved it, since no store mark covers them.
+        self.uncached = 0
 
     def _current(self):
         mark = connection_watermark(getattr(self._control, "_connection",
@@ -300,6 +313,8 @@ class ObservationCache:
         # for as long as no other attempt happened to write.
         if stage.get("kind") != "integration" and quiescent(observed):
             self._observed[key] = observed
+        elif not _settled_integration(observed):
+            self.uncached += 1
         return observed
 
     # -- the attach bookkeeping ----------------------------------------------

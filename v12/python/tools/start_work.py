@@ -35,13 +35,79 @@ def status_exit(job, selector_path):
 
 def waiting_refusal(job, held, selector_path, tail):
     """0AK (review r1): THE refusal of an act on a Job whose `--source-base ready` first Run waits to take its base:
-    what waits and why, then TAIL; its exits read the status and repeat the hold's own fixes."""
+    what waits and why, then TAIL; its exits read the status, repeat the hold's own fixes and (0CW) withdraw the
+    waiting Run with `job cancel`, which leaves the Job PARKED for `job revise` and `job schedule`."""
     from baton_v12 import exits
+    from baton_v12.job_manager import job_words
     hold = held.get("hold") or {}
+    cancel = job_words.word_exit("cancel", job_words.cancel_run(job, held["job_id"], selector_path, reason="<reason>"),
+                                 "withdraw Run " + held["job_id"] + ", which has not started: the Job is PARKED again")
     return exits.refusal("refused", "precondition", "Job " + job + " is scheduled with --source-base ready: its first Run "
                          + held["job_id"] + " is nominated and waits to take its base"
-                         + (" (" + hold["message"] + ")" if hold.get("message") else "") + "; " + tail,
-                         [status_exit(job, selector_path), *(hold.get("exits") or [])])
+                         + (" (" + hold["message"] + ")" if hold.get("message") else "") + "; " + tail
+                         + "; to change it first, withdraw that Run with `job cancel` (the Job is PARKED again), then "
+                         "revise and schedule it", [status_exit(job, selector_path), *(hold.get("exits") or []), cancel])
+
+
+WITHDRAWN = "baton.v12.first-run-withdrawal/1"
+
+
+def withdraw(selector, selector_path, run, *, reason, clock):
+    """0CW (owner: no dead-end fences): `job cancel` of a captured Job's first Run that is a creation request with no
+    Run-store Job yet -- a `--source-base ready` Run waiting to take its base, or a request a refusal ended --
+    withdraws it. THE AUTHORITY HALF FIRST (`withdraw_work_job`): it removes the unactivated reservation and journals
+    the withdrawal, which a performer's activation (`activate_work_job`) and every later reservation of RUN
+    (`reserve_work_job`) refuse, so no creation can complete after it. An ACTIVATED reservation (a creation
+    interrupted after activation) refuses here with nothing changed, its request still pending for the serving
+    manager to complete; its exits read the Job and cancel it again, then as a Run. Then the pending request is
+    answered refused. The Job is PARKED for `job revise` and `job schedule`. None when the Run-store Job exists
+    (an ordinary cancel). A retry after a crash between the halves answers the request."""
+    from contextlib import ExitStack
+    from baton_v12 import exits
+    from baton_v12.authority import Authority, Refusal
+    from baton_v12.job_manager import JobStore, creation_requests, job_words, stage_roles
+    from tools import project_catalog
+    owner = project_catalog._authenticate(selector, selector_path)
+    places = instance.layout(selector["destination"])
+    with ExitStack() as opened:
+        authority = opened.enter_context(Authority.open(places["authority_store"], expected_authority_uuid=selector["authority_uuid"]))
+        jobs = opened.enter_context(JobStore.open(selector["job_store"], authority_uuid=selector["authority_uuid"],
+                                                  incarnation="owner-withdraw-first-run", clock=clock))
+        retained = creation_requests.retained_request(jobs, run)
+        if retained is None or retained["status"]["state"] == "created" or stage_roles.holds(jobs, run):
+            return None
+        work = retained["request"]["capture"]["work_id"]
+        display = authority.work_display_id(work) or work
+        selection = authority.work_selection(work)
+        withdrawn = None
+        if selection is not None and selection["selection"]["job_id"] == run:
+            try:
+                withdrawn = authority.withdraw_work_job(owner, work_id=work, job_id=run, reason=reason)
+            except Refusal as refusal:
+                cancel = job_words.word_exit("cancel", job_words.cancel_run(display, run, selector_path, reason="<reason>"),
+                                             "once the status shows Run " + run + ", cancel it as a Run")
+                raise exits.refusal("refused", "precondition", str(refusal) + "; its creation is under way (its request "
+                                    "stays pending and the serving manager completes it), so nothing was withdrawn",
+                                    [status_exit(display, selector_path), cancel]) from refusal
+        held = creation_requests.status(jobs, run)
+        if held["state"] == "pending":
+            message = ("Run " + run + " of Job " + display + " was withdrawn by the owner's `job cancel` before it started: "
+                       + reason)
+            try:
+                creation_requests.settle(jobs, held, "refused", dict(category="refused", code="precondition", message=message))
+            except ContractRefusal:
+                if creation_requests.status(jobs, run)["state"] == "pending":
+                    raise  # else a performer answered it meanwhile (refused: the withdrawal fences its creation)
+        from baton_v12 import command_line
+        from baton_v12.authority import objective_revision
+        from baton_v12.job_manager import templates
+        steps = [job_words.word_exit("revise", objective_revision.words("revise", job=display, instance=selector_path),
+                                     "revise the PARKED Job"),
+                 job_words.word_exit("schedule", templates.schedule_words(display, command_line.instance(selector_path), run_id="<new-uuid>"),
+                                     "schedule it again: a new first Run")]
+        return dict(schema=WITHDRAWN, job=display, work_id=work, withdrawn_run=run, reason=reason,
+                    authority=withdrawn, state="withdrawn", exits=steps,
+                    next_action="Job " + display + " is PARKED: revise it with `job revise`, then `job schedule` it again")
 
 
 def _refuse_a_job_with_runs(runs, display, selector, rest, *, work, captured, scheduled=None):

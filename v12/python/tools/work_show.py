@@ -196,7 +196,7 @@ def main(argv):
         hold = scheduled.get("hold") or {}
         result["scheduled"] = dict(job_id=scheduled["job_id"], request_id=scheduled["request_id"],
                                    recorded_at=scheduled["recorded_at"], source_base=scheduled["request"]["source_base"],
-                                   reason=hold.get("message"), exits=hold.get("exits") or [])
+                                   reason=hold.get("message"), exits=hold.get("exits") or [], ids=hold.get("ids") or [])
     if nomination is None:
         result["admission"] = "not-selected"
     print(json.dumps(result, indent=2, sort_keys=True))

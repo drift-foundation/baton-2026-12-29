@@ -1049,9 +1049,12 @@ def observation(delivery):
                     _untrusted("provider invocation timing has reversed chronology")
                 if "exit_status" in fact:
                     from .failure_cause import EXIT_STATUS_RANGE, provider_exit_text
-                    status = fact["exit_status"]
-                    if end is None or type(status) is not int or not EXIT_STATUS_RANGE[0] <= status <= EXIT_STATUS_RANGE[1]:
+                    from ..provider_policy import exit_status
+                    # Job 0DG: the one recorded form (a signal as 128+N), whatever an older worker wrote.
+                    status = exit_status(fact["exit_status"])
+                    if end is None or status is None or status > EXIT_STATUS_RANGE[1]:
                         _untrusted("provider invocation exit status is not the integer of an ended process")
+                    fact = {**fact, "exit_status": status}
                     # Job 086 (D44): the first cause, readable before anything froze.
                     exited = provider_exit_text(status)
                 check_no_durable_secret(fact, what="provider invocation timing")

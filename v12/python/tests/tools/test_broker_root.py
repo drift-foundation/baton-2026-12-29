@@ -17,6 +17,8 @@ import json
 import os
 from pathlib import Path
 import shutil
+import shlex
+import subprocess
 import tempfile
 import threading
 import time
@@ -24,7 +26,7 @@ import unittest
 import urllib.error
 from unittest import mock
 
-from tools import broker_accounts, broker_custody, creation_ports, credential_broker, provider_checks, user_credentials
+from tools import broker_accounts, broker_custody, command_errors, creation_ports, credential_broker, instance_name, provider_checks, user_credentials
 
 ENDPOINT = "https://token.invalid/oauth/token"
 CLIENT = "fixture-client"
@@ -560,16 +562,13 @@ class SecondCopyGuard(_SharedRoot):
         os.rmdir(os.path.join(broken, "instance"))
         os.symlink("../current/instance", os.path.join(broken, "instance"))
         os.symlink("../current/config", os.path.join(broken, "config"))
-        opened = []
-        real_open = os.open
-        with mock.patch.object(os, "open", lambda path, *rest, **more: (opened.append(str(path)), real_open(path, *rest, **more))[1]):
-            faults = self.faults()
+        faults, opened = self.opened_during(self.faults)
         self.assertEqual(sorted((fault.kind, fault.path) for fault in faults),
                          sorted([("copy", copy), ("not followed", os.path.join(broken, "instance")),
                                  ("not followed", os.path.join(broken, "config"))]))
-        self.assertEqual([path for path in opened if "/broken/" in path and "/broken/deployment.json" not in path], [])
+        self.assertEqual([path for path in opened if path.startswith((os.path.join(broken, "instance") + "/", os.path.join(broken, "config") + "/"))], [])
         unread = [fault for fault in faults if fault.kind == "not followed"][0]
-        self.assertIn("was NOT scanned for copies", unread.detail)
+        self.assertIn("NOT read or scanned for copies", unread.detail)     # 06G r2: a link inside an instance, whatever it leads to
         self.assertNotIn("ln -s", unread.fix)            # rule B: no link names a directory by its path
         self.assertIn("rm -- " + os.path.join(broken, "config"), unread.fix)
         code, text = self.run_tool(broker_accounts, "--root", self.root, "check")
@@ -616,7 +615,8 @@ class SecondCopyGuard(_SharedRoot):
             "token_endpoint": ENDPOINT, "client_id": CLIENT}])
         (fault,) = self.faults()
         self.assertEqual((fault.kind, fault.path), ("second root", other))
-        self.assertIn(f'in {registry} set "broker_root": "{self.root}" and "path": "{self.source}", then rm -- {other}', fault.fix)
+        self.assertIn(f'in {registry} set "broker_root": "{self.root}" and "path": "{self.source}", then '
+                      + instance_name.removal(other, "file"), fault.fix)
         self.stale()
         refresher = credential_broker.HttpRefresher(opener=self.endpoint.open)
         code, text = self.run_tool(broker_accounts, "--root", self.root, "refresh", refresher=refresher, clock=self.clock)
@@ -664,7 +664,7 @@ class SecondCopyGuard(_SharedRoot):
         for place, fault in found.items():
             self.assertEqual(fault.kind, "copy")
             worker_home = place in copies[2:]
-            self.assertEqual(fault.fix, ("after the attempt has ended, " if worker_home else "") + f"rm -- {place}")
+            self.assertEqual(fault.fix, ("after the attempt has ended, " if worker_home else "") + instance_name.removal(place, "file"))
         self.assertIn("whether its attempt has ended is not recorded here", found[copies[2]].detail)
         self.assertIn("its attempt has ended (no open credential lifecycle)", found[copies[3]].detail)
         code, text = self.run_tool(broker_accounts, "--root", self.root, "check")
@@ -686,7 +686,7 @@ class SecondCopyGuard(_SharedRoot):
         self.assertIn("its attempt has ended", found["attempt-gone"].detail)
         self.assertIn("is not recorded here", found["attempt-odd"].detail)
         for fault in found.values():
-            self.assertTrue(fault.fix.startswith("after the attempt has ended, rm -- "), fault.fix)
+            self.assertEqual(fault.fix, "after the attempt has ended, " + instance_name.removal(fault.path, "file"))
 
     def test_a_plain_registry_entry_naming_a_login_is_a_second_refresher(self):
         loose = os.path.join(self.tmp, "elsewhere", "codex-loose", "auth.json")
@@ -697,10 +697,268 @@ class SecondCopyGuard(_SharedRoot):
         (fault,) = self.faults()
         self.assertEqual((fault.kind, fault.path), ("second root", loose))
         # 04S: the fix is the installed command, in an order that is not refused by this very fault.
-        self.assertTrue(fault.fix.startswith(f"remove that entry from {registry} and rm -- {loose}; then "
-                                             "`baton-v12-stack account add codex-loose --instance "
-                                             "<instance.json> --request-id <new-uuid>`"), fault.fix)
+        self.assertEqual(fault.fix, f"remove that entry from {registry} and {instance_name.removal(loose, 'file')}; then, to log "
+                         f"it in under {self.root} and register it brokered: " + command_errors.shown(
+                             ["account", "add", "codex-loose", "--instance", "<instance.json>", "--request-id", "<new-uuid>"]))
+        self.assertIn("`baton-v12-stack account add codex-loose --instance '<instance.json>' --request-id '<new-uuid>'`", fault.fix)
         self.assertNotIn("just ", fault.fix)
+
+    def opened_during(self, call):
+        """(what `call` returned, every path it opened, stat'ed, lstat'ed, listed, read as a link or resolved): the
+        one trace of what a scan touched (06G r1 D, item 5)."""
+        touched, patches = [], []
+        for owner, name in ((os, "open"), (os, "stat"), (os, "lstat"), (os, "readlink"), (os, "scandir"), (os, "listdir"),
+                            (os.path, "realpath")):
+            real = getattr(owner, name)
+            patches.append(mock.patch.object(owner, name, lambda path=".", *rest, _real=real, **more: (touched.append(str(path)), _real(path, *rest, **more))[1]))
+        with contextlib.ExitStack() as stack:
+            for one in patches:
+                stack.enter_context(one)
+            return call(), touched
+
+    def run_fix(self, fix, pgrep_exit, cwd):
+        """Run a printed fix under `sh` in `cwd` with a stand-in `pgrep` that exits `pgrep_exit` (no real search)."""
+        tools = os.path.join(self.tmp, "fake-bin")
+        os.makedirs(tools, exist_ok=True)
+        with open(os.path.join(tools, "pgrep"), "w") as stream:
+            stream.write("#!/bin/sh\nexit " + str(pgrep_exit) + "\n")
+        os.chmod(os.path.join(tools, "pgrep"), 0o755)
+        subprocess.run(["sh", "-c", fix], cwd=cwd, env={"PATH": tools + ":/usr/bin:/bin"}, check=False, timeout=30)
+
+    def test_06g_worker_recorded_paths_through_a_retired_link_are_not_read(self):
+        """06G (061 r4 item 10): a deployment's credential_sources, credential_home and provider_home_root, and a
+        login a registry names, that lead through `current` are reported as not followed and nothing behind them
+        is opened; the same locations by their real paths are scanned."""
+        self.instance("20261201T000000Z")
+        os.symlink("20261201T000000Z", os.path.join(self.instances, "current"))
+        state = os.path.join(self.tmp, "20261203T000000Z")
+        os.makedirs(state)
+        os.symlink("20261203T000000Z", os.path.join(self.tmp, "current"))
+        through = os.path.join(self.tmp, "current")
+        login = self.source_bytes().decode()
+        _private(os.path.join(state, "credentials", "credentials", "attempt-1", "codex"), login)
+        _private(os.path.join(state, "job-work", "h1", "codex", "auth.json"), login)
+        elsewhere = os.path.join(state, "codex-loose", "auth.json")
+        _private(elsewhere, login)
+        registry = os.path.join(state, "credential-sources.json")
+        _private(registry, json.dumps({"schema": user_credentials.SCHEMA, "sources": [
+            {"provider": "operator-file", "reference": "codex-c", "path": os.path.join(self.instances, "team-a", "..", "..", "current", "codex-loose", "auth.json")}]}))
+        self.instance("team-w", deployment={
+            "credential_sources": os.path.join(self.instances, "current", "..", "..", "current", "credential-sources.json"),
+            "credential_home": os.path.join(through, "credentials"), "provider_home_root": os.path.join(through, "job-work")})
+        faults, opened = self.opened_during(self.faults)
+        self.assertEqual(sorted((fault.kind, fault.path) for fault in faults),
+                         sorted([("not followed", os.path.join(self.instances, "current")), ("not followed", through)]))
+        self.assertEqual([path for path in opened if state in path or "/current/" in path], [])
+        for fault in faults:
+            self.assertIn("[ -L " + fault.path + " ] && rm -- " + fault.path, fault.fix)
+        # A registry recorded by its real path still names a login through `current`: that login is not read.
+        shutil.rmtree(os.path.join(self.instances, "team-w"))
+        self.instance("team-w", deployment={"credential_sources": registry})
+        faults, opened = self.opened_during(self.faults)
+        self.assertEqual([(fault.kind, fault.path) for fault in faults], [("not followed", through)])
+        self.assertNotIn(elsewhere, opened)
+        # By real paths the same homes are scanned.
+        shutil.rmtree(os.path.join(self.instances, "team-w"))
+        self.instance("team-w", deployment={"credential_home": os.path.join(state, "credentials"),
+                                            "provider_home_root": os.path.join(state, "job-work")})
+        self.assertEqual(sorted(fault.path for fault in self.faults()),
+                         sorted([os.path.join(state, "credentials", "credentials", "attempt-1", "codex"),
+                                 os.path.join(state, "job-work", "h1", "codex", "auth.json")]))
+
+    def test_06g_a_login_symlink_is_never_followed_and_its_target_never_named(self):
+        """06G (061 r4, data loss): `config/account/auth.json` behind a link, a `config/auth.json` link and links in
+        worker homes were resolved, and the fix said to delete the external login. Now no link there is followed:
+        each is reported, the login it names is never opened or printed, and the fix removes only the link."""
+        external = os.path.join(self.tmp, "home", ".codex", "auth.json")
+        _private(external, self.source_bytes().decode())
+        place = self.instance("team-l", deployment={"credential_home": os.path.join(self.tmp, "l-state"),
+                                                    "provider_home_root": os.path.join(self.tmp, "l-work")})
+        links = {os.path.join(place, "config", "auth.json"): external,
+                 os.path.join(place, "config", "account"): os.path.dirname(external),
+                 os.path.join(self.tmp, "l-state", "credentials", "attempt-1", "codex"): external,
+                 os.path.join(self.tmp, "l-work", "h1", "codex", "auth.json"): external}
+        for link, target in links.items():
+            os.makedirs(os.path.dirname(link), exist_ok=True)
+            os.symlink(target, link)
+        os.symlink(os.path.join(place, "missing.toml"), os.path.join(place, "config", "settings.toml"))   # not a login location
+        # r1 concern: a link among the other entries of an any-name level is no login location and no fault.
+        os.symlink(os.path.dirname(external), os.path.join(self.tmp, "l-state", "credentials", "attempt-2"))
+        os.symlink(os.path.dirname(external), os.path.join(self.tmp, "l-work", "h1", "tools"))
+        faults, opened = self.opened_during(self.faults)
+        self.assertEqual(sorted((fault.kind, fault.path) for fault in faults), sorted(("not followed", link) for link in links))
+        self.assertEqual([one for one in opened if one.startswith(os.path.dirname(external) + "/")], [])
+        for fault in faults:
+            self.assertNotIn(os.path.dirname(external), fault.fix)
+            self.assertNotIn(os.path.dirname(external), fault.detail)
+            self.assertIn("what it names was NOT read", fault.detail)
+        found = {fault.path: fault for fault in faults}
+        self.assertEqual(found[os.path.join(place, "config", "account")].fix.split(": ", 1)[1],
+                         instance_name.removal(os.path.join(place, "config", "account")))
+        login_link = os.path.join(place, "config", "auth.json")
+        self.assertEqual(found[login_link].fix.split(": ", 1)[1], instance_name.removal(login_link, "file link"))
+        self.run_fix(found[login_link].fix.split(": ", 1)[1], 1, self.tmp)
+        self.assertFalse(os.path.lexists(login_link))
+        self.assertTrue(os.path.isfile(external))                 # the login it named is untouched
+
+    def test_06g_r1_a_linked_config_or_account_directory_named_by_a_registry_is_never_read(self):
+        """06G r1 items 2, C-c, C-d/4: a registry entry naming `config/account/auth.json` through a linked account
+        directory, a linked `config`, and a `config/auth.json` link through `current` are each reported as not
+        followed; nothing below the external login's directory is touched and no fix names it."""
+        external = os.path.join(self.tmp, "home", ".codex", "auth.json")
+        _private(external, self.source_bytes().decode())
+        place = self.instance("team-e")
+        os.makedirs(os.path.join(place, "config"))
+        os.symlink(os.path.dirname(external), os.path.join(place, "config", "account"))
+        entry = os.path.join(place, "config", "account", "auth.json")
+        _private(os.path.join(place, "config", "credential-sources.json"), json.dumps({"schema": user_credentials.SCHEMA, "sources": [
+            {"provider": "operator-file", "reference": "codex-e", "path": entry},
+            {"provider": "operator-file", "reference": "codex-f", "path": entry, "format": "codex-oauth-broker",
+             "token_endpoint": ENDPOINT, "client_id": CLIENT}]}))
+        stamp = os.path.join(self.tmp, "stamp")
+        _private(os.path.join(stamp, "x", "auth.json"), self.source_bytes().decode())
+        os.symlink(stamp, os.path.join(self.tmp, "current"))
+        os.symlink(os.path.join(self.tmp, "current", "x", "auth.json"), os.path.join(place, "config", "auth.json"))
+        linked = self.instance("team-k")
+        os.symlink(os.path.dirname(external), os.path.join(linked, "config"))
+        faults, touched = self.opened_during(self.faults)
+        found = {fault.path: fault for fault in faults}
+        self.assertEqual(sorted(found), sorted([os.path.join(place, "config", "account"), os.path.join(place, "config", "auth.json"),
+                                                os.path.join(linked, "config")]))
+        self.assertEqual({fault.kind for fault in faults}, {"not followed"})
+        self.assertEqual([one for one in touched if one.startswith((os.path.dirname(external) + "/", stamp + "/"))], [])
+        for fault in faults:
+            self.assertNotIn(os.path.dirname(external), fault.fix + fault.detail)
+        login_link = os.path.join(place, "config", "auth.json")             # a login link stays a file link
+        self.assertEqual(found[login_link].fix.split(": ", 1)[1], instance_name.removal(login_link, "file link"))
+        self.assertNotIn("auth\\.json/", found[login_link].fix)
+
+    def test_06g_r1_a_registry_login_through_a_retired_link_is_not_resolved(self):
+        """06G r1 C-b, r2: a registry login outside the known locations whose leaf is a link through a timestamp link
+        is neither resolved nor read, and is reported as not followed, its fix naming the registry, never an `rm`."""
+        stamp = os.path.join(self.tmp, "stamp")
+        _private(os.path.join(stamp, "codex-old", "auth.json"), self.source_bytes().decode())
+        os.symlink(stamp, os.path.join(self.tmp, "20261205T000000Z"))
+        leaf = os.path.join(self.tmp, "elsewhere", "codex-old", "auth.json")
+        os.makedirs(os.path.dirname(leaf))
+        os.symlink(os.path.join(self.tmp, "20261205T000000Z", "codex-old", "auth.json"), leaf)
+        self.registry("team-b", sources=[{"provider": "operator-file", "reference": "codex-b", "path": leaf,
+                                          "format": "codex-oauth-broker", "token_endpoint": ENDPOINT, "client_id": CLIENT}])
+        faults, touched = self.opened_during(self.faults)
+        self.assertEqual([(fault.kind, fault.path) for fault in faults], [("not followed", leaf)])
+        self.assertEqual(faults[0].fix, f"in {self.registries['team-b']} name the login file itself, or remove that entry")
+        self.assertEqual([one for one in touched if one.startswith(stamp) or "20261205T000000Z" in one], [])
+
+    def test_06g_r2_one_rule_for_every_recorded_path(self):
+        """06G r2 (items 2, 5, C-c and the legacy-link concern): every path a record names takes one walk -- links
+        outside the instance directories (an aliased instances root, a project's name link) are followed, and no
+        link inside an instance directory is. So a registered login under an aliased root through a linked account,
+        and a worker's registry through a linked `config`, are not followed and nothing behind them is touched,
+        while a login named through a legacy project link is scanned at its real path and that link is kept."""
+        external = os.path.join(self.tmp, "home", ".codex")
+        _private(os.path.join(external, "auth.json"), self.source_bytes().decode())
+        _private(os.path.join(external, "credential-sources.json"), json.dumps({"schema": user_credentials.SCHEMA, "sources": [
+            {"provider": "operator-file", "reference": "codex-x", "path": os.path.join(external, "auth.json")}]}))
+        os.symlink(self.instances, os.path.join(self.tmp, "alias"))
+        place = self.instance("t")
+        os.makedirs(os.path.join(place, "config"))
+        os.symlink(external, os.path.join(place, "config", "account"))
+        aliased = os.path.join(self.tmp, "alias", "t", "config", "account", "auth.json")
+        self.registry("team-a", sources=[{"provider": "operator-file", "reference": "codex-a", "path": aliased}])
+        worker = self.instance("w", deployment={"credential_sources": os.path.join(self.instances, "w", "config", "credential-sources.json")})
+        os.symlink(external, os.path.join(worker, "config"))
+        with mock.patch.dict(os.environ, {broker_custody.INSTANCES_ROOT_ENV: os.path.join(self.tmp, "alias")}):
+            faults, touched = self.opened_during(self.faults)
+        self.assertEqual(sorted((fault.kind, fault.path) for fault in faults),
+                         [("not followed", os.path.join(place, "config", "account")), ("not followed", os.path.join(worker, "config"))])
+        self.assertEqual([one for one in touched if one.startswith(external + "/")], [])
+        for fault in faults:
+            self.assertNotIn(external, fault.fix + fault.detail)
+        # A project's name link is outside every instance directory: followed, scanned at the real path, kept.
+        shutil.rmtree(worker)
+        os.unlink(os.path.join(place, "config", "account"))
+        real = self.instance("20261201T000000Z")
+        os.symlink("20261201T000000Z", os.path.join(self.instances, "acme"))
+        copy = os.path.join(real, "config", "codex-x", "auth.json")
+        _private(copy, self.source_bytes().decode())
+        self.registry("team-a", sources=[{"provider": "operator-file", "reference": "codex-a",
+                                          "path": os.path.join(self.instances, "acme", "config", "codex-x", "auth.json")}])
+        (fault,) = self.faults()                    # one fault, whichever route met the copy first
+        self.assertEqual(fault.path, copy)
+        self.assertNotIn(os.path.join(self.instances, "acme"), fault.fix)
+        self.assertTrue(os.path.islink(os.path.join(self.instances, "acme")))
+
+    def test_06g_r1_instance_registries_never_reads_a_registry_behind_a_retired_link(self):
+        """06G r1 item 1: `instance_registries` (provider_checks, account) returned a worker's registry path as
+        recorded, and provider_checks opened `<storage>/current/registry.json`. It refuses now, naming the link."""
+        storage = os.path.join(self.tmp, "storage-20261201")
+        _private(os.path.join(storage, "registry.json"), open(self.registries["team-a"]).read())
+        os.symlink(storage, os.path.join(self.tmp, "current"))
+        place = self.instance("team-s", deployment={"credential_sources": os.path.join(self.tmp, "current", "registry.json")})
+        selector = os.path.join(place, "instance", "instance.json")
+        with open(selector, "w") as stream:
+            json.dump({"deployment": os.path.join(place, "instance", "deployment.json")}, stream)
+        with self.assertRaises(broker_custody.NotFollowed) as caught:
+            broker_custody.instance_registries(selector)
+        self.assertIn("not followed: " + os.path.join(self.tmp, "current") + ":", str(caught.exception))
+        (code, text), touched = self.opened_during(lambda: self.run_tool(provider_checks, "--instance", selector))
+        self.assertEqual(code, 2, text)
+        self.assertIn("broker root unavailable: not followed: " + os.path.join(self.tmp, "current"), text)
+        self.assertEqual([one for one in touched if one.startswith(storage) or one.startswith(os.path.join(self.tmp, "current") + "/")], [])
+        os.unlink(os.path.join(self.tmp, "current"))
+        with open(os.path.join(place, "instance", "deployment.json"), "w") as stream:
+            json.dump({"workers": [{"deployment": {"credential_sources": os.path.join(storage, "registry.json")}}]}, stream)
+        self.assertEqual(broker_custody.instance_registries(selector), [os.path.join(storage, "registry.json")])
+
+    def test_06g_every_printed_command_quotes_its_operands(self):
+        """06G (061 r4, security): credential paths went into `rm -- <path>` unquoted, so a space or a `$(...)` in
+        one changed the command. Each operand is one quoted word now, and running the fix removes that file only."""
+        odd = "odd dir $(touch PWNED) 'q';x"
+        place = self.instance("team-q")
+        copy = os.path.join(place, "config", odd, "auth.json")
+        _private(copy, self.source_bytes().decode())
+        loose = os.path.join(self.tmp, odd, "codex-loose", "auth.json")
+        _private(loose, self.source_bytes().decode())
+        _private(os.path.join(self.instances, "team-r", "config", "credential-sources.json"), json.dumps(
+            {"schema": user_credentials.SCHEMA, "sources": [{"provider": "operator-file", "reference": "codex-r", "path": loose}]}))
+        found = {fault.path: fault for fault in self.faults()}
+        self.assertEqual(sorted(found), sorted([copy, loose]))
+        self.assertEqual(found[copy].fix, instance_name.removal(copy, "file"))
+        removal = instance_name.removal(loose, "file")
+        self.assertIn(" and " + removal + "; then, ", found[loose].fix)
+        self.assertEqual(shlex.split(removal)[-2:], ["--", loose])
+        for target, fix in ((copy, found[copy].fix), (loose, removal)):
+            self.run_fix(fix, 1, self.tmp)
+            self.assertFalse(os.path.lexists(target))
+        self.assertFalse(os.path.lexists(os.path.join(self.tmp, "PWNED")))      # the `$(...)` never ran
+        self.assertTrue(os.path.isdir(os.path.join(place, "config", odd)))
+
+    def test_06g_every_removal_runs_only_after_a_search_found_no_user_and_while_it_is_unchanged(self):
+        """06G (061 r4, data loss): the not-followed fix was a bare `rm`. Every printed removal is now the guarded
+        one: nothing goes unless the process search ran and found none (exit 1), and a path replaced since by
+        something else (a copy by a link, a link by a directory) is left alone."""
+        broken = self.instance("broken")
+        os.symlink("../current/config", os.path.join(broken, "config"))
+        copy = os.path.join(self.instances, "team-g", "config", "auth.json")
+        self.instance("team-g")
+        _private(copy, self.source_bytes().decode())
+        found = {fault.path: fault for fault in self.faults()}
+        unread = found[os.path.join(broken, "config")].fix.split(": ", 1)[1]
+        self.assertEqual(unread, instance_name.removal(os.path.join(broken, "config")))
+        for code in (0, 2, 127):                                 # users listed, the search failed, no pgrep
+            self.run_fix(unread, code, self.tmp)
+            self.run_fix(found[copy].fix, code, self.tmp)
+            self.assertTrue(os.path.islink(os.path.join(broken, "config")))
+            self.assertTrue(os.path.isfile(copy))
+        os.unlink(copy)
+        os.symlink(self.source, copy)                            # replaced by a link to the shared login
+        self.run_fix(found[copy].fix, 1, self.tmp)
+        self.assertTrue(os.path.islink(copy))
+        self.assertTrue(os.path.isfile(self.source))
+        os.unlink(os.path.join(broken, "config"))
+        os.mkdir(os.path.join(broken, "config"))                 # replaced by a real directory
+        self.run_fix(unread, 1, self.tmp)
+        self.assertTrue(os.path.isdir(os.path.join(broken, "config")))
 
     def test_an_instance_whose_destination_holds_its_deployment_is_scanned(self):
         """04S: a release team's destination holds instance.json and deployment.json directly."""

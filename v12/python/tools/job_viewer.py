@@ -291,7 +291,8 @@ def run_row(document, job, observed):
         word, job_line = "PARKED", "Job: PARKED; " + work_views.PARKED_HINT
     words = (job_observation.closed_index_word(observed) if observed["closed_settled"]
              else word + " · " + observed["labelled_headline"] if word else observed["labelled_headline"])
-    detail = [line for line in (job_line, observed["headline_reason"]) if line]
+    # 0D5: the row's reason in its row form (`row_reason`); the whole reason, ids included, is in the Run's detail.
+    detail = [line for line in (job_line, job_observation.row_reason(observed)) if line]
     return {"display": (work or {}).get("display_id"), "words": words, "job_line": job_line, "detail": detail, "observed": observed}
 
 
@@ -477,6 +478,8 @@ def render_detail(snapshot, job_id, *, now, wall_now=None,
              # 04H: the Job's identity and full objective lead the Run facts.
              *(part for line in job_observation.job_identity_lines(snapshot.document, job)
                for part in job_observation.wrapped("  " + line, 100, "    ")),
+             # 04O: the Job's one prerequisite line, only when it has edges.
+             *(["  " + needs] if (needs := job_observation.run_prerequisite_line(work_views.works_by_id(snapshot.document), job)) else []),
              *(["  Job ID       " + display] if display else []),
              "  Run UUID     " + str(job.get("job_id")),
              "  binding      " + json.dumps(job.get("project_binding"), sort_keys=True),

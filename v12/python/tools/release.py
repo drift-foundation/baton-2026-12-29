@@ -33,7 +33,6 @@ import ast
 import datetime
 import functools
 import gzip
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -46,7 +45,7 @@ import sys
 import tarfile
 import tempfile
 
-from tools import build_stamp, instance, instance_name, release_label, worker_image_context, worker_image_install
+from tools import build_stamp, instance, instance_name, release_label, source_identity, worker_image_context, worker_image_install
 
 BUILD_SCHEMA = "baton.v12.staged-build/1"
 MANIFEST_SCHEMA = "baton.v12.release-manifest/1"
@@ -113,6 +112,7 @@ SHIPPED_DOCS = (
     ("v12/docs/effective_baton/choose-pool-capacity.md", "docs/effective_baton/choose-pool-capacity.md"),
     ("v12/docs/effective_baton/take-manual-control.md", "docs/effective_baton/take-manual-control.md"),
     ("v12/docs/effective_baton/finish-and-archive.md", "docs/effective_baton/finish-and-archive.md"),
+    ("v12/docs/effective_baton/stay-in-the-loop.md", "docs/effective_baton/stay-in-the-loop.md"),
     ("v12/README.md", "docs/README.md"),
     ("v12/docs/BROKER-ACCOUNTS.md", "docs/BROKER-ACCOUNTS.md"),
     # 06C: the Job export file's page and its JSON Schema, for a team writing an importer.
@@ -164,11 +164,6 @@ def _now():
 
 def _stamp(now):
     return now.strftime("%Y%m%dT%H%M%SZ")
-
-
-def _sha256(path):
-    with open(path, "rb") as source:
-        return hashlib.file_digest(source, "sha256").hexdigest()
 
 
 def _write_json(path, value):
@@ -255,8 +250,7 @@ def _commit(repository, sha, run=_run):
 def _version_at(repository, commit, run=_run):
     """07J: the release version is v12/python/VERSION in the commit being released (`build_stamp.one_line`);
     a missing, malformed or rc one refuses, naming the fix."""
-    raw = _git(repository, "show", commit + ":" + build_stamp.VERSION_FILE, run=run, exact=True)
-    held = build_stamp.one_line(raw)
+    raw, held = build_stamp.committed(lambda spec: _git(repository, "show", spec, run=run, exact=True), commit)
     if held is None or not NEW.fullmatch(held):
         said = ("has no " + build_stamp.VERSION_FILE if raw is None else "has " + build_stamp.VERSION_FILE + " "
                 + repr(raw) + ", which is not one line " + SCHEME + (" (a new release is numeric; there are no more "
@@ -290,7 +284,7 @@ def declared(checkout):
 
 
 def _sums(directory, names):
-    lines = ["%s  %s\n" % (_sha256(Path(directory) / name), name) for name in sorted(names)]
+    lines = ["%s  %s\n" % (source_identity.digest_file(Path(directory) / name), name) for name in sorted(names)]
     (Path(directory) / "SHA256SUMS").write_text("".join(lines))
 
 
@@ -307,7 +301,7 @@ def verify_sums(directory):
         if not name or "/" in name or name.startswith("."):
             raise ReleaseRefusal(str(directory / "SHA256SUMS") + " has a malformed line " + repr(line))
         place = directory / name
-        if not place.is_file() or _sha256(place) != digest:
+        if not place.is_file() or source_identity.digest_file(place) != digest:
             raise ReleaseRefusal(
                 str(place) + " does not match its SHA256SUMS entry; the copy is damaged. Rebuild it with "
                 "the command that made it (" + _just("build", _fill("<sha>")) + ", or " + _just("release")
@@ -398,7 +392,7 @@ def ship_docs(checkout, into, shipped=None):
             text = LINK.sub(moved, text)
         (into / place).parent.mkdir(parents=True, exist_ok=True)
         (into / place).write_text(text)
-        written[place] = _sha256(into / place)
+        written[place] = source_identity.digest_file(into / place)
     return written
 
 
@@ -599,7 +593,7 @@ def verify_staged(directory):
         raise ReleaseRefusal(str(directory / "distro") + " no longer digests as BUILD.json records; it was "
                              "changed after the build. Rebuild commit " + str(record.get("commit")) + " with `" + _just("build", _fill("<sha>")) + "`.")
     for place, digest in (record.get("docs") or {}).items():
-        if not (directory / place).is_file() or _sha256(directory / place) != digest:
+        if not (directory / place).is_file() or source_identity.digest_file(directory / place) != digest:
             raise ReleaseRefusal(str(directory / place) + " is not the page BUILD.json records; it was changed after "
                                  "the build. Rebuild commit " + str(record.get("commit")) + " with `" + _just("build", _fill("<sha>")) + "`.")
     if record.get("worker_context") is not None:
@@ -694,7 +688,7 @@ def _module_of_id(module, test_id):
 def _source(path):
     held = _read_json(path, "source identity")
     return {"head": held.get("head"), "changed_count": held.get("changed_count"),
-            "content_digest": held.get("content_digest"), "file": str(path), "sha256": _sha256(path)}
+            "content_digest": held.get("content_digest"), "file": str(path), "sha256": source_identity.digest_file(path)}
 
 
 def _group_rows(module, ledger, optional):
@@ -777,8 +771,8 @@ def record_evidence(log, checkout, *, base, stream, output=None, run=_run, now=_
              and all(groups.get(g, {}).get("passed_group") for g in required))
     document = {"schema": EVIDENCE_SCHEMA, "tree": tree, "commit": ran, "checkout": str(checkout),
                 "recorded_at": now().isoformat(timespec="seconds"),
-                "log": {"file": str(log), "sha256": _sha256(log)},
-                "summary": {"file": str(summary), "sha256": _sha256(summary)},
+                "log": {"file": str(log), "sha256": source_identity.digest_file(log)},
+                "summary": {"file": str(summary), "sha256": source_identity.digest_file(summary)},
                 "source_before": identity_before, "source_after": identity_after,
                 "exit": int(finished.group(1)) if finished else None, "ledger_ok": ledger.get("ok") is True,
                 "required_groups": required, "groups": groups,
@@ -822,7 +816,7 @@ def check_evidence(path, tree, commit=None, groups=None):
     for name in ("log", "summary", "source_before", "source_after"):
         entry = held.get(name) or {}
         place = entry.get("file")
-        if not place or not Path(place).is_file() or _sha256(place) != entry.get("sha256"):
+        if not place or not Path(place).is_file() or source_identity.digest_file(place) != entry.get("sha256"):
             raise ReleaseRefusal(str(path) + " names the " + name + " file " + str(place) + ", which is missing or "
                                  "changed since it was recorded; " + fix)
     return held
@@ -1018,13 +1012,13 @@ def release(*, base, repository, stream, run=_run, retest=False, images=True, no
         shutil.copyfile(evidence_path, assembling / "evidence.json")
         manifest = {
             "schema": MANIFEST_SCHEMA, "version": version, "commit": commit, "tree": tree, "platform": PLATFORM,
-            "archive": archive, "archive_sha256": _sha256(assembling / archive),
+            "archive": archive, "archive_sha256": source_identity.digest_file(assembling / archive),
             "staged_build": build_id,
             "runtime": {"files": runtime["files"], "digest": runtime["digest"]},
             "identity": {"release": version, "version": (record.get("identity") or {}).get("version"),
                          "build_stamp": stamp},
             "certifying_evidence": {
-                "file": "evidence.json", "sha256": _sha256(assembling / "evidence.json"), "tree": proof["tree"],
+                "file": "evidence.json", "sha256": source_identity.digest_file(assembling / "evidence.json"), "tree": proof["tree"],
                 "recorded_at": proof.get("recorded_at"), "groups": {
                     g: proof["groups"][g] for g in proof["required_groups"]},
                 "log": proof["log"], "summary": proof["summary"], "source_before": proof["source_before"],
@@ -1184,7 +1178,7 @@ def _target(base, chosen):
         verify_sums(directory)
         held = _read_json(directory / "MANIFEST.json", "release manifest")
         if held.get("schema") != MANIFEST_SCHEMA or held.get("version") != chosen \
-                or _sha256(directory / held["archive"]) != held.get("archive_sha256"):
+                or source_identity.digest_file(directory / held["archive"]) != held.get("archive_sha256"):
             raise ReleaseRefusal(str(directory) + " is not a consistent release; re-release it into a fresh root: "
                                  "BATON_RELEASE_ROOT=<fresh root> " + _just("release") + " with main at "
                                  + str(held.get("commit")))
@@ -1476,6 +1470,7 @@ def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None, rea
               + "; the stack stays stopped until it is finished", file=stream)
     elif document["runtime"]["digest"] == target["runtime"]["digest"]:
         print("unchanged " + str(place.parent) + " already runs " + target["label"], file=stream)
+        _login_notice(place, stream)
         return 0
     stores = store_versions(document)
     verdict, detail = compatibility(stores, target["serves"])
@@ -1610,7 +1605,16 @@ def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None, rea
     # way this deploy went (a rollback to a runtime older than 01L S6e too).
     bootstrap.rewrite_justfile(instance.layout(installed["destination"]), said, stream)
     print("deployed " + target["label"] + " (" + target["commit"][:8] + ") to " + str(place.parent), file=stream)
+    _login_notice(place, stream)
     return 0
+
+
+def _login_notice(place, stream):
+    """0CO (owner 2026-12-25): a pool already sharing a login keeps serving; every deploy that ends with the instance
+    on its target says so with the split steps (`pool_apply.login_notice`), whether it upgraded or found it current."""
+    from tools import pool_apply
+    for line in pool_apply.login_notice(str(place)):
+        print(line, file=stream)
 
 
 def set_channel(chosen_instance, channel, *, stream, environ=None):

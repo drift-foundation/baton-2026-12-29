@@ -45,7 +45,7 @@ from baton_v12.job_manager import JobStore, job_archive, job_signature, submissi
 from baton_v12.job_manager.reading import read_status  # noqa: E402
 from baton_v12.worker_manager import ControlStore  # noqa: E402
 from tests.job_manager import fixtures  # noqa: E402
-from tools import instance, job_store_conversion as conversion, stack, stack_command  # noqa: E402
+from tools import instance, job_store_conversion as conversion, source_identity, stack, stack_command  # noqa: E402
 
 UUID = "0" * 31 + "a"
 SETTLED_AT = "2026-12-03T00:00:00.000Z"
@@ -342,13 +342,13 @@ class AWalLeftByACleanStopIsFolded(Fixture):
             holder.execute("SELECT count(*) FROM operations").fetchall()
             inode = ":" + str(os.stat(self.store_path).st_ino) + " "
             self.assertTrue([one for one in mine() if inode in one], mine())
-            conversion._sha256(self.store_path)
+            source_identity.digest_file(self.store_path)
             self.assertFalse([one for one in mine() if inode in one], "a checksum read dropped the in-process holder's lock on the file")
         finally:
             holder.close()
         # The same holder in a child process keeps its lock through the same read.
         with self.held_by_another_process(self.store_path, "operations") as child, self.host_locks():
-            conversion._sha256(self.store_path)
+            source_identity.digest_file(self.store_path)
             self.assertEqual([one.split(" (")[0] for one in conversion._holders(self.store_path)], ["pid " + str(child)])
 
 
@@ -618,7 +618,7 @@ class AuthorityCutover(Fixture):
         with authority_conversion._selected(self.places["instance"]) as (document, paths):
             self.assertEqual(writer_state(), "locked")
             authority_conversion._files(paths["store"])
-            conversion._sha256(paths["store"])
+            source_identity.digest_file(paths["store"])
             conversion._fsync(paths["store"])
             self.assertEqual(writer_state(), "locked")
         self.assertEqual(writer_state(), "free")

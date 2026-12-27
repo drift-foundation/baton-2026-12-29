@@ -40,6 +40,22 @@ def execution_state(store):
     return dict(open=current if current and current["action"] == "prepare-stop" else None, history=history)
 
 
+# 0CT: the journal kinds under which an epoch control's request id records its epoch (its request, then its
+# receipt under the bare id), so a replay without --epoch acts on its own epoch.
+EPOCH_REQUESTS = {"lossless-stop": ("instance.lossless-stop-request:",), "resume-execution": ("instance.execution-resume-request:",),
+                  "resume-admissions": ()}
+
+
+def recorded_epoch(store, verb, operation_id):
+    """0CT: the epoch request id `operation_id` of control `verb` already recorded (a replay), else None."""
+    from .cost_tier import committed_result
+    for operation in [prefix + operation_id for prefix in EPOCH_REQUESTS[verb]] + [operation_id]:
+        result = committed_result(store, operation)
+        if type(result) is dict and type(result.get("epoch")) is int:
+            return result["epoch"]
+    return None
+
+
 def require_execution(store):
     held = execution_state(store)["open"]
     if held is not None:

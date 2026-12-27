@@ -76,6 +76,10 @@ def execute(command, selector_path, *, job_id, reason=None, clock=None):
         reader = opened.enter_context(JobStore.open_readonly(
             selector["job_store"], authority_uuid=selector["authority_uuid"],
             incarnation="cancellation-reader", clock=clock))
+        unstarted = _unstarted(reader, job_id)
+        if unstarted is not None:
+            opened.close()
+            return _withdrawn(command, selector, selector_path, job_id, unstarted, reason, clock, binding)
         if submission.job_of(reader, job_id) is None:
             _refuse("cancellation Job does not exist in this instance")
         jobs = reader
@@ -96,6 +100,43 @@ def execute(command, selector_path, *, job_id, reason=None, clock=None):
     answer = {"schema": SCHEMA, "command": command, "binding": binding, "job_id": job_id, "request": request}
     answer.update(_read(selector, job_id, clock, configuration, selector_path))
     return answer
+
+
+def _unstarted(reader, run):
+    """0CW: Run RUN's creation request while the Run store holds no Job for it (a `--source-base ready` first Run
+    waiting to take its base, or one a refusal or withdrawal answered), else None."""
+    from baton_v12.job_manager import creation_requests, stage_roles
+    held = creation_requests.retained_request(reader, run)
+    return None if held is None or held["status"]["state"] == "created" or stage_roles.holds(reader, run) else held
+
+
+def _withdrawn(command, selector, selector_path, run, held, reason, clock, binding):
+    """0CW: `job cancel` of a first Run that has not started WITHDRAWS it (`start_work.withdraw`): never a refusal
+    calling the Run a Job. `job cancel-status` says it has not started, its exits reading the Job and withdrawing it."""
+    from baton_v12 import exits
+    from baton_v12.job_manager import job_words
+    from tools import start_work
+    if "capture" not in held["request"]:
+        # Review r1: a `job create --schedule` request names no captured Job to return to PARKED; it is the manager's.
+        from baton_v12 import command_line
+        from baton_v12.job_manager.job_archive import STEPS
+        raise exits.refusal("refused", "precondition", "Run " + run + " is a `job create --schedule` creation request ("
+                            + held["status"]["state"] + ") that has not created its Job yet, so there is nothing to cancel; "
+                            "a serving manager performs a pending one", [job_words.word_exit(
+                                "status", command_line.filled(STEPS["status"], instance=selector_path), "read the instance's Jobs")])
+    if command == "cancel-job":
+        if reason is None or not str(reason).strip():
+            _refuse("cancel-job carries the operator's own --reason")
+        withdrawn = start_work.withdraw(selector, selector_path, run, reason=reason, clock=clock)
+        if withdrawn is not None:
+            return dict(withdrawn, command=command, binding=binding, job_id=run)
+        return execute(command, selector_path, job_id=run, reason=reason, clock=clock)  # the creation won the race
+    job = held["request"]["capture"]["work_id"]
+    raise exits.refusal("refused", "precondition", "Run " + run + " has not started (its creation request is "
+                        + held["status"]["state"] + "), so it has no cancellation to report",
+                        [start_work.status_exit(job, selector_path),
+                         job_words.word_exit("cancel", job_words.cancel_run(job, run, selector_path, reason="<reason>"),
+                                             "withdraw Run " + run + ": the Job is PARKED again")])
 
 
 def _read(selector, job_id, clock, configuration, selector_path):

@@ -4145,6 +4145,9 @@ DELEGATED = {
         ("oci.py:_engine", "caller:engine"),
     ("caller", "oci.py:inspect_vector", "engine"):
         ("oci.py:_engine", "caller:engine"),
+    # 0DR: the serving loop's container digest (`SweepGate`), owned the same way.
+    ("caller", "oci.py:state_vector", "engine"):
+        ("oci.py:_engine", "caller:engine"),
     ("caller", "oci.py:destroy_vector", "engine"):
         ("oci.py:_engine", "caller:engine"),
     # W285463: the deferred activation's two readers, owned by the same private
@@ -6277,6 +6280,7 @@ class BoundaryCase(unittest.TestCase):
                                         labels=dict(self.OCI_LABELS)),
             f"{A}:inspect_vector":
                 lambda: oci.inspect_vector(SURROGATE, runtime_id="r-1"),
+            f"{A}:state_vector": lambda: oci.state_vector(SURROGATE, authority_uuid="a" * 32),
             f"{A}:destroy_vector":
                 lambda: oci.destroy_vector(SURROGATE, runtime_id="r-1"),
             f"{A}:OciAdapter.__init__": self.adapter(engine=SURROGATE),
@@ -6294,6 +6298,9 @@ class BoundaryCase(unittest.TestCase):
                  lambda: oci.destroy_vector("docker", runtime_id=SURROGATE))):
             found[(at(site, "runtime_id"), "a runtime id")] = (
                 "a runtime id", drive)
+        # 0DR: the serving gate's listing names this instance's Authority.
+        found[(at(f"{A}:state_vector", "authority_uuid"), "an authority uuid")] = (
+            "an authority uuid", lambda: oci.state_vector("docker", authority_uuid=SURROGATE))
         found[(at(f"{A}:OciAdapter.observe", "runtime_id"),
                "a runtime id")] = (
             "a runtime id", self.seam("observe", SURROGATE))

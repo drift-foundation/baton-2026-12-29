@@ -29,7 +29,7 @@ a Work already bound as this document binds it is left alone; a Work bound
 DIFFERENTLY is refused rather than rewritten, because a Job's line and target
 are not something a setup command may quietly move.
 """
-from tools import command_errors
+from tools import command_errors, source_identity
 import argparse
 import contextlib
 import json
@@ -3282,24 +3282,6 @@ class _UnprovenRemoval(Exception):
     """
 
 
-def _digest_of_file(place):
-    """The content digest of one ordinary file, read no-follow and bounded by
-    nothing but the file: it is a file this attempt wrote."""
-    import hashlib
-
-    held = hashlib.sha256()
-    handle = os.open(place, os.O_RDONLY | os.O_CLOEXEC)
-    try:
-        while True:
-            block = os.read(handle, 1 << 20)
-            if not block:
-                break
-            held.update(block)
-    finally:
-        os.close(handle)
-    return held.hexdigest()
-
-
 def _remove_if_still_ours(place, identity, what):
     """Remove `place` only while it IS the thing this attempt made.
 
@@ -3330,7 +3312,7 @@ def _remove_if_still_ours(place, identity, what):
     carried = getattr(identity, "digest", None)
     if carried is not None:
         try:
-            now = _digest_of_file('/proc/self/fd/'
+            now = source_identity.digest_file('/proc/self/fd/'
                                   + str(identity.handle))
         except OSError as failure:
             return ("left " + place + " alone: this attempt made the " + what

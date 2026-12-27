@@ -195,6 +195,9 @@ waiting counts again. M4 shows it ("Seeing the mail").
 
 ## Seeing the mail
 
+A copilot keeps one `status --until-change` wait running and answers on the Job a message arrived on: [Stay in the
+loop](effective_baton/stay-in-the-loop.md).
+
 Every Job's mail is counted from its records by one function (`mail.counts`): **total** is every mail post of its
 `mail-*` threads, in and out; **new** is the messages for us (incoming and not read yet: no reply of ours answers
 them and they are not marked read, whether or not the thread is closed; and every reply we owe). The status

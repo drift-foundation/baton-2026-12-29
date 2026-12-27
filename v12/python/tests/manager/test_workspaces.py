@@ -33,6 +33,8 @@ import json
 import os
 import pathlib
 import signal
+import sys
+import tarfile
 import tempfile
 import unittest
 from unittest import mock
@@ -3479,3 +3481,31 @@ class IgnoredPathsAreNeitherWalkedCountedNorCopied(unittest.TestCase):
         self.assertEqual(len(notes), 1)
         with open(os.path.join(evidence, notes[0])) as note:
             self.assertIn("byte ceiling", note.read())
+
+    def test_a_git_deeper_than_the_recursion_limit_is_archived_whole(self):
+        """09B: a worker-made `.git` deeper than Python's recursion limit (the
+        proofs do not walk an uncounted subtree past the depth ceiling) is
+        archived without recursion, and the turn's files are captured."""
+        levels = sys.getrecursionlimit() + 500
+        place = os.path.join(self.line, ".git", "deep")
+        os.mkdir(place)
+        # `os.makedirs` recurses per missing parent: one level at a time.
+        for _ in range(levels):
+            place = os.path.join(place, "d")
+            os.mkdir(place)
+        self.write(place, "bottom", "b\n")
+        self.write(self.line, "src/new.py", "print('n')\n")
+        self.prove()
+        self.integrity()
+        self.capture()
+        self.assertIn("src/new.py", self.committed())
+        evidence = os.path.join(os.path.dirname(self.repository), "worker-git")
+        kept = os.listdir(evidence)
+        self.assertEqual([one for one in kept if one.endswith(".incomplete")], [])
+        self.assertEqual(len(kept), 1)
+        with tarfile.open(os.path.join(evidence, kept[0])) as archive:
+            names = archive.getnames()
+        bottom = "/".join([".git", "deep"] + ["d"] * levels + ["bottom"])
+        self.assertIn(bottom, names)
+        self.assertIn(".git/HEAD", names)
+        self.assertEqual(names[0], ".git")

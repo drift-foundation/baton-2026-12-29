@@ -6,6 +6,7 @@ ready observation remains safe. Pending removals are serialized with allocation.
 """
 
 from ..records import read_rows
+from ..status_words import RECEIPT_UNAVAILABLE, job_named  # 04O: the one spelling
 import json
 import sqlite3
 from dataclasses import asdict
@@ -98,7 +99,7 @@ def _evaluated(store, authority, work_id):
             done = successful_done.receipt_of(store, job_id)
             if done is None or done['receipt'] != runs['done_receipt']:
                 done = None
-                reason = 'satisfying Run receipt unavailable'
+                reason = RECEIPT_UNAVAILABLE
             else:
                 reason = 'DONE'
         elif runs['selected_job_id'] is not None:
@@ -116,7 +117,9 @@ def _evaluated(store, authority, work_id):
             # 0B2 review r1: scheduled `--source-base ready` while a manager serves -- recorded, not yet nominated.
             reason = _not_started(store, authority, edge['requires']) or reason
         details.append(dict(edge_id=edge['edge_id'], work_id=edge['requires'], display_id=shown_id(authority, edge['requires']),
-                            job_id=job_id, done=done, reason=reason))
+                            job_id=job_id, done=done, reason=reason,
+                            # 04O review r2: the prerequisite's own Job status, read here whatever a view's filter shows.
+                            status=authority.project_work(edge['requires']).get('status')))
     return graph, details
 
 
@@ -144,7 +147,7 @@ _NOT_STARTED = (NOT_STARTED, NOT_STARTED_BASE, NOT_STARTED_PENDING)
 def shown_id(authority, work_id):
     """0B2: how a Job is named to the team: its display id; one that has none says so (never the raw Work id as if
     it were its name)."""
-    return authority.work_display_id(work_id) or 'Job ' + work_id[-8:] + ' (no display id)'
+    return job_named(authority.work_display_id(work_id), work_id)
 
 
 def _not_started(store, authority, work_id):

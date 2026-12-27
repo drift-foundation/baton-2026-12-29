@@ -83,6 +83,17 @@ test-all LOG JOBS='':
 	if [[ -n "$LOG" ]]; then LOG="$(baton_full "$LOG")"; fi
 	exec just --justfile {{quote(justfile_directory())}}/python/justfile test-all "$LOG" "$2"
 
+# Build the engine test images from this checkout and print the environment lines test-all and release need (python/TESTING.md); GROUP is the dedicated workspace group.
+[positional-arguments]
+engine-images GROUP="baton-workspace":
+	#!/usr/bin/env bash
+	set -euo pipefail
+	. {{quote(justfile_directory())}}/python/tools/typed-paths.bash {{quote(invocation_directory())}}
+	# 04P: stdout is ONLY the `export` lines, so it can be saved and sourced; progress and refusals go to stderr.
+	cd {{quote(justfile_directory())}}/python
+	PREPARED="$(python3 -m tools.environment interpreter)"
+	exec env PYTHONPATH=src:. "$PREPARED" -m tools.engine_images --group "$1"
+
 # Persistent v12 stack
 #
 # One-time setup and the four environment variables these need are in

@@ -42,14 +42,39 @@ Prerequisites by what you run:
 | `just`, `git` | tools groups | tests that drive them resolve them on `PATH` |
 | Docker daemon reachable by this user | `manager-engine` group, supervised group | engine fixtures ask the daemon; a required engine gate FAILS when it cannot run, it does not skip |
 | a built bundle (`just build` from `v12/`) | `tools-packaged` group | `test-all` builds one unless `BATON_V12_STACK_DISTRO` names one, and sets `BATON_V12_STACK_PACKAGING_REQUIRED=1` so absence fails |
-| `BATON_W32577_IMAGE_DIGEST=sha256:…` the reviewed, preloaded reference-worker image | supervised group, `test-all` | refused when unset |
-| `BATON_V12_INITIAL_ACCESS_ENGINE=1`, `BATON_V12_PRIVATE_LINE_IMAGE=sha256:…`, `BATON_V12_WORKSPACE_GROUP=<gid>` | the four initial-access engine cases (`tests.manager.test_private_line_access_engine`) | the cases skip when the first is unset and assert the other two; they are REQUIRED coverage, so a skip there fails an accounted run |
+| `BATON_W32577_IMAGE_DIGEST=sha256:…` the reference-worker image (`worker/Dockerfile`), printed by `just engine-images` | supervised group, `test-all` | `test-all` refuses when unset |
+| `BATON_V12_INITIAL_ACCESS_ENGINE=1`, `BATON_V12_PRIVATE_LINE_IMAGE=sha256:…` (`tests/fixtures/engine-images/Dockerfile.private-line`), `BATON_V12_WORKSPACE_GROUP=<gid>`, printed by `just engine-images` | the four initial-access engine cases (`tests.manager.test_private_line_access_engine`) | `test-all` refuses when any is unset; run alone, the cases fail when the first is unset and assert the other two |
 | real (non-tmpfs) storage | workspace fixtures | `BATON_V12_DISK_ROOT` names it; otherwise `$TMPDIR`, then `/var/tmp` are tried; enclosing Git repositories refuse |
 
-Limitation: `test-all` does not set the initial-access variables for you. Until
-the operator-prepared image and workspace group exist, an accounted full run
-reports those four cases as required skips and fails; that is the intended
-truthful outcome, not a harness bug.
+The engine test images and the workspace group come from this checkout (Job 04P).
+From `v12/`, once per machine and again whenever a recipe or its pinned base changes:
+
+```sh
+just engine-images                              # or: just engine-images <group name or gid>
+. ~/.local/state/baton-v12-engine-images.env    # the file it names; in every shell that runs test-all or release
+```
+
+It checks the workspace group first (default `baton-workspace`: a dedicated
+group, not root's and not your primary group, that this login holds) and refuses
+with the exact `groupadd`/`usermod` commands when it is missing or not yet held;
+it never creates or changes a group itself. Then it builds both recipes with the
+one reproducible build, `tools/worker_image.py` (the base pinned by digest and
+pulled by it when absent, `--no-cache`, build clock and builder receipts
+normalized out; the private-line image's `git` comes from one pinned
+snapshot.debian.org instant, every package version locked in
+`tests/fixtures/engine-images/private-line.apt.lock`; the build refuses when apt
+would resolve another set), and prints exactly the four `export` lines on stdout.
+It writes the same lines, mode 0600, to the prepared environment's default state
+directory (`$XDG_STATE_HOME/baton-v12-engine-images.env`, else under
+`~/.local/state`; never beside a moved `BATON_V12_VENV`), never inside the
+checkout, which `just release` requires clean; progress and the next commands go
+to stderr. `test-all` refuses up front while any of the four is unset, carrying
+the commands to run (the file to source only when this login wrote it and nobody
+else can write it). Two builds of one checkout reach one digest when
+the fetched upstream bytes are the same, which the pins are there to make true;
+a digest that moves anyway is a different artefact, never normalized away. The
+builds themselves are proved only against a real engine; the composition is
+`tests.tools.test_release` (`TheEngineImages*`).
 
 ## 3. The three entries
 
@@ -72,8 +97,9 @@ just test
 # Optional log path (a relative one is resolved where you typed the command) and worker limit:
 just test /abs/path/evidence/test-all.log 16
 # Explicit log-oriented entry, using the same runner:
-BATON_W32577_IMAGE_DIGEST=sha256:… just test-all /abs/path/evidence/test-all.log
-BATON_W32577_IMAGE_DIGEST=sha256:… just test-all /abs/path/evidence/test-all.log 16
+# (after sourcing the `just engine-images` lines, section 2)
+just test-all /abs/path/evidence/test-all.log
+just test-all /abs/path/evidence/test-all.log 16
 ```
 
 The optional third `test-group` operand writes the runner's exact JSON ledger;
@@ -624,6 +650,9 @@ has one parallel registry entry. See [WORKER-RESOURCE-CAPS.md](WORKER-RESOURCE-C
 for configuration, compatibility and installed-pool rollout.
 
 ### Work carry design audit
+
+Historical: carry is superseded by D46 (DESIGN *Redoing work on a newer base*);
+the audit is kept until its retirement is selected separately.
 
 `sh v12/python/verify-work-carry-design.sh` is a static audit of
 [`WORK-CARRY.md`](../docs/WORK-CARRY.md), using the worker's Python standard library.

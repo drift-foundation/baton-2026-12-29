@@ -901,10 +901,12 @@ class JobFinish(JobArchiveCase):
     host_run = HostJobArchive.host_run
     satisfied_elsewhere = HostJobArchive.satisfied_elsewhere
 
-    def git(self, repo, *args):
+    def git(self, repo, *args, extra=None):
+        """The test's own Git; `extra` (07B) adds environment, e.g. a private GIT_INDEX_FILE."""
         import subprocess
         env = dict(os.environ, GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="f@example.invalid",
-                   GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="f@example.invalid", GIT_CONFIG_NOSYSTEM="1")
+                   GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="f@example.invalid", GIT_CONFIG_NOSYSTEM="1",
+                   **(extra or {}))
         return subprocess.run(["git", "-C", str(repo), *args], env=env, check=True, capture_output=True, text=True).stdout.strip()
 
     def land(self, subject, name="fix.txt", data="fixed\n"):
@@ -1070,9 +1072,11 @@ class JobFinish(JobArchiveCase):
         self.assertEqual((answer["result"], answer["archived"]), ("already closed", True))
         self.assert_archived()
 
-    def candidate(self, subject, rename=False):
+    def candidate(self, subject, rename=False, artifacts=None):
         """A Run with an accepted candidate (simulated readers) and its bytes landed on main.
-        07A: `rename` also moves a file in the candidate, so Git's default diff detects a rename."""
+        07A: `rename` also moves a file in the candidate, so Git's default diff detects a rename.
+        07B: `artifacts` (a directory for the effect script) also adds the Git-artifact fixture project's files
+        (`tests.git_artifacts`), committed as their bytes; `self.artifacts` then holds them."""
         import shutil
         from unittest import mock
         from baton_v12.checkpoint_profiles import GIT_PROFILE
@@ -1094,7 +1098,13 @@ class JobFinish(JobArchiveCase):
         if rename:
             self.git(line, "mv", "moved-from.txt", "moved-to.txt")
         Path(line, "reviewed.txt").write_text("reviewed bytes\n")
-        self.git(line, "add", "-A")
+        from baton_v12 import host_git
+        if artifacts:
+            from tests import git_artifacts
+            self.artifacts = git_artifacts.plant(str(line), os.path.join(artifacts, "effect"), os.path.join(artifacts, "victim"),
+                                                 gits=False)
+            paths = sorted(paths + list(self.artifacts))
+        self.git(line, "--attr-source=" + host_git.EMPTY_TREE["sha1"], "add", "-A")
         self.git(line, "commit", "-qm", "candidate")
         head = self.git(line, "rev-parse", "HEAD")
         self.git(line, "update-ref", "refs/checkpoints/reviewed", head)
@@ -1117,6 +1127,9 @@ class JobFinish(JobArchiveCase):
         decided = json.loads(self.cmd("decisions")[1])
         self.assertEqual(decided["owner_action"], "integration-due")
         self.assertEqual(decided["run"]["accepted_candidate"], head)
+        # 0D5: `job decisions` names the accepted candidate's checkpoint too, whole (the index rows name neither).
+        self.assertEqual(decided["run"]["accepted_checkpoint"], "checkpoint-a")
+        self.assertIn("has accepted candidate " + head + " on checkpoint-a", decided["due"])
         # 08A (PushCoin D52): the hint names the proven order -- candidate diff, one commit, record-integration with
         # this candidate, then finish -- each as a command rendered from its argv.
         due = decided["due"]
@@ -1714,6 +1727,31 @@ class JobFinish(JobArchiveCase):
                 self.assertEqual(code, 0, err)
                 self.assertEqual(target.read_bytes(), expected)
 
+    def test_a_candidate_full_of_git_artifacts_exports_its_exact_bytes(self):
+        """07B: a candidate holding a bare repository's files, `.gitmodules`, a `.gitattributes` naming filter, diff
+        and merge drivers and conversions, and hooks directories exports a diff that names every path, carries no
+        gitlink, and applied to the base's index writes exactly the reviewed tree; no planted hook or filter runs."""
+        import json as json_module
+        import re
+        room = str(self.out_dir())
+        head, _ = self.candidate(None, artifacts=room)
+        line = Path(self.root, "line")
+        target = self.out_dir() / "artifacts.diff"
+        code, out, err = self.cmd("candidate", "--diff", str(target), "--json")
+        self.assertEqual(code, 0, err)
+        answer = json_module.loads(out)
+        self.assertEqual(answer["paths"], sorted(["reviewed.txt"] + list(self.artifacts)))
+        diff = target.read_bytes()
+        # A gitlink would be a header line (`new file mode 160000`, `index a..b 160000`) and a
+        # `Subproject commit` body line; file content and hashes are never matched.
+        self.assertIsNone(re.search(rb"^(?:(?:new|deleted) file mode|old mode|new mode|index \S+) 160000$|^[-+]Subproject commit ",
+                                    diff, re.M))
+        extra = {"GIT_INDEX_FILE": os.path.join(room, "index"), "GIT_CONFIG_GLOBAL": "/dev/null"}
+        self.git(line, "read-tree", head + "^", extra=extra)
+        self.git(line, "apply", "--cached", "--binary", str(target), extra=extra)
+        self.assertEqual(self.git(line, "write-tree", extra=extra), answer["tree"])
+        self.assertFalse(os.path.exists(os.path.join(room, "effect")))
+
     def test_the_output_directory_swapped_for_a_link_into_the_instance_while_reading_is_refused(self):
         from unittest import mock
         from tools import job_finish
@@ -1774,7 +1812,7 @@ class JobFinish(JobArchiveCase):
         self.assertEqual(code, 0, err)
         runs = json.loads(out)["runs"]
         self.assertEqual([(one["run"], one["headline"]) for one in runs], [(self.job, "INTEGRATE")])
-        self.assertIn("`baton-v12-stack job candidate " + self.display(1) + " --diff <file>`", runs[0]["reason"])
+        self.assertIn("`baton-v12-stack job candidate " + self.display(1) + " --diff '<file>'`", runs[0]["reason"])  # 0D5: the exit's one quoting rule
 
     def test_an_accepted_candidate_not_found_on_main_refuses_naming_commit(self):
         self.candidate(None)

@@ -1648,10 +1648,10 @@ def _memory_backed_directory(case):
         "temporary directory")
 
 
-def _python_sources(root):
-    """(path relative to `root`, text) of every Python module under `root`'s `src/` and `tools/`, in a stable
-    order: the one walk every source scan below reads."""
-    for top in ("src", "tools"):
+def _python_sources(root, tops=("src", "tools")):
+    """(path relative to `root`, text) of every Python module under `root`'s `src/` and `tools/` (or `tops`), in a
+    stable order: the one walk every source scan below reads."""
+    for top in tops:
         for directory, subdirectories, names in os.walk(os.path.join(root, top)):
             subdirectories.sort()
             for name in sorted(names):
@@ -1659,6 +1659,25 @@ def _python_sources(root):
                     place = os.path.join(directory, name)
                     with open(place, encoding="utf-8") as handle:
                         yield os.path.relpath(place, root), handle.read()
+
+
+def _facility_sites(root, allowed, sites, tops=("src", "tools")):
+    """{relative: hits} of every module under `tops` outside `allowed` with any `sites(text)` hit: the one walk
+    behind each one-facility scan below."""
+    return {relative: hits for relative, text in _python_sources(root, tops) if relative not in allowed
+            and (hits := sites(text))}
+
+
+def _assert_exact_remaining(test, found, remaining, route, outside):
+    """THE ONE REMAINING CHECK of every one-facility scan: a module with sites that REMAINING does not list fails
+    (`route` says what to call instead), and REMAINING is exact -- a module above its count `outside` the facility
+    fails, one below must lower its count."""
+    unrouted = {relative: hits for relative, hits in found.items() if relative not in remaining}
+    test.assertEqual(unrouted, {}, route)
+    changed = {relative: (allowed, len(found.get(relative, ()))) for relative, allowed in remaining.items()
+               if len(found.get(relative, ())) != allowed}
+    test.assertEqual(changed, {}, "REMAINING is exact (allowed, found): a module above its count " + outside
+                                  + "; one below must lower its count (or leave REMAINING)")
 
 
 class HostGitIsTheOnlyGitSpawner(unittest.TestCase):
@@ -1761,13 +1780,9 @@ class HostGitIsTheOnlyGitSpawner(unittest.TestCase):
                 if relative not in self.ALLOWED and (hits := self.spawns(text, frozenset(named)))}
 
     def test_only_host_git_spawns_git(self):
-        counted = {relative: len(hits) for relative, hits in self.scan().items()}
-        unrouted = {relative: hits for relative, hits in self.scan().items() if relative not in self.REMAINING}
-        self.assertEqual(unrouted, {}, "build every Git command with baton_v12.host_git (worktree/bare/owner/fresh/here)")
-        changed = {relative: (allowed, counted.get(relative, 0)) for relative, allowed in self.REMAINING.items()
-                   if counted.get(relative, 0) != allowed}
-        self.assertEqual(changed, {}, "REMAINING is exact (allowed, found): a module above its count spawns Git "
-                                      "outside host_git; one below must lower its count (or leave REMAINING at 0)")
+        _assert_exact_remaining(self, self.scan(), self.REMAINING,
+                                "build every Git command with baton_v12.host_git (worktree/bare/owner/fresh/here)",
+                                "spawns Git outside host_git")
 
     def test_the_scan_finds_every_spelling(self):
         for text in ('subprocess.run(["git", "-C", place, "status"])', 'runner(("git", "show"))',
@@ -1897,28 +1912,11 @@ class DurableIsTheOnlyFileReplacer(unittest.TestCase):
         return found
 
     def scan(self):
-        found = {}
-        for top in ("src", "tools"):
-            for directory, _subdirectories, names in os.walk(os.path.join(self.ROOT, top)):
-                for name in names:
-                    if name.endswith(".py"):
-                        place = os.path.join(directory, name)
-                        relative = os.path.relpath(place, self.ROOT)
-                        with open(place, encoding="utf-8") as handle:
-                            hits = self.sites(handle.read())
-                        if relative not in self.ALLOWED and hits:
-                            found[relative] = hits
-        return found
+        return _facility_sites(self.ROOT, self.ALLOWED, self.sites)
 
     def test_only_durable_replaces_files(self):
-        found = self.scan()
-        unrouted = {relative: hits for relative, hits in found.items() if relative not in self.REMAINING}
-        self.assertEqual(unrouted, {}, "replace a file with baton_v12.durable (replace/create/move/sync_directory/"
-                                       "make_directory)")
-        changed = {relative: (allowed, len(found.get(relative, ()))) for relative, allowed in self.REMAINING.items()
-                   if len(found.get(relative, ())) != allowed}
-        self.assertEqual(changed, {}, "REMAINING is exact (allowed, found): a module above its count replaces files "
-                                      "outside baton_v12.durable; one below must lower its count")
+        _assert_exact_remaining(self, self.scan(), self.REMAINING, "replace a file with baton_v12.durable (replace/"
+                                "create/move/sync_directory/make_directory)", "replaces files outside baton_v12.durable")
 
     def test_the_scan_finds_every_spelling(self):
         for text in ("os.replace(a, b)", "os.rename(a, b, src_dir_fd=d, dst_dir_fd=d)", "Path(a).replace(b)",
@@ -2147,18 +2145,11 @@ class ExitsAreBuiltByTheOneFacility(unittest.TestCase):
         return found
 
     def scan(self):
-        return {relative: hits for relative, text in _python_sources(self.ROOT)
-                if relative not in self.ALLOWED and (hits := self.sites(text))}
+        return _facility_sites(self.ROOT, self.ALLOWED, self.sites)
 
     def test_only_the_facility_builds_or_attaches_exits(self):
-        found = self.scan()
-        unrouted = {relative: hits for relative, hits in found.items() if relative not in self.REMAINING}
-        self.assertEqual(unrouted, {}, "build every exit with baton_v12.exits.exit and give it to its holder with "
-                                       "exits.attach (or exits.refusal)")
-        changed = {relative: (allowed, len(found.get(relative, ()))) for relative, allowed in self.REMAINING.items()
-                   if len(found.get(relative, ())) != allowed}
-        self.assertEqual(changed, {}, "REMAINING is exact (allowed, found): a module above its count builds or "
-                                      "attaches exits by hand; one below must lower its count (or leave REMAINING)")
+        _assert_exact_remaining(self, self.scan(), self.REMAINING, "build every exit with baton_v12.exits.exit and give "
+                                "it to its holder with exits.attach (or exits.refusal)", "builds or attaches exits by hand")
 
     def test_the_scan_finds_every_spelling(self):
         for text in ('x = {"label": "a", "command": ["b"], "text": "c"}', 'x = dict(label="a", command=None, text="c")',
@@ -2251,6 +2242,7 @@ class NoHandBuiltCommandText(unittest.TestCase):
         ("tools/bootstrap.py", "prepare"): "a checkout deployment (no selector): the checkout's dev `start`",
         ("tools/environment.py", "_just"): "`setup` and the environment recipes, dev-only",
         ("tools/release.py", "_just"): "`build`/`release`/`deploy`, the dev-only release recipes",
+        ("tools/engine_images.py", "_recipe_exit"): "04P: `engine-images`/`test-all`/`release`, dev-only, as argv exits",
     }
     RAW = {
         ("tools/job_status.py", "installed_for"): "the `installed` renderer handed to src owners (pre-quoted words)",
@@ -2449,13 +2441,10 @@ PINNED_COMMAND_TEXT = [
     ('FLAG', 'tools/job_observation.py', 'decision_actions', 'c9b16186edb3de82'),
     ('FLAG', 'tools/job_observation.py', 'decision_actions', 'df2e0990dcb64e60'),
     ('FLAG', 'tools/job_observation.py', 'decision_actions', 'fe730edc97cc0778'),
-    ('FLAG', 'tools/job_observation.py', 'recovery_actions', '682cc4ae33a967b8'),
-    ('FLAG', 'tools/job_observation.py', 'recovery_actions', '682cc4ae33a967b8'),
-    ('FLAG', 'tools/job_observation.py', 'recovery_actions', '682cc4ae33a967b8'),
-    ('FLAG', 'tools/job_observation.py', 'recovery_actions', 'ad4ccf17950b1c69'),
+    ('FLAG', 'tools/job_observation.py', 'recovery_actions', '429caa3ad65881d7'),
     ('FLAG', 'tools/job_observation.py', 'recovery_actions', 'b9602df523e20306'),
     ('FLAG', 'tools/job_observation.py', 'recovery_actions', 'b9602df523e20306'),
-    ('FLAG', 'tools/job_observation.py', 'recovery_actions', 'f2e4b0ef736b1a44'),
+    ('FLAG', 'tools/job_observation.py', 'recovery_actions', 'ed047fb8efb01360'),
     ('FLAG', 'tools/job_observation.py', 'recovery_actions', 'ff58b0c2b9485818'),
     ('FLAG', 'tools/manual_job.py', '_owner_actor', 'af52a7f2d0855fa8'),
     ('FLAG', 'tools/manual_job.py', 'main', '207d20da7ff45a3f'),
@@ -2497,7 +2486,6 @@ PINNED_COMMAND_TEXT = [
     ('LITERAL', 'src/baton_v12/worker_manager/provider_context.py', '', '7729b25359ed497f'),
     ('LITERAL', 'src/baton_v12/worker_manager/provider_context.py', '_verdict_attachments', '3536cb6e59045509'),
     ('LITERAL', 'tools/attempt_diagnostics.py', '', 'df38a0a31b36cb1e'),
-    ('LITERAL', 'tools/broker_custody.py', 'custody_faults', 'd8f358e1a8910113'),
     ('LITERAL', 'tools/credential_broker.py', 'HttpRefresher.__call__', '3ca86ac9295ea2cc'),
     ('LITERAL', 'tools/host_phase.py', '_threads', '2bcff43f70d91b92'),
     ('LITERAL', 'tools/host_phase.py', 'main', 'a38060434094e3a3'),
@@ -2508,7 +2496,6 @@ PINNED_COMMAND_TEXT = [
     ('LITERAL', 'tools/job_archive_command.py', 'main', '007f6b6c69c804e8'),
     ('LITERAL', 'tools/job_archive_command.py', 'retired', 'fd4955fd2132a3bb'),
     ('LITERAL', 'tools/job_manager.py', 'main', 'f762cd2cf256f5e8'),
-    ('LITERAL', 'tools/job_observation.py', 'candidate_command', '055ebc1f0c6a9a82'),
     ('LITERAL', 'tools/job_observation.py', 'decision_actions', '66a2735533266063'),
     ('LITERAL', 'tools/job_store_conversion.py', '_complete', '6ef5e7043fa65057'),
     ('LITERAL', 'tools/job_store_conversion.py', '_settled', '0c25a9bb4b902b3f'),
@@ -2658,3 +2645,155 @@ class RefusalHelpersLiveOnce(unittest.TestCase):
         stream = io.StringIO()
         self.assertEqual(command_errors.say(answer, stream=stream, ensure_ascii=False), 0)
         self.assertEqual(stream.getvalue(), json.dumps(answer, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+
+
+class FileDigestLivesOnce(unittest.TestCase):
+    """08R (07O D9; owner rule 2026-12-19: no duplicated code):
+    `tools.source_identity.digest_file` is THE file digest -- the stdlib
+    `hashlib.file_digest`, by path or by open descriptor, in bounded reads. In
+    `src/` and `tools/` outside it this counts every SITE of the intention, by
+    07O `sites.py` D9 plus two spellings it did not count: a hand read loop (a
+    `for`/`while` holding an `.update(` and a `.read(`/`os.read(`); an own
+    digest-of-file def (`_sha256`, `digest_file`, `_digest`, `_digest_fd`,
+    `_digest_of_file` that opens or reads and does not use `file_digest`); a
+    `file_digest(` call; and a whole-file digest: any `sha256`/`*digest*`
+    function (`hashlib.sha256`, `digest_of_bytes`, a module's own `_digest`)
+    given `<x>.read()` or `<x>.read_bytes()`.
+
+    REMAINING maps each not-yet-routed module to its EXACT site count: a module
+    above its count fails, one below must lower its count, and an unlisted
+    module with any site fails. F14b (07O SITES.md, whole-file digests found by
+    08R) lowers it; the rest keep the reason beside them."""
+
+    ROOT = HostGitIsTheOnlyGitSpawner.ROOT
+    ALLOWED = {"tools/source_identity.py"}
+    REMAINING = {
+        # Kept with a reason.
+        "src/baton_v12/checkpoint_profiles.py": 2,                  # src never imports tools (owner: move the facility into baton_v12?)
+        "src/baton_v12/worker_manager/verifier_diagnostics.py": 1,  # size-checked read that also cuts an excerpt; src never imports tools
+        "tools/bootstrap.py": 1,              # the digest of the bytes a copy streamed, not a second read of the file
+        "tools/environment.py": 1,            # travels alone into the verifier image as /opt/baton/environment.py
+        "tools/next_run_entry.py": 2,         # the privileged entry checks its inventory before any import
+        # F14b: whole-file digests, routed by the next slice.
+        "tools/authoring_enforcement.py": 1,
+        "tools/build_stamp.py": 1,
+        "tools/clean_install_gate.py": 1,
+        "tools/installed_worker.py": 1,
+        "tools/instance.py": 1,
+        "tools/owner_phase_start.py": 1,
+        "tools/private_verifier_source.py": 2,
+        "tools/stack_command.py": 1,
+        "tools/worker_image_context.py": 1,
+    }
+    DEFS = ("_sha256", "digest_file", "_digest", "_digest_fd", "_digest_of_file")
+
+    @classmethod
+    def sites(cls, text):
+        """The (line, kind) of every file-digest site in `text`."""
+        import ast
+        tree = ast.parse(text)
+        lines = text.splitlines()
+        found = []
+        for node in ast.walk(tree):
+            source = "\n".join(lines[node.lineno - 1:node.end_lineno]) if hasattr(node, "end_lineno") else ""
+            if isinstance(node, (ast.For, ast.While)):
+                if ".update(" in source and (".read(" in source or "os.read(" in source):
+                    found.append((node.lineno, "hand read loop"))
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in cls.DEFS \
+                    and "file_digest" not in source and any(word in source for word in ("open(", "os.read(", "read_bytes(")):
+                found.append((node.lineno, "own digest-of-file def"))
+            elif isinstance(node, ast.Call) and isinstance(node.func, (ast.Attribute, ast.Name)):
+                name = node.func.attr if isinstance(node.func, ast.Attribute) else node.func.id
+                if name == "file_digest":
+                    found.append((node.lineno, "file_digest call"))
+                elif ("sha256" in name.lower() or "digest" in name.lower()) and len(node.args) == 1 \
+                        and isinstance(node.args[0], ast.Call) \
+                        and isinstance(node.args[0].func, ast.Attribute) and node.args[0].func.attr in ("read", "read_bytes") \
+                        and not node.args[0].args:
+                    found.append((node.lineno, "whole-file digest"))
+        return found
+
+    def scan(self):
+        return {relative: hits for relative, text in _python_sources(self.ROOT)
+                if relative not in self.ALLOWED and (hits := self.sites(text))}
+
+    def test_only_source_identity_digests_files(self):
+        found = self.scan()
+        unrouted = {relative: hits for relative, hits in found.items() if relative not in self.REMAINING}
+        self.assertEqual(unrouted, {}, "digest a file with tools.source_identity.digest_file (a path or an open descriptor)")
+        changed = {relative: (allowed, len(found.get(relative, ()))) for relative, allowed in self.REMAINING.items()
+                   if len(found.get(relative, ())) != allowed}
+        self.assertEqual(changed, {}, "REMAINING is exact (allowed, found): a module above its count digests files "
+                                      "outside source_identity.digest_file; one below must lower its count")
+
+    def test_the_scan_finds_every_spelling(self):
+        for text in ("for block in iter(lambda: f.read(9), b''):\n    h.update(block)",
+                     "while True:\n    block = os.read(d, 9)\n    h.update(block)",
+                     "def _sha256(p):\n    return hashlib.sha256(open(p, 'rb').read()).hexdigest()",
+                     "def _digest_of_file(p):\n    h = os.open(p, 0)",
+                     "hashlib.file_digest(f, 'sha256')",
+                     "hashlib.sha256(Path(p).read_bytes()).hexdigest()",
+                     "sha256(handle.read())",
+                     "digest_of_bytes(path.read_bytes())",
+                     "_digest(place.read_bytes())"):
+            self.assertTrue(self.sites(text), text)
+        for text in ("source_identity.digest_file(p)",
+                     "def _digest(place):\n    return 'sha256:' + source_identity.digest_file(place)",
+                     "hashlib.sha256(body).hexdigest()",
+                     "hashlib.sha256(handle.read(64)).hexdigest()",
+                     "digest_of_bytes(body)",
+                     "json.loads(path.read_bytes())",
+                     "for row in rows:\n    h.update(row)",
+                     "def _digest(value):\n    return hashlib.sha256(value).hexdigest()"):
+            self.assertFalse(self.sites(text), text)
+
+
+class TheVersionFileIsNamedByTheOneFacility(unittest.TestCase):
+    """08S (07O F15, owner rule 2026-12-19: no duplicated code; round-3 rule): `tools.build_stamp` is the ONLY
+    module that NAMES the VERSION file -- `NAME`, `VERSION_FILE`, `place()` -- and the only one that reads it
+    (`version()`, `committed()`, both through `one_line`). Outside it, no Python source under `src/`, `tools/` or
+    `tests/` holds a string literal whose value is `NAME` or ends with `"/" + NAME`, which also covers every join
+    (`Path(x, "VERSION")`, `x / "VERSION"`). Naming the file is the signal; reads, writes and aliases are not told
+    apart. Fixtures that write one take its path from `build_stamp`. `pyproject.toml`'s
+    `version = {file = "VERSION"}` is build metadata, not Python, held by `tests.tools.test_version`.
+
+    REMAINING maps each exception to its EXACT count and reason; it only shrinks."""
+
+    ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    ALLOWED = {"tools/build_stamp.py"}
+    REMAINING = {
+        # module: exact literal count -- reason
+        "src/baton_v12/contracts/__init__.py": 1,   # `__all__` exports the wire-protocol constant `VERSION`, not the file
+        "src/baton_v12/contracts/frozen.py": 1,     # the same export in the frozen contract's `__all__`
+    }
+
+    @staticmethod
+    def sites(text):
+        import ast
+        from tools import build_stamp
+        return [(node.lineno, node.value) for node in ast.walk(ast.parse(text))
+                if isinstance(node, ast.Constant) and isinstance(node.value, str)
+                and (node.value == build_stamp.NAME or node.value.endswith("/" + build_stamp.NAME))]
+
+    def scan(self):
+        return _facility_sites(self.ROOT, self.ALLOWED, self.sites, ("src", "tools", "tests"))
+
+    def test_only_the_facility_names_the_VERSION_file(self):
+        _assert_exact_remaining(self, self.scan(), self.REMAINING, "name the VERSION file through tools.build_stamp "
+                                "(NAME, VERSION_FILE, place()) and read it with version() or committed()",
+                                "names the VERSION file outside build_stamp")
+
+    def test_the_rule_flags_any_literal_and_any_join(self):
+        for text in ('x = "VERSION"', "v = (root / 'VERSION').read_text()", 'Path(a, "python", "VERSION").write_text(v)',
+                     'os.path.join(top, "VERSION")', 'git("rm", "v12/python/VERSION")', 'open("x/VERSION", "w")'):
+            self.assertEqual(len(self.sites(text)), 1, text)
+        for text in ('build_stamp.place(root).write_text(v)', 'x = build_stamp.VERSION_FILE', 'x = "VERSIONS"',
+                     'x = "SCHEMA_VERSION"', 'x = "v12/python/VERSION.md"', 'raw, v = build_stamp.committed(show, c)'):
+            self.assertEqual(self.sites(text), [], text)
+
+    def test_build_stamp_itself_names_the_file_and_passes(self):
+        from tools import build_stamp
+        with open(os.path.join(self.ROOT, "tools", "build_stamp.py"), encoding="utf-8") as handle:
+            self.assertTrue(self.sites(handle.read()))                  # the facility does name it ...
+        self.assertNotIn("tools/build_stamp.py", self.scan())          # ... and the scan allows only it
+        self.assertEqual(build_stamp.place("/d"), build_stamp.Path("/d", build_stamp.NAME))

@@ -80,8 +80,16 @@ def _ran(argv, cwd, timeout=30):
 
 # 07J (owner 2026-12-19): THE ONE VERSION SOURCE, a plain text file in the
 # source tree (`12.<release>.<patch>`). Its place in the repository, which is
-# how `just release` reads it from the commit it releases.
-VERSION_FILE = "v12/python/VERSION"
+# how `just release` reads it from the commit it releases. 08S (07O F15): NAME and
+# VERSION_FILE are the ONLY spellings of the file; everything else -- readers,
+# fixtures that write one, messages -- takes them (or `place`) from here.
+NAME = "VERSION"
+VERSION_FILE = "v12/python/" + NAME
+
+
+def place(distribution=None):
+    """The VERSION file of `distribution` (default: THIS one, tools/..), to read or, in a fixture, to write."""
+    return Path(distribution or Path(__file__).resolve().parent.parent) / NAME
 
 
 def one_line(text):
@@ -101,11 +109,21 @@ def version(distribution=None):
     Read beside THIS distribution (tools/../VERSION), not from a repository, so
     the answer needs no repository tool. Embedded in the stamp at packaging time.
     """
-    place = Path(distribution or Path(__file__).resolve().parent.parent) / "VERSION"
     try:
-        return one_line(place.read_text())
+        return one_line(place(distribution).read_text())
     except (OSError, UnicodeDecodeError):
         return None
+
+
+def committed(show, commit):
+    """08S (07O F15): THE VERSION FILE AS COMMITTED at `commit` -- what a build of
+    that commit embeds. `show(spec)` answers the repository tool's `show <spec>`
+    (`<commit>:v12/python/VERSION`) with its exact text, or None when it cannot.
+    Returns (raw, version): the text as read, and its `one_line` version (None
+    when absent or malformed). The caller owns the read; the place and the
+    format rule are this module's."""
+    raw = show(str(commit) + ":" + VERSION_FILE)
+    return raw, one_line(raw)
 
 
 def capture(source=None, runner=None):

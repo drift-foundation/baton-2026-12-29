@@ -831,7 +831,7 @@ def composed(held, *, worker_id, role, participant, image_reference,
              checkout=None, work_id=None, runtime_uid=None, now=None,
              verifier_layout=None, legacy_layout=False,
              template_version=None, provider_selection=None, resource_bounds=None,
-             inherit_policy_selection=True, record_root="baton-repository"):
+             inherit_policy_selection=True, record_root="baton-repository", record_binding=None):
     """One worker document for the instance `held` describes. READS ONLY.
 
     `template_version` SELECTS THE TEMPLATE THE WORKER IS COMPOSED FOR
@@ -949,7 +949,8 @@ def composed(held, *, worker_id, role, participant, image_reference,
     profile = _credential_profile(credentials)
     work = _composed_work(held, work_id)
     raw, task_id = _task_artifact(task_document)
-    record = _record_binding(record_path, checkout, record_root)
+    # 0CO: an account-only rebuild keeps the record binding the worker was composed with (`pool_apply._rebuilt`).
+    record = dict(record_binding) if record_binding else _record_binding(record_path, checkout, record_root)
     limits = execution_limits.resolved(None)["boundaries"]
     try:
         identities = next_run_bindings.deployment_identities(
@@ -1559,19 +1560,169 @@ def composed_for(worker):
     return _template_of(worker) or TEMPLATE_VERSION
 
 
-def rebuild_exit(worker, selector, version):
+def rebuild_exit(worker, selector, version, account=None):
     """07U: THE ONE rebuild command, as an exit carried as data: `pool add-worker W --template T` on a configured
     worker W recomposes it in place for T (`pool_apply._rebuilt`); 080: a worker bound to a repository record also
-    names the checkout its record is read from again (`--checkout <checkout>`, the word to fill)."""
+    names the checkout its record is read from again (`--checkout <checkout>`, the word to fill); 0CO: `account`
+    moves it onto that login (`--account A`), every other selection kept. The words are `templates.rebuild_words`."""
     from baton_v12.job_manager import templates
     from baton_v12.worker_manager.integration_retirement import _exit
     short = templates.short_name(version)
     from baton_v12 import command_line
-    command, fill = template(["pool", VERB, worker["worker_id"], "--instance", str(selector), "--request-id",
-                              command_line.fresh_request_id(), "--template", short,
-                              *(["--checkout", "<checkout>"] if repository_bound(worker) else [])])
-    return _exit("Rebuild " + worker["worker_id"], command, "rebuild " + worker["worker_id"] + " in place for " + short,
-                 fill)
+    command, fill = template(templates.rebuild_words(worker["worker_id"], selector, short,
+                                                     request_id=command_line.fresh_request_id(), account=account,
+                                                     checkout=repository_bound(worker)))
+    return _exit("Rebuild " + worker["worker_id"], command, "rebuild " + worker["worker_id"] + " in place for " + short
+                 + (" on account " + account if account else ""), fill)
+
+
+def account_mapping(account, reference=None):
+    """0CO: THE ONE credential mapping of a provider account (`pool add-worker --account`, `compose-worker --account`,
+    the in-place rebuild): `SLOT=operator-file:REFERENCE` in the account's provider's slot, `reference` the registry's
+    reference of it (default the account name)."""
+    from baton_v12 import provider_policy
+    return provider_policy.credential_slot(account.split("-", 1)[0]) + "=operator-file:" + (reference or account)
+
+
+def with_account(credentials, account, reference=None):
+    """0CO: `credentials` with the account's provider slot mapped to it (`account_mapping`), every other kept."""
+    slot = account_mapping(account).split("=", 1)[0]
+    return sorted([*(one for one in credentials or () if str(one).split("=", 1)[0] != slot),
+                   account_mapping(account, reference)])
+
+
+def rebuild_basis(worker, logins=()):
+    """0CO: what a configured worker's in-place rebuild onto another login names besides its id
+    (`templates.rebuild_words`): the template it was composed for (`composed_for`), and, per broker login of `logins`
+    (`account_identities` full source identities), the broker root its next free login is looked for in
+    (`credential_broker.root_of_source`), keyed by the login's source."""
+    from baton_v12.job_manager import templates
+    from baton_v12 import provider_policy
+    from tools import account_identities, credential_broker
+    held = worker.get("deployment") or {}
+    provider = ((held.get("provider_contract") or {}).get("selection") or {}).get("provider")
+    profile = held.get("credential_profile") or {}
+    try:
+        slot = provider_policy.credential_slot(provider)
+    except Exception:                                        # noqa: BLE001
+        slot = None
+    # The logins of its provider's own slot: the one an `--account` rebuild moves.
+    own = account_identities.of_deployment(dict(held, credential_profile={slot: profile[slot]}),
+                                           worker_id=str(worker.get("worker_id"))) if slot in profile else {}
+    return {"template": templates.short_name(composed_for(worker)),
+            "roots": {str(login[1]): credential_broker.root_of_source(str(login[1])) for login in logins or ()},
+            "movable": sorted(str(login[1]) for login in own.get("logins") or ())}
+
+
+def shared_account(held, worker_id, credentials, credential_sources, selector=None):
+    """0CO (owner 2026-12-25: one login per worker; a refresh revokes every other copy of a login's token, for every
+    provider): `(slot, account, login, [worker ids])` for the first mapping of `credentials` (`slot=provider:reference`,
+    read from the registry `credential_sources`) whose broker LOGIN -- its full source identity, as
+    `account_identities` resolves it, so an alias reference of the same login matches -- another current worker of the
+    deployment `held` already delivers, `account` that login's account name; else, for a reference resolving to no
+    login, the first provider account name (`account_command.NAME`) another worker names
+    (`stage_execution.worker_accounts`), `login` None. None when nothing is shared; a malformed mapping is `composed`'s
+    to refuse."""
+    from tools import account_command, account_identities
+    try:
+        profile = _credential_profile(credentials)
+    except PoolRefusal:
+        return None
+    pairs, cache = {}, {}
+    account_identities.of_deployment({"credential_sources": credential_sources, "credential_profile": profile},
+                                     worker_id=worker_id, selector=selector, cache=cache, pairs=pairs)
+    others = [one for one in (held or {}).get("workers") or ()
+              if type(one) is dict and one.get("worker_id") != worker_id and type(one.get("deployment")) is dict]
+    theirs = account_identities.of_workers(others, selector=selector, cache=cache)
+    for slot, mapped in sorted(profile.items()):
+        target = tuple((pairs.get((mapped["provider"], mapped["reference"])) or {}).get("target") or ())
+        login = target[1:] if target[:1] == ("broker",) else None
+        # By login, and -- for a worker whose own reference resolves to none -- by the account name it names.
+        named = {worker for worker, one in theirs.items() if login and login in {tuple(held) for held in one.get("logins") or ()}}
+        if account_command.NAME.fullmatch(mapped["reference"]):
+            named |= {str(one["worker_id"]) for one in others
+                      if mapped["reference"] in stage_execution.worker_accounts(one["deployment"])}
+        named = sorted(named)
+        if named:
+            return slot, str(login[0]) if login else mapped["reference"], login, named
+    return None
+
+
+def shared_account_refusal(held, worker_id, credentials, credential_sources, selector, *, typed=("--account", None)):
+    """0CO: THE ONE refusal of a composition onto a login another current worker delivers (`shared_account`), or
+    None. It carries the fix as data: the `account add` of the next free login of the subscription
+    (`account_command.next_login`, in the login's broker root) and -- built by `main` from the refused command itself
+    (`swap`) -- the same command naming that login with `--account`, in place of `typed` (the flag and value the
+    owner named it with, `--account A` or compose-worker's `--credential SLOT=PROVIDER:A`; a value None: added).
+    There is no override."""
+    from tools import account_command, credential_broker
+    from baton_v12 import command_line, exits
+    found = shared_account(held, worker_id, credentials, credential_sources, selector)
+    if found is None:
+        return None
+    slot, account, login, others = found
+    try:
+        root = (credential_broker.root_of_source(str(login[1])) if login else
+                account_command.Context(selector)._held_root() if selector else None)
+    except Exception:                                        # noqa: BLE001
+        root = None
+    name = account_command.next_login(account, root) or "<" + account.split("-", 1)[0] + "-account>"
+    flag, value = typed.get(slot, ("--account", None)) if type(typed) is dict else typed
+    if account_mapping(account).split("=", 1)[0] == slot:
+        swap, beyond = (flag, value, ["--account", name]), ""
+    elif flag == "--credential":
+        # A login in another slot keeps its slot: the same mapping on the new login.
+        swap, beyond = (flag, value, [flag, value.rsplit(":", 1)[0] + ":" + name]), ""
+    else:
+        # `--account` moves the provider's own slot only; this login is delivered in another.
+        swap, beyond = None, (" The login is in credential slot " + slot + ", which --account does not move: compose "
+                              "the worker again (pool compose-worker) mapping that slot to " + name + ".")
+    refusal = PoolRefusal(
+        "account " + account + " is already delivered by worker " + ", ".join(others) + "; one login per worker: a "
+        "refresh for one worker revokes the token every other worker on that login holds, so they would wait for "
+        "each other. Add the next free login of the subscription and name it instead (the commands below)." + beyond
+        + " Nothing was changed.")
+    command, fill = template(["account", "add", name, "--instance", str(selector or "<instance.json>"),
+                              "--request-id", command_line.fresh_request_id()])
+    exits.attach(refusal, [exits.exit("add " + name, command, "add login " + name + " of " + account + "'s subscription",
+                                      fill)])
+    refusal.login = {"slot": slot, "account": account, "name": name}
+    refusal.swap = swap
+    return refusal
+
+
+def _selector_of(held):
+    """0CO: the instance.json of the instance whose deployment configuration `held` is -- its paths derived as
+    `composed` derives them, from its state root -- or None when there is none."""
+    from tools import instance
+    try:
+        place = instance.layout(Path(held["state_root"]).parent)["instance"]
+    except (KeyError, TypeError):
+        return None
+    return place if os.path.isfile(place) else None
+
+
+def swapped(words, flag, old, new):
+    """0CO: the command line `words` with `flag old` (or `flag=old`) replaced by the words `new` -- added before any
+    `--` when `old` is None or not named -- and a fresh `--request-id`."""
+    from baton_v12 import command_line
+    held, at, found = [], 0, False
+    while at < len(words):
+        word = words[at]
+        if word == command_errors.REQUEST_ID and at + 1 < len(words):
+            held, at = held + [word, command_line.fresh_request_id()], at + 2
+        elif word.startswith(command_errors.REQUEST_ID + "="):
+            held, at = held + [command_errors.REQUEST_ID + "=" + command_line.fresh_request_id()], at + 1
+        elif old is not None and not found and word == flag and at + 1 < len(words) and words[at + 1] == old:
+            held, at, found = held + list(new), at + 2, True
+        elif old is not None and not found and word == flag + "=" + old:
+            held, at, found = held + list(new), at + 1, True
+        else:
+            held, at = held + [word], at + 1
+    if not found:
+        end = held.index("--") if "--" in held else len(held)
+        held[end:end] = list(new)
+    return held
 
 
 def _template_of(worker):
@@ -1724,11 +1875,20 @@ class _Renamed(argparse.Action):
                      "into deployment.json alone with `pool compose-worker ... --admit`")
 
 
-def resources_arguments(parser, whose):
+def resources_arguments(parser, whose, *, repeatable=False):
     """099: THE `--cpus N --memory SIZE` pair of `pool add-worker` and `pool set-resources`, parsed by the one caps
-    parser (`worker_resources.parsed`) where the command runs."""
+    parser (`worker_resources.parsed`) where the command runs. 0DM: REPEATABLE, the per-phase `[PHASE=]N` form of
+    `job schedule` and `job set-resources` (`worker_resources.phase_requests`): no PHASE names every phase."""
     from baton_v12.job_manager import worker_resources
     default = worker_resources.text(worker_resources.DEFAULT)
+    if repeatable:
+        parser.add_argument("--cpus", action="append", default=None, metavar="N|PHASE=N",
+                            help=whose + "CPU cap, a decimal count such as 8 or 1.5; repeatable, PHASE= for one phase "
+                                         "(e.g. implementation=4), none for every phase; within each worker's own caps")
+        parser.add_argument("--memory", action="append", default=None, metavar="SIZE|PHASE=SIZE",
+                            help=whose + "memory cap (RAM, not RAM plus swap), e.g. 16G or 512M (binary units); "
+                                         "repeatable like --cpus; omitted, the template's or " + default.split(", ")[1])
+        return
     parser.add_argument("--cpus", default=None, metavar="N",
                         help=whose + "CPU cap, a decimal count such as 8 or 1.5 (default " + default.split(", ")[0]
                              + " for a new worker)")
@@ -1948,6 +2108,9 @@ def command_line():
                            metavar="SLOT=PROVIDER:REFERENCE",
                            help="one credential slot mapping, repeatable "
                                 "(every role but publication)")
+    composing.add_argument("--account", default=None, metavar="ACCOUNT",
+                           help="a registered provider account the worker delivers, mapped into its provider's "
+                                "credential slot (`SLOT=operator-file:ACCOUNT`), as `pool add-worker --account` maps it")
     composing.add_argument("--cpu-millis", type=int, default=2000, help="profile CPU ceiling in millicpus")
     composing.add_argument("--memory-bytes", type=int, default=4 * 1024**3, help="profile RAM ceiling in bytes; not RAM plus swap")
     composing.add_argument("--workspace-group", required=True, type=int,
@@ -2099,7 +2262,7 @@ def main(argv=None, *, stream=None, runner=None):
             absent = [flag for flag, value in (
                 ("--cli-build", taken.cli_build), ("--network", taken.network),
                 ("--credential-sources", taken.credential_sources),
-                ("--credential", taken.credential)) if not value]
+                ("--credential", taken.credential or taken.account)) if not value]
             if absent:
                 raise PoolRefusal(
                     "a " + taken.role + " worker names "
@@ -2107,6 +2270,27 @@ def main(argv=None, *, stream=None, runner=None):
                     "publication role has no provider to name them for. "
                     "Nothing was changed.")
         if taken.verb == VERB_COMPOSE:
+            # 0CO: `--account A` maps A into its provider's credential slot, as `pool add-worker --account` does.
+            from tools import account_command
+            credentials = list(taken.credential or [])
+            # Each mapping as the owner named it, by slot, so the retry replaces exactly the shared one.
+            typed = {one.split("=", 1)[0]: ("--credential", one) for one in credentials if type(one) is str}
+            if taken.account:
+                if not account_command.NAME.fullmatch(taken.account):
+                    raise PoolRefusal("--account names a provider account, claude-<label> or codex-<label>; this is "
+                                      + repr(taken.account) + ". Nothing was changed.")
+                if taken.provider and taken.account.split("-", 1)[0] != taken.provider:
+                    raise PoolRefusal("this worker's provider is " + taken.provider + ", and " + taken.account
+                                      + " is not a " + taken.provider + " account; name a " + taken.provider
+                                      + "-<label> account. Nothing was changed.")
+                credentials.append(account_mapping(taken.account))
+                typed[credentials[-1].split("=", 1)[0]] = ("--account", taken.account)
+            # 0CO: never onto an account another current worker of the instance delivers.
+            held = read_configuration(taken.deployment)
+            refusal = shared_account_refusal(held, taken.worker_id, credentials, taken.credential_sources,
+                                             _selector_of(held), typed=typed)
+            if refusal is not None:
+                raise refusal
             compose(taken.deployment, into=taken.into, stream=stream,
                     admit_into_pool=taken.admit, worker_id=taken.worker_id,
                     role=taken.role, participant=taken.participant,
@@ -2118,7 +2302,7 @@ def main(argv=None, *, stream=None, runner=None):
                     resource_bounds={"cpu_millis": taken.cpu_millis, "memory_bytes": taken.memory_bytes},
                     cli_build=taken.cli_build, network=taken.network,
                     credential_sources=taken.credential_sources,
-                    credentials=taken.credential,
+                    credentials=credentials,
                     workspace_group=taken.workspace_group,
                     task_document=taken.task_document,
                     record_path=taken.record, checkout=taken.checkout,
@@ -2133,6 +2317,14 @@ def main(argv=None, *, stream=None, runner=None):
             return 0
         raise AssertionError(taken.verb)
     except (PoolRefusal, command_errors.CommandRefusal) as refusal:
+        swap = getattr(refusal, "swap", None)
+        retry = swap and swapped(sys.argv[1:] if argv is None else list(argv), *swap)
+        if retry:
+            # 0CO: then this same command, in the owner's own spelling, on the login the refusal's `account add` adds.
+            from baton_v12 import exits
+            command, fill = template(["pool", *retry])
+            exits.attach(refusal, [*exits.exits_of(refusal), exits.exit(
+                "then", command, "then the same command naming " + " ".join(swap[2]), fill)])
         missing = getattr(refusal, "missing", None)
         if missing and not getattr(refusal, "exits", None):
             # 06D: this same command, in the owner's own spelling, naming what it lacks.

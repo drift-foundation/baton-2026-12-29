@@ -388,10 +388,14 @@ class SharedObservation(unittest.TestCase):
 
     def test_provider_exit_text_names_the_signal_or_nothing(self):
         from baton_v12.worker_manager import failure_cause
-        for status, text in ((143, "provider exited 143 (SIGTERM)"), (137, "provider exited 137 (SIGKILL)"), (-15, "provider exited -15 (SIGTERM)"),
-                             (0, None), (1, None), (None, None), (True, None), ("143", None)):
+        for status, text in ((143, "provider exited 143 (SIGTERM)"), (137, "provider exited 137 (SIGKILL)"), (-15, "provider exited 143 (SIGTERM)"),
+                             (-9, "provider exited 137 (SIGKILL)"), (-65, None), (0, None), (1, None), (None, None), (True, None), ("143", None)):
             with self.subTest(status=status):
                 self.assertEqual(failure_cause.provider_exit_text(status), text)
+        # Job 0DG: the one recorded form every exit record shares; never negative.
+        from baton_v12 import provider_policy
+        self.assertEqual([provider_policy.exit_status(one) for one in (-9, -15, -64, -65, 0, 137, None, True, "-9")],
+                         [137, 143, 192, None, 0, 137, None, None, None])
 
     def test_attribution_holds_name_typed_cause_and_owner_action_on_all_views(self):
         for cause in ("model-attribution-missing", "model-attribution-conflicting", "model-attribution-invalid"):
@@ -2008,9 +2012,11 @@ class AnObservedAgentExitIsNotProgress(unittest.TestCase):
         doc["jobs"][0]["stages"][0]["deferral"][0]["message"] = long
         view, phases = self.seen(doc)
         sentence = "agent exit observed; conclude refused: " + long.replace("\t", " ")
-        self.assertEqual((view["headline"], view["headline_reason"]), ("BLOCKED", "job-a/implementation: " + sentence))
+        self.assertEqual((view["headline"], view["headline_reason"]), ("BLOCKED", "job-a/implementation: " + sentence + " (attempt attempt-impl)"))
         self.assertEqual(phases["implementation"]["reason"], sentence)
-        self.assertEqual(model.index_reason(view), "job-a/implementation: " + sentence)
+        # 0D5: the row names the phase, the whole stage id is in Details (`headline_reason`). 0D5 r4 (owner ruling
+        # (b)): the row says the act and its code; the recorded refusal stays whole in the model and Details.
+        self.assertEqual(model.index_reason(view), "implementation: agent exit observed; conclude refused (refused/precondition)")
         for rendered in views(doc):
             self.assertIn(long.replace("\t", " ")[-300:], rendered)
 
@@ -2019,7 +2025,7 @@ class AnObservedAgentExitIsNotProgress(unittest.TestCase):
         view, phases = self.seen(doc)
         sentence = "agent exit observed; conclude refused: " + self.REFUSAL
         self.assertEqual((view["headline"], view["headline_reason"]),
-                         ("BLOCKED", "job-a/implementation: " + sentence))
+                         ("BLOCKED", "job-a/implementation: " + sentence + " (attempt attempt-impl)"))
         self.assertEqual(phases["implementation"]["row_position"], "agent exited")
         self.assertEqual(phases["implementation"]["reason"], sentence)
         for rendered in views(doc):
@@ -2248,7 +2254,7 @@ class AnExitedAgentIsAHandoff(unittest.TestCase):
     def test_a_recorded_refusal_is_BLOCKED_naming_it(self):
         self.assertEqual(self.seen(self.job(10, deferred=True))[:2],
                          ("BLOCKED", "job-a/implementation: agent exit observed; conclude refused: "
-                                     + AnObservedAgentExitIsNotProgress.REFUSAL))
+                                     + AnObservedAgentExitIsNotProgress.REFUSAL + " (attempt attempt-impl)"))
 
     def test_an_unknown_exit_instant_leaves_the_age_out(self):
         sentence = "implementation: agent exited; recording its hand-in"
@@ -2280,7 +2286,10 @@ class AnExitedAgentIsAHandoff(unittest.TestCase):
                                                            "outstanding": True, "category": "refused", "code": "precondition",
                                                            "message": "an earlier attempt's refusal"})
         current = "job-a/implementation: agent exit observed; conclude refused: " + AnObservedAgentExitIsNotProgress.REFUSAL
-        self.assertEqual(self.seen(doc), ("BLOCKED", current, current))
+        # 0D5: the row names the phase (its row form), the headline reason the whole stage id. 0D5 r4 (owner ruling
+        # (b)): the row says the act and its code; the recorded refusal and its attempt are whole in the reason.
+        self.assertEqual(self.seen(doc), ("BLOCKED", current + " (attempt attempt-impl)",
+                                          "implementation: agent exit observed; conclude refused (refused/precondition)"))
 
     def test_an_unadmitted_phases_exit_never_takes_the_row(self):
         doc = self.job(60)
@@ -2290,8 +2299,9 @@ class AnExitedAgentIsAHandoff(unittest.TestCase):
         self.assertEqual(self.seen(doc), ("HANDOFF", sentence, sentence))
 
     # 0BY: the drift's recorded sentence (12.14.8, Job 0BX): the exited reviewer's allocation not yet released.
-    RELEASE = ("the review episode's allocation attempt-impl is still reserved; a correction round opens "
+    RELEASE = ("the review episode's allocation is still reserved; a correction round opens "
                "after the round it replaces has released its worker")
+    ROW = "implementation: agent exited %d min ago; hand-over wait (handover/release-pending)"
 
     def released(self, seconds, *, state="answering", refusal=False):
         doc = self.job(seconds, deferred=True)
@@ -2309,7 +2319,9 @@ class AnExitedAgentIsAHandoff(unittest.TestCase):
             with self.subTest(seconds=seconds):
                 doc = self.released(seconds)
                 sentence = "implementation: agent exited %d min ago; %s" % (minutes, self.RELEASE)
-                self.assertEqual(self.seen(doc), ("HANDOFF", sentence, sentence))
+                # 0D5 r5 (owner ruling (b)): the row says the act and its code; the recorded sentence and its attempt
+                # are whole in the reason (`job status`) and Details.
+                self.assertEqual(self.seen(doc), ("HANDOFF", sentence + " (attempt attempt-impl)", self.ROW % minutes))
                 phase = model.job_view(doc, doc["jobs"][0])["phases"][0]
                 self.assertEqual(phase["reason"], "agent exit observed; " + self.RELEASE)
                 self.assertNotIn("refused", phase["reason"])
@@ -2317,7 +2329,7 @@ class AnExitedAgentIsAHandoff(unittest.TestCase):
     def test_the_08W_window_with_the_release_wait_is_HANDOFF_not_UNKNOWN(self):
         doc = self.released(60, state="exceptional")
         sentence = "implementation: agent exited 1 min ago; " + self.RELEASE
-        self.assertEqual(self.seen(doc), ("HANDOFF", sentence, sentence))
+        self.assertEqual(self.seen(doc), ("HANDOFF", sentence + " (attempt attempt-impl)", self.ROW % 1))
         phase = model.job_view(doc, doc["jobs"][0])["phases"][0]
         self.assertEqual(phase["reason"], "agent exit observed; " + self.RELEASE)
         self.assertEqual(phase["row_position"], "agent exited")
@@ -2369,7 +2381,7 @@ class AnExitedAgentIsAHandoff(unittest.TestCase):
         doc["jobs"][0]["stages"][0]["allocation"]["allocation_state"] = "recovery-required"
         # 0BY review r2 (edge): the recorded "still reserved" is said to be out of date, never as the current fact.
         moved = "its allocation is now recovery-required; recorded while reserved: " + self.RELEASE
-        self.assertEqual(self.seen(doc)[:2], ("BLOCKED", "job-a/implementation: agent exit observed; conclude refused: " + moved))
+        self.assertEqual(self.seen(doc)[:2], ("BLOCKED", "job-a/implementation: agent exit observed; conclude refused: " + moved + " (attempt attempt-impl)"))
         for rendered in views(doc):
             self.assertNotIn(": " + self.RELEASE, rendered.replace("reserved: " + self.RELEASE, ""))
 
@@ -2398,7 +2410,7 @@ class AnExitedAgentIsAHandoff(unittest.TestCase):
             session = job_tui.Session(job_tui.source_from(place))
             test_job_tui.read(session)
             painted = "\n".join(session.frame(24, 200).lines)
-        self.assertRegex(painted, r"impl/1/\?\s+HANDOFF\n +↳ implementation: agent exited 2 min ago; the review episode's")
+        self.assertRegex(painted, r"impl/1/\?\s+HANDOFF\n +↳ implementation: agent exited 2 min ago; hand-over wait \(handover/release-pending\)")
         self.assertNotIn("BLOCKED", painted)
         self.assertNotIn("UNKNOWN", painted)
 
@@ -2903,10 +2915,15 @@ class AllPhasesCompleteShowsOnlyItsOwnVerdict(unittest.TestCase):
         for text in self.surfaces(doc):
             self.assertRegex(text, r"\bINTEGRATE\b")
             self.assertNotIn("DONE", text)
-        # 0AM review r2: the viewer list (each monitor tick) says the candidate and its command once.
+        # 0AM review r2: the viewer list (each monitor tick) says the row's reason and its command once. 0D5: the row
+        # reads the sentence and the command; the candidate and checkpoint ids are in Details.
         listed = self.surfaces(doc)[1]
-        self.assertEqual(listed.count(view["headline_reason"]), 1, listed)
+        self.assertEqual(model.row_reason(view), "Accepted; write its diff with `baton-v12-stack job candidate J --diff '<file>'`, then record the integration.")
+        self.assertEqual(listed.count(model.row_reason(view)), 1, listed)
         self.assertEqual(listed.count("job candidate"), 1, listed)
+        self.assertNotIn("340f867479024e6dcffec92345a2dfc5d0263189", listed)
+        self.assertNotIn(self.CHECKPOINT, listed)
+        self.assertIn(self.CHECKPOINT, self.surfaces(doc)[2])
         self.assertEqual(doc, before, "interpretation must be pure")
 
     def test_07A_the_INTEGRATE_reason_names_the_candidate_bytes_command_with_the_jobs_display_id(self):
@@ -2918,14 +2935,18 @@ class AllPhasesCompleteShowsOnlyItsOwnVerdict(unittest.TestCase):
             for stage in job["stages"]:
                 stage["work_id"] = work
         reason = model.job_view(doc, job)["headline_reason"]
-        self.assertIn("`baton-v12-stack job candidate " + work + " --diff <file>`", reason)
+        self.assertIn("`baton-v12-stack job candidate " + work + " --diff '<file>'`", reason)
         doc["works"] = [dict(work_id=work, display_id="0AB")]
-        reason = model.job_view(doc, job)["headline_reason"]
-        self.assertIn("`baton-v12-stack job candidate 0AB --diff <file>`", reason)
-        self.assertTrue(reason.endswith("record the target commit once it is integrated."), reason)
+        view = model.job_view(doc, job)
+        reason = view["headline_reason"]
+        self.assertIn("`baton-v12-stack job candidate 0AB --diff '<file>'`", reason)
+        # 0D5: the command is an exit (the 08Z builder), carried with the reason's parts.
+        self.assertEqual(view["reason_parts"].exits, [{"label": "diff", "command": ["baton-v12-stack", "job", "candidate", "0AB", "--diff", "<file>"],
+                                                          "text": "write the accepted candidate's exact diff to <file>", "fill": ["<file>"]}])
+        self.assertTrue(model.row_reason(view).endswith(", then record the integration."), reason)
         for stage in job["stages"]:
             stage.pop("work_id", None)
-        self.assertIn("job candidate J --diff <file>", model.job_view(doc, job)["headline_reason"])
+        self.assertIn("job candidate J --diff '<file>'", model.job_view(doc, job)["headline_reason"])
 
     def test_an_accepted_verdict_whose_candidate_is_NOT_IMPORTABLE_falls_back_to_ALL_PHASES_COMPLETE(self):
         for importable in (False, None, "yes"):
@@ -2949,14 +2970,19 @@ class AllPhasesCompleteShowsOnlyItsOwnVerdict(unittest.TestCase):
                 doc["jobs"][0]["integration"] = copy.deepcopy(self.RECEIPT)
                 view = model.job_view(doc, doc["jobs"][0])
                 self.assertEqual(view["headline"], "DONE")
-                self.assertIn("Integrated as 6540775d5f29bea86f71756486c092be9d0a3ccd from accepted candidate 340f8674", view["headline_reason"])
+                self.assertIn("Integrated as 6540775d5f29bea86f71756486c092be9d0a3ccd; recorded by baton.slaw", view["headline_reason"])
+                self.assertIn("(from accepted candidate 340f867479024e6dcffec92345a2dfc5d0263189)", view["headline_reason"])
                 self.assertEqual(view["review_verdict"], self.VERDICT if publish else None)
                 self.assertEqual([phase["state"] for phase in view["phases"]], ["completed", "completed"])
                 status, listed, detail, tui_list, tui_detail = self.surfaces(doc)
                 for text in (status, listed, detail, tui_list, tui_detail):
                     self.assertIn("DONE", text)
                 self.assertNotIn("6540775d5f29bea86f71756486c092be9d0a3ccd", tui_list)
-                for text in (status, listed, detail, tui_detail):
+                # 0D5: the index rows (status, the viewer list) say the target commit by its short id; Details whole.
+                for text in (status, listed):
+                    self.assertIn("Integrated as 6540775d5f29;", text)
+                    self.assertNotIn("6540775d5f29bea86f71756486c092be9d0a3ccd", text.split("\n  Job age")[0])
+                for text in (detail, tui_detail):
                     self.assertIn("6540775d5f29bea86f71756486c092be9d0a3ccd", text)
 
     # W386746 (owner ruling 2026-11-28): the owner's FINAL decision not to integrate the accepted candidate.
@@ -2976,9 +3002,9 @@ class AllPhasesCompleteShowsOnlyItsOwnVerdict(unittest.TestCase):
         view = model.job_view(doc, doc["jobs"][0])
         self.assertEqual(view["headline"], "NOT INTEGRATED")
         self.assertEqual(view["headline_reason"],
-                         'Owner declined to integrate accepted candidate 340f867479024e6dcffec92345a2dfc5d0263189; reason: '
-                         '"Probe only; the owner keeps main unchanged."; checkpoint ' + self.CHECKPOINT
-                         + "; recorded by baton.slaw at 2026-11-28T06:00:00.000Z.")
+                         'Owner declined to integrate the accepted candidate; reason: '
+                         '"Probe only; the owner keeps main unchanged."; recorded by baton.slaw at 2026-11-28T06:00:00.000Z. '
+                         '(candidate 340f867479024e6dcffec92345a2dfc5d0263189, checkpoint ' + self.CHECKPOINT + ')')
         self.assertEqual(view["review_verdict"], self.VERDICT)
         self.assertEqual(view["integration_declined"], self.DECLINED)
         self.assertIsNone(view["integration"])
@@ -2990,7 +3016,9 @@ class AllPhasesCompleteShowsOnlyItsOwnVerdict(unittest.TestCase):
         status_text, monitor_list, detail, tui_list, tui_detail = self.surfaces(doc)
         self.assertNotIn("340f867479024e6dcffec92345a2dfc5d0263189", tui_list)
         self.assertNotIn("Probe only; the owner keeps main unchanged.", tui_list)
-        for text in (status_text, detail, tui_detail):
+        # 0D5: the status row says the owner's reason; the candidate id is in Details.
+        self.assertIn("Probe only; the owner keeps main unchanged.", status_text)
+        for text in (detail, tui_detail):
             self.assertIn("340f867479024e6dcffec92345a2dfc5d0263189", text)
             self.assertIn("Probe only; the owner keeps main unchanged.", text)
         self.assertEqual(doc, before, "interpretation must be pure")
@@ -3070,6 +3098,328 @@ class AllPhasesCompleteShowsOnlyItsOwnVerdict(unittest.TestCase):
         self.assertEqual(model.job_view(doc, job)["headline"], "AWAITING ASSIGNMENT")
         job.update(lifecycle="closed", closed_at=NOW)
         self.assertEqual(model.job_view(doc, job)["headline"], "CLOSED")
+
+
+class RowsNeverCarryWholeIds(unittest.TestCase):
+    """0D5 (owner 2026-12-26): a reason carries its parts separately (`model.said`); an index row renders the sentence
+    and command only, Details render the ids too. THE BACKSTOP: every reason the headline chain builds is rendered on
+    every index row (the viewer and status rows, the TUI sub-row, the index reason) and fails on a whole id -- 13+
+    hex digits or a UUID -- outside the builder's 12-character short form; and the source of every reason builder is
+    scanned so no id reaches a sentence except through the builder."""
+
+    WHOLE_ID = re.compile(r"[0-9a-fA-F]{13,}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+    JOB = "3f2b6c1e-8d4a-4f7b-9c2e-5a1d7e9b0c34"  # the production shape of a Run id: a UUID
+    OTHER = "7c9d2e4f-1a3b-4c5d-8e6f-9a0b1c2d3e4f"
+    ATTEMPT = "attempt-5e0c8b1d9a7f6e3c2b4a1d0e9f8c7b6a5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a"
+
+    def fixture(self):
+        held = AllPhasesCompleteShowsOnlyItsOwnVerdict("test_open_manual_control_is_headline_and_preserves_failed_phase")
+        held.JOB = self.JOB
+        return held
+
+    def scenarios(self):
+        """`(name, document)` per reason the headline chain builds with an id in it, each on a UUID Run."""
+        base = self.fixture()
+        verdict = dict(base.VERDICT)
+
+        def made(verdict=None, **job):
+            doc = base.snapshot(verdict)
+            doc["jobs"][0].update(job)
+            return doc
+        receipt = dict(copy.deepcopy(base.RECEIPT), job_id=self.JOB)
+        declined = dict(copy.deepcopy(AllPhasesCompleteShowsOnlyItsOwnVerdict.DECLINED), job_id=self.JOB)
+        failed = made(verdict)
+        failed["jobs"][0]["stages"][0]["state"] = "exceptional"
+        # `_kept_work_text`: where an unable turn's partial work is kept, each path whole in Details only.
+        failed["jobs"][0]["stages"][0]["runtime"] = dict(failed["jobs"][0]["stages"][0].get("runtime") or {}, kept_work={
+            "patch": "/state/kept/" + self.ATTEMPT + "/collected.patch", "repository": "/state/kept/" + self.ATTEMPT + "/repository"})
+        unknown = made()
+        unknown["jobs"][0]["stages"][0]["state"] = "claimed"
+        del unknown["jobs"][0]["stages"][0]["allocation"]  # its admission evidence missing
+        return [
+            ("INTEGRATE", made(verdict)),
+            ("REVIEW verdict recorded", made(dict(verdict, importable=False))),
+            # 0D5 r2 (C-f): the fault as `review_response` words it, its digest whole.
+            ("retained evidence fault", made(dict(verdict, importable=False, retained_evidence_fault=self.FAULT))),
+            ("DONE", made(verdict, integration=receipt)),
+            ("NOT INTEGRATED", made(verdict, integration_declined=declined)),
+            ("SUPERSEDED", made(verdict, superseded={"superseded_by": self.OTHER, "requested_by": {"participant": "baton.slaw"},
+                                                     "recorded_by": {"manager_incarnation": "manager-" + self.OTHER}, "recorded_at": NOW})),
+            ("REPLACEMENT REFUSED", made(verdict, replacement={"state": "refused", "run_id": self.OTHER, "refusal": {"message": "no capacity"},
+                                                              "next_action": "replace the Run again"})),
+            (model.CLEANUP_ATTENTION, made(verdict, cancellation={"trigger": "owner", "shutdown": "pending", "cleanup": {
+                "state": "needs-attention", "leftovers": [{"phase": "implementation", "attempt_id": self.ATTEMPT,
+                                                           "holds": ["container", "managed-lease:" + self.ATTEMPT]}]}})),
+            ("FAILED", failed),
+            ("UNKNOWN", unknown),
+            ("BLOCKED", self.gated()),
+            ("BLOCKED (refused conclude)", self.refused()),
+            ("IN PROGRESS (refused conclude, provider exited)", self.running_refused()),
+            ("DECISION (integration target)", self.target()),
+            ("DECISION", self.held()),
+            ("WAITING", self.bound()),
+        ]
+
+    FAULT = ("retained evidence differs from its recorded digest or size at /state/responses/attempt-5e0c8b1d9a7f6e3c2b4a1d0e9f8c7b6a5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a/response.json for "
+             "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08")
+
+    def refused(self):
+        """C-b: a quiescent worker whose conclude is refused (`exit_hold`, `outstanding_refusals`), the manager's
+        recorded message naming the attempt (as `review_driver` words it), its journalled cancel exit beside it."""
+        held = AnObservedAgentExitIsNotProgress("test_the_5f42cf2e_shape_reads_BLOCKED_with_the_recorded_refusal_on_every_surface")
+        doc = held.job()
+        doc["jobs"][0]["job_id"] = self.JOB
+        stage = doc["jobs"][0]["stages"][0]
+        stage.update(stage_id=self.JOB + "/implementation", attempt_id=self.ATTEMPT)
+        stage["episodes"][0]["attempt_id"] = stage["allocation"]["assignment_id"] = self.ATTEMPT
+        doc["jobs"][0]["stages"][1].update(stage_id=self.JOB + "/review", gates=[{"open": False, "stage_id": self.JOB + "/implementation", "state": "answering"}])
+        from baton_v12 import exits
+        stage["deferral"][0].update(attempt_id=self.ATTEMPT, message="review attempt '" + self.ATTEMPT + "' froze a 'unable' result; a review that did not complete decided nothing",
+                                    exits=[exits.exit("cancel", ["baton-v12-stack", "job", "cancel", "00A", "--run", self.JOB], "cancel the Run")])
+        return doc
+
+    def running_refused(self):
+        """r4 C-b: a running phase whose provider exited and whose conclude is refused (`first_cause_reason`): the
+        recorded refusal names the attempt, its journalled exit beside it."""
+        from baton_v12 import exits
+        doc = document()
+        stage = doc["jobs"][0]["stages"][0]
+        stage["exchange"]["provider_exit"] = "provider exited 143 (SIGTERM)"
+        stage["exchange"]["invocation"] = {"ended_at": "2026-12-20T19:05:58Z", "exit_status": 143}
+        stage["deferral"] = [dict(act="conclude", attempt_id="attempt-a", outstanding=True, episode=1, category="integrity", code="limit",
+                                  message="attempt 'attempt-a' already has 64 recorded preparations",
+                                  exits=[exits.exit("cancel", ["baton-v12-stack", "job", "cancel", "00A", "--run", "job-a"], "cancel the Run")])]
+        return json.loads(re.sub(r"job-a\b", self.JOB, re.sub(r"attempt-a\b", self.ATTEMPT, json.dumps(doc))))
+
+    def test_a_running_refused_conclude_keeps_its_exit_and_its_attempt_in_the_ids(self):
+        doc = self.running_refused()
+        view = model.job_view(doc, doc["jobs"][0])
+        self.assertEqual(view["headline"], "IN PROGRESS")
+        self.assertIn("; conclude refused (integrity/limit)", model.row_reason(view))
+        self.assertIn("conclude refused: attempt '" + self.ATTEMPT + "' already has 64 recorded preparations", view["headline_reason"])
+        self.assertIn(["attempt", self.ATTEMPT], view["reason_parts"].ids)
+        self.assertIn("cancel", [one["label"] for one in view["reason_parts"].exits])
+
+    def gated(self):
+        """`_externally_blocked` / `_gate_text`: every phase blocked on another Run's phase."""
+        doc = self.fixture().snapshot()
+        for stage in doc["jobs"][0]["stages"]:
+            stage.update(state="blocked", gates=[{"stage_id": self.OTHER + "/implementation", "open": False, "state": "running"}])
+            stage.pop("allocation", None)
+        return doc
+
+    def target(self):
+        """`decision_actions`: an integration target held for inspection, its target, lease and entry ids whole in Details."""
+        base = self.fixture()
+        doc = base.snapshot(dict(base.VERDICT))
+        stage = doc["jobs"][0]["stages"][0]
+        stage["integration_hold"] = {"state": "blocked", "attempt_id": stage["attempt_id"], "canonical_target_id": "target-" + "b" * 64,
+                                     "lease_id": "lease-" + "c" * 64, "detail": {"entry_id": "d" * 40}}
+        return doc
+
+    def held(self):
+        """A correction HOLD (DECISION) as the manager journals it: its summary names the last verdict and checkpoint."""
+        from baton_v12.job_manager import projection
+        from tests.tools import test_correction_status
+        doc = test_correction_status.CorrectionHoldInEveryReader("test_the_exits_name_the_held_producer_stage_from_the_record").held_doc("implementation")
+        # The record as the manager's publisher publishes it (`projection._correction_hold`: its message, lines and exits).
+        record = doc["jobs"][0].pop("correction_hold")
+        doc["jobs"][0].update(projection._correction_hold({"owned": {"held": {"stage": {"job_id": doc["jobs"][0]["job_id"]}, "correction_hold": record}}},
+                                                          doc["jobs"][0]["job_id"]))
+        return doc
+
+    def bound(self):
+        """A phase WAITING for its bound worker, held by a Run whose display id is unknown (C-a)."""
+        doc = self.fixture().snapshot()
+        stage = doc["jobs"][0]["stages"][0]
+        stage.update(state="queued", capacity_wait={"state": "WAITING", "causes": [{"kind": model.BOUND_WORKER, "worker_id": "worker-a",
+                                                                "busy": {"job_id": self.OTHER, "phase": "implementation", "attempt_id": self.ATTEMPT,
+                                                                         "since": NOW, "execution_runtime": "running"}}]})
+        del stage["allocation"]
+        return doc
+
+    def assert_no_built_whole_id(self, doc, name, row):
+        """0D5 r4 (owner ruling 2): no exemption -- a recorded message is quoted in Details, never on a row."""
+        self.assertIsNone(self.WHOLE_ID.search(row), (name, row))
+
+    def rows(self, doc):
+        """Every index row text the views render for the document's Run: the index reason and status (the model's),
+        the viewer/status row lines (`job_viewer.run_row`) and the TUI's sub-row (`job_tui._row_status`)."""
+        from tools import job_tui
+        job = doc["jobs"][0]
+        view = model.job_view(doc, job)
+        return [model.index_reason(view), model.row_reason(view), model.index_status(job, view)[1],
+                *job_viewer.run_row(doc, job, view)["detail"], job_tui._row_status(job, view)[1]]
+
+    def test_every_reason_on_every_index_row_has_no_whole_id_and_details_keep_every_id(self):
+        words = set()
+        for name, doc in self.scenarios():
+            with self.subTest(name):
+                view = model.job_view(doc, doc["jobs"][0])
+                words.add(view["headline"].split(" · ")[0])
+                parts = view["reason_parts"]
+                self.assertTrue(parts.parts, view)
+                for row in self.rows(doc):
+                    self.assert_no_built_whole_id(doc, view["headline"], row)
+                # No fact is hidden: every id the reason names or refers to is whole in Details and the headline reason.
+                named = [one["id"] for one in parts.parts if type(one) is dict and "id" in one] + [value for _label, value in parts.ids]
+                self.assertTrue(named, view)
+                named += [one["quoted"].removeprefix(": ") for one in parts.parts if type(one) is dict and "quoted" in one]
+                detail = "\n".join(job_viewer.render_detail(job_viewer.read_snapshot(doc, received_at=0), doc["jobs"][0]["job_id"], now=0, wall_now=EPOCH))
+                for value in named:
+                    self.assertIn(value, view["headline_reason"])
+                    self.assertIn(value, detail)
+        self.assertEqual(words, {"INTEGRATE", "ALL PHASES COMPLETE", "DONE", "NOT INTEGRATED", "SUPERSEDED", "REPLACEMENT REFUSED",
+                                 model.CLEANUP_ATTENTION, "FAILED", "UNKNOWN", "DECISION", "WAITING", "BLOCKED", "IN PROGRESS"})
+
+    def test_a_refused_conclude_keeps_its_exit_and_quotes_its_message_in_details_only(self):
+        """C-b / owner ruling (b): the row says the act and code; the recorded message is whole in `job status`'s
+        reason and Details; the journalled exit survives as data and the attempt is in the ids."""
+        doc = self.refused()
+        view = model.job_view(doc, doc["jobs"][0])
+        message = doc["jobs"][0]["stages"][0]["deferral"][0]["message"]
+        self.assertEqual(view["headline"], "BLOCKED")
+        self.assertEqual(model.row_reason(view), "implementation: agent exit observed; conclude refused (refused/precondition)")
+        self.assertIn("conclude refused: " + message, view["headline_reason"])
+        self.assertIn(["attempt", self.ATTEMPT], view["reason_parts"].ids)
+        self.assertEqual([one["label"] for one in view["reason_parts"].exits], ["cancel"])
+        detail = "\n".join(job_viewer.render_detail(job_viewer.read_snapshot(doc, received_at=0), self.JOB, now=0, wall_now=EPOCH))
+        self.assertIn(message, detail)
+
+    def test_a_decisions_commands_are_its_structured_exits_carried_unchanged(self):
+        """r3 rule 1: a DECISION's commands are the 08Z exits its actions carry, never rebuilt empty or read from text."""
+        doc = self.held()
+        job = doc["jobs"][0]
+        view = model.job_view(doc, job)
+        carried = [action["exit"] for action in model.decision_actions(job, view["phases"]) if type(action.get("exit")) is dict]
+        self.assertTrue(carried)
+        self.assertEqual(view["reason_parts"].exits, [dict(one) for one in {repr(one): one for one in carried}.values()])
+
+    # r3 rule 2: THE REAL PRODUCERS ON A REAL STORE -- the manager's own review ending (`review_driver`) over a
+    # deterministic fake provider (`ReviewReportVisibility`), its status read back (`job_manager.status`) and rendered
+    # through `stack status`, the viewer list and detail and the TUI row; every id is an attempt or checkpoint id.
+    def real(self, body=None, **given):
+        fixture = ReviewReportVisibility("test_22_uncertainty")
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.review(body, **given)
+        return fixture.snapshot()
+
+    def assert_rows_short_and_details_whole(self, doc, headline):
+        from tools import job_tui
+        job = doc["jobs"][0]
+        view = model.job_view(doc, job)
+        self.assertEqual(view["headline"].split(" · ")[0], headline, view["headline_reason"])
+        # The index rows: the Run row `stack status` and the viewer list both print (`job_viewer.run_row`), the TUI
+        # sub-row and the model's index reason (`rows`). The attempt list and log lines the list prints under a row
+        # (`attempt_lines`, "attempt N <id>", "Log ...: <path>") are that Run's detail, no reason: not this Job's scope.
+        snapshot = job_viewer.read_snapshot(doc, received_at=0)
+        for row in self.rows(doc):
+            self.assert_no_built_whole_id(doc, headline, row)
+        detail = "\n".join(job_viewer.render_detail(snapshot, job["job_id"], now=0, wall_now=EPOCH))
+        parts = view["reason_parts"]
+        named = [one["id"] for one in parts.parts if type(one) is dict and "id" in one] + [value for _label, value in parts.ids]
+        # Owner ruling (b): every recorded sentence the row left out is quoted whole in `job status`'s reason and Details.
+        named += [one["quoted"].removeprefix(": ") for one in parts.parts if type(one) is dict and "quoted" in one]
+        for value in named:
+            self.assertIn(value, view["headline_reason"])
+            self.assertIn(value, detail)
+        return view, detail
+
+    def test_a_review_uncertainty_decision_on_a_real_store_carries_its_exits(self):
+        view, detail = self.assert_rows_short_and_details_whole(self.real(json.dumps({"schema": "baton.review-uncertainty/1", "findings": "Cannot decide"})), "DECISION")
+        from baton_v12 import command_line
+        self.assertTrue(view["reason_parts"].exits, view)
+        for one in view["reason_parts"].exits:
+            self.assertIn(command_line.command_text(one["command"]), detail)
+
+    def test_a_provider_failure_on_a_real_store_names_its_raw_error_command(self):
+        doc = self.real(json.dumps(ReviewReportVisibility.REPORT), status=1)
+        view = model.job_view(doc, doc["jobs"][0])
+        _view, detail = self.assert_rows_short_and_details_whole(doc, view["headline"].split(" · ")[0])
+        self.assertIn("provider failure unclassified", detail)
+
+    def test_a_held_review_on_a_real_store(self):
+        doc = self.real()
+        view = model.job_view(doc, doc["jobs"][0])
+        self.assert_rows_short_and_details_whole(doc, view["headline"].split(" · ")[0])
+
+    def test_closed_job_evidence_is_the_builders_short_id(self):
+        """C-c/C-d: a satisfied-elsewhere Run id and an integrated commit, by the one short form (never hand-cut)."""
+        for reference, shown in ((self.OTHER, "7c9d2e4f1a3b"), ("6540775d5f29bea86f71756486c092be9d0a3ccd", "6540775d5f29"),
+                                 ("owner statement (shipped in an earlier release)", "owner statement (shipped in an earlier release)")):
+            kind = "owner-statement" if reference.startswith("owner") else "commit"
+            work = {"status": "closed", "delivery_evidence": {"kind": kind, "reference": reference[len("owner statement ("):-1] if kind == "owner-statement" else reference}}
+            self.assertEqual(model.closed_job_evidence(work, {}), shown)
+
+    def test_the_INTEGRATE_row_reads_the_sentence_and_command_and_Details_the_ids(self):
+        doc = self.fixture().snapshot(dict(self.fixture().VERDICT))
+        for stage in doc["jobs"][0]["stages"]:
+            stage["work_id"] = "work-02G"
+        doc["works"] = [dict(work_id="work-02G", display_id="02G")]
+        view = model.job_view(doc, doc["jobs"][0])
+        self.assertEqual(model.index_reason(view), "Accepted; write its diff with `baton-v12-stack job candidate 02G --diff '<file>'`, then record the integration.")
+        self.assertEqual(view["reason_parts"].ids, [["candidate", "340f867479024e6dcffec92345a2dfc5d0263189"], ["checkpoint", AllPhasesCompleteShowsOnlyItsOwnVerdict.CHECKPOINT]])
+        self.assertTrue(view["headline_reason"].endswith("(candidate 340f867479024e6dcffec92345a2dfc5d0263189, checkpoint "
+                                                         + AllPhasesCompleteShowsOnlyItsOwnVerdict.CHECKPOINT + ")"), view["headline_reason"])
+
+    def test_the_short_id_is_the_builders_twelve_characters_git_style(self):
+        self.assertEqual(model.short_id(self.JOB), "3f2b6c1e8d4a")
+        self.assertEqual(model.short_id(self.ATTEMPT), "5e0c8b1d9a7f")
+        self.assertEqual(model.short_id("manager-" + self.OTHER), "7c9d2e4f1a3b")
+        self.assertEqual(model.short_id("6540775d5f29bea86f71756486c092be9d0a3ccd"), "6540775d5f29")
+        # Near misses stay whole: an id that is already short, a word with a long hex tail that is not a kind prefix.
+        for value in ("attempt-review", "job-a", "0AB", "6540775d5f29", "Attempt-5e0c8b1d9a7f6e3c2b4a"):
+            self.assertEqual(model.short_id(value), value)
+        self.assertEqual(model.reason_text(model.said("Run ", model.ref("Run", self.JOB)), row=True), "Run 3f2b6c1e8d4a")
+        self.assertEqual(model.reason_text(model.said("Run ", model.ref("Run", self.JOB))), "Run " + self.JOB)
+        self.assertEqual(model.reason_text(model.said(model.stage_ref(self.JOB + "/review"), ": failed"), row=True), "review: failed")
+
+    # The reason builders whose text reaches an index row; an id-bearing key is read into their prose only through
+    # `ref` / `stage_ref` / `ids=` (the builder), never concatenated or formatted in by hand.
+    BUILDERS = ("_job_said", "_leftover", "exit_hold", "bound_wait_text", "wait_reason", "index_reason")
+    ID_KEYS = {"head_object", "checkpoint_id", "attempt_id", "run_id", "job_id", "superseded_by", "commit", "revision", "stage_id", "head",
+               "manager_incarnation", "session_id"}
+
+    def test_no_reason_builder_formats_an_id_into_its_prose_by_hand(self):
+        import ast
+        import inspect
+        tree = ast.parse(inspect.getsource(model))
+        found = {node.name: node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name in self.BUILDERS}
+        self.assertEqual(set(found), set(self.BUILDERS))
+
+        def id_read(node):
+            key = None
+            if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant):
+                key = node.slice.value
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get" and node.args and isinstance(node.args[0], ast.Constant):
+                key = node.args[0].value
+            return key in self.ID_KEYS
+
+        def through_builder(node):
+            return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("ref", "stage_ref")
+
+        offences = []
+
+        def condition(parent, child):
+            # A test is not prose: a comparison, a boolean, a conditional expression's test, a comprehension's filter.
+            return (isinstance(parent, (ast.Compare, ast.BoolOp)) or (isinstance(parent, ast.IfExp) and child is parent.test)
+                    or (isinstance(parent, ast.comprehension) and child in parent.ifs))
+
+        def walk(node, prose, guarded):
+            if through_builder(node):
+                guarded = True
+            if isinstance(node, ast.keyword) and node.arg == "ids":
+                guarded = True
+            if prose and not guarded and id_read(node):
+                offences.append((name, node.lineno, ast.unparse(node)))
+            # Prose: an operand of string concatenation or an f-string; a comparison or a condition is not prose.
+            here = isinstance(node, (ast.JoinedStr, ast.FormattedValue)) or (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add))
+            for child in ast.iter_child_nodes(node):
+                walk(child, here or (prose and not condition(node, child)), guarded)
+        for name, node in found.items():
+            walk(node, False, False)
+        self.assertEqual(offences, [])
 
 
 class ASettledRemovalReadsWhatTheProductRecorded(unittest.TestCase):
@@ -3986,7 +4336,7 @@ class AdmissionTransitionFromRecordedSnapshots(unittest.TestCase):
     FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "admission-transition-007.json"
     RUNNING_WORDS = ("in progress", "PROGRESS", "execution started", "provider started", "provider ran")
     CLAIM_FACT = "claimed by its own offer (Worker Manager); admit receipt absent from this snapshot"
-    CLAIM_ROW = "claimed by own offer, admit receipt absent · job-a/implementation"
+    CLAIM_ROW = "claimed by own offer, admit receipt absent · implementation"  # 0D5: the row names the phase
 
     def sequence(self, name):
         return [(one["step"], one["document"]) for one in json.loads(self.FIXTURE.read_text())[name]]
@@ -4039,7 +4389,7 @@ class AdmissionTransitionFromRecordedSnapshots(unittest.TestCase):
         del bare["jobs"][0]["stages"][0]["claim"]
         self.assertEqual((self.view(doc)["headline"], self.view(doc)["headline_reason"], self.shared_word(doc)),
                          (self.view(bare)["headline"], self.view(bare)["headline_reason"], self.shared_word(bare)))
-        self.assertEqual(self.tui_row(bare), "UNKNOWN · admission evidence missing · job-a/implementation")
+        self.assertEqual(self.tui_row(bare), "UNKNOWN · admission evidence missing · implementation")
         self.assertNotIn("claimed by its own offer", "\n".join(self.surfaces(bare)))
 
     def test_RULE_1_a_claim_is_evidence_only_when_canonical_open_unique_and_one_offer(self):
@@ -4124,7 +4474,7 @@ class AdmissionTransitionFromRecordedSnapshots(unittest.TestCase):
                 self.assertIn("claimed by its own offer (Worker Manager); admit receipt " + word, facts)
                 self.assertFalse(any("absent" in fact for fact in facts), facts)
                 # 0BI: the index reason is whole (the model never cuts it; the view wraps it).
-                self.assertEqual(self.tui_row(doc), "UNKNOWN · claimed by own offer, admit receipt " + word + " · job-a/implementation")
+                self.assertEqual(self.tui_row(doc), "UNKNOWN · claimed by own offer, admit receipt " + word + " · implementation")
                 for text in self.surfaces(doc):
                     self.assertNotIn("admit receipt absent", text)
 
@@ -4134,16 +4484,19 @@ class AdmissionTransitionFromRecordedSnapshots(unittest.TestCase):
         stage = doc["jobs"][0]["stages"][0]
         stage["stage_id"] = "12345678-1234-4234-9234-123456789abc/implementation"
         row = self.tui_row(doc)
-        # 0BI: the explanation first, then the whole stage id -- never cut by the model.
-        self.assertEqual(row, "UNKNOWN · claimed by own offer, admit receipt absent · 12345678-1234-4234-9234-123456789abc/implementation")
+        # 0BI: the explanation first, then the phase -- never cut by the model. 0D5 (owner 2026-12-26): a row never
+        # carries the whole stage id; it names the phase, and Details the whole stage id.
+        self.assertEqual(row, "UNKNOWN · claimed by own offer, admit receipt absent · implementation")
         # 0AOb review r1 (5): the monitor keeps the model's whole explanation under the row, not only the cut index text.
         listed = views(doc)[1]
         self.assertIn("claimed by own offer, admit receipt absent", listed)
-        self.assertIn(model.job_view(doc, doc["jobs"][0])["headline_reason"], listed)
+        self.assertIn(model.row_reason(model.job_view(doc, doc["jobs"][0])), listed)
+        self.assertNotIn("12345678-1234-4234-9234-123456789abc", model.index_reason(model.job_view(doc, doc["jobs"][0])))
+        self.assertIn("12345678-1234-4234-9234-123456789abc/implementation", views(doc)[2])
         del stage["claim"]
-        self.assertTrue(self.tui_row(doc).startswith("UNKNOWN · admission evidence missing · 12345678-"), self.tui_row(doc))
+        self.assertTrue(self.tui_row(doc).startswith("UNKNOWN · admission evidence missing · implementation"), self.tui_row(doc))
         listed = "\n".join(self.surfaces(doc)[1:])
-        self.assertIn("admission evidence missing · 12345678-", listed)
+        self.assertIn("admission evidence missing · implementation", listed)
 
     def test_the_pooled_transition_confirms_admission_without_implying_a_running_worker(self):
         steps = self.sequence("pooled")

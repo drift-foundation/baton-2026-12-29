@@ -9,6 +9,7 @@ reader may not), so the global file is a path that cannot exist.
 """
 import os
 import re
+import stat
 
 FIXED = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null/gitconfig",
          "HOME": "/dev/null", "XDG_CONFIG_HOME": "/dev/null",
@@ -77,6 +78,61 @@ def _ceiling(place):
     return os.path.dirname(os.path.realpath(place))
 
 
+# 07B (DESIGN FILE-4, SEC-7): GIT ATTRIBUTES ARE DATA. A `.gitattributes` a
+# worker or project wrote would otherwise rewrite bytes as host Git stages or
+# checks them out (`text`/`eol`, `ident`, `working-tree-encoding`) and resolve
+# conflicts with a built-in driver (`merge=union`) -- none of which needs any
+# configuration. Every Command on a repository Baton made (and every raw argv
+# naming one with `-C`) reads attributes from the EMPTY TREE instead
+# (GIT_ATTR_SOURCE, Git 2.42+), so such a file is committed, diffed and merged
+# as the bytes it is. The empty tree is named in the repository's own object
+# format, read from its config file (Baton's own; a worker never writes it);
+# a repository with no config file found gets SHA-1's (`_no_attributes_at`).
+EMPTY_TREE = {"sha1": "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+              "sha256": "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"}
+_SHA256 = re.compile(rb"^\s*objectformat\s*=\s*sha256\s*$", re.M | re.I)
+
+
+def no_attributes(*configs, dir_fd=None):
+    """`{"GIT_ATTR_SOURCE": <empty tree>}` for the repository whose config is the
+    first of `configs` (paths, relative to `dir_fd` when given) that exists as
+    a regular file; `{}` when none does."""
+    for config in configs:
+        try:
+            descriptor = os.open(config, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+        except OSError:
+            continue
+        with os.fdopen(descriptor, "rb") as held:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                continue
+            said = held.read(1 << 16)
+        return {"GIT_ATTR_SOURCE": EMPTY_TREE["sha256" if _SHA256.search(said) else "sha1"]}
+    return {}
+
+
+def _no_attributes_at(place):
+    """`no_attributes` for the repository at directory `place` (worktree,
+    bare, or -- review r1 concern -- a linked worktree whose `.git` is a
+    gitfile, read through its `commondir`). With no config file found the
+    empty tree is SHA-1's, so attributes are never read silently: a SHA-256
+    repository Git cannot then open refuses loudly instead."""
+    configs = [os.path.join(place, ".git", "config"), os.path.join(place, "config")]
+    try:
+        with open(os.path.join(place, ".git"), "rb") as held:
+            said = held.read(4096).decode("utf-8", "surrogateescape")
+    except OSError:
+        said = ""
+    if said.startswith("gitdir: "):
+        linked = os.path.join(place, said[len("gitdir: "):].strip())
+        try:
+            with open(os.path.join(linked, "commondir"), "rb") as held:
+                common = os.path.join(linked, held.read(4096).decode("utf-8", "surrogateescape").strip())
+        except OSError:
+            common = linked
+        configs += [os.path.join(common, "config"), os.path.join(linked, "config")]
+    return no_attributes(*configs) or {"GIT_ATTR_SOURCE": EMPTY_TREE["sha1"]}
+
+
 _HELD = re.compile(r"/proc/(self|[0-9]+)/fd/[0-9]+")
 
 
@@ -110,7 +166,7 @@ def worktree(repository, *args):
                       "host Git never opens another repository in its place")
     return Command(_KEY, "worktree", ("git", "-C", repository, *_words(args)),
                    {"GIT_DIR": git_dir, "GIT_WORK_TREE": repository,
-                    "GIT_CEILING_DIRECTORIES": _ceiling(repository)}, repository)
+                    "GIT_CEILING_DIRECTORIES": _ceiling(repository), **_no_attributes_at(repository)}, repository)
 
 
 def beside(repository, work_tree, *args):
@@ -123,7 +179,7 @@ def beside(repository, work_tree, *args):
     _directory(work_tree, "the work tree")
     return Command(_KEY, "beside", ("git", "-C", work_tree, *_words(args)),
                    {"GIT_DIR": os.path.join(repository, ".git"), "GIT_WORK_TREE": work_tree,
-                    "GIT_CEILING_DIRECTORIES": _ceiling(work_tree)}, work_tree)
+                    "GIT_CEILING_DIRECTORIES": _ceiling(work_tree), **_no_attributes_at(repository)}, work_tree)
 
 
 def bare(store, *args):
@@ -131,7 +187,7 @@ def bare(store, *args):
     GIT_DIR=<store>, cwd <store>."""
     _directory(store, "the bare store")
     return Command(_KEY, "bare", ("git", "-C", store, *_words(args)),
-                   {"GIT_DIR": store, "GIT_CEILING_DIRECTORIES": _ceiling(store)}, store)
+                   {"GIT_DIR": store, "GIT_CEILING_DIRECTORIES": _ceiling(store), **_no_attributes_at(store)}, store)
 
 
 def owner(repository, *args):
@@ -147,15 +203,33 @@ def owner(repository, *args):
 
 def fresh(*args):
     """`init` or `clone` only: they make the repository they name."""
-    words, index, place = list(_words(args)), 0, None
-    while index < len(words) and words[index].startswith("-"):
-        if words[index] == "-C":
-            place = words[index + 1]
-        index += 2 if words[index] in ("-C", "-c") else 1
-    if index >= len(words) or words[index] not in ("init", "clone"):
+    words = list(_words(args))
+    place, verb = _addressed(words)
+    if verb not in ("init", "clone"):
         raise Refused("fresh() runs only git init or git clone")
     return Command(_KEY, "fresh", ("git", *words),
-                   {"GIT_CEILING_DIRECTORIES": _ceiling(os.path.abspath(place or words[-1]))}, None)
+                   {"GIT_CEILING_DIRECTORIES": _ceiling(os.path.abspath(place or words[-1])),
+                    **_attributes_of(words)}, None)
+
+
+def _addressed(words):
+    """`(the -C directory or None, the subcommand or None)` of Git's words (after `git`)."""
+    index, place = 0, None
+    while index < len(words) and words[index].startswith("-"):
+        if words[index] == "-C" and index + 1 < len(words):
+            place = words[index + 1]
+        index += 2 if words[index] in ("-C", "-c") else 1
+    return place, (words[index] if index < len(words) else None)
+
+
+def _attributes_of(words):
+    """07B: `no_attributes` for the repository Git's words (after `git`) act on:
+    a clone's checkout reads its SOURCE's object format (the second-last word),
+    anything else the `-C` directory's; `{}` when neither names one."""
+    place, verb = _addressed(words)
+    if verb == "clone" and len(words) >= 2:
+        place = words[-2]
+    return _no_attributes_at(os.path.abspath(place)) if place else {}
 
 
 def here(*args, bare=False):
@@ -253,7 +327,8 @@ def run_at(command, directory, *, extra=None, **options):
     place = f"/proc/self/fd/{directory}"
     return subprocess.run(list(command.argv), cwd=place, pass_fds=(directory,),
                           env=environment(**dict(command.env), GIT_CEILING_DIRECTORIES=os.path.dirname(os.readlink(place)),
-                                          **(extra or {})), **options)
+                                          **no_attributes("config" if command.kind == "here-bare" else ".git/config",
+                                                          dir_fd=directory), **(extra or {})), **options)
 
 
 def environment_for(argv):
@@ -263,7 +338,10 @@ def environment_for(argv):
     environment here: it runs only through `run`/`spawn`/`run_at`."""
     if isinstance(argv, Command):
         raise Refused("a host_git Command runs only through host_git.run")
-    return environment() if is_git(argv) else None
+    if not is_git(argv):
+        return None
+    words = [str(one) for one in argv]
+    return environment(**(_attributes_of(words[1:]) if os.path.basename(words[0]) == "git" else {}))
 
 
 def _identities(path):

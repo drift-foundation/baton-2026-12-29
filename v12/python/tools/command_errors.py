@@ -182,9 +182,9 @@ def command_text(words):
 def option(flag, value, *, attached=False):
     """09J: the words of option FLAG with VALUE, joined (`--project=-release`) when VALUE begins with "-": spelled
     apart, the installed parser reads such a value as an option. ATTACHED joins them always (one word, the spelling
-    the own-instance default hands a leaf parser, whatever VALUE holds)."""
-    value = str(value)
-    return [flag + "=" + value] if attached or value.startswith("-") else [flag, value]
+    the own-instance default hands a leaf parser, whatever VALUE holds). THE ONE rule is `baton_v12.command_line.option`."""
+    from baton_v12 import command_line
+    return command_line.option(flag, value, attached=attached)
 
 
 def named(argv, fill=()):

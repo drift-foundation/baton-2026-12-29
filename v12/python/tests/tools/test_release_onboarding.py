@@ -120,6 +120,11 @@ class FromTheReleaseTarballToAScheduledJob(release_fixture.ReleaseTarballInstall
                        "--request-id", str(uuid.uuid4()))
         self.assertIn("[claude-team] registered in", done.stdout)
         self.assertEqual(len(self.logins.read_text().splitlines()), 1)
+        # 0CO (owner 2026-12-25: one login per worker): the reviewer's own login of the same subscription.
+        done = self.ok(installed, "account", "add", "claude-team-2", "--instance", self.selector,
+                       "--request-id", str(uuid.uuid4()))
+        self.assertIn("[claude-team-2] registered in", done.stdout)
+        self.assertEqual(len(self.logins.read_text().splitlines()), 2)
         self.ok(installed, "account", "check", "--instance", self.selector)
         # 4. Two workers with the release defaults, each installed on its own by the bootstrap repeat.
         done = self.ok(installed, "pool", "add-worker", "claude-team-impl", "--instance", self.selector,
@@ -128,7 +133,7 @@ class FromTheReleaseTarballToAScheduledJob(release_fixture.ReleaseTarballInstall
                        "--verification", "sh tests/verify.sh", "--template", "implementation-review/4")
         self.assertIn("added     claude-team-impl", done.stdout)
         done = self.ok(installed, "pool", "add-worker", "claude-team-review", "--instance", self.selector,
-                       "--request-id", str(uuid.uuid4()), "--role", "review", "--account", "claude-team",
+                       "--request-id", str(uuid.uuid4()), "--role", "review", "--account", "claude-team-2",
                        "--template", "implementation-review/4")
         self.assertIn("added     claude-team-review", done.stdout)
         configured = json.loads((self.destination / "deployment.json").read_text())

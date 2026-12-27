@@ -1811,22 +1811,28 @@ def _mib(amount):
     return f"{amount / (1024 * 1024):.1f} MiB"
 
 
-def _line_ceiling(ceiling, named):
-    """09A item 4: the one line-ceiling refusal. It names what was counted and
-    carries its exits as data (`exits`), never a dead end."""
+def _line_exits(why):
+    """The two exits of a line whose turn cannot be taken as it is (09A item 4;
+    07B): cancel the Run (`why` names its line's fault), then replace it."""
     from .. import command_line, exits
     from ..job_manager.job_archive import STEPS
     words = {name: command_line.argv(command_line.filled(STEPS[name], job="<job>", run="<run>", reason="<reason>",
                                                        request_id="<request-id>"))
              for name in ("cancel", "replace")}
+    return [exits.exit("cancel", words["cancel"], "cancel the Run whose line " + why,
+                       command_line.fill_of(words["cancel"])),
+            exits.exit("replace", words["replace"], "then start the Job again on a fresh Run",
+                       command_line.fill_of(words["replace"]))]
+
+
+def _line_ceiling(ceiling, named):
+    """09A item 4: the one line-ceiling refusal. It names what was counted and
+    carries its exits as data (`exits`), never a dead end."""
+    from .. import exits
     raise exits.refusal("integrity", "limit", (
         f"the development line exceeds the {ceiling}: {named}. Only the files Baton copies count; paths the "
         f"line's .gitignore rules exclude are neither counted nor copied. Ignore such output in the project's "
-        f".gitignore, or cancel this Run and replace it (the commands below)"), [
-        exits.exit("cancel", words["cancel"], "cancel the Run whose line is over the ceiling",
-                   command_line.fill_of(words["cancel"])),
-        exits.exit("replace", words["replace"], "then start the Job again on a fresh Run",
-                   command_line.fill_of(words["replace"]))])
+        f".gitignore, or cancel this Run and replace it (the commands below)"), _line_exits("is over the ceiling"))
 
 
 def _prove_line_access(place, pinned, gid):

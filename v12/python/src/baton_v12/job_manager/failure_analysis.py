@@ -767,20 +767,37 @@ def baton_candidate(control, attempt_id, generation, claim=None):
     missing) is REFUSED with the cancel/re-run exits; the worker's own claim
     (`claim`, kept for call compatibility) is never consulted.
     """
-    from .. import host_git
     line, repository = baton_line_repository(control, attempt_id, generation)
     if repository is None:
         no_capture_refusal(control, attempt_id)
+    head, why = line_head(repository)
+    if head is None:
+        _refuse(f"Baton's line repository for attempt {name_value(attempt_id)} names no commit: " + why, category="integrity", code="schema")
+    return {"base": line["declared_base"], "head": head, "transport": None}
+
+
+def line_head(repository):
+    """06R / 0CJ: `(head, None)` -- the commit HEAD of Baton's line REPOSITORY, read and nothing else -- or
+    `(None, why)` when it names none. One reader for every caller (the failed-turn candidate, the status
+    read's retained head for `run recover-answered`)."""
+    from .. import host_git
     try:
         found = host_git.run(host_git.worktree(repository, "-c", "core.hooksPath=/dev/null/hooks", "rev-parse", "--verify",
                                                "HEAD^{commit}"), capture_output=True)
     except host_git.Refused:
-        found = None
-    if found is None or found.returncode != 0:
-        _refuse(f"Baton's line repository for attempt {name_value(attempt_id)} names no commit: "
-                + ("it has no .git of its own" if found is None else found.stderr.decode("utf-8", "replace").strip()[:200]),
-                category="integrity", code="schema")
-    return {"base": line["declared_base"], "head": found.stdout.decode().strip(), "transport": None}
+        return None, "it has no .git of its own"
+    except OSError as error:  # 0CJ r1: Git could not start; one attempt's head is unreadable, never the whole status read
+        return None, "git could not run: " + str(error)[:200]
+    if found.returncode != 0:
+        return None, found.stderr.decode("utf-8", "replace").strip()[:200]
+    return found.stdout.decode().strip(), None
+
+
+def retained_head(control, attempt_id):
+    """0CJ: the head `run recover-answered --head` must name for ATTEMPT -- Baton's commit in its writer's line
+    repository, the one `answered_recovery.verified` compares -- or None when there is none to read."""
+    _line, repository = baton_line_repository(control, attempt_id)
+    return line_head(repository)[0] if repository is not None else None
 
 
 def classified_failure(control, attempt_id, *, declaration=None):

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from baton_v12.authority import Authority
 from baton_v12.job_manager import JobStore
-from tools import instance, job_store_conversion as preservation, stack
+from tools import instance, job_store_conversion as preservation, source_identity, stack
 
 ConversionRefusal = preservation.ConversionRefusal
 
@@ -201,7 +201,7 @@ def cutover(place, *, stream):
     with _selected(place) as (document, paths):
         record = _record(document, paths)
         _require(record["state"] in ("verified", "cut-over"), "verify before cutover")
-        if preservation._sha256(paths["store"]) != record["destination_sha256"]:
+        if source_identity.digest_file(paths["store"]) != record["destination_sha256"]:
             _require(record["state"] == "verified", "cut-over store changed")
             _unchanged(paths, record)
             _target(paths["converted"], record)
@@ -278,4 +278,4 @@ def convert_copy(source, destination, *, job_store, document=None):
     _require(preservation._access(destination) == access, 'converted access differs')
     preservation._fsync(destination)
     preservation._fsync_directory(destination)
-    return dict(kind='authority', from_version=9, to_version=10, destination_sha256=preservation._sha256(destination))
+    return dict(kind='authority', from_version=9, to_version=10, destination_sha256=source_identity.digest_file(destination))

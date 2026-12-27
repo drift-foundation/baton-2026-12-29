@@ -194,22 +194,37 @@ def _images(instance, directory, provider):
     return entry["reference"], entry["digest"], entry["cli_build"], entry["marker"]
 
 
-def _group(value):
-    """A positive workspace group id, from an id or a name; never gid 0 or the caller's primary group."""
-    recipe = ("create a dedicated group, e.g. `sudo groupadd baton-workspace && sudo usermod -aG baton-workspace "
-              "$USER` (then log in again), and name it with --workspace-group baton-workspace")
+def workspace_group_exits(name="baton-workspace", *, create=True, then=()):
+    """04P: the commands that make NAME a dedicated group this login holds, as argv exits (`baton_v12.exits`) --
+    `groupadd` (when CREATE), `usermod` for this login, then THEN. Shared by `pool add-worker` and `engine-images`."""
+    import pwd
+    from baton_v12 import exits
+    steps = [exits.exit("create", ["sudo", "groupadd", "--system", name], "create the dedicated workspace group")] if create else []
+    return steps + [exits.exit("join", ["sudo", "usermod", "-aG", name, pwd.getpwuid(os.getuid()).pw_name],
+                               "add your login to it, then log out and in again so this login holds it"),
+                    exits.exit("check", ["id", "-nG"], "the groups this login holds: " + name + " must be among them"),
+                    *then]
+
+
+def workspace_group(value, *, name_it="name it with --workspace-group baton-workspace", then=()):
+    """A positive workspace group id, from an id or a name; never gid 0 or the caller's primary group.
+
+    04P: also `tools.engine_images`' check of the engine gates' group; `name_it` is how its caller names it and
+    `then` its own exits after the shared ones (`workspace_group_exits`)."""
+    from baton_v12 import exits
+    recipe = "create a dedicated group your login holds (the commands below), and " + name_it
     if type(value) is int or str(value).isdigit():
         gid = int(value)
     else:
         try:
             gid = grp.getgrnam(str(value)).gr_gid
         except KeyError:
-            raise PoolRefusal("there is no group named " + repr(value) + " on this host; " + recipe
-                              + ". Nothing was changed.")
+            raise exits.attach(PoolRefusal("there is no group named " + repr(value) + " on this host; " + recipe
+                                           + ". Nothing was changed."), workspace_group_exits(then=then))
     if gid == 0 or gid == os.getgid():
-        raise PoolRefusal("workspace group " + str(gid) + " is " + ("root's" if gid == 0 else "your primary group")
-                          + "; workspaces are shared with the worker containers through a dedicated group, so "
-                          + recipe + ". Nothing was changed.")
+        raise exits.attach(PoolRefusal("workspace group " + str(gid) + " is " + ("root's" if gid == 0 else "your primary group")
+                                       + "; workspaces are shared with the worker containers through a dedicated group, so "
+                                       + recipe + ". Nothing was changed."), workspace_group_exits(then=then))
     return gid
 
 
@@ -304,7 +319,6 @@ def _routing_line(routing):
 def composition(instance, worker_id, args, document, settings, runner):
     """The worker `pool add-worker` would add, and the instance files its defaults would write first."""
     from tools import account_command, pool
-    from baton_v12 import provider_policy
 
     role = args.role
     if role is None:
@@ -319,14 +333,11 @@ def composition(instance, worker_id, args, document, settings, runner):
             + ", <document> being the file compose-worker wrote (--into). Nothing "
             "was changed.")
     next_run_bindings.provider_choice(role, {"provider": args.account}, PoolRefusal)
-    accounts = account_command.Context(instance.selector)
-    if args.account not in accounts.registered():
-        raise PoolRefusal(
-            args.account + " is not registered with this instance; register it (it logs in only if needed) with "
-            + _line("account", "add", args.account, "--instance", instance.selector, "--request-id", _fresh())
-            + " and rerun. Nothing was changed.")
+    accounts = _registered(instance, args.account)
     # 09Y (DESIGN SCH-3c, Job 084 item 1): a worker names no model; the tier map names each assignment's.
     provider = args.account.split("-", 1)[0]
+    _own_login(instance, worker_id, [_registered_mapping(accounts, args.account)], str(accounts.registry),
+               typed=("--account", args.account))
     explicit = [args.image_reference, args.image_digest, args.cli_build]
     images = args.images or settings.get("images")
     if any(explicit):
@@ -351,7 +362,7 @@ def composition(instance, worker_id, args, document, settings, runner):
             "the first worker names the host's worker network and workspace group: --network <docker network> "
             "and --workspace-group <group name or id> (INSTALL.md, Prerequisites); later workers inherit "
             "them. Nothing was changed.")
-    group = _group(group)
+    group = workspace_group(group)
     participant = args.participant or "worker." + worker_id
     task_place, task_bytes = _task(instance, document, args.verification, runner)
     writes = {}
@@ -371,12 +382,67 @@ def composition(instance, worker_id, args, document, settings, runner):
     return selected, writes, dict(
         worker_id=worker_id, role=role, participant=participant, image_reference=reference, image_digest=digest,
         cli_build=cli_build, network=network, credential_sources=str(accounts.registry),
-        credentials=[provider_policy.credential_slot(provider) + "=operator-file:" + args.account],
+        credentials=[pool.account_mapping(args.account)],
         workspace_group=group, task_document=task_place, record_path=record_path, checkout=checkout,
         record_root=record_root, verifier_layout=marker, legacy_layout=marker is None,
         provider_selection=selection, template_version=pool.named_template(args.template),
         resource_bounds=_caps(getattr(args, "cpus", None), getattr(args, "memory", None))), {"images": images and os.path.abspath(images), "network": network,
                                         "workspace_group": group}
+
+
+def _registered(instance, account):
+    """The instance's accounts (`account_command.Context`), refused with its `account add` as data unless `account` is
+    one of them."""
+    from tools import account_command
+    accounts = account_command.Context(instance.selector)
+    if account not in accounts.registered():
+        raise _refusal(account + " is not registered with this instance; register it (it logs in only if needed) with "
+                       "the command below and rerun.",
+                       ("fix", ["account", "add", account, "--instance", instance.selector, "--request-id", _fresh()],
+                        "register " + account))
+    return accounts
+
+
+def _registered_mapping(accounts, account):
+    """0CO review r2: the mapping of a registered account as its registry names it (`pool.account_mapping` with the
+    reference it is registered under), so an alias-only registration resolves to its login when sharing is checked."""
+    from tools import pool
+    return pool.account_mapping(account, (accounts.registered().get(account) or {}).get("reference"))
+
+
+def _own_login(instance, worker_id, credentials, credential_sources, typed=("--account", None)):
+    """0CO (owner 2026-12-25): refused, with its fix as data (`pool.shared_account_refusal`), when `credentials` name
+    a login another current worker of the instance delivers; the retry is the same command naming `--account` of
+    the next free login in place of `typed`."""
+    from tools import pool
+    refusal = pool.shared_account_refusal(instance.deployment(), worker_id, credentials, credential_sources,
+                                          instance.selector, typed=typed)
+    if refusal is not None:
+        raise refusal
+
+
+def _onto_account(instance, worker, composing, account, template):
+    """0CO: `composing` (`pool.recorded_composition` of `worker`) moved onto the registered `account` of the worker's
+    own provider: its provider slot alone remapped (`pool.with_account`), its record binding kept (owner 2026-12-25:
+    an account-only change keeps the record), and the login checked against every other current worker with the
+    registry's reference (`_registered_mapping`). Refused, with its exits, for another provider or an unregistered
+    account."""
+    from tools import pool
+    from baton_v12 import exits
+    provider = (composing["provider_selection"] or {}).get("provider")
+    if account.split("-", 1)[0] != provider:
+        refusal = PoolRefusal("worker " + repr(worker["worker_id"]) + " runs provider " + str(provider) + ", and "
+                              + account + " is not a " + str(provider) + " account; name a registered " + str(provider)
+                              + "-<label> account (the command below). Nothing was changed.")
+        raise exits.attach(refusal, [pool.rebuild_exit(worker, instance.selector, template,
+                                                       account="<" + str(provider) + "-account>")])
+    accounts = _registered(instance, account)
+    composing["record_binding"] = (worker["deployment"].get("input_manifest") or {}).get("record_binding")
+    _own_login(instance, worker["worker_id"], pool.with_account(composing["credentials"], account,
+                                                                (accounts.registered()[account] or {}).get("reference")),
+               composing["credential_sources"], typed=("--account", account))
+    composing["credentials"] = pool.with_account(composing["credentials"], account)
+    return composing
 
 
 @contextlib.contextmanager
@@ -510,14 +576,17 @@ def _add_worker(instance, worker_id, args, *, stream, runner=None):
                         "add it as composed"),
                        ("then", _resize_words(instance, worker_id, args.cpus, args.memory), "then change its caps"))
     if configured:
-        if args.worker or any(getattr(args, name, None) for flag, name in _RERUN if flag not in ("--template", "--checkout")) \
+        if args.worker or any(getattr(args, name, None) for flag, name in _RERUN
+                              if flag not in ("--template", "--checkout", "--account")) \
                 or getattr(args, "legacy_verifier_layout", False):
             # 07U: the in-place rebuild takes no selection but its template (080: and the checkout a repository record
-            # is read from); the commands are carried as data (`pool.rebuild_exit`).
+            # is read from; 0CO: and --account, the one login it moves onto); the commands are carried as data
+            # (`pool.rebuild_exit`).
             refusal = PoolRefusal(
                 "worker " + repr(worker_id) + " is already configured in this instance; rebuild it in place for a "
-                "template naming no other option but, for a repository record, --checkout "
-                "(every selection it was composed with is kept), or remove it first (the commands below), or "
+                "template naming no other option but --account (to move it onto another registered login) and, for "
+                "a repository record, --checkout "
+                "(every other selection it was composed with is kept), or remove it first (the commands below), or "
                 "choose another worker id. Nothing was changed.")
             from baton_v12.worker_manager.integration_retirement import _exit
             remove, fill = pool.template(["pool", "remove-worker", worker_id, "--instance", instance.selector,
@@ -526,7 +595,8 @@ def _add_worker(instance, worker_id, args, *, stream, runner=None):
                              _exit("Remove " + worker_id, remove, "or remove it first", fill)]
             raise refusal
         return _rebuilt(instance, worker_id, getattr(args, "template", None), document,
-                        getattr(args, "checkout", None), stream=stream, runner=runner)
+                        getattr(args, "checkout", None), stream=stream, runner=runner,
+                        account=getattr(args, "account", None))
     settings = instance.settings()
     writes = {}
     if args.worker:
@@ -558,6 +628,14 @@ def _add_worker(instance, worker_id, args, *, stream, runner=None):
                                                              document=args.worker))
             refusal.exits = [_exit("Add " + worker_id + " as composed", argv, "add it for the template it was composed for", fill)]
             raise refusal
+        recorded = pool.recorded_composition(worker)
+        if getattr(args, "account", None):
+            # 0CO: `--worker DOC --account A` adds the document moved onto login A, everything else as composed.
+            moved = _onto_account(instance, worker, recorded, args.account, templates.short_name(composed))
+            moved["checkout"] = str(instance.destination)
+            worker = pool.composed(instance.deployment(), **moved, template_version=composed)["worker"]
+        else:
+            _own_login(instance, worker_id, recorded["credentials"], recorded["credential_sources"])
     else:
         _selected, writes, composing, remembered = composition(instance, worker_id, args, document, settings,
                                                                runner)
@@ -600,7 +678,7 @@ def _add_worker(instance, worker_id, args, *, stream, runner=None):
 
 
 def _rebuilt(instance, worker_id, template, document, checkout=None, *, stream, runner=None,
-             resource_bounds=None, stages=()):
+             resource_bounds=None, stages=(), account=None):
     """07U: `pool add-worker W --template T` on a configured worker W recomposes it IN PLACE for T from the
     selections its own document records (`pool.recorded_composition`: network, image, verifier layout, participant,
     account, record, task, policy; 09Y: a model and level an older worker records are kept as history, which the
@@ -610,13 +688,26 @@ def _rebuilt(instance, worker_id, template, document, checkout=None, *, stream, 
     the `checkout` the rebuild names (required: no old digest is copied).
     099: `pool set-resources` is the same recomposition with new `resource_bounds` and the worker's own template: its
     runtime profile changes, so each live stage of `stages` (`worker_image_upgrade.upgrade_stages`) its old profile
-    serves is remapped onto the new one (`worker_image_upgrade.remap_stages`) and keeps its admitted caps."""
+    serves is remapped onto the new one (`worker_image_upgrade.remap_stages`) and keeps its admitted caps.
+    0CO (owner 2026-12-25): `account` moves it onto that registered login of its own provider, which no other current
+    worker delivers; nothing else changes."""
     from baton_v12.job_manager import templates
     from tools import pool, worker_image_upgrade
     workers = list(bootstrap.workers_of(document))
     at = next(index for index, one in enumerate(workers) if type(one) is dict and one.get("worker_id") == worker_id)
     composing = pool.recorded_composition(workers[at])
-    if pool.repository_bound(workers[at]) != (checkout is not None):
+    own = templates.short_name(pool.composed_for(workers[at]))
+    if account is not None:
+        _onto_account(instance, workers[at], composing, account, template or "<template>")
+        if not (checkout is None and pool.repository_bound(workers[at]) and templates.short_name(template or own) == own):
+            # Only an account-only rebuild of a repository-bound worker keeps its record (no checkout to name);
+            # any other reads it again (080).
+            composing.pop("record_binding")
+    elif resource_bounds is None:
+        # 0CO: a rebuild onto a login another current worker delivers is refused like an add, a template-only one too.
+        _own_login(instance, worker_id, composing["credentials"], composing["credential_sources"],
+                   typed=("--account", account))
+    if pool.repository_bound(workers[at]) != (checkout is not None) and not composing.get("record_binding"):
         refusal = PoolRefusal(
             "worker " + repr(worker_id) + "'s record " + str(composing["record_path"]) + (
                 " is a repository's, read again from the checkout its rebuild names: add --checkout"
@@ -625,7 +716,7 @@ def _rebuilt(instance, worker_id, template, document, checkout=None, *, stream, 
         refusal.exits = (_exits(("fix", _resize_words(instance, worker_id, None, None, workers[at], resource_bounds),
                                  "change its caps naming the checkout" if checkout is None else "change its caps"))
                          if resource_bounds is not None else
-                         [pool.rebuild_exit(workers[at], instance.selector, template or "<template>")])
+                         [pool.rebuild_exit(workers[at], instance.selector, template or "<template>", account=account)])
         raise refusal
     composing["checkout"] = checkout or str(instance.destination)
     if resource_bounds is not None:
@@ -648,8 +739,8 @@ def _rebuilt(instance, worker_id, template, document, checkout=None, *, stream, 
         return code
     if resource_bounds is None:
         print("rebuilt   " + worker_id + " (" + worker["role"] + ", participant " + worker["participant"] + ") for "
-              + templates.short_name(pool.composed_for(worker)) + "; every other selection it was composed with is kept",
-              file=stream)
+              + templates.short_name(pool.composed_for(worker)) + (" on account " + account if account else "")
+              + "; every other selection it was composed with is kept", file=stream)
     else:
         from baton_v12.job_manager import worker_resources
         print("resources " + worker_id + " " + worker_resources.text(worker_resources.of_worker(before)) + " -> "
@@ -666,10 +757,8 @@ def _resize_words(instance, worker_id, cpus, memory, worker=None, caps=None):
     """099: THE `pool set-resources` command for one worker: its --cpus / --memory (`caps` spelled exactly, else the
     words typed, else a placeholder), and `--checkout <checkout>` for a worker bound to a repository record."""
     from tools import pool
-    if caps is not None:
-        cpus, memory = str(caps["cpu_millis"] / 1000).removesuffix(".0"), str(caps["memory_bytes"])
-    return ["pool", "set-resources", worker_id, "--cpus", cpus or "<cpus>", "--memory", memory or "<size>",
-            "--instance", instance.selector,
+    from baton_v12.job_manager import job_words
+    return [*job_words.worker_caps(worker_id, instance.selector, caps=caps, cpus=cpus, memory=memory),
             *(["--checkout", "<checkout>"] if worker is not None and pool.repository_bound(worker) else [])]
 
 
@@ -1324,19 +1413,40 @@ def _lock_lines(instance):
     return lines
 
 
-def _login_lines(instance, workers):
+def _login_lines(instance, workers, executable=None):
     """Owner ruling 2026-12-24: one line per broker login (its full source identity) two or more current workers
     share, naming every worker on it. They wait for each other at a refresh (a refresh for one would revoke the other's token, so
     the broker makes it wait), so this is said, not counted as a fault."""
-    from tools import account_command, account_identities, credential_broker
+    from tools import account_identities, pool
+    from baton_v12 import exits
     from baton_v12.job_manager import account_pause
     lines = []
-    for login, named in account_pause.shared_logins(account_identities.of_workers(workers, selector=instance.selector)).items():
-        name = account_command.next_login(login[0], credential_broker.root_of_source(login[1]))
+    mapping = account_identities.of_workers(workers, selector=instance.selector)
+    shared = account_pause.shared_logins(mapping)
+    # 0CO (owner 2026-12-25): per worker but the first on a login, the `account add` of the next free login and its
+    # in-place rebuild onto it -- the steps the status document carries too (`account_pause.login_splits`).
+    splits = account_pause.login_splits(shared, {one["worker_id"]: pool.rebuild_basis(one, (mapping.get(one["worker_id"]) or {}).get("logins"))
+                                                 for one in workers if one.get("worker_id") in mapping}, instance.selector,
+                                        executable)
+    for login, named in shared.items():
+        steps = [held for worker_id in named for one, held in splits.get(worker_id, ()) if one == login]
         lines.append("SHARED LOGIN " + login[0] + ": workers " + ", ".join(named) + " wait for each other when a refresh is due; add a login per worker"
-                     + (": " + _line("account", "add", name, "--instance", instance.selector, "--request-id", _fresh())
-                        + ", then re-add the worker on it (pool remove-worker, pool add-worker --account)" if name else ""))
+                     + ("; split it, the instance stopped (the commands below)" if steps else ""))
+        lines.extend(line for held in steps for line in exits.lines(held))
     return lines
+
+
+def login_notice(selector):
+    """0CO: the SHARED LOGIN lines of an installed instance's pool (`_login_lines`), for `deploy` to print after it
+    deployed; a pool that cannot be read says so, naming `pool check`, and never fails the deploy it follows."""
+    try:
+        instance = Instance(selector)
+        # The installed command the instance records, so a deploy run from a source checkout prints runnable lines.
+        return _login_lines(instance, [one for one in bootstrap.workers_of(instance.inputs()) if type(one) is dict],
+                            instance.held.get("command"))
+    except Exception as failure:                             # noqa: BLE001
+        return ["SHARED LOGIN unknown: the pool could not be read (" + str(failure) + "); run "
+                + _line("pool", "check", "--instance", str(selector))]
 
 
 def check_instance(selector, *, stream, read_image=None):

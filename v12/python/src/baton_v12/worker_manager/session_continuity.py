@@ -57,6 +57,7 @@ import json
 import os
 import re
 
+from ..provider_policy import exit_status
 from ..contracts import ContractRefusal, digest
 from .store import manager_signature
 from . import attempt_logs, model_attribution
@@ -185,7 +186,8 @@ def _ledger(selected, attempt):
                 "kind": event["kind"],
                 "completed": event.get("completed") is True,
                 "ok": event.get("ok") is True,
-                "status": event.get("status") if type(event.get("status")) is int else None,
+                # Job 0DG: the one recorded form of an exit (a signal as 128+N): this record is canonical.
+                "status": exit_status(event.get("status")),
                 "session_id": _session(event.get("session_id")),
                 "elapsed_ms": event.get("elapsed_ms") if _count(event.get("elapsed_ms")) else None,
                 "usage": {name: usage[name] for name in TOKENS if _count(usage.get(name))},

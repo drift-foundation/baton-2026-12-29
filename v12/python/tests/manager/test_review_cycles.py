@@ -3456,11 +3456,12 @@ def _git_answer(argv):
             "stderr": done.stderr.decode("utf-8", "replace")}
 
 
-def _read_git(place, *argv):
-    """The TEST's own read of a repository Baton made (never the product's)."""
+def _read_git(place, *argv, raw=False):
+    """The TEST's own read of a repository Baton made (never the product's);
+    `raw` (07B) answers stdout's bytes."""
     import subprocess
     return subprocess.run(["git", "-c", "safe.directory=*", "-C", place, *argv],
-                          capture_output=True, text=True, timeout=60,
+                          capture_output=True, text=not raw, timeout=60,
                           check=True).stdout
 
 
@@ -3675,6 +3676,145 @@ class WorkerResultsAreFiles(unittest.TestCase):
         self.assertTrue(os.path.isdir(os.path.join(workspace, ".git")))
         self.assertEqual(_read_git(workspace, "rev-parse", "HEAD").strip(),
                          checkpoint["evidence"]["head"])
+
+    def test_a_project_full_of_git_artifacts_is_committed_as_its_bytes(self):
+        """07B: a turn leaving a nested repository, a gitfile, a bare
+        repository's files, `.gitmodules`, a `.gitattributes` naming filters,
+        drivers and conversions, and hooks directories becomes ONE Baton
+        commit holding every file byte for byte as an ordinary blob (no
+        gitlink, no `.git` path, no conversion); every `.git` entry is kept
+        in the turn's evidence archive; no planted config, hook or filter
+        runs and the gitfile's target gains nothing. The refill writes the
+        same bytes back, so the next turn commits nothing."""
+        import tarfile
+        from tests import git_artifacts
+        line = self.line()
+        workspace, baton = line["path"], self.baton(line)
+        os.mkdir(self.victim)
+        _read_git(self.victim, "init", "--quiet")
+        victim = sorted(os.listdir(os.path.join(self.victim, ".git")))
+        writer = self.writer(line["line_id"], 1)
+        stored = git_artifacts.plant(workspace, self.marker, self.victim)
+        with review_cycles_attributed(ATTRIBUTION):
+            checkpoint = self.freeze(writer, 1)
+        head = checkpoint["evidence"]["head"]
+        self.assertEqual(sorted(checkpoint["evidence"]["paths"]), sorted(stored))
+        entries = {}
+        for record in _read_git(baton, "ls-tree", "-r", "-z", head).split("\0"):
+            if record:
+                meta, path = record.split("\t", 1)
+                entries[path] = meta.split()
+        self.assertEqual(sorted(entries), sorted(list(stored) + ["README", ".gitignore"]))
+        for path, (mode, data) in stored.items():
+            self.assertEqual(entries[path][:2], [mode, "blob"], path)
+            blob = _read_git(baton, "cat-file", "blob", entries[path][2], raw=True)
+            self.assertEqual(blob, data, path)
+        # Evidence: every `.git` entry, never opened, in one archive.
+        [archive] = os.listdir(os.path.join(os.path.dirname(baton), "worker-git"))
+        with tarfile.open(os.path.join(os.path.dirname(baton), "worker-git", archive)) as held:
+            names = held.getnames()
+        for one in git_artifacts.GITS:
+            self.assertIn(one, names)
+        self.assertIn("vendor/nested/.git/config", names)
+        self.assertFalse(os.path.exists(self.marker))
+        self.assertEqual(sorted(os.listdir(os.path.join(self.victim, ".git"))), victim)
+        # FILE-5: the refill writes the same bytes (no smudge, no conversion).
+        for path, (mode, data) in stored.items():
+            with open(os.path.join(workspace, path), "rb") as handle:
+                self.assertEqual(handle.read(), data, path)
+        self.assertFalse(os.path.lexists(os.path.join(workspace, "vendor", "nested", ".git")))
+        review = self.review(checkpoint["checkpoint_id"], 1)
+        self.verdict(review, 1, "changes-requested")
+        correction = self.writer(line["line_id"], 2, checkpoint["checkpoint_id"])
+        with review_cycles_attributed(dict(ATTRIBUTION, run="run-07B-2")):
+            again = self.freeze(correction, 2)
+        self.assertEqual(again["evidence"]["head"], head)
+        self.assertFalse(os.path.exists(self.marker))
+
+    def test_a_path_git_cannot_store_refuses_the_capture_with_its_exits(self):
+        """07B: a `.git` component in another spelling is a path Git itself
+        refuses to store. The capture refuses naming it, with the cancel and
+        replace exits; nothing is committed, Baton's work tree is back on its
+        head and the workspace keeps the file."""
+        from baton_v12 import exits
+        from baton_v12.source_profiles import ProfileRefusal
+        line = self.line()
+        workspace, baton = line["path"], self.baton(line)
+        writer = self.writer(line["line_id"], 1)
+        self.write(workspace, "README", "changed\n")
+        self.write(workspace, "tools/.GIT/config", "[core]\n")
+        with review_cycles_attributed(ATTRIBUTION):
+            with self.assertRaises(ProfileRefusal) as caught:
+                self.freeze(writer, 1)
+        self.assertIn("Git cannot store the worker's file", str(caught.exception))
+        self.assertIn("tools/.GIT/config", str(caught.exception))
+        self.assertEqual([one["label"] for one in exits.exits_of(caught.exception)], ["cancel", "replace"])
+        self.assertEqual(_read_git(baton, "rev-parse", "HEAD").strip(), self.base)
+        self.assertEqual(_read_git(baton, "status", "--porcelain", "--untracked-files=all"), "")
+        with open(os.path.join(workspace, "tools", ".GIT", "config")) as handle:
+            self.assertEqual(handle.read(), "[core]\n")
+
+    def test_a_fresh_bare_repository_that_would_lose_its_empty_layout_is_refused(self):
+        """07B review r1 C-c: `git init --bare` leaves `objects/` and `refs/`
+        without a file, which Git cannot store, so the captured copy would no
+        longer be a repository. The capture refuses naming it, with the
+        cancel and replace exits, and commits nothing; with a placeholder in
+        each the same layout is captured."""
+        from baton_v12 import exits
+        from baton_v12.source_profiles import ProfileRefusal
+        line = self.line()
+        workspace, baton = line["path"], self.baton(line)
+        writer = self.writer(line["line_id"], 1)
+        bare = os.path.join(workspace, "fixtures", "empty.git")
+        _read_git(workspace, "init", "--quiet", "--bare", bare)
+        with review_cycles_attributed(ATTRIBUTION):
+            with self.assertRaises(ProfileRefusal) as caught:
+                self.freeze(writer, 1)
+        self.assertIn("fixtures/empty.git", str(caught.exception))
+        self.assertIn(".gitkeep", str(caught.exception))
+        self.assertEqual([one["label"] for one in exits.exits_of(caught.exception)], ["cancel", "replace"])
+        self.assertEqual(_read_git(baton, "rev-parse", "HEAD").strip(), self.base)
+        self.assertEqual(_read_git(baton, "status", "--porcelain", "--untracked-files=all"), "")
+        for directory in ("objects", "refs"):
+            self.write(bare, directory + "/.gitkeep", "")
+        with review_cycles_attributed(ATTRIBUTION):
+            checkpoint = self.freeze(writer, 1)
+        self.assertIn("fixtures/empty.git/objects/.gitkeep", checkpoint["evidence"]["paths"])
+        self.assertIn("fixtures/empty.git/HEAD", checkpoint["evidence"]["paths"])
+
+    def test_a_copy_that_fails_part_way_is_rebuilt_by_its_retry_with_every_git(self):
+        """07B review r1 item 10: a copy-out stopped by an unreadable file
+        keeps the `.git` entries it reached in an archive marked incomplete;
+        the retry, once the file can be read, REBUILDS it with every `.git`
+        entry, those after the failure included, and marks it whole."""
+        import tarfile
+        line = self.line()
+        workspace, baton = line["path"], self.baton(line)
+        writer = self.writer(line["line_id"], 1)
+        self.write(workspace, "a/.git/HEAD", "ref: refs/heads/main\n")
+        self.write(workspace, "m-unreadable.txt", "later\n")
+        self.write(workspace, "zz/.git/HEAD", "ref: refs/heads/main\n")
+        os.chmod(os.path.join(workspace, "m-unreadable.txt"), 0)
+        from baton_v12.checkpoint_profiles import WHOLE
+        evidence = os.path.join(os.path.dirname(baton), "worker-git")
+
+        def archived():
+            [archive] = os.listdir(evidence)
+            with tarfile.open(os.path.join(evidence, archive)) as held:
+                return held.pax_headers.get(WHOLE), held.getnames()
+        with review_cycles_attributed(ATTRIBUTION):
+            with self.assertRaises(PermissionError):
+                self.freeze(writer, 1)
+            whole, names = archived()
+            self.assertEqual(whole, "0")
+            self.assertIn("a/.git", names)
+            self.assertNotIn("zz/.git", names)
+            os.chmod(os.path.join(workspace, "m-unreadable.txt"), 0o644)
+            self.freeze(writer, 1)
+        whole, names = archived()
+        self.assertEqual(whole, "1")
+        for one in (".git", "a/.git", "zz/.git"):
+            self.assertIn(one, names)
 
     def test_a_worker_that_uses_no_git_works_and_its_correction_starts_from_baton(self):
         line = self.line()

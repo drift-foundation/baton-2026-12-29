@@ -1649,9 +1649,13 @@ def _correction_hold(snapshot, job_id):
                  if entry["stage"]["job_id"] == job_id and entry.get("correction_hold")), None)
     if held is None:
         return {}
+    from .job_words import word_exit
+    # 0D5 r3: the exits as data too (`job_words.word_exit`: argv and `fill`), so every reader carries them unchanged.
     return {"correction_hold": dict(held, message=correction_hold.message(held),
                                     commands=[dict(action=label, command=line)
-                                              for label, line in correction_hold.commands(held)])}
+                                              for label, line in correction_hold.commands(held)],
+                                    exits=[word_exit(label, words, "the correction HOLD's exit: " + label)
+                                           for label, words in correction_hold.exits(held)])}
 
 
 def _review_uncertainty(store, job_id):

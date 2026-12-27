@@ -142,6 +142,29 @@ class PolicyRefusal(ValueError):
     pass
 
 
+# Job 0DG: a child a signal ended is recorded in the shell's form, 128+N (137 is
+# SIGKILL), never Python's negative -N, which no canonical record admits. One
+# definition for the worker and the manager (images receive this package).
+SIGNAL_EXIT_BASE = 128
+MAX_SIGNAL = 64
+
+
+def exit_status(returncode):
+    """The one recorded form of a child's exit status: Python's -N (signal N) as
+    128+N, any other non-negative integer as it is, anything else None."""
+    if type(returncode) is not int:
+        return None
+    if -MAX_SIGNAL <= returncode < 0:
+        return SIGNAL_EXIT_BASE - returncode
+    return returncode if returncode >= 0 else None
+
+
+def exit_signal(status):
+    """The signal number an exit status names in that form (or as -N), else None."""
+    status = exit_status(status)
+    return status - SIGNAL_EXIT_BASE if status is not None and SIGNAL_EXIT_BASE < status <= SIGNAL_EXIT_BASE + MAX_SIGNAL else None
+
+
 def digest(value):
     raw = json.dumps(value, ensure_ascii=False, sort_keys=True,
                      separators=(",", ":"), allow_nan=False).encode()

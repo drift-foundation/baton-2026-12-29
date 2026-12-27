@@ -125,7 +125,9 @@ class TheOwnerRecordsTheIntegrationOfItsAcceptedCandidate(JobManagerCase):
         self.assertNotIn("integration", next(one for one in document["jobs"] if one["job_id"] == "job-b"))
         view = job_observation.job_view(document, job)
         self.assertEqual(view["headline"], "DONE")
-        self.assertIn("Integrated as 6540775d5f29bea86f71756486c092be9d0a3ccd from accepted candidate " + HEAD, view["headline_reason"])
+        # 0D5: the whole reason (Details) names the target commit and refers to the candidate.
+        self.assertIn("Integrated as 6540775d5f29bea86f71756486c092be9d0a3ccd; recorded by ", view["headline_reason"])
+        self.assertTrue(view["headline_reason"].endswith("(from accepted candidate " + HEAD + ")"), view["headline_reason"])
         self.assertEqual(view["integration"], receipt)
 
 
@@ -338,8 +340,8 @@ class TheOwnerDeclinesTheIntegrationOfItsAcceptedCandidate(JobManagerCase):
         view = job_observation.job_view(document, job)
         self.assertEqual(view["headline"], "NOT INTEGRATED")
         self.assertEqual(view["headline_reason"],
-                         "Owner declined to integrate accepted candidate " + HEAD + "; reason: \"" + REASON
-                         + "\"; checkpoint checkpoint-a; recorded by baton.slaw at " + receipt["recorded_at"] + ".")
+                         "Owner declined to integrate the accepted candidate; reason: \"" + REASON
+                         + "\"; recorded by baton.slaw at " + receipt["recorded_at"] + ". (candidate " + HEAD + ", checkpoint checkpoint-a)")
         self.assertEqual(view["integration_declined"], receipt)
         self.assertIsNone(view["integration"])
 

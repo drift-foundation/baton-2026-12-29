@@ -3207,7 +3207,21 @@ sys.exit(reconciliation_entry.main(place=launch[1], command_root=command, event_
                 # follows a failed start, where nothing asked it to stop.
                 # 06A: and `stop` is Docker's SIGTERM, so a cancelled Run's
                 # worker that never answered is stopped by it too.
+                # 0CX: AN ANSWERED WORKER IS GIVEN ITS OWN EXIT FIRST. The ordinary
+                # stop is ordered after the product collected the child's answer,
+                # while the child may still be unwinding; under a loaded parallel run
+                # the SIGTERM landed in that window and the child's exit read -15. So
+                # the child's own exit is the signal, bounded by the stop's own grace
+                # (`--time`, what Docker waits before killing): a child that answered
+                # and then hangs is still terminated and fails the exit-0 assertion.
+                # `rm` and an uncertain start's stop meet a worker that never answered.
+                grace = int(argv[argv.index("--time") + 1]) if argv[1] == "stop" and not uncertainty and "--time" in argv else 0
                 for process in processes:
+                    if grace and process.poll() is None:
+                        try:
+                            process.wait(timeout=grace)
+                        except subprocess.TimeoutExpired:
+                            pass
                     if process.poll() is None:
                         process.terminate()
                     process.wait(timeout=10)
@@ -3441,7 +3455,7 @@ sys.exit(reconciliation_entry.main(place=launch[1], command_root=command, event_
         self.assertEqual(len(processes), 1)
         self.assertEqual(len(child_admits), 1)
         self.assertEqual(child_deliveries, child_admits)
-        self.assertEqual(processes[0].returncode, 0)
+        self.assertEqual(processes[0].returncode, 0, logs)
         self.assertEqual(trap.reached, [])
         self.assertEqual(refused, [] if perturb is None else [perturb])
         if perturb is not None:

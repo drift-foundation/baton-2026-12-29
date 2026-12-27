@@ -35,6 +35,7 @@ import tempfile
 
 from . import durable, host_git
 from .contracts import digest
+from .contracts.errors import path_value
 from .source_profiles.checkout import (GIT_PROFILE, ProfileRefusal,
                                        check_declared_base, clone_vector,
                                        detach_vector, verify_vector)
@@ -327,7 +328,7 @@ def copied(relative, mode, *, reserved=(), ignored=frozenset()):
     return not (ignored and is_ignored(ignored, relative, stat.S_ISDIR(mode)))
 
 
-def copy_result(source, destination, *, reserved=(), ignored=frozenset()):
+def copy_result(source, destination, *, reserved=(), ignored=frozenset(), gits=None, hollow=None):
     """Copy a stopped worker's workspace into `destination`, as data.
 
     Regular files with their executable bit; symlinks as links, never
@@ -338,19 +339,31 @@ def copy_result(source, destination, *, reserved=(), ignored=frozenset()):
     (`PROTOCOL_RESERVED` at the root, plus `reserved` relative paths) are not
     candidate files and are skipped, and so is every path in `ignored`
     (`ignored_paths`, 09A): an ignored directory is not entered. Answers the
-    skipped special paths.
+    skipped special paths; 07B: the skipped `.git` entries' relative paths
+    are appended to `gits` (a list) when one is given, for the evidence archive.
+    07B review r1 C-c: a copied directory shaped as a repository (a `HEAD`
+    file beside `objects/` and `refs/` directories) whose `objects/` or
+    `refs/` holds no file would come out of Git without them; its relative
+    path is appended to `hollow` (a list) when one is given.
     """
     skipped = []
     exact = set(reserved)
 
     def walk(handle, into, prefix):
+        """Copy one directory; answer how many files and links it stored."""
+        stored, held, counts = 0, {}, {}
         for name in sorted(os.listdir(handle)):
             found = os.stat(name, dir_fd=handle, follow_symlinks=False)
             if not copied(prefix + name, found.st_mode, reserved=exact, ignored=ignored):
                 if copied(prefix + name, stat.S_IFREG, reserved=exact, ignored=ignored):
                     skipped.append(prefix + name)
+                elif name == ".git" and gits is not None:
+                    gits.append(prefix + name)
                 continue
             target = os.path.join(into, name)
+            held[name] = found.st_mode
+            if not stat.S_ISDIR(found.st_mode):
+                stored += 1
             if stat.S_ISLNK(found.st_mode):
                 os.symlink(os.readlink(name, dir_fd=handle), target)
             elif stat.S_ISREG(found.st_mode):
@@ -369,9 +382,14 @@ def copy_result(source, destination, *, reserved=(), ignored=frozenset()):
                 os.mkdir(target, 0o755)
                 child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=handle)
                 try:
-                    walk(child, target, prefix + name + "/")
+                    below = counts[name] = walk(child, target, prefix + name + "/")
                 finally:
                     os.close(child)
+                stored += below
+        if hollow is not None and stat.S_ISREG(held.get("HEAD", 0)) and {"objects", "refs"} <= set(counts) \
+                and 0 in (counts["objects"], counts["refs"]):
+            hollow.append(prefix.rstrip("/") or ".")
+        return stored
 
     root = os.open(source, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -379,6 +397,31 @@ def copy_result(source, destination, *, reserved=(), ignored=frozenset()):
     finally:
         os.close(root)
     return skipped
+
+
+# 07B review r1 item 10: the evidence archive's own record of a whole walk.
+WHOLE = "BATON.complete"
+
+
+def _whole_archive(place):
+    """Whether the evidence archive at `place` exists and records a whole walk."""
+    try:
+        with tarfile.open(place) as held:
+            return held.pax_headers.get(WHOLE) == "1"
+    except (OSError, tarfile.TarError):
+        return False
+
+
+_INVALID_PATH = re.compile(r"error: invalid path '([^\n]+)'\nerror: unable to add '\1' to index\nfatal: adding files failed\n")
+
+
+def _unstorable(stderr):
+    """07B: the path when `stderr` is EXACTLY Git's answer to staging a path it
+    cannot store -- the three lines `error: invalid path 'P'`, `error: unable
+    to add 'P' to index`, `fatal: adding files failed`, each ended by one
+    newline, and nothing else (no blank line); None otherwise."""
+    found = _INVALID_PATH.fullmatch(stderr)
+    return found.group(1) if found else None
 
 
 def _relative_path(value):
@@ -486,8 +529,11 @@ def update_ref_vector(repository, reference, head):
             check_declared_base(head))
 
 
-def reset_vector(repository, head):
+def reset_vector(repository, head, *, closed=False):
     """Put the tracked worktree and index back on one exact commit.
+
+    07B: `closed` runs it under Baton's fixed configuration words (`_CLOSED`)
+    and quietly, as a capture's own restoration of Baton's work tree does.
 
     W128692. `--hard` IS THE POINT AND IS ALSO THE WHOLE DANGER, so the operand
     is not a caller's string: `check_declared_base` admits one full object name
@@ -501,8 +547,8 @@ def reset_vector(repository, head):
     which is what makes a restore reversible in the only sense that matters
     here, that the checkpoint it restores to is still there afterwards.
     """
-    return _worktree(_path(repository, "a private line repository"),
-            "reset", "--hard", check_declared_base(head), "--")
+    return _worktree(_path(repository, "a private line repository"), *(_CLOSED + ("reset", "--quiet") if closed else ("reset",)),
+            "--hard", check_declared_base(head), "--")
 
 
 def clean_vector(repository):
@@ -658,7 +704,11 @@ class GitCheckpointProfile:
         # UNRECORDED runner, and the account then covered nothing. Nothing about one
         # invocation is stored here; the runner travels down the call chain.
         # 07C: a host_git Command is handed over as itself (never as words).
-        answer = (runner or self._runner)(argv if isinstance(argv, host_git.Command) else tuple(argv))
+        return self._checked((runner or self._runner)(argv if isinstance(argv, host_git.Command) else tuple(argv)), what)
+
+    @staticmethod
+    def _checked(answer, what):
+        """One runner answer in its closed shape, its stdout; a refusal when Git failed."""
         if type(answer) is not dict or set(answer) != {
                 "returncode", "stdout", "stderr"}:
             raise ProfileRefusal(
@@ -843,15 +893,94 @@ class GitCheckpointProfile:
 
     def _captured(self, workspace, repository, attribution, message, turn=None):
         before = self._head(repository)
-        worker_git = os.path.join(workspace, ".git")
+        # 07B: the files first; every `.git` entry they skipped, at any depth
+        # (the worker's own, a nested repository's, a gitfile), goes into the
+        # turn's ONE evidence archive below, never opened and never lost.
+        _empty(repository, keep=(".git",))
+        gits, hollow, complete = [], [], False
+        try:
+            copy_result(workspace, repository, reserved=self._reserved, ignored=ignored_paths(workspace), gits=gits,
+                        hollow=hollow)
+            complete = True
+        finally:
+            # Review r1 item 10: a copy that fails part-way still keeps the
+            # `.git` entries it reached, in an archive marked incomplete,
+            # which every retry REBUILDS until a whole walk enumerated them.
+            self._keep_gits(workspace, repository, gits, before, attribution, turn, complete=complete)
+        if hollow:
+            self._refuse_turn(repository, before, (
+                f"the worker's repository {path_value(hollow[0])} would lose its empty objects/ or refs/ "
+                f"directory, which Git cannot store, and would no longer be a repository. Put a placeholder "
+                f"file (such as .gitkeep) in each empty directory, or ignore the repository in the project's "
+                f".gitignore, or cancel this Run and replace it (the commands below)"),
+                "holds a repository Git cannot store whole")
+        self._stage(repository, before)
+        changed = self._runner((closed_vector(repository, "diff", "--cached", "--quiet")))
+        if type(changed) is not dict or changed.get("returncode") not in (0, 1):
+            raise ProfileRefusal("Baton's turn change check did not answer changed or unchanged")
+        if changed["returncode"] == 0:
+            self._clean(repository)
+            return before
+        author = turn_author(attribution)
+        handle, message_file = tempfile.mkstemp(dir=os.path.dirname(repository), suffix=".message")
+        try:
+            with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                stream.write(turn_message(attribution, subject=message))
+            self._run(closed_vector(repository, "-c", "user.name=" + COMMITTER[0],
+                                    "-c", "user.email=" + COMMITTER[1], "commit", "--quiet",
+                                    "--no-verify", "--author", f"{author[0]} <{author[1]}>",
+                                    "--file", message_file), "turn commit")
+        finally:
+            os.unlink(message_file)
+        self._clean(repository)
+        return self._head(repository)
+
+    def _stage(self, repository, before):
+        """Stage the copied turn in Baton's repository (`add --all`).
+
+        07B: a path Git ITSELF cannot store -- a `.git` component in another
+        letter case or spelling (`.GIT`, `git~1`, `.git.`) -- makes Git refuse
+        the whole staging. That exact answer refuses the capture naming the
+        path Git named, with the line exits; Baton's work tree is put back on
+        `before` first, so nothing is committed or half-staged and the
+        workspace keeps the file. Any other staging failure refuses as before.
+        """
+        answer = self._runner(closed_vector(repository, "add", "--all"))
+        if type(answer) is dict and answer.get("returncode") != 0 and type(answer.get("stderr")) is str:
+            named = _unstorable(answer["stderr"])
+            if named:
+                self._refuse_turn(repository, before, (
+                    f"Git cannot store the worker's file {path_value(named)}: Git reserves that name (a .git "
+                    f"directory in another spelling) and refuses to stage the turn, so nothing was committed. "
+                    f"Rename it or ignore it in the project's .gitignore, or cancel this Run and replace it "
+                    f"(the commands below)"), "holds a path Git cannot store")
+        self._checked(answer, "turn staging")
+
+    def _refuse_turn(self, repository, before, message, why):
+        """07B: THE ONE refusal of a turn whose files Git cannot store as they
+        are. Baton's work tree is put back on `before` first (nothing committed
+        or half-staged; the workspace keeps the files), and the refusal
+        carries the line exits (`workspaces._line_exits(why)`)."""
+        from . import exits
+        from .worker_manager import workspaces
+        _empty(repository, keep=(".git",))
+        self._run(reset_vector(repository, before, closed=True), "turn staging restore")
+        raise exits.attach(ProfileRefusal(message), workspaces._line_exits(why))
+
+    @staticmethod
+    def _keep_gits(workspace, repository, gits, before, attribution, turn, *, complete=True):
+        """07B: the workspace's `.git` entries `gits` (relative paths, any
+        depth) as one opaque evidence archive per turn, never opened. Its
+        pax header `BATON.complete` says whether the walk that made it was
+        whole (`complete`); a retry reuses only a complete one."""
         evidence = os.path.join(os.path.dirname(repository), WORKER_GIT_EVIDENCE)
         # Batch D (06O x 05K): ONE ARCHIVE PER ATTEMPT. A capture of a turn
         # that is retried (a held restoration asks again every tick) reuses the
         # archive -- or the gap note -- its first try left.
         name = None if turn is None else f"turn-{_turn_ref(turn).rsplit('/', 1)[1]}.tar"
-        kept = name is not None and any(os.path.lexists(os.path.join(evidence, one))
-                                        for one in (name, name + ".incomplete"))
-        if os.path.lexists(worker_git) and not kept:
+        kept = name is not None and (os.path.lexists(os.path.join(evidence, name + ".incomplete"))
+                                     or _whole_archive(os.path.join(evidence, name)))
+        if gits and not kept:
             os.makedirs(evidence, 0o700, exist_ok=True)
             if name is None:
                 name = f"{before}-{digest(attribution or {})[7:23]}.tar"
@@ -872,8 +1001,30 @@ class GitCheckpointProfile:
                     if left[0] < 0:
                         raise OSError(errno.EFBIG, "the worker's .git exceeds the byte ceiling")
                     return member
-                with tarfile.open(fileobj=stream, mode="w") as archive:
-                    archive.add(worker_git, arcname=".git", recursive=True, filter=bounded)
+                # 09B: `TarFile.add(recursive=True)` recurses once per level,
+                # and the depth proofs do not walk an uncounted `.git` past
+                # the depth ceiling, so a worker-made `.git` deeper than the
+                # recursion limit raised RecursionError. The same walk, kept
+                # on an explicit stack: lstat (no link followed), sorted, a
+                # directory before its entries, unsupported types skipped.
+                with tarfile.open(fileobj=stream, mode="w", format=tarfile.PAX_FORMAT,
+                                  pax_headers={WHOLE: "1" if complete else "0"}) as archive:
+                    for one in gits:
+                        pending = [(os.path.join(workspace, one), one)]
+                        while pending:
+                            path, arcname = pending.pop()
+                            member = archive.gettarinfo(path, arcname)
+                            if member is None:
+                                continue
+                            bounded(member)
+                            if member.isreg():
+                                with open(path, "rb") as source:
+                                    archive.addfile(member, source)
+                                continue
+                            archive.addfile(member)
+                            if member.isdir():
+                                pending.extend((os.path.join(path, entry), f"{arcname}/{entry}")
+                                               for entry in sorted(os.listdir(path), reverse=True))
             try:
                 durable.replace(os.path.join(evidence, name), archived, mode=0o600)
             except OSError as failure:
@@ -883,28 +1034,6 @@ class GitCheckpointProfile:
                 with open(os.path.join(evidence, name + ".incomplete"), "w") as note:
                     note.write(f"the worker's .git could not be archived: {type(failure).__name__}"
                                f"{' (' + failure.strerror + ')' if failure.strerror else ''}\n")
-        _empty(repository, keep=(".git",))
-        copy_result(workspace, repository, reserved=self._reserved, ignored=ignored_paths(workspace))
-        self._run(closed_vector(repository, "add", "--all"), "turn staging")
-        changed = self._runner((closed_vector(repository, "diff", "--cached", "--quiet")))
-        if type(changed) is not dict or changed.get("returncode") not in (0, 1):
-            raise ProfileRefusal("Baton's turn change check did not answer changed or unchanged")
-        if changed["returncode"] == 0:
-            self._clean(repository)
-            return before
-        author = turn_author(attribution)
-        handle, message_file = tempfile.mkstemp(dir=os.path.dirname(repository), suffix=".message")
-        try:
-            with os.fdopen(handle, "w", encoding="utf-8") as stream:
-                stream.write(turn_message(attribution, subject=message))
-            self._run(closed_vector(repository, "-c", "user.name=" + COMMITTER[0],
-                                    "-c", "user.email=" + COMMITTER[1], "commit", "--quiet",
-                                    "--no-verify", "--author", f"{author[0]} <{author[1]}>",
-                                    "--file", message_file), "turn commit")
-        finally:
-            os.unlink(message_file)
-        self._clean(repository)
-        return self._head(repository)
 
     def reviewed(self, workspace, head):
         """Note on Baton's commit `head` who accepted it (FILE-7).

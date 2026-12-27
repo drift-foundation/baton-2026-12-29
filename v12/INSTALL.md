@@ -509,13 +509,30 @@ with. `pool check --instance "$selector"` prints each worker's caps; `job status
 J` (its `resources`) and the TUI Details show the caps each phase of a Run runs
 with.
 
-A worker's caps are its ceiling, not what a Job uses. A Job's phase runs with
-2 CPUs and 4 GiB unless its template's stage asks for more (`resource_limits`),
-and in this release none does: the built-in templates ask for nothing, and an
-installed team template (`template add`) is not yet used when a Job is
-created. So raising a worker's caps does not yet speed up a Run. Caps below
-2 CPUs or 4 GiB leave the worker unable to run any Job (a request above every
-eligible worker's caps is refused when the Job is created, never clamped).
+A worker's caps are a ceiling; a Job's phases ask for more than 2 CPUs and 4 GiB
+when it is scheduled (`job schedule J ... --memory 10G`, or `--memory
+implementation=10G --cpus implementation=4` for one phase), or later, for their
+next attempt, with no restart of the instance (an OOM-killed phase, then its
+`run start-phase`):
+
+```sh
+"$baton" job set-resources J --memory implementation=10G --request-id raise-1 --instance "$selector"
+```
+
+It refuses while that phase's attempt runs or is being launched, and above
+the caps of every worker eligible for that phase (naming `pool set-resources`).
+`--memory 10G` with no phase sets every phase of the Run; a phase's own value
+in the same command wins for it, and what you do not name keeps its value. A
+Job with no Run yet gets its caps from `job schedule J --cpus ... --memory
+...`, which `job set-resources` prints for it.
+
+A worker's caps are its ceiling, not what a Job uses: a phase runs with 2 CPUs
+and 4 GiB unless its template's stage (`resource_limits`), its schedule or `job
+set-resources` asks for more, so raise a worker's caps and then ask for them.
+A worker serves a phase only when its own caps hold all of that phase's caps (2 CPUs
+and 4 GiB unless asked otherwise), so a smaller worker serves only phases that ask
+for no more than it has; a request no eligible worker holds is refused, never
+clamped.
 
 Size the caps against the host: the workers that may run at once should fit in
 it with room left for the host itself. Memory is usually the tighter limit. An

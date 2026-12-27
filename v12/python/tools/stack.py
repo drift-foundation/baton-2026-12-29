@@ -1336,6 +1336,11 @@ def _print_job_outcomes(published, stream):
         print("Jobs: unknown (snapshot " + published["state"] + ")", file=stream)
         return
     qualification = published["state"] + (", canonical" if published["canonical"] else ", noncanonical; outcomes unconfirmed")
+    # 0CT: the admission line (`Admission: drained epoch N; execution: stopped epoch N; ...`) that the epoch
+    # controls' refusals and an accepted prepare-stop point to -- the one rendering, `admission_drain.summary`.
+    from baton_v12.job_manager.admission_drain import summary
+    for line in summary(published["document"], jobs_view=True)[:1]:
+        print(line, file=stream)
     print("Jobs (" + qualification + "):", file=stream)
     from baton_v12.fault_detail import sentence as fault_sentence
     from baton_v12.job_manager import project_views

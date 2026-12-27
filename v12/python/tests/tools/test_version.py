@@ -24,8 +24,8 @@ from baton_v12 import version
 from tools import build_stamp
 
 
-FILE = _DISTRIBUTION / "VERSION"
-# 07J V2: example versions are fixture data from the one table; the real version is READ from FILE.
+# 07J V2: example versions are fixture data from the one table; the real version is READ through
+# `build_stamp.version` (08S: no VERSION read outside build_stamp).
 from tests.tools import release_fixture  # noqa: E402
 E0, E1, _ = release_fixture.EXAMPLES
 
@@ -48,8 +48,8 @@ def guarded():
 
 
 def current():
-    """The real version: FILE through the one file-format rule (07J V4)."""
-    return build_stamp.one_line(FILE.read_text())
+    """The real version: this distribution's VERSION through `build_stamp.version` (07J V4, 08S)."""
+    return build_stamp.version(_DISTRIBUTION)
 LIVING = ("v12/docs/DESIGN.md", "v12/docs/STACK.md", "v12/INSTALL.md", "docs/EFFECTIVE-BATON.md")
 
 
@@ -60,21 +60,21 @@ class TheVersionIsWrittenOnce(unittest.TestCase):
     def test_the_VERSION_file_holds_one_scheme_version(self):
         from tools import release
 
-        self.assertIsNotNone(current(), FILE.read_text())
+        self.assertIsNotNone(current(), build_stamp.VERSION_FILE)
         self.assertIsNotNone(release.NEW.fullmatch(current()), current())      # a new release is numeric (V1)
-        self.assertEqual(build_stamp.version(), current())
-        self.assertEqual(build_stamp.VERSION_FILE, "v12/python/VERSION")
+        self.assertEqual(build_stamp.version(), current())                   # the default place is this distribution
+        self.assertEqual(Path(build_stamp.VERSION_FILE), build_stamp.place().relative_to(_DISTRIBUTION.parents[1]))
 
     def test_the_metadata_reads_the_file_and_no_module_repeats_it(self):
         held = (_DISTRIBUTION / "pyproject.toml").read_text()
         self.assertIn('dynamic = ["version"]', held)
         self.assertIn('version = {file = "VERSION"}', held)
-        self.assertFalse(hasattr(version, "VERSION"))
+        self.assertEqual([name for name in vars(version) if name.isupper()], ["PROGRAM"])    # no version constant
 
     def test_no_code_or_test_hard_codes_the_current_version(self):
         """07J V2: TWO LITERALS ARE TWO ANSWERS. No source, tool, test, spec,
         metadata or justfile spells the CURRENT version; a test that needs it
-        reads FILE. The one exception is fixture data: the example table
+        reads it through build_stamp. The one exception is fixture data: the example table
         (`release_fixture.EXAMPLES`), whose numbers fixture repositories write
         into their own VERSION -- so a patch release (a VERSION edit) never has
         to touch a test."""
@@ -90,7 +90,7 @@ class TheVersionIsWrittenOnce(unittest.TestCase):
         bumps = ["12.%d.%d" % (release_number, patch + 1), "12.%d.0" % (release_number + 1)] + list(release_fixture.EXAMPLES)
         with tempfile.TemporaryDirectory(prefix="v12-bump-") as temporary:
             for bumped in bumps:
-                (Path(temporary) / "VERSION").write_text(bumped + "\n")
+                build_stamp.place(temporary).write_text(bumped + "\n")
                 number = build_stamp.version(temporary)
                 self.assertEqual(number, bumped)
                 with self.subTest(version=number):
@@ -114,7 +114,7 @@ class TheVersionIsWrittenOnce(unittest.TestCase):
             self.assertIsNone(re.search(r"\b12\.[0-9]+\.[0-9]+\b(?!-rc\.N\b)", held), page)
         for page in ("v12/docs/DESIGN.md", "v12/docs/STACK.md"):
             self.assertIn("12.<release>.<patch>", (top / page).read_text(), page)
-            self.assertIn("v12/python/VERSION", (top / page).read_text(), page)
+            self.assertIn(build_stamp.VERSION_FILE, (top / page).read_text(), page)
 
     def test_importing_it_reads_nothing(self):
         """`--version` has to answer where the checkout and the repository tool
@@ -241,9 +241,20 @@ class TheStampIsCapturedFromTheCheckout(unittest.TestCase):
         self.assertEqual(held["version"], current())
         other = self.root / "distribution"
         other.mkdir()
-        (other / "VERSION").write_text(E1 + "\n")
+        build_stamp.place(other).write_text(E1 + "\n")
         self.assertEqual(build_stamp.version(other), E1)
         self.assertIsNone(build_stamp.version(self.root / "absent"))
+
+    def test_the_committed_version_is_read_at_the_one_place_by_the_one_rule(self):
+        """08S (07O F15): a commit's VERSION is `<commit>:v12/python/VERSION`, through `one_line`. The caller's
+        `show` decides the decoding: `release._git` (like `version()`'s `read_text`) decodes with universal
+        newlines, so a committed CRLF arrives as LF -- no CRLF case is claimed here."""
+        asked = []
+        for raw, expected in ((E0 + "\n", E0), (E1, E1), (None, None), ("", None), (E0 + "\n" + E1 + "\n", None)):
+            with self.subTest(raw=raw):
+                said = build_stamp.committed(lambda spec: asked.append(spec) or raw, "abc123")
+                self.assertEqual(said, (raw, expected))
+        self.assertEqual(set(asked), {"abc123:" + build_stamp.VERSION_FILE})
 
     def test_a_clean_tree(self):
         held = build_stamp.capture(self.root, runner=self.answering())

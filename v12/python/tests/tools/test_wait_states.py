@@ -144,7 +144,8 @@ class WaitStates(scheduling.PoolCase, tui.Case):
         stage["deferral"] = [dict(outstanding=True, act="exchange", message="provider acknowledgement pending",
                                   attempt_id=stage["attempt_id"], episode=1),
                              dict(outstanding=False, act="admit", message="old capacity refusal", attempt_id="old", episode=0)]
-        self.surfaces(doc, "live", "PROGRESS", "exchange: provider acknowledgement pending",
+        # 0D5 r4 (owner ruling (b)): the row says the act and its code; the recorded message is whole in Details.
+        self.surfaces(doc, "live", "PROGRESS", "exchange: deferred (message in Details)",
                       ["Deferral: exchange: provider acknowledgement pending"])
         view = tui.seen(doc, "live")
         self.assertNotIn("old capacity refusal", json.dumps(view))

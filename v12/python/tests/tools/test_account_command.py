@@ -15,7 +15,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from tools import account_command, broker_accounts, instance, stack_command
+from tools import account_command, broker_accounts, broker_custody, instance, stack_command
 from tools.user_credentials import RunCeiling
 
 # Job 0A9: every delivery names its Run's provider-turn ceiling (a required parameter); these cases deliver for one.
@@ -101,6 +101,20 @@ class AccountCase(unittest.TestCase):
 
 
 class TheAccountNoun(AccountCase):
+    def test_a_named_registry_not_yet_written_keeps_its_destination(self):
+        """06G r3 (owner, round 4): a worker's configured registry keeps its identity whether or not the file exists
+        yet; `account add` writes it there and never falls back to the default registry."""
+        custom = self.tmp / "custom" / "registry.json"
+        custom.parent.mkdir()
+        self.write_workers([{"deployment": {"credential_sources": str(custom)}}])
+        self.assertEqual(broker_custody.instance_registries(str(self.selector)), [str(custom)])
+        self.assertEqual(account_command.Context(str(self.selector)).registry, custom)
+        code, out, err = self.account("add", "claude-team", "--instance", str(self.selector), "--request-id", "r-1")
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("registered in " + str(custom), out)
+        self.assertTrue(custom.is_file())
+        self.assertFalse(os.path.lexists(self.registry))
+
     def test_add_logs_a_new_account_in_registers_it_privately_and_replays(self):
         code, out, err = self.account("add", "claude-team", "--instance", str(self.selector), "--request-id", "r-1")
         self.assertEqual((code, err), (0, ""), out)

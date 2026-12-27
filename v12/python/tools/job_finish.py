@@ -353,7 +353,7 @@ def complete_run(pin, rest, *, authority, selector, clock=None):
         refusal = command_errors.CommandRefusal(
             "Run " + run + " of Job " + job + " was already completed by " + str(held["recorded_by"].get("participant")) + " at "
             + str(held["recorded_at"]) + " with the message " + json.dumps(held["comment"]) + "; a completion is final and its "
-            "message is kept, so nothing was done. Finish the Job with `" + shlex.join(command_errors.installed_argv(finish)) + "`")
+            "message is kept, so nothing was done. Finish the Job (its command below)")
         attach(refusal, [_exit("Finish", command_errors.installed_argv(finish), "close (if still open) and archive the Job")])
         raise refusal
     # 07H: `run_states` alone decides. A failed Run is terminal, yet the owner may still record its completion
@@ -366,8 +366,8 @@ def complete_run(pin, rest, *, authority, selector, clock=None):
 
     def live():
         refusal = command_errors.CommandRefusal("Run " + run + " of Job " + job + " is live (a worker may still execute it, or its "
-                                                "runtime cleanup is pending), so it cannot be completed; stop it with `"
-                                                + shlex.join(cancel[0]["command"]) + "`, then rerun this command once `"
+                                                "runtime cleanup is pending), so it cannot be completed; stop it (its command "
+                                                "below), then rerun this command once `"
                                                 + cli_renames.spelled(["job", "cancel-status", job, "--run", run]) + "` reports "
                                                 "shutdown complete; nothing was done")
         attach(refusal, cancel)
@@ -639,7 +639,8 @@ def _missing_commit(job, why, searched, place, unsettled=None, message=False):
                            "state the Job's outcome in your own words (no commit)", ["<text>"]))
     if unsettled and unsettled[1]:
         exits += job_command.unfinished_exits(unsettled[0], place, unsettled[1])
-    fixes = "; or ".join(one["text"] + ": `" + shlex.join(one["command"]) + "`" for one in exits)
+    # 0D5 r5: the prose names each exit by what it does; its command is printed once, from the attached exits.
+    fixes = "; or ".join(one["text"] for one in exits)
     refusal = command_errors.CommandRefusal("Job " + job + " cannot be finished: " + why + " (" + looked + "). "
                                             + fixes[0].upper() + fixes[1:] + "; nothing was done")
     attach(refusal, exits)
@@ -900,8 +901,7 @@ def delivered_elsewhere(job, run, commit, repository, place, message, ended=None
         complete = ["job", "complete-run", job, "--run", run, "--instance", place, "--message", message]
         ended = [_exit("Complete", command_errors.installed_argv(complete), "mark Run " + run + " COMPLETED with your message")]
     again = command_errors.installed_argv(["job", "finish", job, "--commit", commit, "--repository", repository, "--instance", place])
-    said = ("If " + commit + " delivered the Job, make Run " + run + " terminal (`" + shlex.join(ended[0]["command"])
-            + "`), then finish it (`" + shlex.join(again) + "`)")
+    said = "If " + commit + " delivered the Job, make Run " + run + " terminal, then finish it (each command below)"
     return said, ended + [_exit("Finish", again, "then close the Job satisfied-elsewhere and archive it")]
 
 
@@ -947,8 +947,7 @@ def _finish_settled(pin, job, runs, args, authority, selector, searched, given, 
                        "state the Job's outcome in your own words (no commit)", ["<text>"])]
         refusal = command_errors.CommandRefusal(
             "Job " + job + " has every Run terminal but no commit on main delivered it and no owner message was given; name "
-            "the commit (`" + shlex.join(exits[0]["command"]) + "`) or state the outcome (`" + shlex.join(exits[1]["command"])
-            + "`); nothing was done")
+            "the commit or state the outcome (each command below); nothing was done")
         attach(refusal, exits)
         raise refusal
     return _close_elsewhere(pin, job, args, authority, selector, request, clock, None, run, message=message)
@@ -1087,7 +1086,9 @@ def decisions(pin, rest, *, authority, selector, clock=None):
         # completed, integrated, ...) never advertises integration due, whatever verdict it kept.
         live, terminal, how = job_command.run_states(pin, selector, clock=clock, runs=runs)[run]
         verdict, why = (None, "Run " + run + " is terminal (" + str(how) + ")") if terminal else run_state(selector, run, clock)
+        # 0D5: the accepted candidate with its checkpoint, both whole (the index rows name neither).
         answer["run"] = dict(run=run, accepted_candidate=None if verdict is None else verdict["head_object"],
+                             accepted_checkpoint=None if verdict is None else verdict["checkpoint_id"],
                              live=live, terminal=terminal, disposition=how, reason=why)
         owed = []
         if not terminal:
@@ -1129,7 +1130,7 @@ def decisions(pin, rest, *, authority, selector, clock=None):
                                  + cli_renames.spelled(["job", "finish", job]) + "` archives the Job")
             elif verdict is not None:
                 answer["owner_action"] = disposition_command.INTEGRATION_DUE
-                answer["due"] = ("Run " + run + " has accepted candidate " + verdict["head_object"] + " (status: "
+                answer["due"] = ("Run " + run + " has accepted candidate " + verdict["head_object"] + " on " + verdict["checkpoint_id"] + " (status: "
                                  + INTEGRATE + "); write its diff with `" + cli_renames.spelled(["job", "candidate", job, "--diff", "<file>"])
                                  + "`, commit it on main (one commit for this Job; your own edits go in a separate commit), record it with `"
                                  + cli_renames.spelled(["job", "record-integration", job, "--candidate", verdict["head_object"],

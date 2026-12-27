@@ -258,9 +258,141 @@ class Dependencies(nomination.NominationCase):
             self.assertEqual(self.lane(), receipt)
         self.assertEqual(creation_requests.status(store, self.job)['source']['revision'], later)
 
+    def job_verb(self, *argv):
+        """An installed `job VERB J ...` on this instance; its JSON answer."""
+        from contextlib import redirect_stdout
+        from tools import stack_command
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(stack_command.main(['job', *argv, '--instance', self.selector]), 0)
+        return json.loads(out.getvalue())
+
+    def revise(self, objective):
+        from tools import job_capture_command
+        out = io.StringIO()
+        job_capture_command.revise_main(['--instance', self.selector, '--work', self.captures[1]['work_id'], '--objective', objective,
+                                         '--request-id', str(uuid4()), '--json'], stream=out)
+        return json.loads(out.getvalue())
+
+    def test_0cw_a_waiting_ready_first_run_is_withdrawn_by_cancel_then_revised_and_rescheduled(self):
+        """0CW (Drift, owner: no dead-end fences): `job revise` of a Job whose `--source-base ready` first Run waits
+        to take its base refuses naming `job cancel`, which WITHDRAWS that Run (it never refers to it as a Job): the
+        Job is PARKED, revised, and scheduled again as a new first Run taking the revised objective."""
+        from baton_v12.job_manager import creation_requests
+        from tools import job_cancellation
+        from tools.command_errors import CommandRefusal
+        with Authority.open_readonly(self.owned['authority_store']) as authority:
+            shown = authority.work_display_id(self.captures[1]['work_id'])
+        self.add()
+        first = self.job
+        self.assertEqual(self.lane()['state'], 'waiting')
+        with self.assertRaises((ContractRefusal, CommandRefusal)) as refused:
+            self.revise('Narrowed scope')
+        from baton_v12 import exits
+        said = str(refused.exception)
+        self.assertIn('its first Run ' + first + ' is nominated and waits to take its base', said)
+        self.assertIn('nothing was revised; to change it first, withdraw that Run with `job cancel` (the Job is PARKED again)', said)
+        cancel = exits.exits_of(refused.exception)[-1]
+        self.assertEqual(cancel['command'][1:6], ['job', 'cancel', shown, '--run', first])
+        self.assertEqual(cancel['fill'], ['<reason>'])
+        # `job cancel-status` of it says it has not started -- never "stage rows name Job ... holds no such Job".
+        with self.assertRaises(ContractRefusal) as unstarted:
+            job_cancellation.execute('cancel-status', self.selector, job_id=first)
+        self.assertIn('Run ' + first + ' has not started (its creation request is pending)', unstarted.exception.message)
+        self.assertNotIn('no such Job', unstarted.exception.message)
+        self.assertEqual([one['command'][1:3] for one in unstarted.exception.exits], [['job', 'status'], ['job', 'cancel']])
+        # The printed exit (`job cancel J --run R`) withdraws it: the Authority's reservation, then the request.
+        withdrawn = self.job_verb('cancel', shown, '--run', first, '--reason', 'owner narrows the scope first')
+        self.assertEqual((withdrawn['state'], withdrawn['withdrawn_run'], withdrawn['job']), ('withdrawn', first, shown))
+        self.assertEqual(withdrawn['authority']['selection']['job_id'], first)
+        self.parked(1)
+        store, _ = self.rows()
+        self.assertEqual(creation_requests.status(store, first)['state'], 'refused')
+        self.assertIn('was withdrawn by the owner\'s `job cancel` before it started', creation_requests.status(store, first)['answer']['message'])
+        # Scheduled again unrevised, then:
+        first = self.job = str(uuid4())
+        self.assertEqual(self.lane(request_file=str(Path(self.root, 'second.json')))['state'], 'waiting')
+        # A crash after the Authority half (the request not yet answered): PARKED already, and nothing can create it --
+        # the serving pass's reservation of the withdrawn Run refuses and answers the request -- and a retry is a no-op.
+        from baton_v12.job_manager import creation_requests as requests_module
+        with mock.patch.object(requests_module, 'settle', side_effect=RuntimeError('crash between the halves')), \
+                self.assertRaisesRegex(RuntimeError, 'crash between the halves'):
+            self.job_verb('cancel', shown, '--run', first, '--reason', 'owner narrows the scope first')
+        self.parked(1)
+        self.assertEqual(creation_requests.status(store, first)['state'], 'pending')
+        self.assertIsNone(self.serve(store))
+        self.assertEqual(submission.job_rows(store), [])
+        answered = creation_requests.status(store, first)
+        self.assertEqual(answered['state'], 'refused', 'the pass answers it: its reservation refuses the withdrawn Run')
+        self.assertIn('was withdrawn by `job cancel` before it started', answered['answer']['message'])
+        # The retry (as `job cancel` composes it; the Job no longer selects this Run) reports the withdrawal.
+        from tools import instance, start_work
+        withdrawn = start_work.withdraw(instance.read(self.selector), self.selector, first, reason='again', clock=job_manager._utc_clock())
+        self.assertEqual((withdrawn['state'], withdrawn['withdrawn_run'], withdrawn['job'], withdrawn['authority']), ('withdrawn', first, shown, None))
+        self.assertEqual([one['command'][1:3] for one in withdrawn['exits']], [['job', 'revise'], ['job', 'schedule']])
+        with self.assertRaises(CommandRefusal) as again:
+            self.job_verb('cancel', shown, '--reason', 'owner narrows the scope first')
+        self.assertIn('Job ' + shown + ' has no Run yet', str(again.exception))
+        self.assertEqual(exits.exits_of(again.exception)[0]['command'][1:3], ['job', 'schedule'])
+        self.assertEqual(creation_requests.status(store, first)['state'], 'refused')
+        self.assertEqual(submission.job_rows(store), [])
+        self.assertIsNone(self.serve(store), 'a withdrawn request is never performed')
+        self.assertEqual(submission.job_rows(store), [])
+        # Its selection never comes back by replaying it.
+        with Authority.open(self.owned['authority_store']) as authority, self.assertRaisesRegex(Refusal, 'was withdrawn by `job cancel`'):
+            authority.reserve_work_job(self.owner, capture=authority.work_capture(self.captures[1]['work_id']), source={}, job_id=first,
+                                       request_digest='sha256:x', route='r', producers=['p'])
+        # PARKED: revised, then scheduled again -- a new first Run bound to the revised objective.
+        self.assertEqual(self.revise('Narrowed scope')['revision'], 2)
+        self.job = str(uuid4())
+        self.assertEqual(self.lane(request_file=str(Path(self.root, 'again.json')))['state'], 'waiting')
+        with Authority.open_readonly(self.owned['authority_store']) as authority:
+            selection = authority.work_selection(self.captures[1]['work_id'])['selection']
+        self.assertEqual((selection['job_id'], selection['objective_revision'], selection['objective']), (self.job, 2, 'Narrowed scope'))
+        # Review r1 (EDGE): a creation interrupted after its activation (no Run-store Job yet) is never withdrawn: the
+        # cancel refuses changing nothing, the request stays pending, its exits read the Job and cancel it again.
+        from tests.tools.test_parked_work_nomination import commit
+        self.mark(self.nominate_a()['job_id'])
+        self.declare(commit(self.source, 'A integrated'))
+        # The process dies there (a BaseException: no pass survives to answer the request).
+        with mock.patch('baton_v12.job_manager.submission.submit', side_effect=KeyboardInterrupt('killed after activation')), \
+                self.assertRaises(KeyboardInterrupt):
+            self.serve(store)
+        with Authority.open_readonly(self.owned['authority_store']) as authority:
+            self.assertIsNotNone(authority.work_selection(self.captures[1]['work_id'])['activation'])
+        from baton_v12.job_manager import stage_roles
+        self.assertFalse(stage_roles.holds(store, self.job))
+        with self.assertRaises((ContractRefusal, CommandRefusal)) as underway:
+            self.job_verb('cancel', shown, '--reason', 'no longer wanted')
+        self.assertIn('Run ' + self.job + ' has started', str(underway.exception))
+        self.assertIn('its creation is under way (its request stays pending and the serving manager completes it), so nothing was withdrawn', str(underway.exception))
+        self.assertEqual([(one['command'][1:3], one['command'][4:6] if one['command'][2] == 'cancel' else None) for one in exits.exits_of(underway.exception)],
+                         [(['job', 'status'], None), (['job', 'cancel'], ['--run', self.job])])
+        self.assertEqual(creation_requests.status(store, self.job)['state'], 'pending')
+        # The serving manager completes it; then `job cancel` is the ordinary cancellation, never a withdrawal.
+        self.assertIsNotNone(self.serve(store))
+        self.assertEqual(creation_requests.status(store, self.job)['state'], 'created')
+        cancelled = self.job_verb('cancel', shown, '--reason', 'no longer wanted')
+        self.assertEqual((cancelled['job_id'], cancelled['request']['job_id']), (self.job, self.job))
+        self.assertNotIn('withdrawn_run', cancelled)
+
+    def test_0cw_an_uncaptured_creation_request_is_never_withdrawn_as_a_parked_job(self):
+        """Review r1: a pending `job create --schedule` request names no captured Job: `job cancel` of its Run refuses
+        saying so, with the instance status as its exit -- never a PARKED answer naming the Run as a Job."""
+        from baton_v12 import exits
+        from tools import instance, job_cancellation
+        held = dict(request=dict(schema='baton.v12.project-job-request/1'), status=dict(state='pending'))
+        run = str(uuid4())
+        for command in ('cancel-job', 'cancel-status'):
+            with self.assertRaises(ContractRefusal) as refused:
+                job_cancellation._withdrawn(command, instance.read(self.selector), self.selector, run, held, 'why', None, {})
+            self.assertIn('Run ' + run + ' is a `job create --schedule` creation request (pending) that has not created its Job yet',
+                          refused.exception.message)
+            self.assertEqual([one['command'][1:] for one in exits.exits_of(refused.exception)], [['status', '--instance', self.selector]])
+
     def test_0b2_a_lane_shows_each_waiting_job_on_its_own_row(self):
         """0B2 (owner 2026-12-25): A <- B <- C, B and C `--source-base ready`. Each pending creation is its JOB's fact:
-        B's row WAITING "waits on A", C's "B not started yet"; prerequisites by display id; no creation-request line in
+        B's and C's rows DEPS (04O; was WAITING "waits on A", "B not started yet"), each Needs line by display id; no creation-request line in
         the admission header (its count stays); the request id in B's Details; after A is DONE B's request leaves."""
         from baton_v12.job_manager import creation_requests, reading, work_views
         from baton_v12.job_manager.admission_drain import summary
@@ -287,12 +419,14 @@ class Dependencies(nomination.NominationCase):
                                                  creation_requests=creation_requests.pending(store), safety=dict(safe_to_stop=False), switch=dict(ready_to_switch=False))
             return document, [rows[one['work_id']] for one in self.captures]
         document, (_, b_work, c_work) = read()
-        tail = '; its first Run starts from the declared base when they are met'
-        for work, sentence in ((b_work, 'waits on ' + a + tail), (c_work, 'waits on ' + b + ' not started yet (waits on its own prerequisites)' + tail)):
+        # 04O (review r2): DEPS, not WAITING, and no reasoning on any view: the Details' one line names the edges by
+        # display id; `job prerequisites J` says why.
+        for work, line in ((b_work, 'Needs: ' + a + ' (open) · Needed by: ' + c), (c_work, 'Needs: ' + b + ' (open)')):
             seen = work_views.view(document, work)
-            self.assertEqual(job_tui._row_status(work, seen), ('WAITING', sentence))
-            self.assertEqual(seen['headline_reason'], sentence)
-            self.assertNotIn(work['work_id'], sentence, 'prerequisites by display id, never the Work id')
+            self.assertEqual(job_tui._row_status(work, seen), ('DEPS', ''))
+            self.assertEqual(seen['headline_reason'], '')
+            self.assertIn(line, seen['details'])
+            self.assertNotIn(work['work_id'], line, 'prerequisites by display id, never the Work id')
         with Authority.open_readonly(self.owned['authority_store']) as authority:
             prerequisite, = work_dependencies.evaluate(store, authority, self.captures[2]['work_id'])['prerequisites']
         self.assertEqual((prerequisite['display_id'], prerequisite['reason']), (b, work_dependencies.NOT_STARTED))
@@ -300,11 +434,12 @@ class Dependencies(nomination.NominationCase):
         from tools import job_observation, stack
         out = io.StringIO()
         stack._print_job_outcomes(dict(state='fresh', canonical=True, document=document), out)
-        self.assertIn('  waits on ' + b + ' not started yet (waits on its own prerequisites)' + tail, out.getvalue())
+        self.assertNotIn('waits on', out.getvalue())
         session = mock.Mock(state=mock.Mock(job_id=None, job_at=None, query=''))
         view = job_tui.view_of(mock.Mock(document=document, observed_at=document.get('observed_at')))
         under = [line for block in job_tui._list_rows(session.state, view, 60)[0] for line in block[1:]]
-        self.assertIn(' '.join(job_observation.work_row_said(work_views.view(document, c_work))[0].split()), ' '.join(' '.join(under).split()))
+        self.assertNotIn('waits on', ' '.join(under))
+        self.assertFalse([one for one in job_observation.work_row_said(work_views.view(document, c_work)) if 'waits on' in one])
         # Owner 2026-12-25: the TUI header and the Jobs list say nothing of pending creations (no line, no count);
         # the admission output an operator reads for a safe stop counts and lists them.
         header = summary(document, jobs_view=True)
@@ -322,7 +457,7 @@ class Dependencies(nomination.NominationCase):
         self.assertEqual(creation_requests.status(store, self.job)['state'], 'created')
         document, (_, b_work, c_work) = read()
         self.assertNotIn('creation_request', b_work)
-        self.assertEqual(job_tui._row_status(c_work, work_views.view(document, c_work)), ('WAITING', 'waits on ' + b + tail))
+        self.assertEqual(job_tui._row_status(c_work, work_views.view(document, c_work)), ('DEPS', ''))
         self.assertIn('pending: 1', summary(document)[0])
 
     def test_0ak_a_base_that_cannot_be_taken_holds_naming_the_fix(self):
@@ -331,7 +466,23 @@ class Dependencies(nomination.NominationCase):
         # No prerequisites: ready at once, but the fixture's declared base (a*40) is no commit in the source.
         waiting = self.lane()
         self.assertEqual(waiting['state'], 'waiting')
-        self.assertIn('the declared base ' + 'a' * 40 + ' cannot be taken', waiting['reason'])
+        # 0D5 r3: the commit travels in the hold's ids, never inside the sentence; the row says the sentence, the
+        # Job's Details (and the answer's `ids`) the whole commit.
+        self.assertIn('the declared base cannot be taken', waiting['reason'])
+        self.assertNotIn('a' * 13, waiting['reason'])
+        self.assertEqual(waiting['ids'], [['declared base', 'a' * 40]])
+        # Review r3 (8): `job status J` keeps the commit too, in the scheduled request's ids.
+        scheduled = self.status()['scheduled']
+        self.assertEqual((scheduled['reason'], scheduled['ids']), (waiting['reason'], [['declared base', 'a' * 40]]))
+        from baton_v12.job_manager import reading, work_views
+        from tools import job_observation, job_tui
+        held = reading.read_status(self.owned['job_store'], authority_uuid=self.owned['authority_uuid'], incarnation='held-commit',
+                                   clock=job_manager._utc_clock(), authority_store=self.owned['authority_store'])
+        work = work_views.works_by_id(held)[self.captures[1]['work_id']]
+        seen = work_views.view(held, work)
+        self.assertIn('Reason: WAITING — ' + waiting['reason'] + ' (declared base ' + 'a' * 40 + ')', seen['details'])
+        rows = [job_tui._row_status(work, seen)[1], job_observation.row_reason(seen), job_observation.index_status(work, seen)[1]]
+        self.assertTrue(all('a' * 13 not in row for row in rows), rows)
         status, head, named = waiting['exits']
         self.assertEqual(status['command'][1:3], ['job', 'status'])
         # Review r1 (EDGE): never the commit the source lacks -- its HEAD, or a commit the owner names.
@@ -393,7 +544,10 @@ class Dependencies(nomination.NominationCase):
         fix = [dict(label='Declare a base', command=['baton', 'instance', 'repository', 'update'], text='declares it')]
         old = dict(request_id='creation-request-x', job_id='j', recorded_at='t', request=dict(source_base='ready'),
                    hold=dict(message="Job 00B's prerequisites are met but this instance declares no base to take (x)", exits=fix))
-        fact = creation_requests.job_fact(old, dict(ready=True, prerequisites=[]))
+        # 04O: the published Job (its met edge), read through `status_words.prerequisites_of`.
+        met = dict(prerequisites=dict(edges=[dict(edge_id='e', work_id='w', requires='p', removal=None)]),
+                   dependency_view=dict(ready=True, prerequisites=[dict(work_id='p', display_id='00A', done=dict(receipt='r'), reason='DONE')]))
+        fact = creation_requests.job_fact(old, met)
         self.assertEqual((fact['word'], fact['sentence'], fact['fix']), ('WAITING', old['hold']['message'], fix))
         store, _ = self.rows()
         plain = dict(request=dict(capture=dict(work_id='w')))
@@ -713,7 +867,13 @@ class Dependencies(nomination.NominationCase):
         document = reading.read_status(self.owned['job_store'], authority_uuid=self.owned['authority_uuid'],
             incarnation='dependency-status', clock=job_manager._utc_clock(), authority_store=self.owned['authority_store'])
         work = next(work for work in document['works'] if work['work_id'] == self.captures[1]['work_id'])
-        self.assertIn('no nominated Job', work_views.view(document, work)['headline'])
+        # 04O: a parked Job held by its prerequisite says DEPS and names it on one Details line, its reasoning only in
+        # `job prerequisites J`.
+        a = next(one['display_id'] for one in document['works'] if one['work_id'] == self.captures[0]['work_id'])
+        parked = work_views.view(document, work)
+        self.assertEqual(parked['headline'], 'DEPS')
+        self.assertIn('Needs: ' + a + ' (open)', parked['details'])
+        self.assertNotIn('no nominated Job', '\n'.join(parked['details']))
         self.assertEqual(before, [hashlib.sha256(Path(path).read_bytes()).hexdigest() for path in paths])
         self.start()
         store, _ = self.rows()
@@ -723,8 +883,26 @@ class Dependencies(nomination.NominationCase):
         from tools import job_observation
         job = next(job for job in document['jobs'] if job['job_id'] == self.job)
         view = job_observation.job_view(document, job)
-        self.assertEqual(view['headline'], 'BLOCKED')
-        self.assertIn('observed', view['headline_reason'])
+        self.assertEqual((view['headline'], view['headline_reason']), ('DEPS', ''))  # 04O: a Run held by its prerequisite
+        # 04O review r1 (8): A DONE before the manager's refresh -- the headline and the line read one state.
+        self.mark(self.nominate_a()['job_id'])
+        document = reading.read_status(self.owned['job_store'], authority_uuid=self.owned['authority_uuid'],
+            incarnation='dependency-status', clock=job_manager._utc_clock(), authority_store=self.owned['authority_store'])
+        job = next(job for job in document['jobs'] if job['job_id'] == self.job)
+        line = job_observation.run_prerequisite_line(work_views.works_by_id(document), job)
+        # 04O round 5 (owner 2026-12-26): mark-done copies DONE to Authority at once, so the Needs line is all done
+        # while the projection the gate holds is still blocked: DEPS, no reason, no sub-row, never UNKNOWN, and the
+        # phase names what the classification names -- until the manager's next pass (`refresh`) opens the gate.
+        self.assertEqual(line, 'Needs: ' + a + ' (done)')
+        observed = job_observation.job_view(document, job)
+        self.assertEqual((observed['headline'], observed['headline_reason'], observed['wait_reasons']), ('DEPS', '', []))
+        self.assertFalse([phase['reason'] for phase in job_observation.phase_views(document, job) if 'blocker unknown' in phase['reason']])
+        self.refresh(store)
+        document = reading.read_status(self.owned['job_store'], authority_uuid=self.owned['authority_uuid'],
+            incarnation='dependency-status', clock=job_manager._utc_clock(), authority_store=self.owned['authority_store'])
+        job = next(job for job in document['jobs'] if job['job_id'] == self.job)
+        self.assertEqual(job_observation.run_prerequisite_line(work_views.works_by_id(document), job), 'Needs: ' + a + ' (done)')
+        self.assertNotIn(job_observation.job_view(document, job)['headline'], ('DEPS', 'BLOCKED'))
 
     def test_external_owners_are_never_read_under_job_transaction(self):
         store, _ = self.rows()

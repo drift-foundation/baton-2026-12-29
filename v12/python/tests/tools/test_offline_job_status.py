@@ -6,6 +6,7 @@ creation and composed lifecycle fixtures. No live engine or provider is used.
 import hashlib
 import io
 import json
+import shutil
 import os
 import select
 import pty
@@ -564,24 +565,35 @@ class DecisionCommandAdmission(unittest.TestCase):
         with Authority.open(self.case.authority_path) as authority:
             authority.grant_capability(test_native_handoffs.OWNER, 'close', scope=authority.project_work(self.case.work)['scope'])
 
-    def view(self):
+    def view(self, *, installed=False):
+        """INSTALLED (0CJ): project with the reader's own renderer (`job_status.installed_for`), as `status` does."""
         from tools import job_status
-        document = job_status.read(instance.settings(instance.read(self.case.places['instance'])))
+        settings = instance.settings(instance.read(self.case.places['instance']))
+        document = job_status.read(settings)
         run = next(one for one in document['jobs'] if one['job_id'] == self.case.JOB_ID)
+        renderer = job_status.installed_for(json.loads(Path(settings['BATON_V12_STAGE_EXECUTION_CONFIG']).read_text())) if installed else None
         # The legacy fixture is intentionally unbound. Exercise the shared Run
         # interpretation without inventing an Authority selection receipt.
-        return job_observation.shared_job_view(document, dict(job_word='ACTIVE', acting_run=run, observation_state='available', recovery_endings=document.get('recovery_endings', {}), recovery_outputs=document.get('recovery_outputs', {})))
+        return job_observation.shared_job_view(document, dict(job_word='ACTIVE', acting_run=run, observation_state='available', recovery_endings=document.get('recovery_endings', {}), recovery_outputs=document.get('recovery_outputs', {}), recovery_heads=document.get('recovery_heads', {})), installed=renderer)
+
+    def run_verbatim(self, argv):
+        """0CJ: run a printed exit's argv exactly as printed -- no operand substitution -- through the installed dispatcher."""
+        from baton_v12 import command_line
+        self.assertEqual(argv[0], command_line.executable())
+        return self.dispatch(argv[1:])
 
     def command(self, command):
         from uuid import uuid4
-        from contextlib import redirect_stdout
-        from tools import stack_command, job_manager
-        from tests.job_manager import fixtures
         operands = DecisionCommandAdmission.command_words(command)
         replacements = {'<instance>': self.case.places['instance'], '<uuid>': str(uuid4()),
                         '<text>': 'Owner reviewed retained result', '<answer>': 'Continue the retained work',
-                        '<stable-operation-id>': str(uuid4()), **getattr(self, 'operands', {})}
-        operands = [replacements.get(word, word) for word in operands]
+                        '<stable-operation-id>': str(uuid4())}
+        return DecisionCommandAdmission.dispatch(self, [replacements.get(word, word) for word in operands])
+
+    def dispatch(self, operands):
+        from contextlib import redirect_stdout
+        from tools import stack_command, job_manager
+        from tests.job_manager import fixtures
         out = io.StringIO()
         stack_main = stack.main
         with mock.patch.object(job_manager, '_utc_clock', return_value=lambda: fixtures.NOW), redirect_stdout(out), \
@@ -1063,13 +1075,48 @@ class DecisionCommandAdmission(unittest.TestCase):
         import subprocess
         # 06O: the retained head is Baton's commit, in Baton's line repository.
         head = subprocess.check_output(['git', '-C', review_cycles.line_git(line['line_path']), 'rev-parse', 'HEAD'], text=True).strip()
-        self.operands = {'<retained-head>': head}
-        [action] = self.view()['next_actions']
-        self.assertIn('recover-answered', action['command'])
-        result = self.command(action['command'])
+        # 0CJ (owner rule: no dead-end fences): one structured exit, its argv the complete installed command -- this
+        # instance and that head, no placeholder -- printed by the shared renderer and run exactly as printed.
+        import shlex
+        from baton_v12 import command_line
+        [action] = self.view(installed=True)['next_actions']
+        argv = action['exit']['command']
+        self.assertEqual(argv, action['argv'])
+        self.assertEqual(shlex.split(action['command']), argv)
+        self.assertEqual(argv[1:3], ['run', 'recover-answered'])
+        self.assertEqual(argv[argv.index('--instance') + 1], self.case.places['instance'])
+        self.assertEqual(argv[-2:], ['--head', head])
+        self.assertEqual(command_line.fill_of(argv), [])
+        self.assertNotIn('fill', action)
+        result = self.run_verbatim(argv)
         checkpoint = result['settlement']['evidence']['checkpoint_id']
         self.assertEqual(review_cycles.checkpoint_of(self.case.control, checkpoint)['evidence']['head'], head)
         self.assertIsNotNone(ending.settlement_of(self.case.job, 'job-a/implementation', 1))
+
+    def test_answered_held_implementation_without_a_readable_head_prints_no_command(self):
+        """0CJ near miss: Baton's line repository names no commit -> no command (never a placeholder), the reason says why."""
+        from baton_v12.job_manager import failure_analysis
+        self.case.ended_answer('implementation')
+        with mock.patch.object(failure_analysis, 'line_head', return_value=(None, 'it has no .git of its own')):
+            [action] = self.view(installed=True)['next_actions']
+        self.assertNotIn('command', action)
+        self.assertIn('names no retained head', action['reason'])
+        self.assertIn('select the retained Git head', action['reason'])
+        # Read without an installed instance: the head is known but no instance is, so no command either.
+        [action] = self.view()['next_actions']
+        self.assertNotIn('command', action)
+        self.assertIn('without an installed instance', action['reason'])
+        # r1 EDGE: Git failing to start is one unreadable head, never a failed status read.
+        import subprocess
+        import tempfile
+        from baton_v12 import host_git
+        repository = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, repository)
+        subprocess.run(['git', 'init', '-q', repository], check=True)
+        with mock.patch.object(host_git, 'run', side_effect=FileNotFoundError(2, 'No such file or directory', 'git')):
+            head, why = failure_analysis.line_head(repository)
+        self.assertIsNone(head)
+        self.assertIn('git could not run', why)
 
     def test_answered_held_review_answer_is_admitted(self):
         attempt = self.case.ended_answer('review', collect_before_expiry=True)

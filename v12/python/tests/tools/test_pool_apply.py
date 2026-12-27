@@ -135,8 +135,14 @@ class InstalledPoolCase(connected.ConnectedCreationCase):
                 code = exit.code
         return code, said.getvalue()
 
-    def add(self, worker_id, *extra, request=None, role="implementation", account="claude-team",
+    def add(self, worker_id, *extra, request=None, role="implementation", account=None,
             template="implementation-review/1"):
+        # 0CO (owner 2026-12-25: one login per worker): unnamed, impl-1 delivers claude-team and every other worker a
+        # login of its own, claude-<worker id>, registered here when the broker root holds none yet.
+        if account is None:
+            account = "claude-team" if worker_id == "impl-1" else "claude-" + worker_id
+            if account != "claude-team" and not (self.broker / account).exists():
+                self.registered(account)
         # 09Y: a worker names no model, level or reported identity (the tier map names each assignment's).
         # 07U: it names the template it is composed for (None: omitted); /1, what these cases composed before it was named.
         chosen = () if "--template" in extra or template is None else ("--template", template)
@@ -185,6 +191,8 @@ class InstalledPoolCase(connected.ConnectedCreationCase):
         record = self.write_images()["providers"]["claude"]
         marker = os.path.join(self.root, "marker.json")
         Path(marker).write_text(json.dumps(record["marker"]))
+        if not (self.broker / "claude-review-doc").exists():
+            self.registered("claude-review-doc")  # 0CO: a login of its own (one login per worker)
         return (
             "compose-worker", "--deployment", os.path.join(self.state, "deployment.json"), "--worker-id",
             "review-doc", "--role", "review", "--participant", "worker.review-doc", "--image-reference",
@@ -192,13 +200,16 @@ class InstalledPoolCase(connected.ConnectedCreationCase):
             "--provider", "claude",
             "--network", self.config["network"], "--credential-sources",
             os.path.join(self.state, "config", "credential-sources.json"), "--credential",
-            "claude=operator-file:claude-team", "--workspace-group", GROUP, "--task-document",
+            "claude=operator-file:claude-review-doc", "--workspace-group", GROUP, "--task-document",
             os.path.join(self.state, "config", "task.json"), "--record", "config/pool-record", "--checkout",
             self.state, "--verifier-layout", marker, "--into", into)
 
-    def pair(self, review_account="claude-team", *review_extra):
-        """implementation, then review: each is installed on its own by the repeat (owner 2026-12-15)."""
+    def pair(self, review_account="claude-review-1", *review_extra):
+        """implementation, then review: each is installed on its own by the repeat (owner 2026-12-15); 0CO (owner
+        2026-12-25: one login per worker): the reviewer on a login of its own, registered here unless it already is."""
         self.registered()
+        if not (self.broker / review_account).exists():
+            self.registered(review_account)
         code, said = self.first()
         self.first_said = said
         self.assertEqual(code, 0, said)
@@ -301,7 +312,9 @@ class AddWorker(InstalledPoolCase):
         code, said = self.pool("check", "--instance", self.selector)
         self.assertEqual(code, 0, said)
         # Each worker shows its provider and account, never a model it would run.
-        self.assertEqual(said.count("  provider claude, account claude-team\n"), 2, said)
+        # 0CO: one login per worker.
+        self.assertEqual([said.count("  provider claude, account " + one + "\n") for one in ("claude-team", "claude-review-1")],
+                         [1, 1], said)
         self.assertEqual([line for line in said.splitlines() if line.startswith("worker ") and "sonnet" in line], [])
         self.assertIn("pool check: 2 workers", said)
         self.assertIn("ready to schedule", said)
@@ -786,8 +799,8 @@ class AddWorkerRefusals(InstalledPoolCase):
         self.assertIn("is already configured", said)
         self.assertIn(" pool remove-worker impl-1 --instance " + self.selector, said)
         # 07U: and the in-place rebuild, the one form an existing worker id takes.
-        self.assertIn("rebuild it in place for a template naming no other option but, for a repository record, "
-                      "--checkout", said)
+        self.assertIn("rebuild it in place for a template naming no other option but --account (to move it onto "
+                      "another registered login) and, for a repository record, --checkout", said)
         self.assertIn("Rebuild impl-1: rebuild impl-1 in place for <template>\n", said)
         self.assertIn(" pool add-worker impl-1 --instance " + self.selector + " --request-id <fresh> --template "
                       "'<template>'\n", fresh_ids(said))
@@ -1314,6 +1327,31 @@ class APoolBuiltOnlyWithAddWorkerRunsAJob(InstalledPoolCase, connected_startup.C
         self.assertEqual(len(self.produced), 1)
 
 
+    def test_an_account_only_rebuild_of_a_repository_bound_worker_keeps_its_record_and_names_no_checkout(self):
+        """0CO review r1 #8: the split step's rebuild is pasteable as printed: an account-only rebuild keeps the record
+        binding the worker was composed with (owner 2026-12-25: the record is kept), so it names no --checkout."""
+        self.registered()
+        held_group, group = self.grouped()
+        record = Path(self.state, pool_apply.RECORD_DIRECTORY)
+        record.mkdir(parents=True, exist_ok=True)
+        (record / "FINDING.md").write_text("# Pool record\n")
+        (record / "PLAN.md").write_text("# Plan\n")
+        with held_group:
+            code, said = self.add("impl-1", "--images", str(self.images), "--network", self.config["network"],
+                                  "--workspace-group", group, "--verification", "true", "--record",
+                                  pool_apply.RECORD_DIRECTORY, "--checkout", self.state)
+            self.assertEqual(code, 0, said)
+            [before] = self.inputs()["workers"]
+            (record / "PLAN.md").write_text("# Plan, revised\n")
+            self.registered("claude-other")
+            code, said = self.pool("add-worker", "impl-1", "--instance", self.selector, "--request-id", "move",
+                                   "--template", "implementation-review/1", "--account", "claude-other")
+            self.assertEqual(code, 0, said)
+        [worker] = self.inputs()["workers"]
+        self.assertEqual(worker["deployment"]["input_manifest"]["record_binding"],
+                         before["deployment"]["input_manifest"]["record_binding"])
+        self.assertEqual(worker["deployment"]["credential_profile"]["claude"]["reference"], "claude-other")
+
     def test_080_a_rebuild_reads_its_record_again(self):
         """Review r3 G2: a rebuilt worker's record binding is READ AGAIN, never its old digests copied -- so after
         the record changes it equals what a fresh add composes. A repository record is read from the checkout the
@@ -1376,25 +1414,6 @@ class RemoveAndCheck(InstalledPoolCase):
         self.assertIn("account claude-team: LOGIN REQUIRED (refresh refused with invalid_grant); fix: `", said)
         self.assertIn(" account login claude-team --instance " + shlex.quote(self.selector) + " --broker-root "
                       + shlex.quote(str(self.broker)) + "`", said)
-
-    def test_check_lists_the_workers_that_share_a_broker_login(self):
-        """Owner ruling 2026-12-24: workers on one broker login wait for each other at a refresh (it would revoke the
-        other's token), so `pool check` lists them with the `account add` of a login per worker; a worker on its
-        own login is not listed."""
-        self.pair()
-        code, said = self.pool("check", "--instance", self.selector)
-        line, = [one for one in said.splitlines() if one.startswith("SHARED LOGIN ")]
-        self.assertTrue(line.startswith("SHARED LOGIN claude-team: workers impl-1, review-1 wait for each other when a refresh is "
-                                        "due; add a login per worker: "), line)
-        self.assertIn(" account add claude-team-2 --instance " + shlex.quote(self.selector) + " --request-id ", line)
-        self.assertNotIn("NOT READY", line)
-        self.registered("claude-solo")
-        code, said = self.pool("remove-worker", "review-1", "--instance", self.selector, "--request-id", "rm-shared")
-        self.assertEqual(code, 0, said)
-        code, said = self.add("review-1", request="add-solo", role="review", account="claude-solo")
-        self.assertEqual(code, 0, said)
-        code, said = self.pool("check", "--instance", self.selector)
-        self.assertNotIn("SHARED LOGIN", said)
 
     def test_07T_check_names_each_recorded_image_switch_not_applied(self):
         """07T (Drift 21): `pool check` said ready while every team-image switch was refused. A switch plan under
@@ -2310,6 +2329,337 @@ class ANewRuntimeOrCatalogReMintsThePoolGeneration(InstalledPoolCase):
 
 
 
+class OneLoginPerWorker(InstalledPoolCase):
+    """0CO (owner 2026-12-25, extending 14.6's one broker login per worker): a refresh revokes every other copy of a
+    login's token, so `pool add-worker` and `pool compose-worker` refuse an account another current worker delivers,
+    printing the fix filled in (the next free login's `account add`, then the same command on it); there is no
+    override. A pool already sharing a login keeps serving: `pool check` passes with the SHARED LOGIN notice and,
+    per extra worker, the `account add` of its next free login and its in-place rebuild onto it (`--account`)."""
+
+    def shared_pair(self, *more):
+        """SIMULATED, AND SAID SO: a pool an earlier release composed, every worker on claude-team (no release before
+        0CO checked, here `pool.shared_account` answering None)."""
+        self.registered()
+        self.assertEqual(self.first()[0], 0)
+        with mock.patch.object(pool, "shared_account", lambda *given: None):
+            for worker_id, role in (("review-1", "review"), *more):
+                code, said = self.add(worker_id, role=role, account="claude-team")
+                self.assertEqual(code, 0, said)
+
+    def account_add(self, argv):
+        """Run a printed `account add` exactly as printed (its installed executable aside); the login it names is
+        put in the broker root first, so it registers without a provider login."""
+        from tools import command_errors
+        self.assertEqual((argv[0], argv[1:3]), (command_errors.installed_argv([])[0], ["account", "add"]))
+        self.broker_account(argv[3])
+        said = io.StringIO()
+        code = account_command.main(argv[2:], stream=said, clock=lambda: float(broker_fixtures.T0))
+        self.assertEqual(code, 0, said.getvalue())
+
+    def reference(self, worker_id):
+        worker = next(one for one in self.inputs()["workers"] if one["worker_id"] == worker_id)
+        return worker["deployment"]["credential_profile"]["claude"]["reference"]
+
+    def test_add_worker_on_an_account_another_worker_delivers_is_refused_with_its_fix(self):
+        self.registered()
+        self.assertEqual(self.first()[0], 0)
+        before = self.snapshot()
+        code, said = self.add("review-1", role="review", account="claude-team")
+        self.assertEqual(code, 2, said)
+        self.assertIn("refused: account claude-team is already delivered by worker impl-1; one login per worker", said)
+        self.assertEqual(self.snapshot(), before)
+        add, retry = self.fixes(said)
+        self.assertEqual(add[1:7], ["account", "add", "claude-team-2", "--instance", self.selector, "--request-id"])
+        self.assertEqual(retry[1:4] + retry[retry.index("--account"):retry.index("--account") + 2],
+                         ["pool", "add-worker", "review-1", "--account", "claude-team-2"])
+        self.assertNotIn("add-review-1", retry)  # a fresh request id
+        self.account_add(add)
+        # A near miss is no match: claude-team-2 is another login, accepted.
+        code, said = self.run_printed(retry)
+        self.assertEqual(code, 0, said)
+        self.assertEqual((self.reference("impl-1"), self.reference("review-1")), ("claude-team", "claude-team-2"))
+        code, said = self.pool("check", "--instance", self.selector)
+        self.assertEqual(code, 0, said)
+        self.assertNotIn("SHARED LOGIN", said)
+
+    def test_a_precomposed_document_on_an_account_another_worker_delivers_is_refused_with_its_complete_retry(self):
+        """Review r2 C-a: the retry is complete as printed -- the same add naming --account of the next free login,
+        which adds the document moved onto it (its provider slot alone; every other selection as composed)."""
+        self.registered()
+        self.assertEqual(self.first()[0], 0)
+        into = os.path.join(self.root, "composed-review.json")
+        code, said = self.pool(*self.compose_review_doc(into), "--template", "implementation-review/1")
+        self.assertEqual(code, 0, said)
+        self.assertEqual(self.add("review-1", role="review", account="claude-review-doc")[0], 0)
+        before = self.snapshot()
+        code, said = self.pool("add-worker", "review-doc", "--instance", self.selector, "--request-id", "doc",
+                               "--worker", into, "--template", "implementation-review/1")
+        self.assertEqual(code, 2, said)
+        self.assertIn("account claude-review-doc is already delivered by worker review-1", said)
+        self.assertEqual(self.snapshot(), before)
+        add, retry = self.fixes(said)
+        self.assertEqual(add[1:4], ["account", "add", "claude-review-doc-2"])
+        self.assertEqual(retry[1:4] + retry[-2:], ["pool", "add-worker", "review-doc", "--account", "claude-review-doc-2"])
+        self.assertFalse([word for word in retry if word.startswith("<")], retry)
+        self.account_add(add)
+        code, said = self.run_printed(retry)
+        self.assertEqual(code, 0, said)
+        self.assertEqual(self.reference("review-doc"), "claude-review-doc-2")
+        composed = json.loads(Path(into).read_text())
+        added = next(one for one in self.inputs()["workers"] if one["worker_id"] == "review-doc")
+        was, now = pool.recorded_composition(composed), pool.recorded_composition(added)
+        self.assertEqual({key: value for key, value in now.items() if key != "credentials"},
+                         {key: value for key, value in was.items() if key != "credentials"})
+
+    def test_an_alias_only_registration_is_checked_by_the_reference_it_is_registered_under(self):
+        """Review r2 #2: an account registered only under an alias reference is checked by that reference's login."""
+        self.registered()
+        self.assertEqual(self.first()[0], 0)
+        self.registered("claude-solo")
+        registry = Path(self.state, "config", "credential-sources.json")
+        document = json.loads(registry.read_text())
+        for one in document["sources"]:
+            if one["reference"] == "claude-solo":
+                one["reference"] = "solo-alias"
+        registry.write_text(json.dumps(document))
+        registry.chmod(0o600)
+        into = os.path.join(self.root, "composed-review.json")
+        compose = [("claude=operator-file:solo-alias" if word == "claude=operator-file:claude-review-doc" else word)
+                   for word in self.compose_review_doc(into)] + ["--template", "implementation-review/1"]
+        code, said = self.pool(*compose)
+        self.assertEqual(code, 0, said)
+        code, said = self.pool("add-worker", "review-doc", "--instance", self.selector, "--request-id", "doc",
+                               "--worker", into, "--template", "implementation-review/1")
+        self.assertEqual(code, 0, said)
+        code, said = self.add("review-1", role="review", account="claude-solo")
+        self.assertEqual(code, 2, said)
+        self.assertIn("refused: account claude-solo is already delivered by worker review-doc", said)
+
+    def test_a_login_shared_in_another_credential_slot_keeps_its_slot_in_the_retry(self):
+        """Review r2 #3: compose's retry maps the shared extra slot to the new login; the provider slot is untouched."""
+        self.registered()
+        self.assertEqual(self.first()[0], 0)
+        into = os.path.join(self.root, "composed-review.json")
+        compose = [*self.compose_review_doc(into), "--credential", "extra=operator-file:claude-team",
+                   "--template", "implementation-review/1"]
+        code, said = self.pool(*compose)
+        self.assertEqual(code, 2, said)
+        _add, retry = self.fixes(said)
+        self.assertEqual(retry[2:], [("extra=operator-file:claude-team-2" if word == "extra=operator-file:claude-team"
+                                      else word) for word in compose])
+        code, said = self.run_printed(retry)
+        self.assertEqual(code, 0, said)
+
+    def test_a_shared_login_in_another_slot_is_said_with_no_account_split(self):
+        """Review r2 #5: `--account` moves the provider slot only, so a login shared in another slot gets the notice
+        without a rebuild that would refuse again."""
+        self.registered()
+        self.assertEqual(self.first()[0], 0)
+        into = os.path.join(self.root, "composed-review.json")
+        with mock.patch.object(pool, "shared_account", lambda *given: None):  # SIMULATED: composed before 0CO
+            code, said = self.pool(*self.compose_review_doc(into), "--credential", "extra=operator-file:claude-team",
+                                   "--template", "implementation-review/1")
+            self.assertEqual(code, 0, said)
+            code, said = self.pool("add-worker", "review-doc", "--instance", self.selector, "--request-id", "doc",
+                                   "--worker", into, "--template", "implementation-review/1")
+            self.assertEqual(code, 0, said)
+        code, said = self.pool("check", "--instance", self.selector)
+        line, = [one for one in said.splitlines() if one.startswith("SHARED LOGIN ")]
+        self.assertTrue(line.endswith("add a login per worker"), line)
+        self.assertEqual(self.fixes(said.split(line, 1)[1]), [])
+
+    def test_compose_worker_refuses_an_account_of_another_provider_than_it_names(self):
+        """Review r2 concern: --provider claude --account codex-solo selects no Claude slot."""
+        self.registered()
+        self.assertEqual(self.first()[0], 0)
+        into = os.path.join(self.root, "composed-review.json")
+        compose = list(self.compose_review_doc(into))
+        at = compose.index("--credential")
+        code, said = self.pool(*compose[:at], *compose[at + 2:], "--account", "codex-solo",
+                               "--template", "implementation-review/1")
+        self.assertEqual(code, 2, said)
+        self.assertIn("this worker's provider is claude, and codex-solo is not a claude account", said)
+        self.assertFalse(os.path.exists(into))
+
+    def test_compose_worker_on_an_account_another_worker_delivers_is_refused_with_its_fix(self):
+        self.registered()
+        self.assertEqual(self.first()[0], 0)
+        into = os.path.join(self.root, "composed-review.json")
+        compose = [("claude=operator-file:claude-team" if word == "claude=operator-file:claude-review-doc" else word)
+                   for word in self.compose_review_doc(into)] + ["--template", "implementation-review/1"]
+        code, said = self.pool(*compose)
+        self.assertEqual(code, 2, said)
+        self.assertIn("refused: account claude-team is already delivered by worker impl-1; one login per worker", said)
+        self.assertFalse(os.path.exists(into))
+        add, retry = self.fixes(said)
+        self.assertEqual(add[1:6], ["account", "add", "claude-team-2", "--instance", self.selector])
+        # The same command naming the new login with --account, in place of the shared --credential.
+        at = compose.index("claude=operator-file:claude-team") - 1
+        self.assertEqual(retry[2:], [*compose[:at], "--account", "claude-team-2", *compose[at + 2:]])
+        code, said = self.run_printed(retry)
+        self.assertEqual(code, 0, said)
+        self.assertEqual(json.loads(Path(into).read_text())["deployment"]["credential_profile"]["claude"]["reference"],
+                         "claude-team-2")
+        # compose-worker --account on a shared account: the retry swaps the --account value itself.
+        Path(into).unlink()
+        named = [*compose[:at], "--account", "claude-team", *compose[at + 2:]]
+        code, said = self.pool(*named)
+        self.assertEqual(code, 2, said)
+        _add, retry = self.fixes(said)
+        self.assertEqual(retry[2:], [*named[:at + 1], "claude-team-2", *named[at + 2:]])
+
+    def test_an_alias_reference_of_a_login_another_worker_delivers_is_refused_by_its_login(self):
+        """Review r1 #2: two references resolving to one broker login are one login."""
+        self.registered()
+        self.assertEqual(self.first()[0], 0)
+        registry = Path(self.state, "config", "credential-sources.json")
+        document = json.loads(registry.read_text())
+        team, = [one for one in document["sources"] if one["reference"] == "claude-team"]
+        document["sources"].append(dict(team, reference="team-alias"))
+        registry.write_text(json.dumps(document))
+        registry.chmod(0o600)
+        into = os.path.join(self.root, "composed-review.json")
+        compose = [("claude=operator-file:team-alias" if word == "claude=operator-file:claude-review-doc" else word)
+                   for word in self.compose_review_doc(into)] + ["--template", "implementation-review/1"]
+        code, said = self.pool(*compose)
+        self.assertEqual(code, 2, said)
+        self.assertIn("refused: account claude-team is already delivered by worker impl-1", said)
+        add, retry = self.fixes(said)
+        at = compose.index("claude=operator-file:team-alias") - 1
+        self.assertEqual((add[1:4], retry[2:]), (["account", "add", "claude-team-2"],
+                                                 [*compose[:at], "--account", "claude-team-2", *compose[at + 2:]]))
+        self.assertFalse(os.path.exists(into))
+
+    def test_a_template_rebuild_of_a_worker_sharing_a_login_is_refused_with_the_rebuild_onto_its_own(self):
+        """Review r1 C-c: a rebuild of a worker already sharing a login is refused like an add, naming --account."""
+        self.shared_pair()
+        before = self.snapshot()
+        code, said = self.pool("add-worker", "review-1", "--instance", self.selector, "--request-id", "tmpl",
+                               "--template", "implementation-review/4")
+        self.assertEqual(code, 2, said)
+        self.assertIn("account claude-team is already delivered by worker impl-1", said)
+        self.assertEqual(self.snapshot(), before)
+        add, retry = self.fixes(said)
+        self.assertEqual(retry[1:4] + retry[-4:], ["pool", "add-worker", "review-1", "--template", "implementation-review/4",
+                                                   "--account", "claude-team-2"])
+        self.account_add(add)
+        code, said = self.run_printed(retry)
+        self.assertEqual(code, 0, said)
+        self.assertEqual(self.reference("review-1"), "claude-team-2")
+
+    def test_an_account_rebuild_keeps_every_other_credential_mapping(self):
+        """Review r1 #9: only the provider's own slot moves."""
+        self.registered()
+        self.assertEqual(self.first()[0], 0)
+        into = os.path.join(self.root, "composed-review.json")
+        code, said = self.pool(*self.compose_review_doc(into), "--credential", "extra=operator-file:claude-extra",
+                               "--template", "implementation-review/1")
+        self.assertEqual(code, 0, said)
+        code, said = self.pool("add-worker", "review-doc", "--instance", self.selector, "--request-id", "doc",
+                               "--worker", into, "--template", "implementation-review/1")
+        self.assertEqual(code, 0, said)
+        self.registered("claude-other")
+        code, said = self.pool("add-worker", "review-doc", "--instance", self.selector, "--request-id", "move",
+                               "--template", "implementation-review/1", "--account", "claude-other")
+        self.assertEqual(code, 0, said)
+        worker = next(one for one in self.inputs()["workers"] if one["worker_id"] == "review-doc")
+        self.assertEqual({slot: one["reference"] for slot, one in worker["deployment"]["credential_profile"].items()},
+                         {"claude": "claude-other", "extra": "claude-extra"})
+
+    def test_deploy_prints_the_notice_and_its_split_steps(self):
+        """Review r1 #7: what `deploy` prints after it deployed (`pool_apply.login_notice`): pool check's lines."""
+        self.shared_pair()
+        lines = pool_apply.login_notice(self.selector)
+        self.assertTrue(lines[0].startswith("SHARED LOGIN claude-team: workers impl-1, review-1 wait"), lines)
+        self.assertEqual([argv[1:4] for argv in self.fixes("\n".join(lines))],
+                         [["account", "add", "claude-team-2"], ["pool", "add-worker", "review-1"]])
+        code, said = self.pool("check", "--instance", self.selector)
+        self.assertIn("\n".join(lines[:1]), said)
+        # Review r2: each line names the installed command the instance records, not this process's.
+        recorded = json.loads(Path(self.selector).read_text()).get("command")
+        if recorded:
+            self.assertEqual({argv[0] for argv in self.fixes("\n".join(lines))}, {recorded})
+        self.assertEqual(pool_apply.login_notice(os.path.join(self.root, "missing.json"))[0][:46],
+                         "SHARED LOGIN unknown: the pool could not be re")
+
+    def test_an_existing_shared_pool_still_passes_check_naming_each_extra_workers_split(self):
+        self.shared_pair(("impl-2", "implementation"))
+        code, said = self.pool("check", "--instance", self.selector)
+        self.assertEqual(code, 0, said)
+        self.assertNotIn("NOT READY", said)
+        line, = [one for one in said.splitlines() if one.startswith("SHARED LOGIN ")]
+        self.assertEqual(line, "SHARED LOGIN claude-team: workers impl-1, impl-2, review-1 wait for each other when a "
+                               "refresh is due; add a login per worker; split it, the instance stopped (the commands below)")
+        steps = self.fixes(said.split(line, 1)[1])
+        # Each extra worker its own next free login, then its one in-place rebuild onto it, both pasteable.
+        self.assertEqual([argv[1:4] for argv in steps], [["account", "add", "claude-team-2"], ["pool", "add-worker", "impl-2"],
+                                                         ["account", "add", "claude-team-3"], ["pool", "add-worker", "review-1"]])
+        self.assertEqual(steps[3][4:], ["--instance", self.selector, "--request-id", steps[3][7], "--template",
+                                        "implementation-review/1", "--account", "claude-team-3"])
+        for add, rebuild in (steps[:2], steps[2:]):
+            self.account_add(add)
+            code, said = self.run_printed(rebuild)
+            self.assertEqual(code, 0, said)
+        self.assertIn("rebuilt   review-1 (review, participant worker.review-1) for implementation-review/1 on account "
+                      "claude-team-3; every other selection it was composed with is kept", said)
+        self.assertEqual([self.reference(one) for one in ("impl-1", "impl-2", "review-1")],
+                         ["claude-team", "claude-team-2", "claude-team-3"])
+        code, said = self.pool("check", "--instance", self.selector)
+        self.assertEqual(code, 0, said)
+        self.assertNotIn("SHARED LOGIN", said)
+
+    def test_an_account_only_rebuild_keeps_every_other_selection(self):
+        self.pair()
+        self.registered("claude-other")
+        held = lambda: next(one for one in self.inputs()["workers"] if one["worker_id"] == "review-1")
+        before, order = held(), [one["worker_id"] for one in self.inputs()["workers"]]
+        code, said = self.pool("add-worker", "review-1", "--instance", self.selector, "--request-id", "move",
+                               "--template", "implementation-review/1", "--account", "claude-other")
+        self.assertEqual(code, 0, said)
+        after = held()
+        was, now = pool.recorded_composition(before), pool.recorded_composition(after)
+        self.assertEqual((was["credentials"], now["credentials"]),
+                         (["claude=operator-file:claude-review-1"], ["claude=operator-file:claude-other"]))
+        self.assertEqual({key: value for key, value in now.items() if key != "credentials"},
+                         {key: value for key, value in was.items() if key != "credentials"})
+        self.assertEqual((pool.composed_for(after), after["participant"], [one["worker_id"] for one in self.inputs()["workers"]]),
+                         (pool.composed_for(before), before["participant"], order))
+        self.assertEqual(self.reference("review-1"), "claude-other")
+
+    def test_an_account_rebuild_is_refused_for_an_unregistered_foreign_or_shared_account_and_other_options_still(self):
+        self.pair()
+        before = self.snapshot()
+        rebuild = lambda account, *more: self.pool("add-worker", "review-1", "--instance", self.selector, "--request-id",
+                                                   str(uuid.uuid4()), "--template", "implementation-review/1",
+                                                   "--account", account, *more)
+        code, said = rebuild("claude-ghost")
+        self.assertEqual(code, 2, said)
+        self.assertIn("claude-ghost is not registered with this instance", said)
+        # Review r1 C-b: its repair is carried as data, one printed command line.
+        [fix] = self.fixes(said)
+        self.assertEqual(fix[1:6], ["account", "add", "claude-ghost", "--instance", self.selector])
+        code, said = rebuild("codex-team")
+        self.assertEqual(code, 2, said)
+        self.assertIn("worker 'review-1' runs provider claude, and codex-team is not a claude account", said)
+        code, said = rebuild("claude-team")
+        self.assertEqual(code, 2, said)
+        self.assertIn("refused: account claude-team is already delivered by worker impl-1", said)
+        add, retry = self.fixes(said)
+        self.assertEqual(add[1:4], ["account", "add", "claude-team-2"])
+        self.assertEqual(retry[1:4] + retry[retry.index("--template"):],
+                         ["pool", "add-worker", "review-1", "--template", "implementation-review/1", "--account",
+                          "claude-team-2"])
+        # Its own account is no other worker's: nothing to refuse, the rebuild keeps it.
+        self.assertEqual(self.snapshot(), before)
+        code, said = rebuild("claude-review-1", "--role", "review")
+        self.assertEqual(code, 2, said)
+        self.assertIn("is already configured in this instance", said)
+        self.assertEqual(self.snapshot(), before)
+        code, said = rebuild("claude-review-1")
+        self.assertEqual(code, 0, said)
+        self.assertEqual(self.reference("review-1"), "claude-review-1")
+
+
 class PoolCheckSaysNoTier(InstalledPoolCase):
     """084T (owner ruling 2026-12-21): readiness means the installed
     templates are runnable; the catalog places no tier, so `pool check`
@@ -2348,7 +2698,9 @@ class AWorkerNamesNoModel(InstalledPoolCase):
         self.assertEqual(code, 0, said)
         for worker_id in ("impl-1", "review-1"):
             self.assertEqual(set(self.selection(worker_id)), {"provider", "cli_build"})
-        self.assertEqual(said.count("  provider claude, account claude-team\n"), 2, said)
+        # 0CO: one login per worker.
+        self.assertEqual([said.count("  provider claude, account " + one + "\n") for one in ("claude-team", "claude-review-1")],
+                         [1, 1], said)
         for shown in ("  claude tier 1  claude-sonnet-5-5@medium  reported claude-sonnet-5-5",
                       "  claude tier 2  claude-opus-5-5@high  reported claude-opus-5-5"):
             self.assertIn(shown, said)
@@ -2601,7 +2953,7 @@ class WorkerCaps(InstalledPoolCase):
         # 09F: each worker's runtime profile name, the NAME --review-profile and the other profile flags take.
         profile = {one["worker_id"]: one["deployment"]["profile_name"] for one in self.configuration()["workers"]}
         self.assertIn(" worker.impl-1  profile " + profile["impl-1"] + "  caps 8 CPUs, 16 GiB  provider claude, account claude-team", impl)
-        self.assertIn(" worker.review-1  profile " + profile["review-1"] + "  caps 2 CPUs, 4 GiB  provider claude, account claude-team", review)
+        self.assertIn(" worker.review-1  profile " + profile["review-1"] + "  caps 2 CPUs, 4 GiB  provider claude, account claude-review-1", review)
         # ONE PARSER: a fractional CPU count is exact, a finer one or a malformed size refuses with nothing changed.
         before = self.snapshot()
         for flags, needle in ((("--cpus", "1.0005"), "at most three decimals"), (("--memory", "lots"), "--memory is a size"),

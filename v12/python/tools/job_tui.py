@@ -374,7 +374,9 @@ HELP = ("d (in a Run's Details): show or hide every diagnostic of the selected p
         "a reply we owe; REPLY after it: we owe a reply, until ours answers it, reading never clears it -- each named on "
         "the row's sub-row, 'reply owed to TEAM: subject (#n, since time)'; an FYI asks none and counts only while new; "
         "blinks once on a change; blank: no mail); progress; tier; M manual (blank: automatic, or no Run); "
-        "status (its word; under the row, indented: the rest -- reason, evidence, host note). "
+        "status (its word; under the row, indented: the rest -- reason, evidence, host note); DEPS: the Job waits on a "
+        "prerequisite not yet DONE (or whose state is unknown) -- Details' 'Needs:' line names each, 'Needed by:' the Jobs "
+        "waiting on it; job prerequisites J explains. "
         "L labels: +include -exclude, each a regex matched against the whole label (regex, whole label): "
         "14\\..* every 14.x label, pc|drift either. "
         "Header: tabs, then host (load: 1, 5 and 15 minute averages; mem: in use, MemTotal - MemAvailable, of the "
@@ -1274,7 +1276,7 @@ def _row_status(record, seen, spelled=True):
     closed = (seen if seen.get("closed_settled") else {}) if run else job_observation.closed_row(record, {})
     headline, reason = job_observation.index_status(record if run else dict(record, delivery_evidence=None), dict(seen, closed_evidence=None))
     # 0B2: a Job row's own reason (a pending creation request's sentence) is its sub-row too.
-    said = [closed.get("closed_evidence"), job_observation.index_reason(seen) if run else reason]
+    said = [closed.get("closed_evidence"), job_observation.index_reason(seen) if run else job_observation.row_text(reason)]
     # 0B2: a held base's exact fix follows its sentence, each command whole on its own line (`fix_lines`).
     detail = "\n".join(one for one in [" · ".join(one for one in said if one)] + ([] if run else job_observation.fix_lines(seen.get("fix"))) if one)
     # 0AX: `spelled=False` (`status --until-change`) keeps the model's own word, without the TUI's spelling.
@@ -2283,10 +2285,14 @@ def _detail_page(state, view, held, rows, columns, saying):
         page["pane"] = _Pane(lambda: [_work_details(view, held, columns)])
         page["pane height"] = max(0, rows - len(head) - 1)
         return page
-    extra = ([_cut("  " + seen["headline_reason"], columns)] if seen["headline_reason"] else []) \
-        + [_cut("  " + seen["summary"] + " · Run age " + job_observation.job_age(held[2], view.observed_at), columns)]
+    # 0D5: Details say the whole reason; when its line is cut to the width, the ids it names follow the summary on a
+    # line of their own -- the first a small screen gives up (they are in Job information too).
+    reason = _cut("  " + seen["headline_reason"], columns)
+    ids = job_observation.reason_ids_line(seen.get("reason_parts")) if reason != "  " + seen["headline_reason"] else ""
+    extra = ([reason] if seen["headline_reason"] else []) \
+        + [_cut("  " + seen["summary"] + " · Run age " + job_observation.job_age(held[2], view.observed_at), columns)] + ([_cut("  " + ids, columns)] if ids else [])
     while extra and rows - len(head) - len(extra) - 1 < 2:
-        extra.pop()             # a small screen keeps a phase row and a pane row: the summary goes first, then the reason
+        extra.pop()             # a small screen keeps a phase row and a pane row: the ids go first, the summary, then the reason
     head.extend(extra)
     by_key = {one["key"]: one for one in steps}
     entries = [_INFO] + _entries(page["keys"], state.stage_id, state.stage_at)
@@ -2508,6 +2514,12 @@ def _information(view, held, columns):
     identity = [part for line in job_observation.job_identity_lines(document, job) for part in _authored(line, columns, "  ")]
     # 098: the Job's own project binding, in the body (the title no longer carries it).
     identity += _authored(job_observation.visible_line("Project: " + seen["project_name"] + " · Team: " + seen["team_name"]), columns, "  ")
+    # 04O: ONE prerequisite line, only when the Job has edges (`job prerequisites J` keeps the rest).
+    needs = job_observation.run_prerequisite_line(_works_of(document), job)
+    identity += _authored(needs, columns, "  ") if needs else []
+    # 0D5: the ids the Run's reason names, whole (the header's reason line is cut to the width; the row has none).
+    ids = job_observation.reason_ids_line(seen.get("reason_parts"))
+    identity += _authored(ids, columns, "  ") if ids else []
     work = next((one for one in document.get("works") or ()
                  if isinstance(one, dict) and one.get("work_id") == job_observation.run_work_id(job)), {})
     phase = seen["wait_reasons"][0] if seen["headline"] == job_observation.HOST and seen["wait_reasons"] else None
@@ -2713,8 +2725,14 @@ def _worker_lines(document, columns):
             + ((" · " + row["participant"]) if row["participant"] else "")
         lines.extend(_worker_said(profile, columns))  # 09F: a profile name is never cut
         # Owner ruling 2026-12-24: a worker that shares a broker login says so, with every worker on it.
-        for said in row.get("shared_login") or ():
+        for said, steps in row.get("shared_login") or ():
             lines.extend(_worker_said(said, columns))
+            # 0CO: the account add of its next free login and its in-place rebuild, each whole and pasteable.
+            for step, command, fill in steps:
+                lines.extend(_worker_said(step, columns))
+                lines.extend(command_lines("template (replace " + ", ".join(fill) + "):" if fill else "run:", command,
+                                           columns, indent=8) if command
+                             else ["        (no command can be printed here)"])
         if row["job_id"] or row["stage_id"]:
             job = "Job " + (row["work_display"] or "(no display id in this snapshot)") \
                 + " · Run " + str(row["job_id"] or "unknown")

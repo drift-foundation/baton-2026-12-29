@@ -2046,6 +2046,20 @@ def list_vector(engine, *, labels):
     return argv
 
 
+def state_vector(engine, *, authority_uuid):
+    """0DR: this instance's attempt runtimes, by identity and state word only.
+
+    The serving loop's cheap engine check: the answer changes only when one
+    of THIS Authority's labelled containers appears, goes or changes state
+    (`Status`, which ages every second, is deliberately not asked for), so
+    another team's containers never wake an idle manager.
+    """
+    engine = _engine(engine)
+    boundaries.identity(authority_uuid, "an authority uuid")
+    return [engine, "ps", "--all", "--no-trunc", "--filter",
+            f"label={LABEL_PREFIX}authority_uuid={authority_uuid}", "--format", "{{.ID}} {{.State}}"]
+
+
 def inspect_vector(engine, *, runtime_id):
     engine = _engine(engine)
     boundaries.identity(runtime_id, "a runtime id")

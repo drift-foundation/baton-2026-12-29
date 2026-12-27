@@ -6,7 +6,6 @@ It never bumps a pool generation or restores a store over new activity.
 from contextlib import ExitStack, closing, contextmanager
 import datetime
 import fcntl
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -20,7 +19,7 @@ import tempfile
 import time
 import uuid
 
-from tools import instance, runtime_upgrade, stack
+from tools import instance, runtime_upgrade, source_identity, stack
 
 SNAPSHOT_SCHEMA = "baton.v12.instance-snapshot/1"
 UPGRADE_SCHEMA = "baton.v12.instance-upgrade/1"
@@ -40,11 +39,6 @@ class MoveRefusal(MaintenanceRefusal):
 def _require(condition, reason):
     if not condition:
         raise MaintenanceRefusal(reason)
-
-
-def _digest(path):
-    with open(path, "rb") as source:
-        return hashlib.file_digest(source, "sha256").hexdigest()
 
 
 def _publish(path, value):
@@ -182,7 +176,7 @@ def verify_snapshot(place, snapshot):
         path = root / name
         _require(not Path(name).is_absolute() and ".." not in Path(name).parts and path.resolve().is_relative_to(root.resolve()),
                  "snapshot has an unsafe path; select an intact snapshot")
-        _require(_regular(path) == held["mode"] and _digest(path) == held["sha256"],
+        _require(_regular(path) == held["mode"] and source_identity.digest_file(path) == held["sha256"],
                  name + " differs from the snapshot manifest; select an intact snapshot")
     return record
 
@@ -269,7 +263,7 @@ def _snapshot(place, *, stream, output=None, include_data=False):
                                 relative = path.relative_to(document["destination"])
                                 _copy(path, root / relative)
                                 sources[str(relative)] = str(path)
-            files = {name: dict(sha256=_digest(root / name), mode=_regular(root / name), source=source)
+            files = {name: dict(sha256=source_identity.digest_file(root / name), mode=_regular(root / name), source=source)
                      for name, source in sorted(sources.items())}
             record = dict(schema=SNAPSHOT_SCHEMA, instance=_binding(document), identity=document["identity"],
                           version=version, commit=stamp.get("commit"), runtime=document["runtime"],
@@ -366,7 +360,7 @@ def _converted_status_reader(document, snapshot, status_file):
     """
     record = verify_snapshot(Path(document["destination"]) / "instance.json", snapshot)
     for name in ("deployment.json", "install-inputs.json"):
-        _require(_digest(Path(document["destination"]) / name) == record["files"][name]["sha256"],
+        _require(source_identity.digest_file(Path(document["destination"]) / name) == record["files"][name]["sha256"],
                  "configuration changed after the pre-conversion read; investigate before retrying upgrade")
     status = json.loads(Path(status_file).read_bytes())
     _require(not runtime_upgrade.unresolved(status), "pre-conversion status is not settled; inspect upgrade-settled-status.json")
@@ -466,7 +460,7 @@ def upgrade(place, distro, *, stream, worker_images=None, wait_seconds=600, comm
                     raise unsettled(status)
                 status_file = Path(document["destination"]) / "upgrade-settled-status.json"
                 _publish(status_file, status)
-                record["settled_sha256"] = _digest(status_file)
+                record["settled_sha256"] = source_identity.digest_file(status_file)
                 advance("snapshot")
             if record["phase"] == "snapshot":
                 _snapshot(place, stream=stream, output=record["snapshot"])
@@ -475,7 +469,7 @@ def upgrade(place, distro, *, stream, worker_images=None, wait_seconds=600, comm
             if record["phase"] == "convert":
                 converters = _conversion_plan(paths)
                 settled = str(Path(document["destination"]) / "upgrade-settled-status.json")
-                _require(_digest(settled) == record["settled_sha256"], "settled status changed; preserve upgrade.json and investigate before retrying upgrade")
+                _require(source_identity.digest_file(settled) == record["settled_sha256"], "settled status changed; preserve upgrade.json and investigate before retrying upgrade")
                 # Prepare and verify every copy before the first cutover. A
                 # failed conversion leaves original stores/runtime runnable.
                 for converter in converters:
@@ -504,7 +498,7 @@ def upgrade(place, distro, *, stream, worker_images=None, wait_seconds=600, comm
             if record["phase"] == "runtime":
                 prior_reader = None
                 if record["converters"]:
-                    _require(_digest(Path(document["destination"]) / "upgrade-settled-status.json") == record["settled_sha256"],
+                    _require(source_identity.digest_file(Path(document["destination"]) / "upgrade-settled-status.json") == record["settled_sha256"],
                              "settled status changed after conversion; investigate before retrying upgrade")
                     prior_reader = lambda selected, _place: _converted_status_reader(selected, record["snapshot"], Path(document["destination"]) / "upgrade-settled-status.json")
                 _require(instance.manifest(distro) == target, "selected distro changed; restore the recorded distro bytes before retrying upgrade")

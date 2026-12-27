@@ -65,6 +65,7 @@ broker or registry code and touches no file.
 
 import hashlib
 import json
+import os
 import re
 
 from ..contracts import ContractRefusal, digest
@@ -141,7 +142,11 @@ def record_identities(store, mapping, *, source):
     current = identities(store)
     # Owner ruling 2026-12-24: and each broker login's full source identity, when the resolver names it (`logins`).
     changed = {worker_id: dict(accounts=sorted(one["accounts"]), unresolved=list(one["unresolved"]),
-                               **({"logins": sorted(list(login) for login in one["logins"])} if one.get("logins") else {}))
+                               **({"logins": sorted(list(login) for login in one["logins"])} if one.get("logins") else {}),
+                               # 0CO: a pool worker's rebuild basis {template, repository} (`tools.pool.rebuild_basis`),
+                               # frozen by the deployment; a freeze that names none (an `account` verb's) keeps it.
+                               **({"rebuild": dict(one.get("rebuild") or (current.get(worker_id) or {})["rebuild"])}
+                                  if one.get("rebuild") or (current.get(worker_id) or {}).get("rebuild") else {}))
                for worker_id, one in sorted(mapping.items())}
     changed = {worker_id: one for worker_id, one in changed.items()
                if current.get(worker_id) != one and (worker_id in current or one["accounts"] or one["unresolved"])}
@@ -741,9 +746,35 @@ def admission_of(store, attempt_id):
 # way (`hold_in_use`). The wait clears when the next pass is admitted. The fix is a login per worker (`account
 # add`); usage limits belong to the subscription, not to the login.
 
-LOGIN_ADVICE = ("add a login per worker: `account add` (then re-add this worker on it: `pool remove-worker`, "
-                "`pool add-worker --account`); a refresh revokes the token a running worker holds, so a login waits "
-                "for its holders before it is refreshed; usage limits belong to the subscription, not the login")
+LOGIN_ADVICE = ("add a login per worker: `account add` (then rebuild this worker on it in place, the instance "
+                "stopped: `pool add-worker W --template T --account A`); a refresh revokes the token a running worker "
+                "holds, so a login waits for its holders before it is refreshed; usage limits belong to the "
+                "subscription, not the login")
+# A provider account name `account add` registers: `claude-<label>` or `codex-<label>` (`tools.account_command.NAME`).
+ACCOUNT_NAME = re.compile(r"(?:claude|codex)-[A-Za-z0-9_.-]{1,57}", re.ASCII)
+
+
+def next_login(account, root, taken=()):
+    """Owner ruling 2026-12-24: THE ONE SUGGESTED NAME of another login of `account`'s subscription: `<account>-2`,
+    `-3`, ... (a trailing `-N` of `account` itself is replaced), the first that ACCOUNT_NAME accepts (57 characters
+    after the provider prefix), that the broker root `root` holds no directory for and (0CO) that `taken` -- names
+    already suggested to other workers -- does not hold. None when `account` is no account name."""
+    if not ACCOUNT_NAME.fullmatch(account or ""):
+        return None
+    prefix = account.split("-", 1)[0] + "-"
+    body = re.sub(r"-\d+$", "", account[len(prefix):]) or account[len(prefix):]
+    try:
+        held = set(os.listdir(root)) if root else set()
+    except OSError:
+        held = set()
+    held |= set(taken)
+    turn = 2
+    while True:
+        suffix = "-" + str(turn)
+        name = prefix + body[:57 - len(suffix)] + suffix
+        if name not in held:
+            return name
+        turn += 1
 
 
 def _in_use(record, selector):
@@ -778,15 +809,59 @@ def shared_logins(mapping):
     return {login: workers for login, workers in sorted(held.items()) if len(workers) > 1}
 
 
-def login_report(store):
+def login_splits(shared, rebuilds, selector, executable=None):
+    """0CO (owner 2026-12-25): {worker_id: [(login, exits)]} for every worker but the first on each login of `shared`
+    (`shared_logins`): the `account add` of the next free login of its subscription (`next_login`; each such worker
+    its own) and its in-place rebuild onto that login (`templates.rebuild_words`, the instance stopped), as exits.
+    `rebuilds` names each worker's rebuild basis {template, roots, movable} (`tools.pool.rebuild_basis`: `roots` the
+    broker root of each login's source, `movable` the sources of its provider's own slot, the one `--account` moves).
+    A worker whose commands cannot be built (no instance selector, a login that is no account name, no basis, a login
+    in another credential slot) has none. `executable` is the installed command the lines name (default this one's)."""
+    executable = executable or worker_lock.executable()
+    from .. import exits
+    from . import templates
+    found, taken = {}, set()
+    roots = {source: root for basis in rebuilds.values() if type(basis) is dict
+             for source, root in (basis.get("roots") or {}).items()}
+    for login, workers in sorted(shared.items()):
+        root = roots.get(str(login[1])) if len(login) > 1 else None
+        for worker_id in workers[1:]:
+            basis, name = rebuilds.get(worker_id) or {}, next_login(login[0], root, taken)
+            movable = basis.get("movable")
+            if selector is None or name is None or not basis.get("template") \
+                    or (movable is not None and str(login[1]) not in movable):
+                continue
+            taken.add(name)
+            key = (selector, worker_id, login[0], name)
+            add = [executable, "account", "add", name, "--instance", str(selector), "--request-id",
+                   worker_lock.request_id("account", "add", *key)]
+            # An account-only rebuild keeps the worker's record, so it names no checkout (`tools.pool_apply._rebuilt`).
+            rebuild = [executable, *templates.rebuild_words(
+                worker_id, selector, basis["template"], request_id=worker_lock.request_id("pool", "add-worker", *key),
+                account=name)]
+            found.setdefault(worker_id, []).append((login, [
+                exits.exit("add " + name, add, "add login " + name + " of " + login[0] + "'s subscription for "
+                           + worker_id),
+                exits.exit("rebuild " + worker_id, rebuild, "then, with the instance stopped, rebuild " + worker_id
+                           + " in place on " + name + " (every other selection kept)")]))
+    return found
+
+
+def login_report(store, selector=None):
     """{worker_id: [{account, workers}]}: for each CURRENT pool worker that shares a broker login, the login's account
-    and every current worker on it, by the logins frozen for each (`record_identities`)."""
+    and every current worker on it, by the logins frozen for each (`record_identities`); 0CO: each worker but the
+    first on a login also carries `split`, the exits that move it onto a login of its own (`login_splits`)."""
+    selector = selector or worker_lock.selector_of(store)
     frozen = identities(store)
     mapping = {worker["worker_id"]: frozen.get(worker["worker_id"]) or {} for worker in _pool_workers(store)}
+    shared = shared_logins(mapping)
+    splits = login_splits(shared, {worker_id: one.get("rebuild") for worker_id, one in mapping.items()}, selector)
     found = {}
-    for login, workers in shared_logins(mapping).items():
+    for login, workers in shared.items():
         for worker_id in workers:
-            found.setdefault(worker_id, []).append(dict(account=login[0], workers=workers))
+            split = [held for named, held in splits.get(worker_id, ()) if named == login]
+            found.setdefault(worker_id, []).append(dict(account=login[0], workers=workers,
+                                                        **({"split": split[0]} if split else {})))
     return found
 
 

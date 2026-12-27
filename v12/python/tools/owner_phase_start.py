@@ -174,8 +174,8 @@ def same_choices(jobs, held, *, job_id, phase, selector, provider, fresh_session
         if given != original:
             from baton_v12 import exits
             from baton_v12.job_manager import job_words, stage_roles
-            words = owner.start_words(stage_roles.job_stages(jobs, job_id), job_id, phase, selector, body='<guidance>')
-            words += (['--provider', provider] if provider is not None else []) + (['--fresh-session'] if fresh_session else [])
+            words = owner.start_words(stage_roles.job_stages(jobs, job_id), job_id, phase, selector, body='<guidance>',
+                                      provider=provider, fresh_session=fresh_session)
             raise exits.refusal('refused', 'precondition', 'Start operation was already used with ' + what, [
                 job_words.word_exit('Start again', words, 'start the phase under a fresh request id with the choices '
                                     'this request asked for')])
@@ -543,10 +543,12 @@ def operands(argv):
     parser.add_argument('--fresh-session', action='store_true',
                         help="start this phase's attempt in a fresh provider session on its worker instead of resuming "
                              "its own (recorded as the resume decision's reason; the old transcript is left untouched)")
-    parser.add_argument('--candidate', help='JSON exact retained attempt/base/head; with correction null a review re-reviews it, adopts a verification-failed producer, or hands in a settled writer that never published (timed out)')
+    parser.add_argument('--candidate', metavar='CANDIDATE.JSON', help='a JSON file (its path, not inline JSON) naming the exact retained attempt_id, base, head and correction; with correction null a review re-reviews it, adopts a verification-failed producer, or hands in a settled writer that never published (timed out)')
     parser.add_argument('--verification', help='owner-verification JSON file; retain its exact bytes and digest as evidence')
     parser.add_argument('--evidence', action='append', default=[], help='JSON path/digest reference (repeatable)')
     args = parser.parse_args(argv)
+    if args.candidate is not None:
+        _candidate_file(args)
     args.instance = instance.selector_path(args.instance)
     candidate = None if args.candidate is None else json.loads(Path(args.candidate).read_text())
     evidence = [json.loads(one) for one in args.evidence]
@@ -555,6 +557,33 @@ def operands(argv):
         evidence.append(dict(path=str(path), digest=digest_of_bytes(path.read_bytes())))
     return dict(instance=args.instance, job_id=args.job, phase=args.phase, operation_id=args.operation, body=args.body,
                 candidate=candidate, evidence=evidence, provider=args.provider, fresh_session=args.fresh_session)
+
+
+def _candidate_file(args):
+    """0CC: refuse `--candidate` given inline JSON (an object or array that names no file) -- it takes a JSON FILE's
+    path -- with the operator's own Start again naming `<candidate.json>`. Anything else is read as the path it is.
+    Parsed first: an inline object longer than a file name is no path to probe (`ENAMETOOLONG`)."""
+    try:
+        inline = type(json.loads(args.candidate)) in (dict, list)
+    except ValueError:
+        return
+    try:
+        if not inline or Path(args.candidate).exists():
+            return
+    except OSError:
+        pass
+    from baton_v12 import command_line, exits
+    from baton_v12.job_manager import job_words
+    def kept(value, blank):  # a value that is not one printable word line would withhold the whole printed retry
+        return value if value is None or command_line.verbatim(value) else blank
+    words = owner.given_start_words(args.job, args.phase, args.instance, request=args.operation,
+                                    body=kept(args.body, '<body>'), candidate='<candidate.json>',
+                                    verification=kept(args.verification, '<verification.json>'),
+                                    evidence=[kept(one, '<json-ref>') for one in args.evidence],
+                                    provider=args.provider, fresh_session=args.fresh_session)
+    raise exits.attach(command_errors.CommandRefusal(
+        '--candidate takes a JSON file, not inline JSON: write that JSON to a file and pass its path'),
+        [job_words.word_exit('candidate file', words, 'the same Start with the candidate JSON in a file')])
 
 
 def _settle_prior(configuration, jobs, control, rows, selected):

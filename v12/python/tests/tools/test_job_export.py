@@ -16,7 +16,7 @@ from unittest import mock
 from uuid import uuid4
 
 from baton_v12.authority import Authority
-from tools import command_errors, instance, job_export, project_catalog, stack_command
+from tools import build_stamp, command_errors, instance, job_export, project_catalog, stack_command
 from tests.job_manager import fixtures as job_manager_fixtures
 from tests.tools import test_connected_creation, test_job_capture_command, test_parked_work_nomination
 
@@ -192,7 +192,8 @@ class ExportAndLoad(test_connected_creation.ConnectedCreationCase):
     def test_round_trip_into_a_fresh_instance_is_lossless(self):
         path, exported = self.export(self.selector, 'first.json')
         self.assertEqual((exported['schema'], exported['export_version']), (job_export.SCHEMA, job_export.EXPORT_VERSION))
-        self.assertEqual(exported['app_version'], Path(SCHEMA_FILE.parents[1], 'python', 'VERSION').read_text().strip())
+        self.assertIsNotNone(exported['app_version'])
+        self.assertEqual(exported['app_version'], build_stamp.version(SCHEMA_FILE.parents[1] / 'python'))  # 08S: the one VERSION facility
         by_id = {job['job_id']: job for job in exported['jobs']}
         first = by_id[self.first]
         self.assertEqual((first['title'], first['objective'], first['tier'], first['fit'], first['labels'], first['tags']),
@@ -977,10 +978,17 @@ class ExportAndLoad(test_connected_creation.ConnectedCreationCase):
                                         + os.path.join(folder, new) + '); this instance is kept as it was'), said)
         self.assertIn(' status', said)
         self.assertIsNone(instance.team_notice(instance.read(fresh)))
-        for selector, first in ((self.selector, said), (fresh, 'Jobs (')):
+        for selector, notice in ((self.selector, said), (fresh, None)):
             shown = io.StringIO()
             self.assertEqual(stack.main(['--instance', selector, 'status'], stream=shown), 0)
-            self.assertTrue(shown.getvalue().startswith(first), shown.getvalue())
+            # The retired instance's notice leads its status; the live one says nothing of the team name. J11 (0CT):
+            # after any notice comes 0CT's `Admission:` line, then the Jobs section.
+            lines = shown.getvalue().splitlines()
+            if notice is not None:
+                self.assertTrue(shown.getvalue().startswith(notice), shown.getvalue())
+            else:
+                self.assertNotIn('the team name', shown.getvalue())
+            self.assertTrue(any(line.startswith('Jobs (') for line in lines), shown.getvalue())
         # The same load again moves nothing and says nothing of the name.
         again, _ = self.load(fresh, path, request)
         self.assertNotIn('team name', again)

@@ -449,11 +449,10 @@ class TheIndependentRerunNeverChangesWhatItMeasures(unittest.TestCase):
 
     def test_a_large_file_is_digested_without_being_held_whole(self):
         """W85497 review [P1]: `reading.read()` made this operator's memory a
-        function of somebody else's build output.
-
-        The discriminator is the READ SIZE, not the answer: the digest is the
-        same either way, so a case that only compared digests would agree with
-        the unbounded version. This counts what the largest single read was.
+        function of somebody else's build output. 08R (07O D9): the snapshot
+        digests through the one file digest, `source_identity.digest_file`,
+        whose bounded reads `tests.tools.test_source_identity` holds; this
+        holds that the snapshot asks it, by DESCRIPTOR, and keeps its answer.
         """
         import hashlib
 
@@ -462,37 +461,19 @@ class TheIndependentRerunNeverChangesWhatItMeasures(unittest.TestCase):
         payload = os.urandom(1024) * (5 * 1024)          # ~5 MiB
         with open(big, "wb") as writing:
             writing.write(payload)
-        largest = []
-        real = open
+        asked = []
+        real = dogfood_operator.source_identity.digest_file
 
-        class Counting:
-            """A file wrapper that records how much each read ASKED for."""
+        def digest(source):
+            asked.append(source)
+            return real(source)
 
-            def __init__(self, handle):
-                self._handle = handle
-
-            def read(self, size=-1):
-                largest.append(size)
-                return self._handle.read(size)
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *ignored):
-                self._handle.close()
-                return False
-
-        def watched(place, *rest, **options):
-            handle = real(place, *rest, **options)
-            return Counting(handle) if "b" in "".join(rest) else handle
-
-        with mock.patch("builtins.open", watched):
+        with mock.patch.object(dogfood_operator.source_identity, "digest_file", digest):
             found = dogfood_operator._candidate_snapshot(candidate)
         self.assertEqual(found["artefact.bin"],
                          "file:" + hashlib.sha256(payload).hexdigest())
-        self.assertTrue(largest)
-        self.assertEqual(max(largest), dogfood_operator.DIGEST_CHUNK)
-        self.assertNotIn(-1, largest, "a whole file was read in one call")
+        self.assertTrue(asked)
+        self.assertTrue(all(type(one) is int for one in asked), asked)
 
 
 class PassingSession:

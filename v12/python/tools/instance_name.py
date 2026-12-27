@@ -192,6 +192,10 @@ class _Loop(Exception):
     """The walk met more links than any real path has: a loop of links."""
 
 
+class _Held(Exception):
+    """06G r2: the walk met a link inside one of its `held` directories, where nothing follows a link."""
+
+
 class _NoLegacyLink(Exception):
     """`<instances root>/<project>` is a link, and not a name link: one to a real directory directly under the root
     that holds an installation."""
@@ -266,12 +270,18 @@ def _typed(path):
     return [part for part in path.split("/") if part]
 
 
-def _walk(start, parts, named=False):
+def within(place, directories):
+    """06G r3: THE ONE containment test of a real path: whether `place` is one of `directories` or below one."""
+    return any(place == one or place.startswith(one.rstrip("/") + "/") for one in directories)
+
+
+def _walk(start, parts, named=False, held=()):
     """The real path of `parts` from real directory `start`, one component at a time by lstat and readlink (R1).
 
     Raises _Met at the first retired name, among the components or in the target of a link met on the way, and
     _Loop at a loop of links. `named` is for discovery of a directory by its real path: a real directory is
-    passed whatever it is called, and a link with a retired name still is not followed."""
+    passed whatever it is called, and a link with a retired name still is not followed. `held` (06G r2) are real
+    directories inside which no link at all is followed: _Held at the first one met there."""
     pending = [(part, None) for part in reversed(parts)]
     place, hops = start, 0
     while pending:
@@ -288,6 +298,8 @@ def _walk(start, parts, named=False):
         if not link:
             place = here
             continue
+        if within(place, held):
+            raise _Held(here)
         hops += 1
         if hops > HOPS:
             raise _Loop(here)
@@ -378,14 +390,25 @@ def inside(start, parts):
         return None, str(loop)
 
 
-def real_directory(path):
-    """The real path of a directory an operator or a record named for discovery, or None when reaching it would
-    follow a retired link or a loop of links. A real directory may have any name, a timestamp included: that is
-    where a legacy installation is kept."""
+def recorded(path, held=()):
+    """Discovery of absolute `path` that an operator or a record named (06G: the custody scan's worker-recorded
+    homes, registries and logins): (its real path, None, None), or (None, what was not followed, why) when reaching
+    it would follow a retired link or a loop of links ("retired") or any link inside a `held` directory ("link").
+    A real directory may have any name, a timestamp included: that is where a legacy installation is kept, and a
+    link outside every held directory (an aliased root, a project's name link) is followed as the walk allows."""
     try:
-        return _walk("/", _typed(path), named=True)
-    except (_Met, _Loop):
-        return None
+        return _walk("/", _typed(path), named=True, held=held), None, None
+    except _Met as met:
+        return None, met.link or met.at, "retired"
+    except _Loop as loop:
+        return None, str(loop), "retired"
+    except _Held as link:
+        return None, str(link), "link"
+
+
+def real_directory(path):
+    """The real path of `recorded` `path`, or None when reaching it would follow a retired link or a loop."""
+    return recorded(path)[0]
 
 
 def _installed(home):
@@ -473,13 +496,15 @@ def retired_links(root):
     return found
 
 
-def removal(link):
+def removal(link, kind="directory link"):
     """The command that removes retired `link` ONLY after a search that ran and found no process naming it, and
     only while it is still a link: `pgrep` exits 0 when it lists users, 1 when there are none, and anything else
-    when the search itself failed, and whatever else has taken the link's place since is left alone."""
-    pattern = re.sub(r"([\\.^$*+?(){}|\[\]])", r"\\\1", link + "/")
-    return ("pgrep -af -- " + shlex.quote(pattern) + "; [ $? -eq 1 ] && [ -L " + shlex.quote(link) + " ] && rm -- "
-            + shlex.quote(link))
+    when the search itself failed, and whatever else has taken the link's place since is left alone. 06G: the one
+    guarded removal of every path a scan prints: `kind` "file link" searches for the path itself rather than for
+    what is below it, and "file" removes a regular file only while it is still one and no link."""
+    pattern = re.sub(r"([\\.^$*+?(){}|\[\]])", r"\\\1", link + ("/" if kind == "directory link" else ""))
+    still = "[ -f " + shlex.quote(link) + " ] && [ ! -L " + shlex.quote(link) + " ]" if kind == "file" else "[ -L " + shlex.quote(link) + " ]"
+    return "pgrep -af -- " + shlex.quote(pattern) + "; [ $? -eq 1 ] && " + still + " && rm -- " + shlex.quote(link)
 
 
 def unnamed(directory, root):

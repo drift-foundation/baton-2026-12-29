@@ -1395,14 +1395,14 @@ _SIGNAL_NAMES = {1: "SIGHUP", 2: "SIGINT", 3: "SIGQUIT", 6: "SIGABRT", 9: "SIGKI
 
 def provider_exit_text(value):
     """Job 086 (D44): `provider exited 143 (SIGTERM)` for a provider process a
-    signal ended (a shell's 128+N, or a child's -N), else None. The one place
-    an exit status is read as a signal; pure, so every view shares it."""
-    if isinstance(value, bool) or not isinstance(value, int):
-        return None
-    number = value - 128 if 128 < value <= 128 + 64 else -value if -64 <= value < 0 else None
+    signal ended, else None. The one place an exit status is read as a signal;
+    pure, so every view shares it. Job 0DG: in the one recorded form
+    (`provider_policy.exit_status`), so a child's -9 reads `provider exited 137 (SIGKILL)`."""
+    from ..provider_policy import exit_signal, exit_status
+    number = exit_signal(value)
     if number is None:
         return None
-    return f"provider exited {value} ({_SIGNAL_NAMES.get(number, f'signal {number}')})"
+    return f"provider exited {exit_status(value)} ({_SIGNAL_NAMES.get(number, f'signal {number}')})"
 
 
 _NO_FROZEN_RESULT = ("this attempt froze no result, so this manager sealed no "
@@ -1696,6 +1696,7 @@ def _declared_members(document):
     # carries NO verification member says nothing about it, and a sealed
     # digest authenticates the bytes, not their completeness.
     verification = document.get("verification", _ABSENT)
+    from ..provider_policy import exit_status
     answer = {
         "declared_ending": _closed_member(
             document.get("disposition"), DECLARED_ENDINGS,
@@ -1718,8 +1719,9 @@ def _declared_members(document):
             "provider bound"),
         # Job 086 (D44): HOW THE PROVIDER PROCESS EXITED, so a turn a signal ended
         # (143 = SIGTERM) is named as that rather than shown beside its bound.
+        # Job 0DG: in the one recorded form, a signal as 128+N, whatever an older worker wrote.
         "provider_status": _bounded_integer(
-            provider.get("status"), EXIT_STATUS_RANGE[0], EXIT_STATUS_RANGE[1],
+            exit_status(provider.get("status")), 0, EXIT_STATUS_RANGE[1],
             "retained result.provider.status",
             "the retained result names no provider exit status this manager can own"),
     }

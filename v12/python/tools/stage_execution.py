@@ -713,7 +713,11 @@ def held_configuration(document, *, checkout=None):
     given["workers"] = _held_workers(
         given["workers"], here, given["authority_uuid"],
         many=given["schema"] == MULTI_CONFIG_SCHEMA,
-        empty_ok=binds_nothing)
+        # 0CI (07M c, owner rule: Runs that are all terminal bind nothing): a `/2` deployment's bindings keep every
+        # created Job, terminal ones included, and this validator holds no Job store -- so an empty pool is admitted
+        # here exactly as a removed source worker is (W02X), and `live_unproduced` refuses each LIVE Job by name
+        # where the store is held (`operations_from`; `bootstrap.held` for an install document).
+        empty_ok=given["schema"] == MULTI_CONFIG_SCHEMA)
     given["job_bindings"] = _held_bindings(given)
     given["result_judgment_workers"] = _held_judgments(given, here)
     given["analysis_worker"] = _held_analysis(given, here)
@@ -1067,10 +1071,10 @@ def _held_workers(workers, checkout, authority_uuid, *, many=False,
         if any(not isinstance(instance, str) or not instance for instance in instances) or len(set(instances)) != 1:
             _refuse("writer-trust workers must bind one explicit instance identity")
     if not workers:
-        # NO CAPACITY, AND ONLY FOR THE INSTANCE THAT BINDS NOTHING.
-        # A deployment that binds a Job and configures nobody to serve it is
-        # still refused below, by the every-role-served rule it has always
-        # had; `empty_ok` is the instance-only document, which binds no Job.
+        # NO CAPACITY, AND ONLY FOR THE MULTI-JOB DOCUMENT (`empty_ok`): one
+        # binding nothing, or binding only Jobs a Job store may call terminal
+        # (0CI). The one-Job document derives its binding from its producer,
+        # so it still configures one.
         if not empty_ok:
             _refuse("a stage-execution configuration names its workers as a "
                     "non-empty list; a deployment that binds a Job and "
@@ -5762,40 +5766,7 @@ class StageDeployment:
         it has always done: it names one Work, one base and one target, and it
         was written for the one Job that submits against them.
         """
-        held = self.given["job_bindings"]
-        if len(held) == 1 and held[0]["job_id"] is None:
-            return held[0]
-        for one in held:
-            if one["job_id"] == job_id:
-                return one
-        from baton_v12.job_manager import creation, run_replacement
-        for reserved in run_replacement.reservations(self.jobs._connection):
-            if reserved['job_id'] != job_id:
-                continue
-            if run_replacement.receipt(self.jobs, reserved['operation_id'], run_replacement.BIND) is None:
-                _refuse('replacement has no elected binding')
-            project = creation.project_binding_of(self.jobs, job_id)
-            if project is None:
-                _refuse('replacement admission is incomplete')
-            prior = self.binding_for(reserved['predecessor'])
-            # 02X: a terminal predecessor may name a REMOVED producer. Only a
-            # project-pool replacement re-anchors (SCH-3a selects freely); a
-            # pinned producer is never substituted silently.
-            producers = sorted(one["worker_id"] for one in _producers(self.given))
-            if prior["source_worker_id"] not in producers:
-                if not creation.project_pool_of(self.jobs, job_id):
-                    _refuse(f"replacement Run for Job {job_id}: its predecessor's pinned producer "
-                            f"{prior['source_worker_id']!r} is no longer configured", category="refused", code="precondition")
-                if not producers:
-                    _refuse("replacement has no configured implementation worker", category="refused", code="precondition")
-                prior = dict(prior, source_worker_id=producers[0])
-            return dict(prior, job_id=job_id, work_selection=project,
-                        project_source=reserved['source'], project_pool=creation.project_pool_of(self.jobs, job_id),
-                        line_declared_base=reserved['source']['revision'])
-        _refuse(f"this deployment binds no Job {job_id!r}; a source, a base, a "
-                f"Work and a target are facts about a Job, and one it cannot "
-                f"bind is one it cannot serve", category="refused",
-                code="precondition")
+        return job_binding(self.given, self.jobs, job_id)
 
     def works_for(self, job_id):
         """The implementation and review Work this Job is bound to."""
@@ -9074,8 +9045,53 @@ def _research_workers(deployment, execution_job_id, descriptor):
     return compatible
 
 
-def _job_workers(deployment, stage, job=None):
+def job_binding(given, jobs, job_id):
+    """`StageDeployment.binding_for` from its two facts, the deployment document GIVEN and the Job store JOBS (0DM:
+    `job set-resources` asks which workers may serve a phase without composing a deployment)."""
+    held = given["job_bindings"]
+    if len(held) == 1 and held[0]["job_id"] is None:
+        return held[0]
+    for one in held:
+        if one["job_id"] == job_id:
+            return one
+    from baton_v12.job_manager import creation, run_replacement
+    for reserved in run_replacement.reservations(jobs._connection):
+        if reserved['job_id'] != job_id:
+            continue
+        if run_replacement.receipt(jobs, reserved['operation_id'], run_replacement.BIND) is None:
+            _refuse('replacement has no elected binding')
+        project = creation.project_binding_of(jobs, job_id)
+        if project is None:
+            _refuse('replacement admission is incomplete')
+        prior = job_binding(given, jobs, reserved['predecessor'])
+        # 02X: a terminal predecessor may name a REMOVED producer. Only a
+        # project-pool replacement re-anchors (SCH-3a selects freely); a
+        # pinned producer is never substituted silently.
+        producers = sorted(one["worker_id"] for one in _producers(given))
+        if prior["source_worker_id"] not in producers:
+            if not creation.project_pool_of(jobs, job_id):
+                _refuse(f"replacement Run for Job {job_id}: its predecessor's pinned producer "
+                        f"{prior['source_worker_id']!r} is no longer configured", category="refused", code="precondition")
+            if not producers:
+                _refuse("replacement has no configured implementation worker", category="refused", code="precondition")
+            prior = dict(prior, source_worker_id=producers[0])
+        return dict(prior, job_id=job_id, work_selection=project,
+                    project_source=reserved['source'], project_pool=creation.project_pool_of(jobs, job_id),
+                    line_declared_base=reserved['source']['revision'])
+    _refuse(f"this deployment binds no Job {job_id!r}; a source, a base, a "
+            f"Work and a target are facts about a Job, and one it cannot "
+            f"bind is one it cannot serve", category="refused",
+            code="precondition")
+
+
+_ADMITTED = object()
+
+
+def _job_workers(deployment, stage, job=None, worker_request=_ADMITTED):
     """The configured workers this Job's stage could actually be served by.
+
+    0DM: WORKER_REQUEST (default: the phase's own, `_worker_request`) is the caps each must hold; None asks which
+    workers are eligible whatever the caps, so `job set-resources` checks new caps against exactly those.
 
     W130216. The predecessor derived compatibility ONLY for the implementation
     kind: review and integration got an empty exclusion list after a single
@@ -9133,13 +9149,21 @@ def _job_workers(deployment, stage, job=None):
     return binding, servable_workers(
         given, binding, stage, job, reader(job_id=stage["job_id"]),
         execution_worker=assigned["worker_id"] if assigned and binding.get("project_source") else None,
-        worker_request=_worker_request(deployment.jobs, stage),
+        worker_request=_worker_request(deployment.jobs, stage) if worker_request is _ADMITTED else worker_request,
         # 07V: the candidate cap this Job was created with.
         cap=reader.candidate_cap(stage["job_id"]), outputs=reader.outputs(stage["job_id"]), record=record,
         records=stage_roles.job_stages(deployment.jobs, stage["job_id"]),
         bound=scheduler.run_bindings(deployment.jobs, stage["job_id"]) if binding.get("project_source") else None,
         # 084L (owner round 4): the Run's tier map, default tier, produced providers and addressed answer.
         context=cost_tier.eligibility_context(deployment.jobs, stage))
+
+
+def phase_workers(given, jobs, stage):
+    """0DM: the configured workers eligible for STAGE under its Run's bindings, whatever its caps -- `_job_workers`
+    (the one rule) over the deployment document GIVEN and the Job store JOBS, with no deployment composed."""
+    import types
+    held = types.SimpleNamespace(given=given, jobs=jobs, binding_for=lambda job_id: job_binding(given, jobs, job_id))
+    return _job_workers(held, stage, worker_request=None)[1]
 
 
 def _recorded_input(deployment, job_id):
@@ -10779,6 +10803,19 @@ def operations_from(document, job_store, control_store, *, engine_run=None,
                 f"which this deployment does not configure as an "
                 f"implementation worker, and the Job is not terminal",
                 category="refused", code="precondition")
+    if not given["workers"] and given["job_bindings"]:
+        # 0CI: AN EMPTY POOL OVER TERMINAL HISTORY. Every bound Job is terminal (just proved), so it binds nothing
+        # and the pool may be emptied (`held_configuration`), but there is nothing to serve with: refused before
+        # anything is opened, naming the command that adds a worker.
+        from baton_v12 import exits as exit_facility
+        from tools import command_errors, pool
+        words = pool.add_worker_words("implementation")
+        argv, fill = pool.template(words)
+        raise exit_facility.refusal("refused", "precondition",
+                                    "this deployment configures no worker and every Job it binds is terminal, so "
+                                    "there is nothing to serve and nothing was started; add a worker with `"
+                                    + command_errors.command_text(words) + "`",
+                                    [exit_facility.exit("Worker", argv, "add a worker to the empty pool", fill)])
     _context_roots(given, control_store)
     profile = _profile_of(given, checkpoint_profile)
     # W130224 review 2026-09-09T21-58-10Z: THE PORT BINDING IS PROVED HERE,

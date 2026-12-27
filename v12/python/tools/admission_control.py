@@ -72,14 +72,14 @@ def main(argv, *, stream=None, clock=None, prog=None, command=None):
             jobs = stack.enter_context((JobStore.open_readonly if readonly else JobStore.open)(paths["job_store"], authority_uuid=selector["authority_uuid"], incarnation="admission-control", clock=clock))
             control = stack.enter_context(ControlStore.open_readonly(paths["control_store"], incarnation="admission-control", clock=clock))
             common = dict(operation_id=args.operation_id, instance_id=root)
+            if args.command in admission_drain.EPOCH_REQUESTS:
+                args.epoch = _epoch(args, jobs, paths, stream)
             if args.command == "drain-status":
                 result = admission_drain.report(jobs, control, authority, root, authority_store=paths["authority_store"],
                     target=json.loads(Path(args.target_file).read_text()) if args.target_file else None)
             elif args.command == "drain-admissions":
                 result = admission_drain.drain_admissions(jobs, owner, reason=args.reason, **common)
             elif args.command == "resume-admissions":
-                if args.epoch is None:
-                    raise ValueError("resume requires the observed --epoch")
                 result = admission_drain.resume_admissions(jobs, owner, epoch=args.epoch, **common)
             elif args.command == "prepare-stop":
                 from baton_v12.worker_manager import workspaces
@@ -95,6 +95,8 @@ def main(argv, *, stream=None, clock=None, prog=None, command=None):
                             result = admission_drain.prepare_stop(jobs, owner, reason=args.reason, **common)
                 except workspaces.ManagerActive:
                     result = accepted
+                if result.get("state") == "accepted":
+                    result = _answered_later(result, paths)
             elif args.command == "lossless-stop":
                 from baton_v12.worker_manager import workspaces
                 accepted = admission_drain.request_lossless_stop(jobs, owner, epoch=args.epoch, **common)
@@ -156,7 +158,61 @@ def main(argv, *, stream=None, clock=None, prog=None, command=None):
         return 0
     except (Refusal, ContractRefusal, OSError, ValueError, instance.InstanceRefusal) as exc:
         command_errors.diagnostic("refused: " + str(exc), file=stream)
+        command_errors.print_exits(exc, sys.stderr if command_errors.active() else stream)
         return 2
+
+
+def _status_exit(places, text):
+    """0CT: the human status read whose `Admission: ...; execution: stopped epoch N` line shows both epochs."""
+    from baton_v12 import exits
+    return exits.exit("Check", instance.own_argv(places, ["status"]), text)
+
+
+def _answered_later(result, places):
+    """0CT (2): a prepare-stop the serving manager answers later says so, and where its stop epoch shows."""
+    said = ("accepted: the serving manager opens the stop epoch at its next pass; `status` then shows "
+            "'execution: stopped epoch N', and lossless-stop / resume-execution take that epoch without --epoch")
+    return dict(result, answer=said, exits=[_status_exit(places, "shows 'execution: stopped epoch N'")])
+
+
+def _epoch(args, jobs, places, stream):
+    """0CT (owner 2026-12-25, no dead ends): the epoch lossless-stop, resume-execution or resume-admissions acts on.
+
+    A request id that already recorded one replays under it; an omitted --epoch takes the open one (stop epoch;
+    drain epoch for resume-admissions) and says so. When none is open, or --epoch names another, the refusal says
+    why and carries the commands that show the epoch and retry, as data."""
+    from baton_v12 import exits
+    recorded = admission_drain.recorded_epoch(jobs, args.command, args.operation_id)
+    if recorded is not None:
+        return recorded if args.epoch is None else args.epoch
+    stop = args.command != "resume-admissions"
+    opened = (admission_drain.execution_state if stop else admission_drain.drain_state)(jobs)["open"]
+    what = "execution stop epoch" if stop else "admission drain epoch"
+    if opened is not None and args.epoch in (None, opened["epoch"]):
+        if args.epoch is None:
+            command_errors.diagnostic("using the open " + what + " " + str(opened["epoch"]),
+                                      file=sys.stderr)
+        return opened["epoch"]
+    retry = ["manager", args.command, *command_errors.option("--operation-id", args.operation_id)]
+    if opened is not None:
+        again = exits.exit("Again", instance.own_argv(places, retry + ["--epoch", str(opened["epoch"])]),
+                           "run it under the open " + what)
+        raise exits.refusal("refused", "precondition", what + " " + str(args.epoch) + " is not open; the open one is "
+                            + str(opened["epoch"]), [again])
+    shown = _status_exit(places, "shows 'execution: stopped epoch N'" if stop else "shows 'Admission: drained epoch N'")
+    again = exits.exit("Again", instance.own_argv(places, retry), "then run it again; without --epoch it takes the open one")
+    named = "" if args.epoch is None else " (" + str(args.epoch) + " is not open)"
+    pending = admission_drain.pending_stops(jobs) if stop else []
+    if pending:
+        raise exits.refusal("refused", "precondition", "no " + what + " is open yet" + named + ": prepare-stop request "
+                            + pending[0]["operation_id"] + " is accepted and the serving manager opens its epoch at "
+                            "its next pass", [shown, again])
+    if args.command == "lossless-stop":
+        from tools.runtime_upgrade import prepare_stop_exit
+        raise exits.refusal("refused", "precondition", "no " + what + " is open" + named + ": prepare a stop first",
+                            [prepare_stop_exit(places, label="Prepare stop"), shown, again])
+    raise exits.refusal("refused", "precondition", "no " + what + " is open" + named + ": "
+                        + ("execution" if stop else "admission") + " is not held, so there is nothing to resume", [shown])
 
 
 def _lock_preflight(args):

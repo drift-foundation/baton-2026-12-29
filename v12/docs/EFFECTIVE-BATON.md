@@ -19,6 +19,7 @@ Step-by-step pages for common operator tasks live beside this guide in
 - [Take over after an agent stops](effective_baton/take-manual-control.md)
 - [Finish and archive a change](effective_baton/finish-and-archive.md)
 - [Redo work in a new Job](effective_baton/redo-work.md)
+- [Stay in the loop: wait for mail and Job changes](effective_baton/stay-in-the-loop.md)
 
 ## The words
 
@@ -233,6 +234,17 @@ its first phase until it closes. Keep it current as the work moves:
   `fix` as a success with the evidence (the accepted diff, its digest, the
   review) and start a phase named for the wait, such as `join`. The list then
   tells waiting work apart from running work.
+- **Label the Job `accepted` at that same moment,** and keep its release
+  label. Not `done`: DONE is the status that satisfies prerequisites, and a
+  label must not suggest it. To see the host work left in release 14.11,
+  press `L` in the TUI, type `+14\.11 -accepted` and press Enter (each
+  `+include` or `-exclude` term is a regular expression matched against the
+  whole label), or run
+  `job list --instance I --label 14.11 --without-label accepted`. This is only for host
+  Jobs: a Job run by Baton workers already shows its outcome as its status
+  (INTEGRATE, DONE), so it takes no such label, and the same filter still
+  lists it whatever its status; its status in `status` or the TUI says where
+  it stands.
 - **The Run id is in `status`,** printed beside each host phase as
   `fix (host) — <run>/fix`.
 
@@ -240,10 +252,11 @@ its first phase until it closes. Keep it current as the work moves:
 baton-v12-stack run note-host-phase R --instance I --request-id K --phase fix --body 'RUNNING: round 3, fixing the review item 2'
 baton-v12-stack run finish-host-phase R --instance I --request-id K --phase fix --outcome success --evidence path/to/accepted.diff --evidence <sha256> --note 'ACCEPTED by independent review round 3; waiting for the release'
 baton-v12-stack run start-host-phase R --instance I --request-id K --phase join --statement 'Accepted; waiting for the release join'
+baton-v12-stack job label J --instance I --request-id K --label accepted
 ```
 
-A script that drives host work posts these notes itself, so the board never
-depends on someone remembering.
+A script that drives host work posts these notes and labels the accepted Job
+itself, so the board never depends on someone remembering.
 
 ## Verification answers a question
 
@@ -359,6 +372,17 @@ A Run that cannot reach a boundary stays visible as a blocker. Treating it as
 finished because a worker looks unhealthy hides the recovery decision someone
 still has to make.
 
+## A copilot stays in the loop
+
+Another team asks a question while the copilot is busy elsewhere, and nobody
+notices until the other team asks again. Baton pushes no notice: a copilot
+that serves an instance keeps one wait running (`status --until-change`),
+reads what woke it, answers on the Job the message arrived on and waits
+again. New mail of either kind wakes it; a reply owed stays an act due until
+it is answered. The
+[stay-in-the-loop](effective_baton/stay-in-the-loop.md) page walks through
+the loop with its commands.
+
 ## Closing and archiving
 
 Closing a Job records its outcome. Archiving only hides a closed Job, and all
@@ -397,4 +421,6 @@ Project rules:
 - Tests: run [focused test command] while iterating, and
   [broad check command] before handoff. Report collected and executed counts.
 - Records: Job records, if used, live under [path].
+- Mail and changes: the copilot keeps the `status --until-change` wait
+  running, answers mail on the Job it arrived on, and waits again.
 ```

@@ -166,12 +166,16 @@ def _run(row, rest):
                 _host_run_refusal(pin, runs["open_host"], row.new, selector, others=runs["stage"], authority=authority)
             selected = current_run(pin, selector, verb=row.new, explicit=explicit, authority=authority)
             if selected is None:
-                raise no_run_refusal(pin.display_id or pin.work_id, "`" + said + "` has nothing to act on",
-                                     selector["path"] if selector is not None else "<instance.json>")
+                place = selector["path"] if selector is not None else "<instance.json>"
+                if row.new == ("job", "set-resources"):
+                    # 0DM (owner 2026-12-26): a Job with no Run gets its caps when it is scheduled.
+                    raise no_run_refusal(pin.display_id or pin.work_id, "its caps are chosen when it is scheduled", place,
+                                         ways=[_schedule_with_caps(pin.display_id or pin.work_id, place)])
+                raise no_run_refusal(pin.display_id or pin.work_id, "`" + said + "` has nothing to act on", place)
             if selected in runs["host"]:
                 _host_run_refusal(pin, [selected], row.new, selector, others=runs["stage"], authority=authority)
             argv = words + rest + ["--job", selected]
-            if row.new == ("job", "record-integration"):  # 0A8: it closes this Job, as resolved here
+            if row.new in (("job", "record-integration"), ("job", "set-resources")):  # 0A8: it closes this Job, as resolved here; 0DM: its exits name it
                 named = dict(named, job=pin.display_id or pin.work_id)
         else:
             edge, _ = cli_renames._take(rest, "--edge")
@@ -217,17 +221,25 @@ def _schedule_line(job, selector):
     return command_errors.shown(templates.schedule_words(job, selector))
 
 
-def no_run_refusal(job, why, place):
+def no_run_refusal(job, why, place, ways=None):
     """0AW (owner 2026-12-25): THE refusal of an act on Job `job`, which has no Run (`why`: what that leaves undone):
-    its exits (`job_words.no_run_exits`: schedule its first Run, or finish it with a message) as data, each named
-    in the prose by the one renderer (`command_line.named`)."""
+    its exits (`job_words.no_run_exits`: schedule its first Run, or finish it with a message; else WAYS) as data, each
+    named in the prose by the one renderer (`command_line.named`)."""
     from baton_v12 import command_line
     from baton_v12.job_manager import job_words
-    ways = job_words.no_run_exits(job, place)
+    ways = job_words.no_run_exits(job, place) if ways is None else ways
     refusal = command_errors.CommandRefusal("Job " + job + " has no Run yet, so " + why + "; nothing was done. "
                                             + "; ".join(one["text"][0].upper() + one["text"][1:] + ": " + command_line.named(one["command"], one.get("fill"))
                                                         for one in ways))
     return exits.attach(refusal, ways)
+
+
+def _schedule_with_caps(job, place):
+    """0DM (owner 2026-12-26, round 5): the exit of `job set-resources` on a Job with no Run: its `job schedule`
+    (`templates.schedule_words`) with --cpus / --memory as placeholders the operator types; nothing re-reads the flags."""
+    from baton_v12.job_manager import job_words, templates
+    return job_words.word_exit("schedule", templates.schedule_words(job, place, given=["--cpus", "<cpus>", "--memory", "<memory>"]),
+                               "schedule its first Run with the caps it needs")
 
 
 def required_template(said, again, place):
@@ -501,6 +513,8 @@ def current_run(pin, selector, *, clock=None, verb=("job", "cancel"), explicit=N
     if explicit is not None:
         from baton_v12.job_manager import JobStore
         from tools.job_manager import _utc_clock
+        if explicit == pin.selected_run:
+            return explicit  # 0CW: the Authority's own selection, before the Run store holds it (a first Run not started)
         if explicit not in runs["host"]:
             with JobStore.open_readonly(selector["job_store"], authority_uuid=selector["authority_uuid"],
                                         incarnation="job-run-reader", clock=clock or _utc_clock()) as jobs:

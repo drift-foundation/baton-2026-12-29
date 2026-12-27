@@ -92,8 +92,8 @@ import tarfile
 import tempfile
 import uuid
 
-__all__ = ["EPOCH", "build_vector", "build_worker_image", "normalize_layout",
-           "recipe_base", "staging_tag"]
+__all__ = ["EPOCH", "build_vector", "build_worker_image", "engine_platform",
+           "ensure_base", "normalize_layout", "recipe_base", "staging_tag"]
 
 # The one instant every normalized timestamp takes. Zero rather than
 # `SOURCE_DATE_EPOCH`: this build has no upstream date to honour, and a
@@ -168,6 +168,28 @@ def recipe_base(dockerfile):
         if line.startswith("FROM "):
             return line[len("FROM "):].strip()
     raise AssertionError(f"{dockerfile} names no base image")
+
+
+def ensure_base(engine, dockerfile):
+    """The recipe's pinned base, present locally; pulled BY ITS DIGEST when absent.
+
+    04P: `build_worker_image` reads the base's layers BEFORE it builds, so on
+    a machine that never pulled the base that read failed and a clean clone
+    could not build at all. A digest names one content, so the pull is no
+    choice of what to build; an image already present is not pulled again.
+    """
+    base = recipe_base(dockerfile)
+    present = subprocess.run([engine, "image", "inspect", "--format", "{{.Id}}", base],
+                             capture_output=True, timeout=120)
+    if present.returncode != 0:
+        _run([engine, "pull", base], timeout=1800)
+    return base
+
+
+def engine_platform(engine):
+    """The engine's own platform: the same recipe on two architectures is two artefacts."""
+    return _run([engine, "version", "--format",
+                 "{{.Server.Os}}/{{.Server.Arch}}"], timeout=120).strip()
 
 
 def _base_facts(engine, base):
@@ -494,9 +516,8 @@ def _main(argv):
     parser.add_argument("--tag", required=True)
     parser.add_argument("--platform", default=None)
     taken = parser.parse_args(argv)
-    platform = taken.platform or _run(
-        [taken.engine, "version", "--format",
-         "{{.Server.Os}}/{{.Server.Arch}}"], timeout=120).strip()
+    platform = taken.platform or engine_platform(taken.engine)
+    ensure_base(taken.engine, taken.dockerfile)
     print(build_worker_image(taken.engine, taken.context, taken.dockerfile,
                              taken.tag, platform))
     return 0

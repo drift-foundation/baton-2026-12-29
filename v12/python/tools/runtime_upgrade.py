@@ -212,6 +212,16 @@ def resume_exits(places, identity, *, stop_epoch, drain_epoch, selector=None):
     return found
 
 
+def prepare_stop_exit(places, identity=None, label="1. Prepare stop"):
+    """0CT: THE ONE `instance prepare-stop` exit (a template: request id and reason are the owner's), on the instance
+    at `places` in the spelling `identity` speaks (None: this build)."""
+    from baton_v12 import exits
+    argv = instance.own_argv(places, ["manager", "prepare-stop", "--operation-id", "<request-id>", "--reason", "<reason>"],
+                             identity)
+    return exits.exit(label, argv, "first fence every new stage reservation, the next phases of underway Runs included "
+                      "(a drain holds only first dispatch); nothing running is cancelled", command_line.fill_of(argv))
+
+
 def settle_refusal(status, places, *, why, again=None, identity=None, after_identity=None, worker_id=None, inert=None):
     """0BN (field report 2026-12-25): THE ONE WORKING ORDER of a refusal for unsettled or running work -- deploy,
     `instance upgrade-runtime`, the forward `upgrade`, a worker image or adapter upgrade, a store conversion -- as
@@ -273,10 +283,7 @@ def settle_refusal(status, places, *, why, again=None, identity=None, after_iden
                      exits.exit("2. Settle " + label, None, "wait for " + label + " to settle"))
     head = []
     if not (stop := _open(status, "stop")[1]):
-        head = [own("1. Prepare stop", ["manager", "prepare-stop", "--operation-id", "<request-id>", "--reason",
-                                        "<reason>"],
-                    "first fence every new stage reservation, the next phases of underway Runs included (a drain "
-                    "holds only first dispatch); nothing running is cancelled"),
+        head = [prepare_stop_exit(places, identity),
                 own("1. Confirm the stop", ["manager", "drain-status"],
                     "its stop epoch is open (a serving manager may answer prepare-stop only `accepted`)")]
     order = head + order

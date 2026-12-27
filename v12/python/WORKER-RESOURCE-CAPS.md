@@ -2,20 +2,42 @@
 
 New admissions use execution-limit generation 3: 2000 millicpus (2 CPUs) and
 4294967296 bytes (4 GiB). Generations 0–2 keep 2000 millicpus and 2147483648
-bytes. Time limits are unchanged from generation 2. Existing Jobs are never
-upgraded in place; exact submission replay returns the original receipt and
-limits, including after restart. OOM failure does not authorize changing pins.
-A new Job is needed to give historical work a higher cap.
+bytes. Time limits are unchanged from generation 2. A new default never
+upgrades an existing Job in place; exact submission replay returns the original
+receipt and admitted limits, including after restart.
+
+Job 0DM (owner 2026-12-26) supersedes "a new Job is needed to give historical
+work a higher cap": a schedule names its caps (`job schedule J ... --memory 10G`,
+`--cpus implementation=4`; repeatable `[PHASE=]VALUE`, no PHASE for every phase),
+and an owner revises an existing generation-3 Run's caps with `job set-resources
+J --memory implementation=10G --request-id ID` (an OOM-killed phase, for
+example). The revision is one journalled, attributed operation
+(`job.set-resources`) naming each changed phase's whole caps and ceiling and
+every attempt of the Run reserved or launched before it; it applies to the
+phase's next attempts only (a held FAILED phase's `run start-phase` restart
+included) and is refused while an attempt of that phase runs, may run or is
+being launched, and above the caps of every worker eligible for the phase,
+naming the exits (the raise exit lifts each short member of the closest worker
+to the need and never lowers one). A revision starts from every phase's current
+effective caps: an every-phase value sets that member on each of the Run's
+phases, a phase's own value then wins, unnamed members keep their value, a
+phase the Run lacks is refused naming its phases, and one naming nothing
+refuses. A Job with no Run gets its caps only from `job schedule
+--cpus/--memory`, which its refusal names. Both are judged by the one cap check
+(`creation.fit_one_worker`). The admitted row, submission and receipt are never
+edited; a launch, its digest and a provider context recomposed for an earlier
+attempt are unchanged.
 
 A worker deployment's `resource_bounds` contains both `cpu_millis` and
 `memory_bytes`. Pool composition binds these values into the runtime profile
 and its digest. Older deployments with no member explicitly use the bounded
 compatibility envelope: 2 CPUs / 4 GiB for future Jobs, while historical Jobs
 still launch with 2 CPUs / 2 GiB. Absence never means unlimited. An eligible
-profile set uses the minimum ceiling per resource across its members so every
-eligible worker can execute the admitted request. A worker rechecks its actual
-configured ceiling at launch; incompatible configuration refuses without
-clamping the admitted cap.
+profile set records the largest ceiling per resource across its members (the
+most a Job may request), and a request is admitted only when ONE eligible
+worker's own caps hold all of it; only such workers are reserved for the phase.
+A worker rechecks its actual configured ceiling at launch; incompatible
+configuration refuses without clamping the admitted cap.
 
 Each template role may declare `resource_limits`, with either or both fields.
 The request surface is `overrides.execution_limits.worker_resources`, keyed by
@@ -62,7 +84,8 @@ set-resources W --cpus N --memory SIZE --instance I` changes a configured
 worker's ceilings on a stopped instance: the worker is recomposed in place under
 a new runtime profile, live stages its old profile serves are remapped onto it
 (`stage_image_upgrades`, as `pool upgrade-image` records them), and a new pool
-generation is minted. Admitted Jobs keep their caps. `pool check` prints each
+generation is minted. Admitted Jobs keep their caps until `job set-resources`
+revises them. `pool check` prints each
 worker's caps; `job status` (`resources`) and the TUI Details print each phase's.
 --cpus and --memory are parsed by one parser (`worker_resources.parsed`).
 
@@ -71,7 +94,7 @@ and worker image together: the worker launch reader must understand the new
 resource fields. Before rollout, retain the installed deployment, image digests
 and state using the site's normal backup procedure. Preserve old image/profile
 workers for Jobs that still pin them. Do not edit stored Job limits or launch
-files to repair an OOM-killed attempt.
+files to repair an OOM-killed attempt: revise the Job with `job set-resources`.
 
 Use the existing `baton-v12-stack pool compose-worker` command with the site's
 ordinary deployment, image, credentials, workspace, task and template operands.
@@ -82,8 +105,9 @@ The new optional operands are:
 ```
 
 Omitting them produces the same new defaults. For a higher-ceiling worker use,
-for example, `--cpu-millis 4000 --memory-bytes 8589934592`; a template must still
-request more than the 2 CPU / 4 GiB defaults to use that allowance. Compose to a
+for example, `--cpu-millis 4000 --memory-bytes 8589934592`; a Job uses more than
+the 2 CPU / 4 GiB defaults only when its template, its schedule (`--cpus`,
+`--memory`) or `job set-resources` asks for it. Compose to a
 fresh `--into` file, inspect `worker.deployment.resource_bounds` and its changed
 `profile_digest`, then add it with `pool add-worker W --instance I --request-id O
 --worker FILE` (04S: install document and bootstrap repeat; W is the document's

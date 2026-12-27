@@ -1159,6 +1159,44 @@ class AddingOrRemovingASubscription(ServingCase):
         self.assertEqual(self.bindings()[job_id]["source_worker_id"], "impl-b")  # history kept
         self.started()
 
+    def test_0CI_the_last_worker_is_removed_when_only_terminal_runs_remain(self):
+        """0CI (07M c, owner rule: Runs that are all terminal bind nothing): every created Job stays in the
+        deployment's job_bindings, so removing the pool's LAST worker was refused by the validator's "names its
+        workers as a non-empty list" whatever the Runs were. A live Run still refuses by name (W02X) and nothing
+        changes; once it is terminal the last worker is removed, the binding keeps naming its producer, and adding
+        a worker back applies."""
+        job_id, _jobs, _control = self.two_implementers()
+        configuration = Path(self.state, "deployment.json").read_bytes()
+        refused = self.attempt(self.inputs(dict(self.install_document(), pool_generation=2, workers=[])))
+        self.assertEqual((refused.check, refused.code), (2, 2), refused.said)
+        for text in (refused.said, refused.checked):
+            self.assertIn(job_id, text)
+            self.assertIn("the Job is not terminal", text)
+            self.assertNotIn("non-empty list", text)
+        self.assertEqual(Path(self.state, "deployment.json").read_bytes(), configuration)
+        self.cancelled(job_id)
+        for worker_id in ("review-a", "impl-a", "impl-b"):
+            code, said = self.remove_worker(worker_id)
+            self.assertEqual(code, 0, said)
+        self.assertIn("removed   impl-b", said)
+        self.assertEqual(self.configuration()["workers"], [])
+        # STARTING THE EMPTY POOL is refused before anything is opened, naming the command that adds a worker.
+        from baton_v12 import exits
+        from baton_v12.contracts import ContractRefusal
+        with self.assertRaises(ContractRefusal) as caught:
+            self.started()
+        self.assertIn("configures no worker and every Job it binds is terminal", caught.exception.message)
+        [fix] = exits.carried(caught.exception)
+        at = fix["command"].index("add-worker")
+        self.assertEqual(fix["command"][at - 1:at + 4], ["pool", "add-worker", "<worker-id>", "--instance", "<instance.json>"])
+        self.assertIn("<worker-id>", fix["fill"])
+        self.assertEqual(self.bindings()[job_id]["source_worker_id"], "impl-b")  # history kept
+        restored = self.attempt(self.inputs(dict(self.install_document(), pool_generation=5,
+                                                 workers=[self.subscribed("impl-c", "implementation", "baton.impl-c")])))
+        self.assertEqual(restored.check, 0, restored.checked)
+        self.assertEqual(restored.code, 0, restored.said)
+        self.assertEqual([one["worker_id"] for one in self.configuration()["workers"]], ["impl-c"])
+
     def test_07h_a_reviewer_pinned_only_by_a_cancelled_run_is_removed(self):
         """07H (A4): `worker W cannot be removed: it is pinned by R/review` no longer counts a terminal Run."""
         from baton_v12.job_manager import scheduler, submission

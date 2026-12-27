@@ -392,7 +392,8 @@ class Eligibility(unittest.TestCase):
 
     def test_required_diversity_picks_the_other_vendor(self):
         records = self.records("implementation", "review")
-        providers = {"I": "anthropic", "J": "anthropic", "R": "openai", "Q": "anthropic"}
+        # 09D: diversity compares vendors (`scheduler.identity_of`), so the workers name real provider ids.
+        providers = {"I": "claude", "J": "claude", "R": "codex", "Q": "claude"}
         pool = [("I", "implementation"), ("J", "implementation"), ("R", "review"), ("Q", "review")]
         workers = [self.worker(one, role, providers[one]) for one, role in pool]
         # Owner Round 13: the delivery review on another vendor is preferred, and required only under required diversity.
@@ -401,7 +402,7 @@ class Eligibility(unittest.TestCase):
             with self.subTest(diversity=diversity):
                 self.assertEqual([one["worker_id"] for one in workers if scheduler.eligible(one, job, records[1])[0]],
                                  admitted)
-        same = [self.worker("I", "implementation", "anthropic"), self.worker("R", "review", "anthropic")]
+        same = [self.worker("I", "implementation", "claude"), self.worker("R", "review", "claude")]
         job = {"stages": records, "workers": same, "bound": {}, "diversity": "required"}
         self.assertEqual([one["worker_id"] for one in same if scheduler.eligible(one, job, records[0])[0]], [])
 

@@ -118,6 +118,14 @@ def inline(words, bundled=None):
     return named(argv(words, bundled))
 
 
+def option(flag, value, *, attached=False):
+    """09J: the words of option FLAG with VALUE, joined (`--project=-release`) when VALUE begins with "-": spelled
+    apart, the installed parser reads such a value as an option. ATTACHED joins them always (one word, the spelling
+    the own-instance default hands a leaf parser, whatever VALUE holds). THE ONE rule (`tools.command_errors.option`)."""
+    value = str(value)
+    return [flag + "=" + value] if attached or value.startswith("-") else [flag, value]
+
+
 def operand(flag, value):
     """082: prose naming one option with its value (`--from 'a b.json'`), quoted by the one rule."""
     return shlex.join([str(flag), str(value)])

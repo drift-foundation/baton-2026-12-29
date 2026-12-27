@@ -577,8 +577,8 @@ def _unheld(store, episode, what):
     if held is not None and held["allocation_state"] in _HOLDING:
         raise ReleasePending(
             "refused", "precondition",
-            f"the {what} episode's allocation "
-            f"{name_value(held['assignment_id'])} is still "
+            # 0D5: the allocation is the deferral row's own attempt (`attempt_id`); the sentence names no id.
+            f"the {what} episode's allocation is still "
             f"{name_value(held['allocation_state'])}; a correction round opens "
             f"after the round it replaces has released its worker")
 

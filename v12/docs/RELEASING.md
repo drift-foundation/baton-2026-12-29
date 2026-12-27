@@ -30,9 +30,16 @@ into it ([Stack guide](STACK.md#name-the-installation-by-its-project)).
 The release root is `BATON_RELEASE_ROOT` (default `~/opt/baton`); `just build`
 prints the staged build's directory. Then continue at step 4 of the [operator README](../README.md#getting-started). Plain `just build`
 (no commit) builds only the runtime, into `python/build/out/distro`, without worker
-images. Cutting a certified release (`just release VERSION`) runs the full suite,
-which needs the engine test images named in [python/TESTING.md](../python/TESTING.md).
-Building those images is not documented yet; that is a known gap.
+images. Cutting a certified release (`just release`, the version in `python/VERSION`) runs the full suite,
+which needs the engine test images and workspace group named in [python/TESTING.md](../python/TESTING.md).
+`just engine-images` builds both images from this checkout and prints the four lines to source first:
+
+```sh
+cd v12
+just engine-images                                    # checks the workspace group, builds, writes the lines
+. ~/.local/state/baton-v12-engine-images.env          # the file it names (beside the prepared environment)
+just release                                          # test-all refuses up front if any line is missing
+```
 
 
 ## Installation and releases

@@ -36,6 +36,7 @@ import sys
 import tempfile
 
 from tools import instance as instance_contract
+from tools import source_identity
 
 __all__ = ["main"]
 
@@ -72,8 +73,6 @@ SIDECARS = ("-wal", "-shm", "-journal")
 # fields nothing validated.
 PROVENANCE = ("deployment", "identity", "runtime")
 
-_READ_CHUNK = 1024 * 1024
-
 # Review 2026-10-18T08-25-00Z P1. THE FOUR WAYS A REFERENCE FAILS TO RESOLVE,
 # and they are four different facts rather than degrees of one.
 #
@@ -90,25 +89,9 @@ EVIDENCE_ESCAPES = "escapes-root"
 EVIDENCE_NOT_REGULAR = "not-a-regular-file"
 
 
-def _digest_fd(descriptor):
-    held = hashlib.sha256()
-    while True:
-        block = os.read(descriptor, _READ_CHUNK)
-        if not block:
-            break
-        held.update(block)
-    return "sha256:" + held.hexdigest()
-
-
-def _digest(path):
-    held = hashlib.sha256()
-    with open(path, "rb") as handle:
-        while True:
-            block = handle.read(_READ_CHUNK)
-            if not block:
-                break
-            held.update(block)
-    return "sha256:" + held.hexdigest()
+def _digest(place):
+    """The dossier's `sha256:`-prefixed spelling of a file digest, by path or open descriptor."""
+    return "sha256:" + source_identity.digest_file(place)
 
 
 def _contained_read(root, reference):
@@ -127,7 +110,7 @@ def _contained_read(root, reference):
     if state != EVIDENCE_PRESENT:
         return state, None, None
     try:
-        return state, _digest_fd(descriptor), os.fstat(descriptor).st_size
+        return state, _digest(descriptor), os.fstat(descriptor).st_size
     except OSError:
         return EVIDENCE_UNREADABLE, None, None
     finally:

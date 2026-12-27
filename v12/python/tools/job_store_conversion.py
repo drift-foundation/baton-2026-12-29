@@ -50,7 +50,7 @@ from urllib.parse import quote
 from baton_v12.contracts import ContractRefusal
 from baton_v12.job_manager import JobStore, job_archive, schema, work_dependencies
 from baton_v12.job_manager.schema import STORE_KIND, check_authority
-from tools import build_stamp, instance, runtime_upgrade, stack, stack_command
+from tools import build_stamp, instance, runtime_upgrade, source_identity, stack, stack_command
 
 RECORD_SCHEMA = "baton.v12.job-store-conversion/1"
 SOURCE_VERSION = 18
@@ -69,7 +69,6 @@ SUFFIXES = ("-wal", "-shm", "-journal")
 # directory's and a file has none; other attributes (an SELinux label, for
 # one) are the file system's to assign and are not copied.
 ACL_XATTR = "system.posix_acl_access"
-CHUNK = 1 << 20
 
 
 class ConversionRefusal(Exception):
@@ -89,14 +88,6 @@ def names(job_store):
             "retired": store + ".schema-" + str(SOURCE_VERSION)}
 
 
-def _sha256(path):
-    digest = hashlib.sha256()
-    with open(path, "rb") as reading:
-        for block in iter(lambda: reading.read(CHUNK), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
 def _converter_sha256():
     """Source and frozen runs name the same source bytes; never guess provenance."""
     if stack_command.frozen():
@@ -107,7 +98,7 @@ def _converter_sha256():
         return digest
     try:
         # Ignore any stale build stamp beside a mutable source checkout.
-        return _sha256(__file__)
+        return source_identity.digest_file(__file__)
     except OSError as failure:
         raise ConversionRefusal("the converter source identity cannot be read; nothing was changed.") from failure
 
@@ -121,11 +112,11 @@ def _files(store):
     aside with the source, and any later open of the source may create it
     again, so its presence is not a change to the store.
     """
-    held = {"main": _sha256(store)}
+    held = {"main": source_identity.digest_file(store)}
     for suffix in ("-wal", "-journal"):
         if os.path.lexists(store + suffix) and os.path.getsize(store + suffix):
             held[suffix] = {"bytes": os.path.getsize(store + suffix),
-                            "sha256": _sha256(store + suffix)}
+                            "sha256": source_identity.digest_file(store + suffix)}
     return held
 
 
@@ -301,7 +292,7 @@ def fold_wal(store, *, retry="rerun the same convert command"):
             "and is open by " + ", ".join(found) + "; stop it (a status reader, TUI, API writer, "
             "or a manager or publisher still running) and rerun" + ("" if retry.startswith("rerun") else ": " + retry) + ". Nothing was changed.")
     evidence = {"store": store, "wal_bytes_before": os.path.getsize(wal),
-                "wal_sha256_before": _sha256(wal), "main_sha256_before": _sha256(store)}
+                "wal_sha256_before": source_identity.digest_file(wal), "main_sha256_before": source_identity.digest_file(store)}
     mtime = max(os.stat(store).st_mtime_ns, os.stat(wal).st_mtime_ns)
     answer = None
     try:
@@ -333,7 +324,7 @@ def fold_wal(store, *, retry="rerun the same convert command"):
     _fsync_directory(store)
     evidence.update(checkpoint={"busy": answer[0], "log": answer[1],
                                 "checkpointed": answer[2]},
-                    main_sha256_after=_sha256(store), performed_at=_now())
+                    main_sha256_after=source_identity.digest_file(store), performed_at=_now())
     # DURABLE BEFORE ANY LATER STEP CAN BE INTERRUPTED: the conversion record
     # also carries it, but a stop before that record is written must not
     # erase the fact that the store file was rewritten by a checkpoint.
@@ -354,7 +345,7 @@ def folded_into(store):
         lines = Path(store + WAL_CHECKPOINTS).read_text().splitlines()
     except FileNotFoundError:
         return None
-    current = _sha256(store)
+    current = source_identity.digest_file(store)
     for line in reversed(lines):
         try:
             entry = json.loads(line)
@@ -822,12 +813,12 @@ def convert(place, settled_status, *, stream, now=_now, retry=None):
         record = _load(places["record"])
         if record is not None and record.get("state") == "verified" \
                 and os.path.isfile(places["store"]) \
-                and _sha256(places["store"]) == record["converted"]["sha256"]:
+                and source_identity.digest_file(places["store"]) == record["converted"]["sha256"]:
             print("cutover   in progress; finish it with `admin run-store cutover`",
                   file=stream)
             return 0
         if os.path.isfile(places["store"]) and record is None:
-            done = _cut_over(document, _sha256(places["store"]))
+            done = _cut_over(document, source_identity.digest_file(places["store"]))
             if done is not None:
                 print("already cut over: " + places["store"] + " is schema 19; "
                       "there is nothing to convert", file=stream)
@@ -842,7 +833,7 @@ def convert(place, settled_status, *, stream, now=_now, retry=None):
                 and record["source"]["files"] == before \
                 and record["source"].get("access") == access \
                 and _access(places["converted"]) == access \
-                and _sha256(places["converted"]) == record["converted"]["sha256"]:
+                and source_identity.digest_file(places["converted"]) == record["converted"]["sha256"]:
             accepted = {"path": str(settled_status), "sha256": status_digest,
                         "observed_at": status["observed_at"]}
             if record["settled_status"] == accepted:
@@ -900,7 +891,7 @@ def convert(place, settled_status, *, stream, now=_now, retry=None):
                 places["store"] + " or its copy changed while it was being copied; the "
                 "partial copy at " + places["partial"] + " is not eligible for "
                 "cutover. Rerun convert.")
-        converted = _sha256(places["partial"])
+        converted = source_identity.digest_file(places["partial"])
         record = {"schema": RECORD_SCHEMA, "state": "converted",
                   "from_version": SOURCE_VERSION, "to_version": TARGET_VERSION,
                   "authority_uuid": authority_uuid,
@@ -1053,7 +1044,7 @@ def verify(place, *, stream, now=_now, reader=None):
         if record.get("state") != "converted":
             record = _unverified(record)
             _publish(places["record"], record)
-        if _sha256(places["converted"]) != record["converted"]["sha256"]:
+        if source_identity.digest_file(places["converted"]) != record["converted"]["sha256"]:
             raise ConversionRefusal(
                 places["converted"] + " is not the file its record names; rerun "
                 "`admin run-store convert`.")
@@ -1123,7 +1114,7 @@ def verify(place, *, stream, now=_now, reader=None):
                                                 tables.values()),
                                     "replays": replays, "lookups": lookups,
                                     "status": "equal",
-                                    "status_sha256": _sha256(places["status"])})
+                                    "status_sha256": source_identity.digest_file(places["status"])})
         _publish(places["record"], record)
         print("verified  " + places["converted"] + ": schema 19, "
               + str(record["verification"]["rows"]) + " rows in "
@@ -1163,7 +1154,7 @@ def cutover(place, *, stream, now=_now):
         _stopped(Path(document["state"]))
         record = _load(places["record"])
         if record is None:
-            current = _sha256(places["store"]) \
+            current = source_identity.digest_file(places["store"]) \
                 if os.path.isfile(places["store"]) else None
             done = _cut_over(document, current)
             if done is not None:
@@ -1178,7 +1169,7 @@ def cutover(place, *, stream, now=_now):
                 places["converted"] + " has not been verified; run "
                 "`admin run-store verify`. Nothing was changed.")
         target = record["converted"]["sha256"]
-        current = _sha256(places["store"]) if os.path.isfile(places["store"]) \
+        current = source_identity.digest_file(places["store"]) if os.path.isfile(places["store"]) \
             else None
         if current != target:
             if _files(places["store"]) != record["source"]["files"]:
@@ -1187,7 +1178,7 @@ def cutover(place, *, stream, now=_now):
                     "verified result; rerun `admin run-store convert`. Nothing was "
                     "changed.")
             if not os.path.isfile(places["converted"]) \
-                    or _sha256(places["converted"]) != target:
+                    or source_identity.digest_file(places["converted"]) != target:
                 raise ConversionRefusal(
                     places["converted"] + " is not the verified file; rerun "
                     "`admin run-store convert`. Nothing was changed.")
@@ -1254,7 +1245,7 @@ def show(place, *, stream):
             "retired": os.path.lexists(places["retired"])}
     if record is not None:
         try:
-            same = _sha256(record["settled_status"]["path"]) \
+            same = source_identity.digest_file(record["settled_status"]["path"]) \
                 == record["settled_status"]["sha256"]
         except OSError:
             same = False

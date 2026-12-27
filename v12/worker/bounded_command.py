@@ -34,7 +34,8 @@ command is the outer supervisor the provider runs under, the invocation
 deadline and the container's own cessation. This is a bound on work, not a
 sandbox.
 
-Standard library only: it runs in the worker image beside the adapter.
+Standard library only, plus the provider policy package the image ships
+beside it (`/opt/baton/provider_policy`): its one recorded form of an exit.
 """
 
 import json
@@ -173,6 +174,9 @@ def _written(ledger, name, document):
 
 def supervise(argv, *, label, seconds, deadline, ledger):
     """Run `argv` under the bound and return this program's exit status."""
+    # Job 0DG: every exit this records or answers is in the one shared form (a
+    # signal N as 128+N), from the policy package shipped beside this file.
+    from provider_policy import exit_status
     me = os.getpid()
     began = time.monotonic()
     allowed = float(seconds)
@@ -245,7 +249,8 @@ def supervise(argv, *, label, seconds, deadline, ledger):
             if time.monotonic() - began >= allowed:
                 record["outcome"] = "timed-out"
             else:
-                status = os.waitstatus_to_exitcode(raw)
+                # Job 0DG: recorded in the one shared form, never a negative -N.
+                status = exit_status(os.waitstatus_to_exitcode(raw))
             break
         if stop:
             record["outcome"] = "signalled"
@@ -265,8 +270,8 @@ def supervise(argv, *, label, seconds, deadline, ledger):
                          f"{round(allowed)}s bound\n")
         return TIMED_OUT
     if record["outcome"] == "signalled":
-        return 128 + stop[0]
-    return status if status >= 0 else 128 - status
+        return exit_status(-stop[0])
+    return status
 
 
 def account(ledger):

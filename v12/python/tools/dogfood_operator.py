@@ -175,8 +175,9 @@ from baton_v12.worker_manager.authority_port import SESSION_OPERATIONS
 # relative to; the suite imports it as `tools.dogfood_operator`, where there is.
 # One module either way -- what varies is how the interpreter was started.
 try:
-    from . import user_credentials
+    from . import source_identity, user_credentials
 except ImportError:                                        # run as a script
+    import source_identity
     import user_credentials
 
 __all__ = ["DeploymentSession", "MAX_SOURCE_ENTRIES", "MAX_SOURCE_BYTES",
@@ -3750,11 +3751,8 @@ VIEW_SECONDS = 600
 
 def _view_digest(root, relative):
     """One view path's digest spelling, or `None` when it is not there."""
-    import hashlib
-
     try:
-        with open(os.path.join(root, relative), "rb") as reading:
-            return "sha256:" + hashlib.sha256(reading.read()).hexdigest()
+        return "sha256:" + source_identity.digest_file(os.path.join(root, relative))
     except OSError:
         return None
 
@@ -4057,12 +4055,6 @@ def _shown(task, status, said):
           f"durable:\n{text}", file=sys.stderr, flush=True)
 
 
-# HOW MUCH OF A FILE IS HELD WHILE IT IS DIGESTED. A candidate may carry an
-# artefact of any size, and a snapshot that read each one whole would make this
-# operator's memory a function of somebody else's build output.
-DIGEST_CHUNK = 1 << 20
-
-
 def _candidate_snapshot(tree):
     """EVERY entry under the candidate, typed, with file bytes digested.
 
@@ -4125,8 +4117,8 @@ def _snapshot_kind(mode, place):
 
 
 def _snapshot_file(place):
-    """Digest one regular inode through a no-follow validated descriptor."""
-    import hashlib
+    """Digest one regular inode through a no-follow validated descriptor. A candidate may carry an artefact of any
+    size; `source_identity.digest_file` reads it in bounded blocks, never whole."""
     import stat
 
     flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
@@ -4144,11 +4136,7 @@ def _snapshot_file(place):
         held = os.fstat(descriptor)
         if not stat.S_ISREG(held.st_mode):
             return _snapshot_kind(held.st_mode, place)
-        digested = hashlib.sha256()
-        with open(descriptor, "rb", closefd=False) as reading:
-            for block in iter(lambda: reading.read(DIGEST_CHUNK), b""):
-                digested.update(block)
-        return "file:" + digested.hexdigest()
+        return "file:" + source_identity.digest_file(descriptor)
     finally:
         os.close(descriptor)
 

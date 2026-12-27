@@ -59,13 +59,14 @@ test-only branch.
 """
 
 import argparse
-import hashlib
 import json
 import os
 import stat
 import sys
 import time
 from datetime import datetime, timezone
+
+from tools import source_identity
 
 __all__ = ["PACKET_SCHEMA", "FRESH_PACKET_SCHEMA", "OUTCOME_SCHEMA", "CANCEL_CAPABILITY",
            "SupervisorRefusal", "SupervisorInterrupted",
@@ -367,20 +368,12 @@ def _document(value, what, members):
     return value
 
 
-def _digest_of_file(path):
-    reading = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            reading.update(block)
-    return reading.hexdigest()
-
-
 def _pin(path, expected, what):
     """One named file, at the exact bytes the packet was signed over."""
     if not os.path.isabs(path):
         _refuse(f"{what} is named by an absolute path; this is {path!r}")
     try:
-        found = _digest_of_file(path)
+        found = source_identity.digest_file(path)
     except OSError as failure:
         _refuse(f"{what} could not be read at {path!r}: {failure.strerror}")
     if found != expected:

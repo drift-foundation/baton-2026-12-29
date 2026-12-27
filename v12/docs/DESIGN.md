@@ -258,9 +258,9 @@ do not rewrite old clocks, cost, failures or correction history.
 
 Changed success criteria require a successor Job with an explicit relationship,
 not another Run pretending to meet the old objective. The owner decides, edge by
-edge, whether dependents follow the successor; no automatic retargeting. An
-explicit carry to a newer base continues to use CARRY-1 through CARRY-9; replace-run
-does not silently rebase a retained line or widen that separate owner operation.
+edge, whether dependents follow the successor; no automatic retargeting. Work on a
+newer base is a superseding Job too (D46, *Redoing work on a newer base*); replace-run
+does not silently rebase a retained line.
 
 **JR-5. Supersession.** The December 9 selection extends the first-start-only
 model in parked nomination below: its permanent winner remains permanent for
@@ -1011,6 +1011,38 @@ ceilings (Job 099, owner 2026-12-22): `pool add-worker --cpus N --memory SIZE`
 (omitted: 2 CPUs / 4 GiB) and `pool set-resources` on a stopped instance, which
 recomposes the worker under a new runtime profile and pool generation, remaps
 live stages onto it and leaves every admitted Job's caps unchanged.
+
+Per-Job caps (Job 0DM, owner 2026-12-26, superseding "admitted caps are frozen
+per Job; a new Job is needed"): `job schedule` and `job create --schedule` take
+repeatable `--cpus [PHASE=]N` and `--memory [PHASE=]SIZE` (no PHASE: every
+phase; a phase's own value wins), read by the one caps parser into the explicit
+phase request and refused at creation when no single eligible worker's own caps
+hold a phase's request. An owner MAY raise or lower the caps of an existing
+Job's phases with `job set-resources J --cpus [PHASE=]N --memory [PHASE=]SIZE
+--request-id ID`, with no image rebuild, template file or redeploy. The
+revision is a durable, attributed, replayable Job-store operation; it applies
+to the phase's NEXT attempts (a held FAILED phase's `run start-phase` restart
+and a WAITING phase that has not been reserved included). Attempts of any phase
+reserved or launched before it keep the launch they were composed with,
+exactly: no running container is resized and a recomposed launch is the launch
+that was sealed. It is decided in the Job store's write transaction, where a
+reservation precedes its launch, and MUST refuse while an attempt of a named
+phase runs, may run or is being launched, and when no worker eligible for the
+phase under the Run's bindings holds the new caps, each refusal naming its
+exits (status and retry; `pool set-resources` raising each short member of a
+worker to the larger of its current value and the need, or lower caps). A
+revision starts from each of the Run's phases' current effective caps: a value
+for every phase sets that member on every phase, a phase's own value in the
+same command then wins for that phase, members not named keep their value, a
+phase the Run does not have is refused naming its phases, and one naming none
+is refused. A Job with no Run gets its caps only from `job schedule
+--cpus/--memory`; `job set-resources` on it refuses with that command. Schedule
+flags and revisions are judged by the one cap check, creation's per-phase fit
+over the eligible workers. The admitted request,
+submission and receipt are never rewritten: exact replay returns the original
+receipt, and a Run's provider-context identity is its admitted limits, so a
+session resumes across a revision. `job status` and the TUI show the caps the
+next attempt runs with.
 
 Historical admissions MUST retain their 2 CPU / 2 GiB defaults and explicit
 pins on replay, restart and retry. A new default MUST NOT rewrite an existing
@@ -2011,8 +2043,9 @@ same way.
 **FILE-3. Output is the workspace files.** After Docker says the runtime has
 stopped, the manager copies the workspace into Baton's repository: regular
 files with their executable bit; symlinks as links, never followed; every
-`.git` entry at any depth is skipped and the top-level one is kept as an
-opaque tarball for evidence, never opened; devices, FIFOs and sockets are
+`.git` entry at any depth (directory, gitfile or link) is skipped and kept,
+with the top-level one, in the turn's one opaque evidence tarball, never
+opened (Job 07B); devices, FIFOs and sockets are
 skipped. Paths the line's `.gitignore` rules exclude, as Git interprets them
 (negations and nested `.gitignore` files included; a path Baton's commit
 tracks is never ignored; a `.gitignore` file itself is always copied), are not
@@ -2037,7 +2070,19 @@ links copied as links, never followed (review 06O r2 item B).
 **FILE-4. Baton makes the commit.** Under Baton's fixed configuration (no
 system or global config, hooks off, no filters or drivers defined) Baton
 stages everything and commits one commit per turn on the line's current
-commit. Author is the official vendor model, e.g. `claude-opus-5-5
+commit. Git attributes are data (Job 07B): every host Git on a repository
+Baton made reads attributes from the empty tree (`GIT_ATTR_SOURCE`, in the
+repository's object format), so a `.gitattributes` naming `text`/`eol`,
+`ident`, `working-tree-encoding`, a filter, a diff driver or `merge=union`
+rewrites, filters or merges nothing; it is committed, diffed and merged as
+its bytes. Nested repositories, bare repositories, `.gitmodules` and hooks
+directories are ordinary files, never a gitlink. A path Git itself cannot
+store (a `.git` component in another spelling, such as `.GIT` or `git~1`)
+refuses the capture naming it, with the cancel and replace exits; nothing
+is committed and the workspace keeps the file. So does a repository-shaped
+directory (`HEAD` beside `objects/` and `refs/`) whose `objects/` or `refs/`
+holds no file, which Git would store as no longer a repository; its fix
+names a placeholder file such as `.gitkeep`. Author is the official vendor model, e.g. `claude-opus-5-5
 (Anthropic)`; Committer is Baton. The message carries the trailers
 `Baton-Job`, `Baton-Run`, `Model-Vendor`, `Model` and `Model-Level`, all from
 Baton's records and never from worker output. No worker name and no account
@@ -3134,17 +3179,9 @@ effect; conflicting replay refuses. Existing closure outcomes retain their
 behavior. This owner citation creates no review or integration receipt and does
 not itself establish a Run's canonical DONE or satisfy a Run prerequisite.
 
-### Carrying reviewed work to a newer base (owner ruling 2026-12-01)
+### Redoing work on a newer base (owner ruling D46, 2026-12-20)
 
-**CARRY-1, CARRY-2.** Development-line bases are immutable. Only the authenticated owner may select a successor Job and Run on an exact upstream revision. A worker may request a carry. The predecessor retains its line, custody, checkpoints and verdicts.
-
-**CARRY-3, CARRY-4.** Carry only a frozen checkpoint with exact base, head and tree, while the predecessor has no running attempt. The successor starts at the selected upstream revision. Its first commit contains the carried change with recorded provenance. Final review covers the entire delta above that upstream base.
-
-**CARRY-3 extension and CARRY-8 disposition (owner ruling 2026-12-06).** A settled predecessor attempt may also supply an exact recoverable Git commit when its proposal was never sealed. Bind the Job, Run, producing attempt, base, head and tree and supply the commit as unreviewed input. The derived Job has its own stable ID. Its worker may resolve port conflicts on the selected base. The resulting delta requires verification and independent review. Keep the predecessor open until a durable takeover receipt establishes admission of the derived Run on that base and availability of the exact carried input to its worker. Then record the predecessor as DISMISSED with a link to the derived Job. Replay converges on the same successor and disposition.
-
-**CARRY-7.** Reuse of an approval or verdict requires byte identity of the carried material it certified and a recorded justification. A doc-only design always qualifies. Changed material requires fresh approval or review.
-
-**CARRY-9.** Bind a stable owner operation ID to the actor, predecessor Run, Job, line and checkpoint, successor base, delta and bundle digests, port outcome and approval reuse. Exact replay returns the original receipt, conflicting reuse refuses, and recovery converges on one successor. [Owner carry decision](../../work/records/2026/12/finding-v12-work-carry-over/FINDING.md).
+There is no carry of a checkpoint to a newer base: finish the old Job naming a new Job whose objective says `supersedes <old id>` and starts from the newer base ([STACK: Redo work in a new Job](STACK.md#redo-work-in-a-new-job)). D46 supersedes the former CARRY-1 through CARRY-9 (owner ruling 2026-12-01) and the CARRY-3 extension and CARRY-8 disposition (owner ruling 2026-12-06); [WORK-CARRY](WORK-CARRY.md) is kept as historical, unselected design.
 
 ## 12. Failure, cancellation and recovery
 

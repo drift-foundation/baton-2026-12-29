@@ -1540,7 +1540,9 @@ class OwnerPhaseStart(native.HandoffJobCase):
         pending = [fact for fact in viewed['phases'][0]['facts'] if fact.startswith('Pending action:')]
         # 08W: the hold's own published commands (`correction_hold.commands`), its producer stage from the record,
         # each its own pending action whose command is its own fact.
-        commands = [fact for fact in viewed['phases'][0]['facts'] if fact.startswith(job_observation.COMMAND_FACT)]
+        # 0D5 r3: each printed from the hold's published exit (08Z, its `fill` words make it a template).
+        from baton_v12 import command_line
+        commands = [fact for fact in viewed['phases'][0]['facts'] if fact.startswith((job_observation.COMMAND_FACT, command_line.TEMPLATE_FACT))]
         self.assertEqual(sum('exit ' in fact and ' of 3: ' in fact for fact in pending), 3, pending)
         for needle in ("run start-phase job-a --instance '<instance>' --phase implementation", 'run thread ruling job-a',
                        '--run job-a --instance'):
@@ -4910,6 +4912,91 @@ class RefusalExits(unittest.TestCase):
                          ["baton-v12-stack job cancel W1 --run run-1 --instance '<instance>' --reason '<reason>'", replace])
         cancelled = job_observation.decision_actions(dict(job_id='run-1', stages=stages, cancellation=dict(shutdown='complete')), phases)
         self.assertEqual([one['command'] for one in cancelled if one['phase'] == 'run-1/review'], [replace])
+
+
+class TheCandidateIsAJsonFile(unittest.TestCase):
+    """0CC (PushCoin 2026-12-25, our Job 0C9): `--candidate` takes a JSON FILE's path; the help says so, and inline
+    JSON refuses naming the file form with the operator's own Start again as its exit."""
+
+    ARGV = ['--job', 'J1', '--instance', '/nonexistent/instance', '--phase', 'review', '--request-id', 'r1']
+
+    def run_start(self, *words):
+        from tools import command_errors, owner_phase_start
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = command_errors.run(owner_phase_start.main, [*self.ARGV, *words])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_help_says_a_json_file(self):
+        code, out, _ = self.run_start('--help')
+        self.assertEqual(code, 0)
+        self.assertIn('--candidate CANDIDATE.JSON', out)
+        self.assertIn('a JSON file (its path, not inline JSON)', ' '.join(out.split()))
+
+    def refusal(self, *words):
+        from baton_v12 import exits
+        from tools import command_errors, owner_phase_start
+        with self.assertRaises(command_errors.CommandRefusal) as refused:
+            owner_phase_start.operands([*self.ARGV, *words])
+        self.assertEqual(str(refused.exception),
+                         '--candidate takes a JSON file, not inline JSON: write that JSON to a file and pass its path')
+        [again] = exits.exits_of(refused.exception)
+        return again
+
+    def test_inline_json_refuses_naming_the_file_form_with_the_same_start(self):
+        inline = json.dumps(dict(attempt_id='attempt-1a2b3c4d', base='0' * 40, head='f' * 40, correction=None))
+        code, _, err = self.run_start('--candidate', inline, '--evidence', '{"path": "/e", "digest": "d"}', '--body', 'why so')
+        self.assertEqual(code, 2)
+        lines = err.splitlines()
+        self.assertEqual(lines[0], 'refused: --candidate takes a JSON file, not inline JSON: write that JSON to a file and pass its path')
+        self.assertTrue(lines[-1].endswith(
+            "baton-v12-stack run start-phase J1 --instance /nonexistent/instance --phase review --request-id r1 "
+            "--candidate '<candidate.json>' --evidence '{\"path\": \"/e\", \"digest\": \"d\"}' --body 'why so'"), lines)
+
+    def test_a_full_size_inline_candidate_refuses_in_either_correction_key_order(self):
+        """Review r1 item 3: a real candidate (full SHA-1s, a correction reference) is longer than a file name, so
+        probing it as a path raised ENAMETOOLONG before the file guidance; each key order refuses the same way."""
+        correction = '/home/owner/work/corrections/' + 'implementation-round-two-' * 6 + 'correction.patch'
+        for reference in (dict(digest='sha256:' + 'a' * 64, path=correction), dict(path=correction, digest='sha256:' + 'a' * 64)):
+            inline = json.dumps(dict(attempt_id='attempt-8efa3c3a-5b1d-4c7e-9f00-2a6b7c8d9e01',
+                                     base='3c1d5e7f9a0b2c4d6e8f1a3b5c7d9e0f2a4b6c8d', head='9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e0d',
+                                     correction=reference))
+            self.assertGreater(len(inline.encode()), 255)
+            code, _, err = self.run_start('--candidate', inline)
+            self.assertEqual(code, 2, err)
+            self.assertIn('--candidate takes a JSON file', err)
+            self.assertNotIn('Errno', err)
+
+    def test_an_inline_array_refuses_too(self):
+        again = self.refusal('--candidate', '[1]')
+        self.assertIn('<candidate.json>', again['command'])
+
+    def test_the_retry_spells_a_dash_body_attached_and_blanks_a_multiline_one(self):
+        """Review r1 EDGEs: `--body=-check` stays a body (`command_line.option`); a multiline body is a `<body>`
+        blank, so the renderer still prints the retry rather than withholding it."""
+        from baton_v12 import command_line
+        inline = '{"attempt_id": "attempt-1a2b3c4d"}'
+        self.assertEqual(self.refusal('--candidate', inline, '--body=-check')['command'][-1], '--body=-check')
+        again = self.refusal('--candidate', inline, '--body', 'first line\nsecond line')
+        self.assertEqual(again['command'][-2:], ['--body', '<body>'])
+        self.assertIn('<body>', again['fill'])
+        self.assertIsNotNone(command_line.command_text(again['command']))
+
+    def test_near_misses_are_read_as_the_paths_they_are(self):
+        for given in ('7', 'missing-candidate.json'):
+            code, _, err = self.run_start('--candidate', given)
+            self.assertEqual(code, 1, given)
+            self.assertNotIn('inline JSON', err)
+            self.assertIn('there is no instance at /nonexistent/instance', err)
+
+    def test_the_printed_start_exits_name_the_candidate_file(self):
+        from baton_v12.job_manager import owner_phase_start as owner
+        stages = [dict(stage_id='r/code', kind='code', role='producer'), dict(stage_id='r/review', kind='review', role='review')]
+        with mock.patch.object(owner, 'start_inputs', return_value=dict(candidate=True, verification=True)):
+            words = owner.start_words(stages, 'J1', 'review', '<instance>', body='<reason>')
+        self.assertEqual(words, ['run', 'start-phase', 'J1', '--instance', '<instance>', '--phase', 'review', '--request-id',
+                                 '<fresh-uuid>', '--candidate', '<candidate.json>', '--verification', '<verification.json>',
+                                 '--body', '<reason>'])
 
 
 class TheRecoveredProducerIsReadFromFrozenRecords(unittest.TestCase):

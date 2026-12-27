@@ -555,6 +555,132 @@ class InstanceSafety(_DrainCase):
             admission_control.answer_lossless_requests(jobs, control, resume=True)
         self.assertIsNone(controls.execution_state(jobs)["open"])
 
+    def test_omitted_epoch_is_taken_when_open_and_every_refusal_names_its_next_command(self):
+        """0CT (owner 2026-12-25): no dead end at a missing --epoch."""
+        import contextlib
+        import io
+        import json
+        import multiprocessing
+        from tests.tools import test_connected_creation
+        from tools import admission_control, instance
+        from tools.fresh_attempt_ports import InstanceOwnership, DeploymentBinding
+        fixture = test_connected_creation.ConnectedCreationCase("setUp")
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.installed()
+        jobs, _ = fixture.rows()
+        control = ControlStore.open(fixture.owned["control_store"], incarnation="serving", clock=lambda: NOW)
+        self.addCleanup(control.close)
+        places = instance.layout(fixture.state)
+        selector = places["instance"]
+        status = [places["command"], "status", "--instance", selector]
+
+        def run(*words):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = admission_control.main([*words, "--instance", selector], stream=out)
+            return code, out.getvalue(), err.getvalue()
+
+        def again(*words):
+            return [places["command"], "instance", *words, "--instance", selector]
+        # Nothing open, nothing pending: lossless-stop names prepare-stop (a template), status and the retry.
+        code, text, _ = run("lossless-stop", "--request-id", "early")
+        self.assertEqual(code, 2, text)
+        self.assertIn("no execution stop epoch is open: prepare a stop first", text)
+        self.assertIn(" prepare-stop --request-id '<request-id>' --reason '<reason>' --instance ", text)
+        self.assertIn(" ".join(status), text)
+        self.assertIn(" ".join(again("lossless-stop", "--request-id", "early")), text)
+        self.assertIsNone(jobs.operation_record("instance.lossless-stop-request:early"))
+        code, text, _ = run("resume-admissions", "--request-id", "resume-drain")
+        self.assertEqual(code, 2, text)
+        self.assertIn("no admission drain epoch is open: admission is not held", text)
+        self.assertIn(" ".join(status), text)
+        code, text, _ = run("resume-execution", "--request-id", "early-resume")
+        self.assertEqual(code, 2, text)
+        self.assertIn("no execution stop epoch is open: execution is not held, so there is nothing to resume", text)
+        self.assertIn(" ".join(status), text)
+        # A serving manager holds the instance: prepare-stop is accepted and says who answers it and where to look.
+        deployment = DeploymentBinding(fixture.state, identity=fixture.owned)
+        ownership = InstanceOwnership.of(control, deployment.configuration(), identity=fixture.owned)
+        ctx = multiprocessing.get_context("fork")
+        answer = ctx.Queue()
+
+        def child(*words):
+            process = ctx.Process(target=_installed_admission_command, args=(selector, answer, list(words)))
+            process.start()
+            self.addCleanup(lambda: process.kill() if process.is_alive() else None)
+            result = answer.get(timeout=30)
+            process.join(30)
+            self.assertEqual(process.exitcode, 0)
+            return result
+        with ownership.held():
+            code, text = child("prepare-stop", "--request-id", "stop", "--reason", "server restart")
+            self.assertEqual(code, 0, text)
+            accepted = json.loads(text)
+            self.assertEqual(accepted["state"], "accepted")
+            self.assertIn("the serving manager opens the stop epoch at its next pass", accepted["answer"])
+            self.assertEqual([one["command"] for one in accepted["exits"]], [status])
+            # Not answered yet: the refusal says so, names status and the exact retry.
+            code, text = child("lossless-stop", "--request-id", "lossless")
+            self.assertEqual(code, 2, text)
+            self.assertIn("no execution stop epoch is open yet: prepare-stop request stop is accepted", text)
+            self.assertIn(" ".join(status), text)
+            self.assertIn(" ".join(again("lossless-stop", "--request-id", "lossless")), text)
+            self.assertIsNone(jobs.operation_record("instance.lossless-stop-request:lossless"))
+            admission_control.answer_stop_requests(jobs, control)
+        self.assertEqual(controls.execution_state(jobs)["open"]["epoch"], 1)
+        self.assertEqual(run("drain-admissions", "--request-id", "drain", "--reason", "restart")[0], 0)
+        # The advertised status command, run as printed, shows both epochs.
+        import os
+        import sys
+        import tempfile
+        from tools import stack_command
+        with tempfile.TemporaryFile("w+") as shown:  # `stack.status` binds sys.stdout itself: capture the descriptor
+            sys.stdout.flush()
+            saved = os.dup(1)
+            try:
+                os.dup2(shown.fileno(), 1)
+                code = stack_command.main(status[1:])
+                sys.stdout.flush()
+            finally:
+                os.dup2(saved, 1)
+                os.close(saved)
+            shown.seek(0)
+            printed = shown.read()
+        self.assertEqual(code, 0, printed)
+        self.assertIn("Admission: drained epoch 1; execution: stopped epoch 1", printed)
+        # Near miss: a named epoch that is not the open one refuses, naming the open one and its retry.
+        code, text, _ = run("lossless-stop", "--request-id", "lossless", "--epoch", "2")
+        self.assertEqual(code, 2, text)
+        self.assertIn("execution stop epoch 2 is not open; the open one is 1", text)
+        self.assertIn(" ".join(again("lossless-stop", "--request-id", "lossless", "--epoch", "1")), text)
+        code, text, _ = run("lossless-stop", "--request-id=-restart", "--epoch", "2")
+        self.assertEqual(code, 2, text)
+        self.assertIn(" ".join(again("lossless-stop", "--request-id=-restart", "--epoch", "1")), text)
+        # Omitted with exactly one open: it is used and said.
+        code, text, said = run("lossless-stop", "--request-id", "lossless")
+        self.assertEqual(code, 0, text)
+        self.assertEqual(json.loads(text)["epoch"], 1)
+        self.assertIn("using the open execution stop epoch 1", said)
+        code, text, said = run("resume-execution", "--request-id", "resume")
+        self.assertEqual(code, 0, text)
+        self.assertEqual(json.loads(text)["epoch"], 1)
+        self.assertIsNone(controls.execution_state(jobs)["open"])
+        # A replay without --epoch after the epoch closed acts on its own recorded epoch.
+        code, replayed, _ = run("resume-execution", "--request-id", "resume")
+        self.assertEqual((code, replayed), (0, text))
+        # The same for scheduler resume against the drain epoch.
+        code, text, _ = run("resume-admissions", "--request-id", "resume-drain", "--epoch", "5")
+        self.assertEqual(code, 2, text)
+        self.assertIn("admission drain epoch 5 is not open; the open one is 1", text)
+        self.assertIn(" ".join([places["command"], "scheduler", "resume", "--request-id", "resume-drain", "--epoch", "1",
+                                "--instance", selector]), text)
+        code, text, said = run("resume-admissions", "--request-id", "resume-drain")
+        self.assertEqual(code, 0, text)
+        self.assertEqual(json.loads(text)["epoch"], 1)
+        self.assertIn("using the open admission drain epoch 1", said)
+        self.assertIsNone(controls.drain_state(jobs)["open"])
+
     def test_nested_dispatch_shares_one_intent_across_stop(self):
         stage = dict(attempt_id="nested-attempt", job_id="job")
         with controls.effect(self.jobs, stage, "launch"):
@@ -1497,4 +1623,12 @@ def _installed_lossless_request(selector, answer, command="lossless-stop", opera
     out = io.StringIO()
     code = admission_control.main([command, "--instance", selector,
         "--request-id", operation, "--epoch", "1"], stream=out)
+    answer.put((code, out.getvalue()))
+
+
+def _installed_admission_command(selector, answer, words):
+    import io
+    from tools import admission_control
+    out = io.StringIO()
+    code = admission_control.main([*words, "--instance", selector], stream=out)
     answer.put((code, out.getvalue()))

@@ -457,6 +457,18 @@ if __name__ == "__main__":
     unittest.main()
 
 
+def grow_journal(store, size, job_id):
+    """Grow `store`'s journal by `size` real rows: dispatch intents/ends and inbox `fetched` records."""
+    from baton_v12.job_manager import admission_drain, worker_inbox
+    from baton_v12.job_manager.store import job_signature
+    for n in range(size // 4):
+        intent = admission_drain.begin_effect(store, dict(attempt_id="old-%d" % n, job_id="job-old"), "admit")
+        admission_drain.end_effect(store, intent)
+    for n in range(size // 2):
+        operands = dict(job_id=job_id, attempt_id="old-%d" % n, last_sequence=1)
+        store.transact("fetched-%d" % n, worker_inbox.FETCHED, job_signature(worker_inbox.FETCHED, operands), lambda _, one=operands: one)
+
+
 class JournalScansAreKeyedOnTheWatermark(JobManagerCase):
     """047: whole-journal scans decode once per store CHANGE.
 
@@ -475,12 +487,7 @@ class JournalScansAreKeyedOnTheWatermark(JobManagerCase):
         operations = FakeOperations()
         submit(store, submission(jobs=[job("job-a")]))
         sweep(store, operations, now=NOW)
-        for n in range(size // 4):
-            intent = admission_drain.begin_effect(store, dict(attempt_id="old-%d" % n, job_id="job-old"), "admit")
-            admission_drain.end_effect(store, intent)
-        for n in range(size // 2):
-            operands = dict(job_id="job-a", attempt_id="old-%d" % n, last_sequence=1)
-            store.transact("fetched-%d" % n, worker_inbox.FETCHED, job_signature(worker_inbox.FETCHED, operands), lambda _, one=operands: one)
+        grow_journal(store, size, "job-a")
         return store, operations, _json
 
     def poll(self, store):
@@ -634,6 +641,270 @@ class ReEntryReconcilesOnlyWhenSomethingMoved(CacheCase):
         self.jobs._connection.execute("BEGIN")
         self.assertIsNone(_serving_marks(self.jobs, control))
         self.jobs._connection.rollback()
+
+
+class _Engine:
+    """0DR: the engine adapter boundary the gate asks (`deployment._engine_run`),
+    simulated: it answers `ps` with the listing it holds, or fails."""
+
+    def __init__(self):
+        self.listing, self.status, self.vectors = "c1 running\n", 0, []
+
+    def __call__(self, argv, *, seconds=None):
+        self.vectors.append(list(argv))
+        if self.status is None:
+            raise OSError("engine unreachable")
+        return {"status": self.status, "stdout": self.listing, "stderr": ""}
+
+
+class IdleServingSweepsNothing(CacheCase):
+    """0DR: a serving tick sweeps only when something it reads could have
+    changed. SIMULATION LABEL: real Job store, real sweep and serve loop, the
+    real `_sweep_gate` composition over real SQLite watermarks; the engine is
+    the simulated runner above, the provider side `WatermarkedFake`."""
+
+    INTERVAL, IDLE = 5, 60          # 12 ticks per fallback sweep
+
+    def setUp(self):
+        super().setUp()
+        import types
+        self.engine = _Engine()
+        self.acts.deployment = types.SimpleNamespace(_engine_run=self.engine)
+        self.taken = types.SimpleNamespace(idle_sweep_seconds=self.IDLE, interval=self.INTERVAL, engine="docker")
+        self.seconds = [0.0]                # the gate's monotonic clock, advanced by each wait
+
+    def gate(self, taken=None):
+        from tools.job_manager import _sweep_gate
+        return _sweep_gate(taken or self.taken, self.jobs, self.marked, lambda: self.acts, monotonic=lambda: self.seconds[0])
+
+    def large(self):
+        """The acceptance shape (50 Jobs, all completed) plus a 5,000-row journal."""
+        acceptance_fixture(self)
+        grow_journal(self.jobs, 5000, "job-000")
+
+    def serve(self, ticks, during=None, gate=True, chosen=None):
+        """Serve `ticks` ticks after the entry sweep; answers the ticks (1-based) that swept.
+        `during(tick)` runs inside the wait before that tick, as another process would."""
+        from unittest import mock
+        from baton_v12.job_manager import manager
+        swept, tick, original = [], [0], manager.sweep
+
+        def counted(*args, **kwargs):
+            swept.append(tick[0])
+            return original(*args, **kwargs)
+
+        def wait(seconds):
+            self.assertEqual(seconds, self.INTERVAL)
+            tick[0] += 1
+            self.seconds[0] += seconds
+            if during is not None:
+                during(tick[0])
+        if chosen is None and gate:
+            chosen = self.gate()
+        with mock.patch.object(manager, "sweep", side_effect=counted):
+            manager.serve(self.jobs, self.acts, clock=lambda: self.instants[-1], sleep=wait, reconcile_first=False,
+                          should_continue=lambda: tick[0] < ticks, gate=chosen)
+        return [one for one in swept if one > 0]
+
+    def test_an_idle_loop_over_a_large_store_sweeps_nothing_and_reads_only_marks(self):
+        self.large()
+        statements = []
+
+        def during(tick):
+            if tick == 1:                   # after the entry sweep: only the ticks are traced
+                self.jobs._connection.set_trace_callback(statements.append)
+                self.marked._connection.set_trace_callback(statements.append)
+        try:
+            swept = self.serve(self.IDLE // self.INTERVAL - 1, during=during)
+        finally:
+            self.jobs._connection.set_trace_callback(None)
+            self.marked._connection.set_trace_callback(None)
+        self.assertEqual(swept, [], "an idle tick sweeps nothing")
+        self.assertTrue(statements)
+        self.assertEqual(set(statements), {"PRAGMA data_version"},
+                         "an idle tick reads only the two stores' marks")
+        # And the same ticks without the gate sweep every time.
+        self.assertEqual(self.serve(3, gate=False), [1, 2, 3])
+
+    def test_a_write_by_another_process_is_swept_on_the_next_tick(self):
+        acceptance_fixture(self)
+        other = self.store(incarnation="cli")
+        swept = self.serve(8, during=lambda tick: tick == 5 and submit(other, submission(jobs=[job("job-new")])))
+        self.assertIn(5, swept)
+        self.assertNotIn(4, swept)
+        self.assertNotIn(8, swept)
+
+    def test_a_container_change_is_swept_on_the_next_tick_and_an_unreadable_engine_always(self):
+        acceptance_fixture(self)
+
+        def during(tick):
+            if tick == 4:
+                self.engine.listing = "c1 exited\n"
+            if tick == 7:
+                self.engine.status = None
+        swept = self.serve(9, during=during)
+        self.assertIn(4, swept)
+        self.assertNotIn(5, swept)
+        self.assertEqual([one for one in swept if one >= 7], [7, 8, 9])
+        # Only THIS instance's containers are listed: another team's never wake it.
+        self.assertTrue(all(vector[:2] == ["docker", "ps"] and "label=baton.v12.authority_uuid=" + self.jobs.authority_uuid in vector
+                            for vector in self.engine.vectors))
+
+    def test_a_control_store_write_by_another_process_is_swept_on_the_next_tick(self):
+        acceptance_fixture(self)
+        other = _Marked(os.path.join(self.root, "marks.sqlite3"))
+        self.addCleanup(other.close)
+        swept = self.serve(8, during=lambda tick: tick == 5 and other.bump())
+        self.assertIn(5, swept)
+        self.assertNotIn(4, swept)
+        self.assertNotIn(8, swept)
+
+    def test_a_store_change_sweeps_without_asking_the_engine(self):
+        acceptance_fixture(self)
+        other = self.store(incarnation="cli")
+        asked = []
+
+        def during(tick):
+            if tick == 3:
+                asked.append(len(self.engine.vectors))
+                submit(other, submission(jobs=[job("job-new")]))
+            if tick == 4:
+                asked.append(len(self.engine.vectors))
+        self.serve(4, during=during)
+        # Tick 3 decided on the marks alone; the engine is next asked only after the sweep wrote nothing new.
+        self.assertLessEqual(asked[1] - asked[0], 1)
+
+    def test_a_deadline_is_reached_by_the_bounded_fallback(self):
+        from baton_v12.job_manager import cancellation
+        from tests.job_manager.test_job_control import JOB_SECONDS, at, controlled
+        submit(self.jobs, controlled("job-t"))
+        ceiling = self.IDLE // self.INTERVAL
+        fenced = {}
+
+        def during(tick):
+            if tick == 3:                   # quiet by now; only the clock moves past the deadline
+                self.instants.append(at(JOB_SECONDS + 1))
+            fenced[tick] = cancellation.fence_of(self.jobs, "job-t") is not None
+        swept = self.serve(ceiling + 6, during=during)
+        self.assertNotIn(3, swept)
+        expired = min(tick for tick in swept if tick >= 3)
+        last = max([0] + [tick for tick in swept if tick < 3])
+        self.assertEqual(expired - last, ceiling, "the fallback sweep is the ceiling-th tick after the last sweep")
+        self.assertLess(expired - 3, ceiling, "so a passed deadline waits less than the fallback")
+        self.assertFalse(fenced[expired])
+        self.assertTrue(fenced[expired + 1], "that sweep journals the deadline's fence")
+        self.assertIn(cancellation.fence_of(self.jobs, "job-t")["trigger"], ("stage-deadline", "job-deadline"))
+
+    def test_early_wakes_never_postpone_the_fallback_reclaim(self):
+        from unittest import mock
+        from baton_v12.job_manager import manager
+        acceptance_fixture(self)
+        gate = self.gate()
+        reclaimed, waits = [], [0]
+
+        class Woken(Exception):
+            """A request ending the wait early, as production's `Asked` does."""
+
+        def wait(seconds):
+            # Every fifth wait is cut short after 4 s, BEFORE its tick's gate runs: mail every 24 s.
+            waits[0] += 1
+            if waits[0] % 5 == 0:
+                self.seconds[0] += 4
+                raise Woken()
+            self.seconds[0] += seconds
+        while self.seconds[0] < 3 * self.IDLE:
+            try:
+                with mock.patch.object(manager, "sweep", side_effect=lambda *a, **k: {}):
+                    manager.serve(self.jobs, self.acts, clock=lambda: NOW, sleep=wait, reconcile_first=False, gate=gate,
+                                  should_continue=lambda: True, reclaim=lambda now: reclaimed.append(self.seconds[0]))
+            except Woken:
+                pass
+        self.assertTrue(reclaimed)
+        self.assertTrue(all(later - earlier <= self.IDLE for earlier, later in zip([0.0] + reclaimed, reclaimed)), reclaimed)
+
+    def test_the_fallback_never_exceeds_the_configured_seconds(self):
+        import types
+        for interval in (5, 7, 45, 90):
+            self.seconds[0] = 0.0
+            gate = self.gate(types.SimpleNamespace(idle_sweep_seconds=60, interval=interval, engine="docker"))
+            gate.begin()
+            gate.swept()
+            full = [0.0]
+            while self.seconds[0] < 600:
+                self.seconds[0] += interval
+                if gate.due():
+                    gate.swept()
+                    full.append(self.seconds[0])
+            gaps = {later - earlier for earlier, later in zip(full, full[1:])}
+            # never more than 60 s apart, unless one tick is itself longer
+            self.assertEqual(gaps, {max(interval, 60 // interval * interval)}, interval)
+
+    def test_a_store_commit_during_a_slow_engine_answer_sweeps_this_tick(self):
+        acceptance_fixture(self)
+        other = self.store(incarnation="cli")
+        gate = self.gate()
+        gate.begin()
+        gate.swept()
+        self.assertFalse(gate.due())
+        answer = self.engine.__call__
+
+        def slow(argv, *, seconds=None):
+            submit(other, submission(jobs=[job("job-during")]))   # committed while the engine was answering
+            return answer(argv, seconds=seconds)
+        self.acts.deployment.__dict__["_engine_run"] = slow
+        self.assertTrue(gate.due())
+
+    def test_a_container_change_left_after_a_fallback_sweep_is_swept_next_tick(self):
+        acceptance_fixture(self)
+        gate = self.gate()
+        gate.begin()
+        gate.swept()
+        self.seconds[0] += self.IDLE        # the fallback: decided without asking the engine
+        self.assertTrue(gate.due())
+        self.engine.listing = "c1 exited\n"  # changed after the sweep's last observation
+        gate.swept()
+        self.assertTrue(gate.due(), "a digest other than the last known one sweeps again")
+        gate.swept()
+        self.assertFalse(gate.due())
+
+    def test_a_completed_integration_is_quiet_and_an_unsettled_one_is_not(self):
+        cache = projection_cache.ObservationCache(self.marked)
+        stage_doc = {"stage_id": "job-a/integration", "episode": 1, "attempt_id": "a-1", "offer_id": "o-1", "kind": "integration"}
+        quiet_runtime = {"execution_runtime": "destroyed"}
+        cache.observed(stage_doc, lambda: {"runtime": quiet_runtime, "exchange": None, "integration": {"state": "completed"}})
+        self.assertEqual(cache.uncached, 0)
+        for unsettled in ({"runtime": quiet_runtime, "exchange": None, "integration": {"state": "answered"}},
+                          {"runtime": {"execution_runtime": "running"}, "exchange": None, "integration": {"state": "completed"}}):
+            cache.observed(stage_doc, lambda one=unsettled: one)
+        self.assertEqual(cache.uncached, 2)
+
+    def test_a_live_attempt_is_swept_every_tick(self):
+        submit(self.jobs, submission(jobs=[job("job-e")]))
+        sweep(self.jobs, self.acts, now=NOW)
+        offer_id, attempt_id = identities(self.jobs.authority_uuid, "job-e/implementation", 1)
+        self.acts.committed("claim", offer_id, {"offer_id": offer_id, "state": "claimed"})
+        self.acts.observed("job-e/implementation", claimed_by=True,
+                           runtime={"attempt_id": attempt_id, "runtime_id": "runtime-e",
+                                    "execution_runtime": "running", "cleanup": None, "assignment": None})
+        self.assertEqual(self.serve(5), [1, 2, 3, 4, 5])
+        # Settled, the same attempt is quiet again.
+        self.acts.frozen("job-e/implementation", "completed")
+        swept = self.serve(6)
+        self.assertNotIn(6, swept)
+
+    def test_zero_turns_the_gate_off_and_the_default_is_a_minute(self):
+        import types
+        from tools import job_manager
+        self.assertIsNone(job_manager._sweep_gate(types.SimpleNamespace(idle_sweep_seconds=0, interval=5, engine="docker"),
+                                                  self.jobs, self.marked, lambda: self.acts))
+        import argparse
+        parser = argparse.ArgumentParser()
+        job_manager._serve_options(parser)
+        taken = parser.parse_args(["--control", "c", "--operations", "m:a"])
+        self.assertEqual((taken.idle_sweep_seconds, taken.interval), (60, 5))
+        # A composition with no engine runner has no containers to ask about.
+        self.acts.deployment = None
+        self.assertEqual(self.gate()._digest(), ())
 
 
 class TheStackSamplerIsOptIn(unittest.TestCase):

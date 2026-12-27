@@ -695,6 +695,13 @@ def delivery(provider, jobs, deployment, *, worker_id, role, pooled):
 def freeze(jobs, configuration, *, source):
     """Freeze every configured execution's canonical accounts in the Job store journal (unchanged: no write)."""
     from baton_v12.job_manager import account_pause, worker_lock
+    from tools import pool
 
-    return account_pause.record_identities(jobs, of_configuration(configuration, selector=worker_lock.selector_of(jobs)),
-                                           source=source)
+    mapping = of_configuration(configuration, selector=worker_lock.selector_of(jobs))
+    # 0CO: and each pool worker on a broker login, the basis of its in-place rebuild (`pool.rebuild_basis`), so the
+    # status document names the steps that give it a login of its own (`account_pause.login_splits`).
+    for worker in (configuration.get("workers") or ()) if type(configuration) is dict else ():
+        if type(worker) is dict and (mapping.get(worker.get("worker_id")) or {}).get("logins"):
+            mapping[worker["worker_id"]] = dict(mapping[worker["worker_id"]],
+                                                rebuild=pool.rebuild_basis(worker, mapping[worker["worker_id"]]["logins"]))
+    return account_pause.record_identities(jobs, mapping, source=source)

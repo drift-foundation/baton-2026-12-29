@@ -210,7 +210,7 @@ class ThePARENTReplacementRaceIsClosed(Fixture):
         import hashlib
 
         held = []
-        real = dossier_command._digest_fd
+        real = dossier_command._digest
 
         def hooked(descriptor):
             held.append(True)
@@ -219,8 +219,8 @@ class ThePARENTReplacementRaceIsClosed(Fixture):
         # The hook fires only once the final descriptor is already open, so
         # swapping here is strictly LATER than the window the old code had --
         # and the stricter test is below.
-        dossier_command._digest_fd = hooked
-        self.addCleanup(setattr, dossier_command, "_digest_fd", real)
+        dossier_command._digest = hooked
+        self.addCleanup(setattr, dossier_command, "_digest", real)
         self.swap_parent()
         state, digest, _bytes = dossier_command._contained_read(self.repo,
                                                                 "a/f")

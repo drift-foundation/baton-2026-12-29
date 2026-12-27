@@ -45,7 +45,7 @@ from . import (cancellation, delegation, documents, ending, episodes,
                retained_verification, scheduler, submission)
 from .store import job_signature
 
-__all__ = ["TICK_SECONDS", "reconcile", "serve", "sweep"]
+__all__ = ["IDLE_SWEEP_SECONDS", "SweepGate", "TICK_SECONDS", "reconcile", "serve", "sweep"]
 
 # The default distance between ticks of a serving loop, in seconds. It is a
 # DEFAULT and not a policy: `serve` takes the interval as an operand, and a
@@ -1712,8 +1712,83 @@ def _adopt(store, operations, held):
     return adopted
 
 
+IDLE_SWEEP_SECONDS = 60
+
+
+class SweepGate:
+    """0DR: the cheap check in front of a tick's sweep; the sweep is unchanged.
+
+    A tick sweeps when something it reads could have changed since the last
+    sweep: (1) a store mark moved (`marks`: `None` = unreadable, sweep; read
+    again after the engine answers, so a commit during a slow engine call is
+    not left for the next tick), (2) the engine's container digest differs
+    from the last one known (`engine`: `None` = unknown, sweep; asked only
+    when the marks alone did not already decide), (3) the last sweep observed
+    something only a sweep can follow -- a live runtime or an unsettled
+    integration, whose files and stores no mark covers (`live`: a count that
+    moves on each such observation; `None` = unknown), or wrote anything
+    itself (progress continues next tick). Time-triggered facts (deadlines,
+    leases, expiry, retries) are reached by the bounded fallback: a FULL tick
+    (sweep and reclaim) whenever waiting one more `interval` would leave more
+    than `ceiling` seconds since the last one, measured on `monotonic`, so
+    early wakes and the entry sweeps they cause (`swept(full=False)`) cannot
+    postpone the reclaim pass. Fails toward sweeping.
+    """
+
+    def __init__(self, marks, *, engine=None, live=None, ceiling, interval, monotonic=None):
+        import time
+        self._marks, self._engine, self._live = marks, engine, live
+        self._ceiling, self._interval = ceiling, interval
+        self._monotonic = time.monotonic if monotonic is None else monotonic
+        self._full, self._seen = self._monotonic(), None
+        self._before = (None, None, None)
+
+    def _digest(self):
+        return () if self._engine is None else self._engine()
+
+    def _count(self):
+        return None if self._live is None else self._live()
+
+    def _known(self):
+        """The last digest this gate read, compared against what a sweep leaves."""
+        return None if self._seen is None else self._seen[1]
+
+    def due(self):
+        """Whether this tick sweeps; a skipped tick reads only the marks and the digest."""
+        marks = self._marks()
+        if self._seen is None or marks is None or marks != self._seen[0] \
+                or self._monotonic() - self._full + self._interval > self._ceiling:
+            self.begin(marks)
+            return True
+        digest = self._digest()
+        if digest is None or digest != self._seen[1] or self._marks() != marks:
+            self.begin(marks, digest)
+            return True
+        return False
+
+    def begin(self, marks=None, digest=None):
+        """Record the state a sweep starts from (an entry sweep, too). Without
+        a digest read now, the last known one is what the sweep's end is compared with."""
+        self._before = (self._marks() if marks is None else marks,
+                        self._known() if digest is None else digest, self._count())
+
+    def swept(self, full=True):
+        """Record what the sweep left: a sweep that wrote, could not read a
+        mark, observed anything uncacheable or left a container digest other
+        than the last known one sweeps again next tick."""
+        marks, live = self._marks(), self._count()
+        before, digest = self._before, None
+        moved = marks is None or live is None or (marks, live) != (before[0], before[2])
+        if not moved:
+            digest = self._digest()
+            moved = digest is None or (before[1] is not None and digest != before[1]) or self._marks() != marks
+        self._seen = None if moved else (marks, digest)
+        if full:
+            self._full = self._monotonic()
+
+
 def serve(store, operations, *, clock, sleep, should_continue,
-          interval=TICK_SECONDS, reclaim=None, reconcile_first=True):
+          interval=TICK_SECONDS, reclaim=None, reconcile_first=True, gate=None):
     """The long-lived process, with its waiting and its stopping INJECTED.
 
     A loop that reached for `time.sleep` and a module-level flag would be a
@@ -1745,10 +1820,18 @@ def serve(store, operations, *, clock, sleep, should_continue,
     # serving tool decides) owes no recovery pass: `reconcile` resynchronizes
     # after downtime, and nothing happened in between. It still sweeps once,
     # so a wait that keeps ending early can never starve the sweep.
+    if gate is not None:
+        gate.begin()   # 0DR: the entry sweep is never gated; its own writes are seen
     report = (reconcile(store, operations, now=clock()) if reconcile_first
               else sweep(store, operations, now=clock()))
+    if gate is not None:
+        gate.swept(full=False)   # no reclaim ran: the fallback count goes on
     while should_continue():
         sleep(interval)
+        # 0DR: A TICK WITH NOTHING THAT COULD HAVE CHANGED SWEEPS NOTHING
+        # (`SweepGate`); the reclaim pass below shares the sweep's turn.
+        if gate is not None and not gate.due():
+            continue
         report = sweep(store, operations, now=clock())
         # W275774: THE OVERDUE-RESOURCE PASS, INJECTED for the same reason the clock
         # and the wait are.
@@ -1772,6 +1855,8 @@ def serve(store, operations, *, clock, sleep, should_continue,
             reclaimed = reclaim(now=clock())
             if reclaimed is not None:
                 report = dict(report, reclaimed=reclaimed)
+        if gate is not None:
+            gate.swept()
     return report
 
 

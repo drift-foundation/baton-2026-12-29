@@ -213,7 +213,10 @@ class CodexServiceTier(unittest.TestCase):
 
     def test_compose_worker_operand_is_optional_and_forwarded(self):
         from unittest import mock
-        base = ["compose-worker", "--deployment", "/synthetic/deployment.json", "--into", "/synthetic/worker.json",
+        # 0CO: compose-worker reads the deployment it composes into (one login per worker: never onto an account another
+        # current worker delivers) before composing: the fixture's installed one, so that check runs and passes.
+        held = self.fixture.place
+        base = ["compose-worker", "--deployment", str(held), "--into", "/synthetic/worker.json",
                 "--worker-id", "w", "--role", "implementation", "--participant", "p",
                 "--image-reference", "i", "--image-digest", "sha256:" + "0" * 64, "--cli-build", "0.169.0",
                 "--network", "n", "--credential-sources", "/synthetic/registry", "--credential", "codex=operator-file:synthetic-only",
@@ -225,10 +228,14 @@ class CodexServiceTier(unittest.TestCase):
         worker = {"provider": "codex", "cli_build": "0.169.0"}
         for extra, expected in (([], worker), (["--service-tier", "fast"], dict(worker, service_tier="fast"))):
             with self.subTest(extra=extra), mock.patch.object(pool, "compose") as compose:
+                said = io.StringIO()
                 try:
-                    pool.main(base + extra)
+                    code = pool.main(base + extra, stream=said)
                 except SystemExit as stop:
                     self.fail("compose-worker operands were refused: " + str(stop))
+                self.assertEqual(code, 0, said.getvalue())
+                compose.assert_called_once()
+                self.assertEqual(compose.call_args.args, (str(held),))
                 self.assertEqual(compose.call_args.kwargs["provider_selection"], expected)
 
 

@@ -1088,7 +1088,7 @@ def _waiting(stream, held, work, selector_path):
     from tools import start_work
     hold = held.get("hold") or {}
     json.dump({"schema": PENDING_SCHEMA, "state": "waiting", "request_id": held["request_id"], "job_id": held["job_id"],
-               "recorded_at": held["recorded_at"], "reason": hold.get("message"),
+               "recorded_at": held["recorded_at"], "reason": hold.get("message"), "ids": hold.get("ids") or [],
                "detail": "nominated: the first Run is created, from the project's declared base at that moment, when "
                          "the reason above clears; the serving manager asks again on every interval. Read it with "
                          "the Status command; nothing is created twice",
@@ -1156,7 +1156,7 @@ def _performed(taken, store, control, held, place):
             # hold saying why with the fix commands; the serving manager asks again each interval. None: no Job.
             from baton_v12 import exits
             if creation_requests.attempt_status(store, held["job_id"], held["request_id"], held["attempts"], place=place)["state"] == "pending":
-                creation_requests.hold(store, held, code=waiting.code, message=str(waiting), exits=exits.exits_of(waiting))
+                creation_requests.hold(store, held, code=waiting.code, message=str(waiting), exits=exits.exits_of(waiting), ids=waiting.ids)
             return None
         except (ContractRefusal, BindingRefusal) as refusal:
             # If replaced, report this attempt's recorded refusal, leaving
@@ -1355,6 +1355,16 @@ def _creation_request(taken):
     if taken.verification_command_seconds is not None:
         limits["verification_command_seconds"] = \
             taken.verification_command_seconds
+    # 0DM (owner 2026-12-26): THE PHASES' CPU AND MEMORY CAPS this schedule asks for, keyed by the named template's
+    # stage keys (a word with no phase names every one), into the one request member a template role's
+    # `resource_limits` also feeds; `creation._fits_one_worker` refuses one no eligible worker holds.
+    if getattr(taken, "cpus", None) or getattr(taken, "memory", None):
+        from baton_v12.job_manager import worker_resources
+        from tools import creation_ports
+        version = templates.version_named(taken.template)
+        destination = None if getattr(taken, "instance", None) is None else os.path.realpath(str(taken.instance))
+        kinds = [role["kind"] for role in templates.run_template(version, creation_ports.installed_file(version, destination))["roles"]]
+        limits["worker_resources"] = worker_resources.phase_requests(taken.cpus, taken.memory, kinds)
     # PRESENT ONLY WHEN THE OPERATOR STATED ONE. An absent override and an
     # empty one are different intents to the resolver, and inventing the
     # member for a caller who configured nothing would give every Job a `/2`
@@ -1544,6 +1554,40 @@ def _serving_marks(store, control):
     return None if jobs is None or held is None else (jobs, held)
 
 
+def _engine_states(engine, run, *, authority_uuid, seconds):
+    """0DR: the engine's container digest for `SweepGate` -- Docker's own
+    answer through the shared port (`oci.EnginePort`, `oci.state_vector`),
+    bounded by one tick, or `None` (sweep) when it cannot be read."""
+    try:
+        answered = oci.EnginePort(run)(oci.state_vector(engine, authority_uuid=authority_uuid), seconds=seconds)
+    except Exception:                                        # noqa: BLE001 -- unreadable only means sweep
+        return None
+    return None if answered["status"] != 0 else tuple(sorted(answered["stdout"].split("\n")))
+
+
+def _sweep_gate(taken, store, control, operations, monotonic=None):
+    """0DR: the serving loop's gate, or `None` with `--idle-sweep-seconds 0`
+    (every tick sweeps, as before). `operations` is a callable, so a
+    recomposed deployment's observation cache and engine runner are the ones
+    asked. The engine is asked through the runner the composition runs its
+    containers with; a composition without one has no containers to ask about.
+    The fallback never exceeds the configured seconds, early wakes included."""
+    from baton_v12.job_manager import manager
+    if taken.idle_sweep_seconds <= 0:
+        return None
+    tick = max(1, taken.interval)                            # serve refuses a bad interval
+
+    def engine():
+        run = getattr(getattr(operations(), "deployment", None), "_engine_run", None)
+        if run is None:
+            return ()
+        return _engine_states(taken.engine, run, authority_uuid=store.authority_uuid, seconds=tick)
+    return manager.SweepGate(
+        lambda: _serving_marks(store, control), engine=engine,
+        live=lambda: getattr(getattr(operations(), "observation_cache", None), "uncached", None),
+        ceiling=taken.idle_sweep_seconds, interval=tick, monotonic=monotonic)
+
+
 class _QuietPoll:
     """047: the serving wait's request poll, gated on the store's watermark.
 
@@ -1721,6 +1765,9 @@ def _serve(taken, clock, stream):
                     return _asked()
 
                 asked = _QuietPoll(store, _found)
+                # 0DR: the end-of-interval store questions, gated on the same watermark (they read
+                # only this store; `request_acceptance.pending` decodes every historical admission).
+                interval_asked = _QuietPoll(store, lambda: bool(creation_requests.has_pending(store) or request_acceptance.pending(store) or recovery_admission.pending(store)))
 
                 def _asked():
                     from baton_v12.job_manager import admission_drain
@@ -1743,7 +1790,7 @@ def _serve(taken, clock, stream):
                         left = ends - time.monotonic()
                         if left <= 0:
                             # 092 M2: AND MAIL WAITING (end of the interval only, never in the quick poll).
-                            if creation_requests.has_pending(store) or request_acceptance.pending(store) or recovery_admission.pending(store) or mail_intake.pending():
+                            if interval_asked() or mail_intake.pending():
                                 raise Asked()
                             return
                         time.sleep(min(_REQUEST_POLL_SECONDS, left))
@@ -1756,6 +1803,7 @@ def _serve(taken, clock, stream):
                 report = {"observed_at": clock(), "acts": []}
                 left = [None]  # 047b: both stores' marks when the loop last left
                 reconcile_first = True
+                gate = _sweep_gate(taken, store, control, lambda: operations)  # 0DR
                 while True:
                     try:
                         report = serve(
@@ -1764,7 +1812,7 @@ def _serve(taken, clock, stream):
                             reclaim=getattr(operations, "reclaim", None)
                             or _reclaiming(control, taken.engine,
                                            _engine_runner,
-                                           taken.custodian_image))
+                                           taken.custodian_image), gate=gate)
                     except Asked:
                         left[0] = _serving_marks(store, control)
                     if not running[0]:
@@ -1794,6 +1842,7 @@ def _serve(taken, clock, stream):
                     mail_intake.serving_intake(clock=clock)
                     admission_seen[0] = admission_signal()
                     asked.forget()  # 047: the remembered quiet answer compared the previous signal
+                    interval_asked.forget()
                     # 047b: RECONCILE ON RE-ENTRY ONLY WHEN SOMETHING MOVED. An
                     # early wake whose answers wrote nothing (a request still
                     # pending, unanswerable yet) re-entered with a full
@@ -2065,6 +2114,7 @@ def _store_options(parser):
 
 
 def _serve_options(serving):
+    from baton_v12.job_manager.manager import IDLE_SWEEP_SECONDS
     serving.add_argument("--control", required=True,
                          help="the Worker Manager control store; each act is "
                               "proved against this Job store's own intent, so "
@@ -2075,6 +2125,10 @@ def _serve_options(serving):
                               "called with (job_store, control_store)")
     serving.add_argument("--interval", type=int, default=5,
                          help="seconds between ticks")
+    serving.add_argument("--idle-sweep-seconds", type=int, default=IDLE_SWEEP_SECONDS,
+                         help="0DR: a tick sweeps only when a store, this instance's containers or a live "
+                              "attempt moved, and otherwise at least this often (deadlines; every tick when "
+                              "shorter than --interval); 0 sweeps every tick")
     serving.add_argument("--once", action="store_true",
                          help="recover and sweep exactly once, then stop")
     serving.add_argument("--engine", default="docker",
@@ -2355,6 +2409,8 @@ def main(argv, *, clock=None, stream=None):
                           help="this Job's verification-command ceiling in "
                                "seconds, a permitted override reaching all "
                                "three verification boundaries")
+    from tools import pool
+    pool.resources_arguments(creating, "each phase's ", repeatable=True)
     creating.add_argument("--verification", action="append", default=None,
                           metavar="WORD",
                           help="one argument word of the command this Job is "

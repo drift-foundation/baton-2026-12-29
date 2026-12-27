@@ -57,14 +57,31 @@ def require_inputs(stages, kind, *, candidate):
         refuse(f"{kind} Start takes no candidate: it retries against its own pinned checkpoint")
 
 
-def start_words(stages, job_id, kind, selector, *, body):
+def start_words(stages, job_id, kind, selector, *, body, provider=None, fresh_session=False):
     """The words of an owner Start of phase KIND for a printed exit: `--request-id` and `--body` (BODY its
-    placeholder), with a review's re-review inputs exactly as `start_inputs` says the phase takes them."""
+    placeholder), with a review's re-review inputs exactly as `start_inputs` says the phase takes them, and the
+    provider and fresh-session choices given (0BS)."""
     takes = start_inputs(stages, kind)
-    words = ["run", "start-phase", job_id, "--instance", selector, "--phase", kind, "--request-id", "<fresh-uuid>"]
-    if takes["verification"]:
-        words += (["--candidate", "<candidate.json>"] if takes["candidate"] else []) + ["--verification", "<verification.json>"]
-    return words + ["--body", body]
+    reviewing = takes["verification"]
+    return given_start_words(job_id, kind, selector, request="<fresh-uuid>", body=body,
+                             candidate="<candidate.json>" if reviewing and takes["candidate"] else None,
+                             verification="<verification.json>" if reviewing else None,
+                             provider=provider, fresh_session=fresh_session)
+
+
+def given_start_words(job_id, kind, selector, *, request, body=None, candidate=None, verification=None, evidence=(),
+                      provider=None, fresh_session=False):
+    """THE ONE spelling of an owner Start's words from its operands (`start_words`' template, and 0CC: the operator's
+    own Start again with `--candidate <candidate.json>`, the FILE form, when it was given inline JSON). Each option
+    value is spelled by the one rule (`command_line.option`), so `--body=-check` stays a body."""
+    from ..command_line import option
+    given = [("--instance", selector), ("--phase", kind), ("--request-id", request), ("--candidate", candidate),
+             ("--verification", verification), *(("--evidence", one) for one in evidence), ("--body", body),
+             ("--provider", provider)]
+    words = ["run", "start-phase", job_id]
+    for flag, value in given:
+        words += option(flag, value) if value is not None else []
+    return words + (["--fresh-session"] if fresh_session else [])
 
 
 def selections(store, job_id):

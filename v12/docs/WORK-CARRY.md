@@ -1,5 +1,10 @@
 # Owner-controlled carry to a newer base
 
+Superseded (historical): owner ruling D46 (2026-12-20) removed carry from
+DESIGN; redo work on a newer base as a superseding Job ([DESIGN: Redoing work on
+a newer base](DESIGN.md)). The proposal below was never selected; its CARRY-n
+references name the retired DESIGN requirements.
+
 Status: design proposal for independent review, 2026-12-08. Implementation is
 not selected by this document. Independent design review must precede the owner's
 implementation decision. Requirements come from [DESIGN](DESIGN.md), CARRY-1

@@ -223,6 +223,10 @@ _JOB = tuple(Rename(old, new, purpose, handler, extra, slot, "--work" if slot el
     Rename((), ("job", "complete-run"),
            "Mark a Run that is not live COMPLETED with your free-text message (--message TEXT); no commit proof needed.",
            "tools.job_finish:complete_run", (), "pin"),
+    # 0DM (owner 2026-12-26): a held, failed or waiting Run's phase caps, for its next attempt. A new verb.
+    Rename((), ("job", "set-resources"),
+           "Raise or lower the CPU/memory caps of the current Run's phases (--cpus/--memory [PHASE=]VALUE) for their next attempt; never a running one.",
+           "tools.job_resources:main", (), "run"),
 )
 # Old spellings whose `--job` named the JOB (not a Run).
 JOB_VALUED = {("manager", "archive-work"), ("manager", "restore-work")}

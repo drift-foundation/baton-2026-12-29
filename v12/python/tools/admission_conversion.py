@@ -13,7 +13,7 @@ from pathlib import Path
 def convert(source, destination, *, kind):
     from baton_v12.authority import schema
     from baton_v12.job_manager import JobStore
-    from tools import job_store_conversion as preservation
+    from tools import job_store_conversion as preservation, source_identity
     if kind != "authority":
         raise ValueError("Run stores require `admin run-store --instance <instance.json>` convert, verify and cutover")
     source = Path(source).absolute()
@@ -70,7 +70,7 @@ def convert(source, destination, *, kind):
         reading.close()
         model.close()
     return dict(kind=kind, from_version=7, to_version=9, source=str(source), destination=str(destination),
-                source_files=source_files, destination_sha256=preservation._sha256(destination), access=access,
+                source_files=source_files, destination_sha256=source_identity.digest_file(destination), access=access,
                 verification="every historical row and rowid retained; format-9 shape and integrity verified")
 
 

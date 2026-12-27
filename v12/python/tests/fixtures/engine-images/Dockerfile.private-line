@@ -1,0 +1,44 @@
+# The initial-access engine gate's image (`tests.manager.test_private_line_access_engine`,
+# BATON_V12_PRIVATE_LINE_IMAGE). Job 04P: built from this repository by
+# `just engine-images` (`tools/engine_images.py`), never prepared by hand.
+#
+# WHAT THE GATE NEEDS AND NOTHING ELSE. Its program runs as `python3 -c` with
+# the entrypoint replaced, and commits in /output with `git`; it refuses an image
+# that declares a VOLUME. So: a Python interpreter, Git, no VOLUME.
+#
+# THE BASE IS THE REFERENCE WORKER'S, PINNED BY THE SAME DIGEST (`worker/Dockerfile`;
+# `tests.tools.test_engine_images` holds the two equal), so the two engine images
+# agree on one reviewed base and a base move is one reviewed change to both.
+FROM python@sha256:8fef26df932191825664e4957ff488c96dfe64918327634a357a55facbc994d3
+
+# THE APT INPUT IS LOCKED. `private-line.apt.lock` names the snapshot.debian.org
+# instant (the base's own) and every package `git` adds to this base, at its exact
+# version. Every source is pointed at that instant, and the build fails if any still
+# names the moving mirror, if apt would resolve any other set (the difference is
+# printed: `-` locked, `+` resolved), or if the lock names no instant. Then exactly
+# the locked versions are installed. The logs, lists and caches apt and dpkg leave
+# behind record the build clock or the host, not content, and are removed; the
+# remaining clock readings are normalized by `tools/worker_image.py`.
+COPY private-line.apt.lock /opt/baton-image/private-line.apt.lock
+RUN set -eu; \
+    lock=/opt/baton-image/private-line.apt.lock; \
+    at="$(sed -n 's/^snapshot=\([0-9]\{8\}T[0-9]\{6\}Z\)$/\1/p' "$lock")"; \
+    if [ -z "$at" ]; then echo "$lock names no snapshot=YYYYMMDDTHHMMSSZ instant" >&2; exit 1; fi; \
+    sed -i -e "s#http://deb.debian.org/debian-security#http://snapshot.debian.org/archive/debian-security/$at#" \
+           -e "s#http://deb.debian.org/debian#http://snapshot.debian.org/archive/debian/$at#" \
+           /etc/apt/sources.list.d/debian.sources; \
+    if grep -rq 'deb.debian.org' /etc/apt/; then echo "an apt source still names the moving mirror" >&2; exit 1; fi; \
+    apt-get -o Acquire::Check-Valid-Until=false update; \
+    grep -vE '^(#|snapshot=|$)' "$lock" | sort > /tmp/locked; \
+    apt-get install -s --no-install-recommends -y git \
+        | sed -n 's/^Inst \([^ ]*\) (\([^ ]*\) .*/\1=\2/p' | sort > /tmp/resolved; \
+    if ! diff -u /tmp/locked /tmp/resolved; then \
+        echo "apt resolves another set than $lock (above: - locked, + resolved); replace the lock's package lines with the resolved set" >&2; exit 1; fi; \
+    apt-get install --no-install-recommends -y $(cat /tmp/locked); \
+    rm -rf /tmp/locked /tmp/resolved /var/lib/apt/lists/* /var/cache/apt/* /var/log/apt /var/log/dpkg.log \
+           /var/cache/debconf/*-old /var/lib/dpkg/*-old /var/cache/ldconfig/aux-cache
+
+# The adapter starts every container as the manager's uid and the workspace group,
+# whatever this says; a fixed non-root id keeps the image's own default unprivileged.
+USER 65532:65532
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1

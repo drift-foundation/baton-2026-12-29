@@ -38,7 +38,7 @@ REQUIRED = "BATON_V12_STACK_PACKAGING_REQUIRED"
 # 07J: the one version source the bundle under test was built from (the release
 # gate builds it from this checkout), read by the one file-format rule (V4).
 from tools import build_stamp as _stamp  # noqa: E402
-VERSION = _stamp.one_line((_DISTRIBUTION / "VERSION").read_text())
+VERSION = _stamp.version(_DISTRIBUTION)
 
 
 def built():

@@ -322,12 +322,12 @@ def worker_serves(worker, record):
 def independent(reviewer, producer, diversity=None):
     """05B/05C: THE ONE INDEPENDENCE RULE (`cost_tier._feasible`, creation's review check): whether REVIEWER may review
     what PRODUCER produced -- another worker, participant and principal (each where both name one), and under
-    DIVERSITY `required` a recorded vendor (`provider`) other than the producer's."""
+    DIVERSITY `required` a vendor known to differ from the producer's (09D: `vendor_floor_met` on their identities,
+    `identity_of`; two providers of one vendor are never diverse)."""
     if any(reviewer.get(fact) is not None and reviewer.get(fact) == producer.get(fact)
            for fact in ("worker_id", "participant", "canonical_principal")):
         return False
-    return diversity != "required" or (reviewer.get("provider") is not None and producer.get("provider") is not None
-                                       and reviewer["provider"] != producer["provider"])
+    return diversity != "required" or vendor_floor_met(identity_of(reviewer), [identity_of(producer)])
 
 
 def eligible(worker, job, stage):
@@ -339,7 +339,7 @@ def eligible(worker, job, stage):
     runs). JOB: `{stages, workers, bound, diversity, tier_map, default, produced,
     addressed}` -- the Run's frozen stage records, the pool's workers (shaped as WORKER), its pins `{slot: worker_id}`
     (`cost_tier.slot`: its slot assignments, a pinned source or a creation pin), its provider diversity, the tier map
-    its generation froze (None: no tier applies), its default tier, the providers that already produced in it, and
+    its generation froze (None: no tier applies), its default tier, the vendors that already produced in it (`cost_tier._produced`), and
     the participant a pending answer review is addressed to.
 
     A CONFIGURED ROLE RESTRICTS NOTHING; what decides is the whole Run: no other worker holds STAGE's slot (an
@@ -361,8 +361,11 @@ def eligible(worker, job, stage):
     if job.get("addressed") is not None and job["addressed"] == worker["participant"] and stage_roles.is_review(stage):
         producers = [workers[bound[cost_tier.slot(one)]] for one in records if stage_roles.is_producer(one)
                      and bound.get(cost_tier.slot(one)) in workers]
-        if not all(independent(worker, one, job.get("diversity")) for one in producers):
+        if not all(independent(worker, one) for one in producers):
             return False, "it answers for a Run it produced in (a reviewer never reviews its own production)"
+        if not all(independent(worker, one, job.get("diversity")) for one in producers):
+            return False, ("its vendor is not known to differ from every producer's (required provider diversity: a "
+                           "review runs on another vendor)")
         why = cost_tier.answer_cause(stage, worker.get("provider"), job.get("tier_map"), default)
         return (True, None) if why is None else (False, why)
     if bound.get(own) not in (None, worker["worker_id"]):
@@ -378,17 +381,22 @@ def eligible(worker, job, stage):
                       or "its other stages have no eligible worker independent of it, of their named provider"))
 
 
-def worker_shape(one):
+def worker_shape(one, catalog=None):
     """084L: a configured worker (a deployment's or an install document's entry, `{worker_id, role, deployment, ...}`)
     as `eligible` reads it: its id, no lane (084L3, owner Round 12: a configured role restricts nothing; its routes
-    and composition serve every lane, `bootstrap.lanes_of`), participant, principal and the provider its composed
-    selection runs (review r4 item 10: the actual provider, never assumed)."""
+    and composition serve every lane, `bootstrap.lanes_of`), participant, principal, the provider its composed
+    selection runs (review r4 item 10: the actual provider, never assumed) and (09D) its identity with the vendor
+    activation freezes for it (`model_catalog.release_vendor` of its selection, from the release CATALOG -- loaded
+    when not given), so required diversity judges it as the pool will."""
+    from .model_catalog import release_vendor
     deployment = one.get("deployment") or {}
     selection = (deployment.get("provider_contract") or {}).get("selection") or {}
-    return {"worker_id": one["worker_id"], "lane": None,
-            "participant": deployment.get("participant", one.get("participant")),
-            "canonical_principal": deployment.get("principal", one.get("principal")),
-            "provider": one.get("provider") or selection.get("provider")}
+    provider = one.get("provider") or selection.get("provider")
+    shaped = {"worker_id": one["worker_id"], "lane": None,
+              "participant": deployment.get("participant", one.get("participant")),
+              "canonical_principal": deployment.get("principal", one.get("principal")), "provider": provider}
+    return dict(shaped, identity=dict(identity_of(shaped), vendor=release_vendor(provider, selection.get(
+        "requested_model"), catalog)))
 
 
 def template_role(role):
@@ -411,7 +419,9 @@ def eligible_among(workers, records, record, *, bound=None, diversity=None, cont
     exists): the eligible workers, and the reason of each other one `{worker_id: reason}` -- a worker configured for an
     operation (`stage_workers`) takes no template stage. A worker's provider is the one its composed selection runs
     (`worker_shape`)."""
-    shaped = {one["worker_id"]: worker_shape(one) for one in stage_workers(workers)}
+    from .model_catalog import load
+    catalog = load()
+    shaped = {one["worker_id"]: worker_shape(one, catalog) for one in stage_workers(workers)}
     job = dict(context or {}, stages=list(records), workers=list(shaped.values()), bound=dict(bound or {}),
                diversity=diversity or (context or {}).get("diversity"))
     found, reasons = [], {}
@@ -2801,16 +2811,16 @@ def identity_of(worker):
     """05C: a pool worker's identity. A worker from a generation activated
     before 05C carries none: its vendor is its provider's (so a frozen Run's
     required diversity keeps its meaning), family and model are unknown."""
-    from .model_catalog import ORDER, LEGACY_PROVIDER_VENDORS
+    from .model_catalog import ORDER, LEGACY_PROVIDER_VENDORS, vendor_of_provider
     if type(worker) is not dict:
         return {key: None for key in ORDER}
     held = worker.get("identity")
     if type(held) is dict:
         return {key: held.get(key) for key in ORDER}
-    # 05Q (review r2): the vendor rc.9 gave the provider, a constant: this
-    # runs inside a reservation, which reads no catalog file.
-    return {"vendor": LEGACY_PROVIDER_VENDORS.get(worker.get("provider")), "family": None, "model": None,
-            "account": None, "worker": worker.get("worker_id")}
+    # 05Q (review r2): the vendor rc.9 gave the provider, a constant: this runs inside a reservation, which reads no
+    # catalog file (`vendor_of_provider` over the in-memory constant; None for a provider it does not map).
+    return {"vendor": vendor_of_provider(worker.get("provider"), {"providers": LEGACY_PROVIDER_VENDORS}),
+            "family": None, "model": None, "account": None, "worker": worker.get("worker_id")}
 
 
 LOWEST_RANK = 5  # len(model_catalog.ORDER): nothing known to differ

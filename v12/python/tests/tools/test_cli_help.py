@@ -552,8 +552,7 @@ class EveryDocumentedCommandIsInstalled(unittest.TestCase):
             "baton-v12-stack job replace-run --instance I --expect-run R --request-id K3 --reason W J": "J must directly follow the verb",
             "baton-v12-stack job open-host-run --instance I --request-id K --statement S J": "J must directly follow the verb",
             "baton-v12-stack scheduler drain --instance I --reason upgrade": "missing required --request-id",
-            "baton-v12-stack scheduler resume --instance I": "missing required --request-id; missing required --epoch",
-            "baton-v12-stack scheduler resume --instance I --request-id K": "missing required --epoch",
+            "baton-v12-stack scheduler resume --instance I": "missing required --request-id",
             "baton-v12-stack run thread ruling R --instance I --request-id K --standing --body B": "the handler refuses --standing",
             "baton-v12-stack job status J": "missing required --instance",
             "baton-v12-stack scheduler drain --instance I --operation-id K": "no option --operation-id; missing required --request-id",
@@ -712,7 +711,7 @@ def handler_rules():
     for leaf, command in _admission_rows().items():
         if command != "drain-status":
             required[leaf] = [{"--request-id"}]
-    required[("scheduler", "resume")].append({"--epoch"})
+    # 0CT (owner 2026-12-25): no handler requires --epoch; omitted, it takes the open epoch (pinned below).
     for action in ("note", "ruling", "withdraw", "read"):
         refused[("run", "thread", action)] = {"--standing"}
     return required, refused
@@ -1597,8 +1596,14 @@ class ThePinnedHandlerRulesHold(unittest.TestCase):
                 code = admission_control.main(["--instance", "I"], stream=out, command=command)
             self.assertEqual(code, 2, leaf)
             self.assertIn("supply --request-id", out.getvalue(), leaf)
-        self.assertIn({"--epoch"}, required[("scheduler", "resume")])
-        self.assertIn('raise ValueError("resume requires the observed --epoch")', inspect.getsource(admission_control.main))
+        # 0CT: --epoch is optional on scheduler resume, instance lossless-stop and resume-execution; the handler
+        # resolves it (the open epoch, or a refusal carrying the commands that show and retry it) before dispatch.
+        from baton_v12.job_manager import admission_drain
+        self.assertEqual(required[("scheduler", "resume")], [{"--request-id"}])
+        self.assertEqual(set(admission_drain.EPOCH_REQUESTS), {"lossless-stop", "resume-execution", "resume-admissions"})
+        source = inspect.getsource(admission_control.main)
+        self.assertIn("if args.command in admission_drain.EPOCH_REQUESTS:\n                args.epoch = _epoch(args, jobs, paths, stream)", source)
+        self.assertNotIn("resume requires the observed --epoch", source)
 
     def test_thread_actions_other_than_answer_refuse_standing(self):
         from tools import job_thread

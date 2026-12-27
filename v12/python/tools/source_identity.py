@@ -94,12 +94,12 @@ def input_files(repo, path):
     return found
 
 
-def digest_file(path):
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+def digest_file(source):
+    """The sha256 hex digest of one file's bytes -- THE file digest (07O D9: every caller routes here, and the
+    `FileDigestLivesOnce` scan holds it). `source` is a path, or an open descriptor: a descriptor is read from its
+    current offset and left open for its owner to close. `hashlib.file_digest` reads in bounded blocks."""
+    with open(source, "rb", closefd=not isinstance(source, int)) as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
 def _content(full):

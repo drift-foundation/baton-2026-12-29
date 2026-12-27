@@ -629,6 +629,8 @@ REVIEW_OUTPUTS = ("findings", "logs")
 from provider_policy import assignment as _assignment  # noqa: E402
 # 092 M3: THE ASSIGNMENT CONTEXT'S `conversation` MEMBER and its one renderer, shared with the host's context prompt.
 from provider_policy import conversation as _conversation  # noqa: E402
+# Job 0DG: the one recorded form of a child's exit (a signal as 128+N), shared with the host.
+from provider_policy import exit_status as _exit_status  # noqa: E402
 # The launch lanes the host delivers a Job's mail conversation to (`stage_execution.handoff_document_for`).
 CONVERSATION_ROLES = ("implementation", "design", "review")
 PRODUCE_KIND, REVIEW_KIND = _assignment.PRODUCE, _assignment.REVIEW
@@ -2315,8 +2317,9 @@ class ClaudeAgent:
                 with self._activity_lock:
                     if child.poll() is not None and self._invocation is not None:
                         self._invocation["ended_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-                        # Job 086 (D44): how the direct child ended, published only once it has (143 is SIGTERM).
-                        self._invocation["exit_status"] = child.returncode
+                        # Job 086 (D44): how the direct child ended, published only once it has (143 is SIGTERM);
+                        # Job 0DG: a signal ending in the shell's 128+N, never Python's negative -N.
+                        self._invocation["exit_status"] = _exit_status(child.returncode)
             return subprocess.CompletedProcess(argv, child.returncode, stdout, stderr)
 
     # -- the provider turn, for a workload this adapter does not own ---------
@@ -3571,7 +3574,7 @@ class ClaudeAgent:
                 # `verification.txt` carries no child output.
                 raise TaskRefusal(
                     f"the source checkout step {argv[0]!r} failed with "
-                    f"status {answer.returncode}")
+                    f"status {_exit_status(answer.returncode)}")
             expect = step["expect_stdout"]
             if expect is not None \
                     and (answer.stdout or "").strip() != expect:
@@ -3626,7 +3629,7 @@ class ClaudeAgent:
         if answer.returncode not in allow:
             raise TaskRefusal(
                 f"the private line's {what} failed with status "
-                f"{answer.returncode}")
+                f"{_exit_status(answer.returncode)}")
         return answer
 
     def _revision(self, repository, revision, what):
@@ -6502,11 +6505,12 @@ class ClaudeAgent:
                 # already runs beside the reader thread above, and
                 # `preexec_fn` is documented as unsafe in the presence of
                 # threads. See `PROVIDER_UMASK`.
-                return_code = self._run_provider(argv, cwd=cwd, env=env,
+                # Job 0DG: one recorded form of the provider's exit (a signal as 128+N), for every record of it.
+                return_code = _exit_status(self._run_provider(argv, cwd=cwd, env=env,
                                         timeout=seconds, stdout=write_fd,
                                         stderr=complaint.fileno_or_devnull,
                                         umask=umask
-                                        ).returncode
+                                        ).returncode)
             except subprocess.TimeoutExpired:
                 outcome = _Outcome.INTERRUPTED
                 raise
@@ -6615,7 +6619,8 @@ class ClaudeAgent:
                 raise
             else:
                 outcome = _Outcome.COMPLETED
-                return answered.returncode
+                # Job 0DG: a verification's recorded exit, in the one shared form.
+                return _exit_status(answered.returncode)
             finally:
                 self._verification_isolation = "off: isolation not enabled; output withheld"
                 for _name, reader, _offset in readers:
@@ -6672,7 +6677,8 @@ class ClaudeAgent:
             raise
         else:
             outcome = _Outcome.COMPLETED
-            return answered.returncode
+            # Job 0DG: a verification's recorded exit, in the one shared form.
+            return _exit_status(answered.returncode)
         finally:
             if boundary is not None:
                 boundary.close()

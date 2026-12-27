@@ -506,10 +506,11 @@ def _admitted(control, attempt):
     return count
 
 
-def _signal_ended_claude(test):
+def _signal_ended_claude(test, returncode=143):
     """Job 086 (D44): a fresh implementation whose fake Claude provider exits 143
     (SIGTERM) after a partial edit, on the owner-start fixture. Real owners; the
-    provider and engine are this suite's simulations, never a live run."""
+    provider and engine are this suite's simulations, never a live run. Job 0DG:
+    `returncode=-9` is a child SIGKILL ended, as Python reports it."""
     from tests.tools import test_owner_phase_start as owner_tests
     base = providers.SelectedBase
 
@@ -523,7 +524,7 @@ def _signal_ended_claude(test):
             def invoke(argv, **opts):
                 answer = run(argv, **opts)
                 if argv[0] == "claude" and argv != ["claude", "--version"]:
-                    return subprocess.CompletedProcess(argv, 143)
+                    return subprocess.CompletedProcess(argv, returncode)
                 return answer
             return invoke
 
@@ -647,6 +648,75 @@ class ProviderSignalConclusion(unittest.TestCase):
         # 0BB: the held attempt's exits, each the installed command's argv: Start, then cancel this Run.
         self.assertEqual([one["command"].split()[1:3] for one in actions], [["run", "start-phase"], ["job", "cancel"]], actions)
         self.assertIn("provider exited 143 (SIGTERM)", actions[0]["reason"])
+
+    def test_an_owner_start_after_a_provider_sigkill_starts_the_next_attempt(self):
+        """Job 0DG (Drift 01B): the provider was killed (`-9`, SIGKILL); the Run's
+        DECISION offers the owner Start, and the attempt it creates starts rather
+        than failing the Run because a negative exit reached a canonical record."""
+        from baton_v12.job_manager import episodes, status
+        from tools import job_observation
+        case, attempt = _signal_ended_claude(self, returncode=-9)
+        for _ in range(3):
+            sweep(case.job, case.ops, now=fixtures.NOW)
+        from baton_v12.worker_manager import session_continuity
+        failure = model_attribution.provider_failure(case.control, attempt)
+        # One recorded form: the shell's 128+N, in the canonical settled session record too.
+        self.assertEqual(failure["kind"], "provider exited 137 (SIGKILL)")
+        self.assertEqual([one["status"] for one in session_continuity.settled_of(case.control, attempt)["invocations"]], [137])
+        document = status(case.job, case.ops, observed_at=fixtures.NOW)
+        job = document["jobs"][0]
+        view = job_observation.job_view(document, job)
+        actions = job_observation.decision_actions(job, view["phases"])
+        self.assertEqual(actions[0]["command"].split()[1:3], ["run", "start-phase"], actions)
+        chosen = case.select("implementation", "after-sigkill", "Continue after the provider was killed.")
+        successor = chosen["attempt_id"]
+        self.assertNotEqual(successor, attempt)
+        case.reconnect()
+        case.drive(case.job, case.ops, "implementation", "waiting")
+        self.assertEqual(episodes.live_of(case.job, case.JOB_ID + "/implementation")["attempt_id"], successor)
+        stage = status(case.job, case.ops, observed_at=fixtures.NOW)["jobs"][0]["stages"][0]
+        self.assertNotIn("negative", json.dumps(stage))
+        self.assertNotEqual(stage["state"], "failed", stage)
+
+    def test_a_run_failed_by_the_negative_exit_recovers_with_the_offered_start(self):
+        """Job 0DG recovery: a Run that already FAILED this way (attempt 2's preparation refused on the -9;
+        SIMULATED by reading the session ledger as an earlier release did, without the shared form) offers the
+        owner Start in its DECISION; on this release that same exit starts attempt 3."""
+        from baton_v12.job_manager import episodes, status
+        from baton_v12.worker_manager import session_continuity
+        from tools import job_observation
+
+        class Raw:
+            @staticmethod
+            def exit_status(value):
+                return value if type(value) is int else None
+        # An earlier release's worker wrote Python's -9 into its session ledger, and its manager settled it as written.
+        with mock.patch("claude_agent._exit_status", Raw.exit_status), mock.patch.object(session_continuity, "exit_status", Raw.exit_status):
+            case, attempt = _signal_ended_claude(self, returncode=-9)
+            for _ in range(3):
+                sweep(case.job, case.ops, now=fixtures.NOW)
+            failed = case.select("implementation", "after-sigkill", "Continue after the provider was killed.")["attempt_id"]
+            case.reconnect()
+            for _ in range(3):
+                sweep(case.job, case.ops, now=fixtures.NOW)
+        document = status(case.job, case.ops, observed_at=fixtures.NOW)
+        job = document["jobs"][0]
+        self.assertEqual(job["stages"][0]["state"], "exceptional")
+        view = job_observation.job_view(document, job)
+        [action] = job_observation.decision_actions(job, view["phases"])
+        self.assertIn("NON-NEGATIVE", action["reason"])
+        # Two alternatives in one DECISION, each its own command: retry with the owner Start, or cancel the Run.
+        retry, cancel = action["command"].split("; ")
+        self.assertTrue(retry.startswith("run start-phase job-a --instance <instance> --phase implementation --request-id "), retry)
+        self.assertTrue(cancel.startswith("job cancel "), cancel)
+        chosen = case.select("implementation", "recover", "Retry after the upgrade.")["attempt_id"]
+        self.assertNotIn(chosen, (attempt, failed))
+        case.reconnect()
+        case.drive(case.job, case.ops, "implementation", "waiting")
+        self.assertEqual(episodes.live_of(case.job, case.JOB_ID + "/implementation")["attempt_id"], chosen)
+        # The killed writer's partial edit is in attempt 3's workspace: the owner Start keeps the interrupted line's head.
+        workspace = case.mounted(case.ops, "implementation", chosen)["workspace"]
+        self.assertEqual(Path(workspace, "harness.py").read_text(), "print('partial work')\n")
 
     def test_a_cancel_ends_an_unable_ending_that_froze_nothing(self):
         """(1) The field shape (Drift Job 003): the worker answered unable, its

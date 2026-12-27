@@ -1,5 +1,7 @@
 """Shared read-only Work interpretation; no scheduling capability."""
 from . import project_views
+from ..status_words import ABSENT, DEPS, DEPS_CLASSES, prerequisite_line, prerequisites_of  # 04O: the one classification
+from ..status_words import ids_words  # 0D5: the one wording of a reason's ids
 
 SCHEMA = 'baton.v12.work-read/1'
 
@@ -12,6 +14,7 @@ SCHEMA = 'baton.v12.work-read/1'
 SUMMARY_LINES = 3
 SUMMARY_CHARS = 240
 FULL_TEXT = 'job status J'
+
 
 
 def summary(text):
@@ -283,15 +286,19 @@ def view(document, work):
     labels = project_views.labels(dict(document, jobs=document.get('works', [])), dict(work, job_id=work['work_id']))
     state = 'NOMINATED — admission incomplete / join pending' if work.get('job_id') else str(work.get('phase', 'unknown')).upper()
     elsewhere = work.get("status") == "closed" and work.get("outcome") == "satisfied-elsewhere"
+    prerequisites = prerequisites_of(work)["state"]
+    if work.get("status") != "closed" and prerequisites in DEPS_CLASSES:
+        state = DEPS  # 04O: held by an unmet (or unknown) prerequisite, in place of PARKED / NOMINATED
     if elsewhere:
         state = "CLOSED — SATISFIED ELSEWHERE"
+    # 04O review r1 (3): a Job with a current edge says no prerequisite reasoning beside its word -- the Details' one
+    # line (`prerequisite_line`) names the edges and `job prerequisites J` keeps the met/unmet reasoning. A Job with
+    # none reads exactly as before.
     dependencies = work.get('dependency_view')
-    if dependencies is not None and not elsewhere:
+    if dependencies is not None and not elsewhere and prerequisites == ABSENT:
         state += ' — ' + (('prerequisites complete; not nominated' if not work.get('job_id') else 'prerequisites complete') if dependencies['ready'] else dependencies['reason'])
-    elif not elsewhere and work.get('prerequisites', {}).get('edges'):
-        state += ' — prerequisite observation unavailable'
     # 0B2 (owner 2026-12-25): a Job whose Run is a pending creation request says the model's word and its one
-    # sentence (`creation_requests.job_fact`); the request id is in its Details.
+    # sentence (`creation_requests.job_fact`); the request id, and (0D5) the ids its hold names, are in its Details.
     fact = None if elsewhere else work.get('creation_request')
     if fact:
         state = fact['word']
@@ -301,8 +308,10 @@ def view(document, work):
     # fact; the full canonical identity stays beside it on its own line.
     display = work.get('display_id')
     details = ['Job ID: ' + str(display or 'none (written by an earlier producer)'),
-               'Name: ' + str(work.get('display_name')), 'Reason: ' + state + (' — ' + fact['sentence'] if fact else ''),
-               'Prerequisites: ' + str(dependencies or work.get('prerequisites')), 'Authority: ' + work['authority_uuid'], 'Full Job ID: ' + work['work_id'],
+               'Name: ' + str(work.get('display_name')), 'Reason: ' + state + (' — ' + fact['sentence'] + (' (' + ids_words(fact.get('ids')) + ')' if fact.get('ids') else '') if fact else ''),
+               # 04O: one line, only when the Job has edges; history and reasoning stay in `job prerequisites J`.
+               *([line] if (line := prerequisite_line(works_by_id(document), work)) else []),
+               'Authority: ' + work['authority_uuid'], 'Full Job ID: ' + work['work_id'],
                'Project: ' + str((work.get('project_binding') or {}).get('project_id')),
                'Team: ' + str((work.get('project_binding') or {}).get('team_id')),
                'Objective: ' + str(work.get('objective') or 'unknown'),
@@ -397,6 +406,15 @@ def job_projection(document, store, authority, control=None, recovery=None):
     from ..records import read_rows
     recovery_outputs = {one['runtime_attempt_id']: one['output'] for one in read_rows(control._connection, 'attempts',
                         columns=('runtime_attempt_id', 'output'))} if control is not None else {}
+    def retained_head(attempt):
+        # 0CJ: `run recover-answered --head` prints Baton's real retained head, never a placeholder; None when unreadable.
+        try:
+            return failure_analysis.retained_head(control, attempt)
+        except ContractRefusal:
+            return None
+    from . import failure_analysis
+    recovery_heads = {attempt: retained_head(attempt) for attempt, one in recovery_endings.items() if control is not None
+                      and ((one or {}).get('intent') or {}).get('disposition') == 'completed' and not (one or {}).get('settlement')}
     rows, bound = [], set()
     uncertainties = review_uncertainty.items_of(store) if store is not None else []
     for work in document.get('works', []):
@@ -437,6 +455,7 @@ def job_projection(document, store, authority, control=None, recovery=None):
                          acting_run=run_summary(current),
                          recovery_endings={key: value for key, value in recovery_endings.items() if key in own},
                          recovery_outputs={key: value for key, value in recovery_outputs.items() if key in own}, replacement_barrier=barrier,
+                         recovery_heads={key: value for key, value in recovery_heads.items() if key in own and value},
                          # 08Y r1: the Job's own visibility decision, as joined (`join`); never a Run's.
                          archived=bool(work.get('archived')), archive_receipt=work.get('archive_receipt'),
                          credential_recovery={stage['attempt_id']: (recovery or {}).get(stage['attempt_id'], dict(availability='unavailable'))
@@ -448,4 +467,5 @@ def job_projection(document, store, authority, control=None, recovery=None):
                          observed_at=document.get('observed_at')))
     return dict(job_projection=dict(state='available', schema='baton.v12.job-projection/1',
                                     observed_at=document.get('observed_at'), meaning='recorded evidence; no runtime refresh'),
-                job_rows=rows, recovery_endings=recovery_endings, recovery_outputs=recovery_outputs, unbound_runs=[dict(run_summary(run), diagnostic='unbound historical Run') for key, run in runs.items() if key not in bound and not (run.get('host') or {}).get('run')])
+                job_rows=rows, recovery_endings=recovery_endings, recovery_outputs=recovery_outputs,
+                recovery_heads={key: value for key, value in recovery_heads.items() if value}, unbound_runs=[dict(run_summary(run), diagnostic='unbound historical Run') for key, run in runs.items() if key not in bound and not (run.get('host') or {}).get('run')])

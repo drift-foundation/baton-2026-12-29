@@ -8,5 +8,6 @@ Start with the task you want to accomplish. For the working conventions behind t
 - [Take over after an agent stops](take-manual-control.md)
 - [Finish and archive a change](finish-and-archive.md)
 - [Redo work in a new Job](redo-work.md)
+- [Stay in the loop: wait for mail and Job changes](stay-in-the-loop.md)
 
 Extend an existing scenario when a new example follows the same workflow. Add a page here when the operator has a distinct task, and link it from this index.

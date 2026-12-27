@@ -5224,12 +5224,15 @@ class ProviderInvocationTiming(unittest.TestCase):
         import sys
         self.agent._run_provider([sys.executable, "-c", "raise SystemExit(143)"], timeout=12)
         self.assertEqual(self.agent.observed_invocation()["exit_status"], 143)
+        # Job 0DG: a signal ending is published in the shell's 128+N, never Python's negative -N.
         self.agent._run_provider([sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGTERM)"], timeout=12)
-        self.assertEqual(self.agent.observed_invocation()["exit_status"], -15)
+        self.assertEqual(self.agent.observed_invocation()["exit_status"], 143)
+        self.agent._run_provider([sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"], timeout=12)
+        self.assertEqual(self.agent.observed_invocation()["exit_status"], 137)
         with mock.patch.object(subprocess, 'Popen', return_value=self.process(True)), mock.patch.object(os, 'killpg'):
             with self.assertRaises(subprocess.TimeoutExpired):
                 self.agent._run_provider(['fixture-provider'], timeout=12)
-        self.assertEqual(self.agent.observed_invocation()["exit_status"], -9)
+        self.assertEqual(self.agent.observed_invocation()["exit_status"], 137)
 
 
 class ProviderProcessBoundary(unittest.TestCase):

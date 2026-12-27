@@ -795,18 +795,19 @@ class DeploymentDerivation:
         narrowed to the workers some feasible set holds for its slot, so the
         frozen eligible profiles never let reservation pick the sole eligible
         reviewer as producer, with or without a tier map."""
-        from baton_v12.job_manager import cost_tier, scheduler, stage_roles
+        from baton_v12.job_manager import cost_tier, model_catalog, scheduler, stage_roles
         from tools import command_errors
         # 084B2c (review r2 1): which lanes review and which produce is their frozen records' kind, never a lane's
         # spelling; and each worker is shaped as dispatch shapes it (`scheduler.worker_shape`: the provider its
-        # selection runs, which a stage's provider binding names) -- its catalog vendor only words the refusal.
+        # selection runs, which a stage's provider binding names, and 09D the vendor activation freezes for it).
         kinds = {kind: stage_roles.stage_of(records, kind) for kind in lanes}
         reviewers = [one for kind, found in lanes.items() if stage_roles.is_review(kinds[kind]) for one in found]
         if not reviewers:
             return lanes
         producer = next(iter(bound.values()), None)
         candidates, slots = selection_slots(lanes, records)
-        shaped = {one["worker_id"]: scheduler.worker_shape(one) for found in lanes.values() for one in found}
+        catalog = model_catalog.load()
+        shaped = {one["worker_id"]: scheduler.worker_shape(one, catalog) for found in lanes.values() for one in found}
         vendors = {one["worker_id"]: self._provider_of(one) for found in lanes.values() for one in found}
 
         def feasible(diverse):
@@ -861,8 +862,7 @@ class DeploymentDerivation:
         # (`single_worker` resolves the Job's request against them at admit
         # and launch), and `stage_execution.servable_workers` selects only
         # workers whose own bounds hold the Job's request.
-        bounds = [worker_resources.of_worker(one) for one in found]
-        answer["resource_bounds"] = {key: max(bound[key] for bound in bounds) for key in worker_resources.MEMBERS}
+        answer["resource_bounds"] = worker_resources.lane_ceiling([worker_resources.of_worker(one) for one in found])
         return answer
 
     @staticmethod
@@ -1311,12 +1311,12 @@ class ProjectAdmission:
             # refuses; declare one the source holds (its HEAD, or a named commit) instead.
             named = update[:3] + ["--commit", "<commit>"] + update[3:]
             raise SourceBaseHeld(
-                work_dependencies.MET + "the declared base " + revision + " cannot be taken ("
-                + str(exc) + "); declare a base the project source holds",
+                work_dependencies.MET + "the declared base cannot be taken (" + str(exc) + "); declare a base the project source holds",
                 [exits.exit("Declare its HEAD", command_errors.installed_argv(update),
                             "fetches the project's HEAD and makes it the declared base the Run takes"),
                  exits.exit("Declare a commit", command_errors.installed_argv(named),
-                            "fetches that commit and makes it the declared base", ["<commit>"])]) from exc
+                            "fetches that commit and makes it the declared base", ["<commit>"])],
+                ids=[("declared base", revision)]) from exc
 
     def validate_capture(self, capture):
         if capture.get("authority_uuid") != self.authority.authority_uuid:
