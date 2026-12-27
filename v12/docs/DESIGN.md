@@ -5444,6 +5444,25 @@ incoming build qualifies every replacement before publication. An interrupted ch
 can be resumed from the incoming build. New launches use the selected policies;
 historical attempt identities and stage submissions remain inspectable.
 
+**DEPLOY RULE (owner-approved 2026-12-26, Job 0E5; supersedes "settled" above).**
+"Settled" in the paragraph above no longer means every attempt is settled. A deploy
+or upgrade refuses only what the move could lose or duplicate: a live or uncertain
+runtime, or unsettled HOST state (a real workspace, container or host custody), each
+with its exit. An attempt that holds only records, because it was never prepared on
+the host (no recorded completed host preparation, no runtime, no container), moves
+with the store as it is. Examples are a retry whose preparation failed and a
+cancelled correction round that was never prepared. The refusal and the deploy's
+output list such an attempt as "carried, settled by the new runtime at first start".
+One classifier decides this from durable facts. It reads the blockers the installed
+runtime publishes, including an installed runtime from before this change. At the first start of
+the new runtime, with the stop epoch still open and before execution resumes, the new
+runtime settles each carried attempt with its OWN code: the owner never-started
+settlement (`run settle-attempt`), the same act the owner would run. This keeps the
+Run's earlier retained edit and prints one line per attempt it settled. It is
+idempotent across restarts. An attempt it cannot settle stays a visible held attempt
+with its exit and is never dropped. No old release's settlement defect may block the
+upgrade out of it. A new bundle still never drives an old instance (`instance.verify`).
+
 **Instance location (owner 2026-12-12, 2026-12-15, 2026-12-17; Job 061).** An
 instance is named by the project it serves and is installed directly at
 `~/baton-instances/<project>/instance`, with its snapshots beside it at

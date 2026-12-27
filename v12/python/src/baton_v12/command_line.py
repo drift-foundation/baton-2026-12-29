@@ -12,6 +12,7 @@ any other: quoted, so a shell never reads it as a redirection.
 `text`.
 """
 import contextvars
+import os
 import re
 import shlex
 import sys
@@ -29,12 +30,76 @@ def executable(bundled=None):
     """The installed command a reader pastes: the running bundle itself when frozen, so a release user holding no
     checkout runs it as printed; from source, the installed command's name. `bundled` is the tools layer's own
     answer to `frozen` (`tools.stack_command.frozen`, which delegates here), passed so that one decision holds."""
-    return sys.executable if (frozen() if bundled is None else bundled) else COMMAND
+    return as_invoked(sys.executable) if (frozen() if bundled is None else bundled) else COMMAND
+
+
+def as_invoked(real):
+    """0DP (owner 2026-12-26): the path the operator ran this program by (`sys.argv[0]`, found on PATH when bare) when
+    it is the file REAL, absolute but its links kept; else REAL. A project name is a link repointed at each move to a
+    new release directory, so a printed command naming the link still runs after the move."""
+    import shutil
+    given = sys.argv[0] if sys.argv and sys.argv[0] else None
+    found = given if given is None or os.sep in given else shutil.which(given)
+    if found and os.path.realpath(found) == os.path.realpath(real):
+        return _absolute(found)
+    return real
+
+
+def _absolute(path):
+    """PATH made absolute against the working directory WITHOUT collapsing `..` (review r2 EDGE: after a link, `..` is
+    the kernel's to resolve; `abspath` could print a path that does not exist)."""
+    return path if os.path.isabs(path) else os.path.join(os.getcwd(), path)
+
+
+def _shown_selector():
+    """0DP: (resolved path, path to print) of this invocation's selector (`SELECTED`, as the operator gave it) when it
+    was reached through a link; else None. Reads resolve the selector (`tools.stack_command.selected`); only what is
+    printed keeps the link."""
+    held = SELECTED.get()
+    if not held or placeholder(held):
+        return None
+    real, shown = os.path.realpath(held), _absolute(held)
+    return (real, shown) if real != shown and os.path.realpath(shown) == real else None
+
+
+def shown_path(path):
+    """0DP: PATH as printed -- this invocation's selector, or a path inside its instance directory (the installed
+    command), spelled through the link the operator reached it by (`_shown_selector`); any other PATH unchanged."""
+    linked = _shown_selector()
+    if linked is None or path is None:
+        return path
+    real, shown = linked
+    text, real_dir, shown_dir = str(path), os.path.dirname(real), os.path.dirname(shown)
+    if text == real:
+        return shown
+    # J12: idempotent. A path already under a linked SHOWN_DIR is already spelled through the link (a resolved path
+    # holds no link), even when that link lies inside REAL_DIR itself; it is never prefixed again.
+    if shown_dir != real_dir and (text == shown or text.startswith(shown_dir + os.sep)):
+        return path
+    if text.startswith(real_dir + os.sep) and os.path.realpath(shown_dir) == real_dir:
+        return shown_dir + text[len(real_dir):]
+    return path
+
+
+SELECTOR_FLAG = "--instance"
+
+
+def printed(command, words):
+    """0DP: THE argv a reader is shown of COMMAND (an executable) with WORDS: the executable and the `--instance`
+    operand (alone or attached) by `shown_path`, never another operand (a message naming the path stays as written)."""
+    words = [str(word) for word in words]
+    for at, word in enumerate(words):
+        name, joined, value = word.partition("=")
+        if at and words[at - 1] == SELECTOR_FLAG:
+            words[at] = str(shown_path(word))
+        elif joined and name == SELECTOR_FLAG:
+            words[at] = name + joined + str(shown_path(value))
+    return [str(shown_path(str(command))), *words]
 
 
 def argv(words, bundled=None):
-    """The argv of the installed command with these exact words."""
-    return [executable(bundled), *[str(word) for word in words]]
+    """The argv of the installed command with these exact words (`printed`)."""
+    return printed(executable(bundled), words)
 
 
 def text(words, bundled=None):
@@ -61,7 +126,7 @@ def named(argv, fill=None):
     """THE ONE rendering of a command named INSIDE prose: its line in backticks, after the template label when it has
     words to fill (`fill`, default: its own `<placeholder>` words) -- never said to run as shown when it does not."""
     fill = fill_of(argv) if fill is None else list(fill)
-    return (template_label(fill) if fill else "") + "`" + shlex.join([str(word) for word in argv]) + "`"
+    return (template_label(fill) if fill else "") + "`" + shlex.join(shown_argv([str(word) for word in argv])) + "`"
 
 
 # 08Z: the printed command line of an exit, here in `src/` so the one exits renderer (`baton_v12.exits.lines`) that the
@@ -96,7 +161,17 @@ def is_argv(value):
 def argv_text(argv):
     """R144: THE ONE printed line of an exit's argv (`shlex.join`, then `verbatim`), or None when it is not an argv
     or not one printable line."""
-    return verbatim(shlex.join(argv)) if is_argv(argv) else None
+    return verbatim(shlex.join(shown_argv(argv))) if is_argv(argv) else None
+
+
+def shown_argv(argv):
+    """0DP review r2: a PREBUILT argv as printed (`printed`: its executable and `--instance` through the link the operator
+    gave), so every exit and every command named in prose keeps the typed selector, whoever built the argv. Review r4
+    (owner rule): an argv an owner built on the bare name (`COMMAND`) names the installed command as invoked
+    (`executable`), never a name resting on PATH."""
+    if not argv:
+        return argv
+    return printed(executable() if argv[0] == COMMAND else argv[0], argv[1:])
 
 
 def command_text(command):
@@ -183,7 +258,7 @@ def filled(words, **operands):
 
 def own(words, command):
     """The printed line of `command` (an instance's own installed executable, by path) with these exact words."""
-    return shlex.join([str(command), *[str(word) for word in words]])
+    return shlex.join(printed(command, words))
 
 
 def fresh_request_id():

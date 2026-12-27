@@ -205,6 +205,10 @@ class Authority:
         from . import nomination
         return nomination.withdraw_work_job(self._core, owner, **operands)
 
+    def work_job_withdrawal(self, job_id):
+        from . import nomination
+        return nomination.withdrawal(self._core, job_id)
+
     def add_prerequisite(self, owner, **operands):
         from . import prerequisites
         return prerequisites.add(self._core, owner, **operands)

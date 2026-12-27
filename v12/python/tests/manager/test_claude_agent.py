@@ -934,8 +934,8 @@ class TheProviderArgvAndEnvironmentAreClosed(AdapterCase):
         argv, _options = self.spoken()
         self.assertEqual(argv[:-1], ["claude", "--print",
                                      "--dangerously-skip-permissions",
-                                     "--output-format", "json"])
-        self.assertEqual(len(argv), 6)
+                                     "--output-format", "stream-json", "--verbose"])
+        self.assertEqual(len(argv), 7)   # 0DF: stream-json, which --print takes only with --verbose
 
     def test_the_inner_permission_policy_is_bypassed_and_not_re_spelled(self):
         """W64268's negative half.
@@ -1301,7 +1301,8 @@ class TheStructuredRecordIsMappedAndNeverPublished(AdapterCase):
 
     def document(self, reason, **members):
         """The structured record, with the marker in every other part."""
-        body = {"terminal_reason": reason,
+        # 0DF: a `result` record, as the CLI's terminal line is typed (the stream's other lines are not records).
+        body = {"type": "result", "terminal_reason": reason,
                 "is_error": True,
                 "duration_api_ms": 0,
                 "result": self.MARKER,
@@ -1463,8 +1464,9 @@ class TheStructuredRecordIsMappedAndNeverPublished(AdapterCase):
         several times `MAX_PROVIDER_RECORD`, the turn still completes, and the
         retained record is measured directly at the seam.
         """
-        flood = self.MARKER * ((claude_agent.MAX_PROVIDER_RECORD * 3)
-                               // len(self.MARKER))
+        # 0DF: a terminal record that floods (the stream's other lines go to `provider.stream`, never to memory).
+        flood = self.document("api_error", flood=self.MARKER * ((claude_agent.MAX_PROVIDER_RECORD * 3)
+                                                                // len(self.MARKER)))
         self.assertGreater(len(flood), claude_agent.MAX_PROVIDER_RECORD * 2)
         agent = ClaudeAgent(run=self.speaking(says=flood, status=1, chunks=16),
                             home=self.scratch)

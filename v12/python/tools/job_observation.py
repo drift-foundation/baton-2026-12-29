@@ -18,6 +18,7 @@ from baton_v12.status_words import HANDOVER_DEFERRAL, INTEGRATE, MARK_DONE, canc
 from baton_v12.status_words import ABSENT, DEPS, DEPS_CLASSES, needs_text, prerequisite_line, prerequisites_of  # 04O: the one classification
 from baton_v12.status_words import ids_words  # 0D5: the one wording of a reason's ids
 from baton_v12.status_words import CONTENT_REFUSAL, LAUNCH_LOGS, RAW_ERROR, attempt_logs, RAW_ERROR_LABEL, reassign_worker  # 0BU
+from baton_v12.status_words import set_resources  # 0DF: a memory-limit kill's raise
 
 UNKNOWN = "unknown"
 TERMINAL_STATES = ("changes-requested", "completed", "exceptional", "cancelled")
@@ -640,6 +641,9 @@ def decision_actions(job, phases):
             # Work 030: nothing ran, so the owner either answers (the same line
             # retries from its last frozen checkpoint) or cancels the Job.
             # 08Z (owner, round 5): the refusal sentence stays with the commands it promises -- its phase's own.
+            if unstarted_custody(stage):
+                # 0E5 (no dead ends): Start is fenced under an open stop; its custody is settled now, Start after.
+                exited(identity, refused + "; " + SETTLE_UNSTARTED, owner_act_exits(dict(exits=[settle_exit(stage, job, SETTLE_UNSTARTED)])), own=True)
             add(identity, refused + "; correct the cause, then answer to retry from the line's checkpoint, or cancel the Run",
                 "run start-phase" + common + " --phase " + kind + " --request-id <stable-operation-id> --body <answer>"
                 + "; " + cancel, own=True)
@@ -729,13 +733,20 @@ def _leftover(one):
     return said(what[0].upper() + what[1:], ref("attempt", one.get("attempt_id")), " still holds ", said_join(", ", holds))
 
 
-def cleanup_facts(job):
-    """Per leftover: what it holds, then each supported command that clears it, verbatim (a command is its own fact)."""
-    facts = []
+def cleanup_actions(job):
+    """0E5 (review r2 C-c): THE owed actions of a cancelled Run's leftovers -- per leftover, what it holds, then each
+    supported command that clears it (`exit_actions`, its own phase's) -- the commands "run the commands shown for
+    each" promises: `owed_actions` (`job status`, `job decisions`) and `cleanup_facts` (Details) read them."""
+    found = []
     for one in cleanup_leftovers(job):
-        facts.append("Cleanup needs attention: " + reason_text(_leftover(one)))
-        facts.extend(exit_facts(shown_exits(one.get("exits"))))
-    return facts
+        found += exit_actions(_status_text(one.get("stage_id") or "cleanup"), "Cleanup needs attention: " + reason_text(_leftover(one)),
+                              _exits.shaped(one.get("exits")), own=True, stage=one.get("stage_id"))
+    return found
+
+
+def cleanup_facts(job):
+    """Per leftover: what it holds, then each supported command that clears it, verbatim (`cleanup_actions`)."""
+    return action_facts(cleanup_actions(job))
 
 
 # 0D5 (owner 2026-12-26): A REASON CARRIES ITS PARTS SEPARATELY -- its sentence, its command(s) and the ids it refers
@@ -2184,6 +2195,10 @@ def _retired_cancelled_hold(stage, job):
             and _declared_fact(declaration, "disposition") == "unable")
 
 
+# 0E5: what an owner hold says when it offers settle-attempt beside Start (`_hold_route`).
+SETTLE_KEEPS = "; or owner settle-attempt settles it now and keeps its retained work for a later start-phase"
+
+
 def _hold_action(stage, job=None):
     """Name supported owner operations without treating settlement as acceptance (`_hold_route`'s sentence)."""
     return _hold_route(stage, job)[0]
@@ -2196,6 +2211,9 @@ def _hold_route(stage, job=None):
     # A recovery-required allocation is not settled by Start (`owner_phase_start` refuses it): not stopped for it.
     stopped = (_mapping(stage.get("runtime")).get("execution_runtime") in ("quiescent", "destroyed")
                and _mapping(stage.get("allocation")).get("allocation_state") != "recovery-required")
+    # 0E5 (no dead ends): an ended, stopped attempt whose custody is unsettled is offered settle-attempt too -- it keeps
+    # the retained work for a later Start, and a deploy or upgrade needs it settled before the runtime moves.
+    settle = ("settle",) if stopped and pending_decision_settlement(stage) else ()
     if _acceptable_hold(stage, job):
         # 02P: name only the action this state accepts; nothing it would refuse.
         return ("owner settle-attempt --accept-unconfirmed-attribution accepts this result with the requested model "
@@ -2205,7 +2223,8 @@ def _hold_route(stage, job=None):
         # launches re-seeds ONLY the retained home's credential leaf from the
         # current configured source (00H), keeping conversation state.
         return (("credential fault, not acceptable work; re-login the configured provider source on the host if it is stale, "
-                 "then owner start-phase settles the stopped runtime, re-seeds the retained provider credential from the current source and retries the phase"), ("start",)) if stopped else (
+                 "then owner start-phase settles the stopped runtime, re-seeds the retained provider credential from the current source and retries the phase"
+                 + SETTLE_KEEPS * bool(settle)), (*settle, "start")) if stopped else (
                 "credential fault, not acceptable work; the runtime has not stopped, so it is not settled or re-seeded yet", ())
     if _mapping(stage.get("runtime")).get("provider_failure") == CONTENT_REFUSAL:
         # 0BU: the provider refused the content; the same provider would refuse it again. Settle, then run the phase on
@@ -2213,13 +2232,20 @@ def _hold_route(stage, job=None):
         provider = _mapping(_mapping(stage.get("runtime")).get("provider_failure_detail")).get("provider")
         other = "a provider other than " + _status_text(provider) if type(provider) is str and provider else "another provider"
         # Review r1: an attempt whose custody is already settled (allocation released, cleanup done) is not settled again.
-        settle = ("settle",) if pending_decision_settlement(stage) else ()
         return (("the provider refused the content, not acceptable work; " + ("settle this attempt, then " if settle else "")
                  + "start the phase on " + other + " (start-phase --provider) or reassign it to another eligible worker",
                  (*settle, "start-provider", "reassign")) if stopped
                 else ("the provider refused the content, not acceptable work; the runtime has not stopped, so it is not settled yet", ()))
+    if type(_mapping(_mapping(stage.get("runtime")).get("provider_failure_detail")).get("memory_limit")) is int:
+        # 0DF: Docker killed the provider at the container memory limit; the same limit would kill it again.
+        return (("killed by the container memory limit, not acceptable work; raise this phase's memory (job set-resources "
+                 "--memory, for its next attempt), then owner start-phase settles the stopped runtime and retries the phase",
+                 ("raise-memory", "start")) if stopped
+                else ("killed by the container memory limit, not acceptable work; the runtime has not stopped, so it is not "
+                      "settled yet; raise this phase's memory (job set-resources --memory) before it is retried", ("raise-memory",)))
     if _mapping(stage.get("runtime")).get("provider_failure"):
-        return (("not acceptable work; owner start-phase settles the stopped runtime as non-work and retries the phase", ("start",)) if stopped
+        return (("not acceptable work; owner start-phase settles the stopped runtime as non-work and retries the phase"
+                 + SETTLE_KEEPS * bool(settle), (*settle, "start")) if stopped
                 else ("not acceptable work; the runtime has not stopped, so it is not settled yet", ()))
     declaration = _mapping(_diagnostic(stage, stage.get("attempt_id")).get("worker_declaration"))
     if _declared_fact(declaration, "disposition") != "unable":
@@ -2362,8 +2388,7 @@ def act_exits(stage, job, steps, *, instance="<instance>"):
     job_id = _operand(run_work_id(job) or "<job>")
 
     def settle(text, *flags):
-        found.append(("Settle", ["run", "settle-attempt", *common, "--attempt", _operand(stage.get("attempt_id")),
-                                 "--request-id", "<stable-operation-id>", *flags], text))
+        found.append(settle_exit(stage, job, text, *flags, instance=instance))
     for step in steps:
         if step == "recover":
             found.append(_preview_exit(stage, job, instance))
@@ -2388,6 +2413,12 @@ def act_exits(stage, job, steps, *, instance="<instance>"):
             if not cancelling:
                 found.append(("Start", ["run", "start-phase", *common, "--request-id", "<stable-operation-id>", "--provider", "<other-provider>"],
                               "start the phase on another eligible provider"))
+        elif step == "raise-memory":
+            # 0DF: the phase's memory for its next attempt (`job set-resources`, refused while an attempt of it runs).
+            if not cancelling:
+                found.append(("Raise memory", set_resources(job_id, instance, memory=[_operand(stage.get("kind")) + "=<size>"], run=run,
+                                                            request="<stable-operation-id>"),
+                              "raise this phase's memory above " + _caps_memory(stage) + " for its next attempt"))
         elif step == "reassign":
             # 0BU: or move the phase's role to another eligible worker (`run reassign-worker`, `--role` the stage key as
             # `scheduler._reassign_fix` prints it), then start it.
@@ -2402,6 +2433,35 @@ def act_exits(stage, job, steps, *, instance="<instance>"):
     if not cancelling:
         found.append(("Cancel", cancel_run(job_id, run, instance, reason="<reason>"), "cancel this Run"))
     return found
+
+
+def _caps_memory(stage):
+    """0DF: the container memory limit Docker killed STAGE's provider at, in an owner's words."""
+    from baton_v12.worker_caps import memory_text
+    size = _mapping(_mapping(stage.get("runtime")).get("provider_failure_detail")).get("memory_limit")
+    return memory_text(size) if type(size) is int and size > 0 else "the current limit"
+
+
+def settle_exit(stage, job, text, *flags, instance="<instance>"):
+    """0BB, 0E5: THE `Settle` owner exit of STAGE's current attempt, `(label, words, text)` (`act_exits`' shape):
+    `run settle-attempt R --instance I --phase P --attempt A --request-id <stable-operation-id>`, then FLAGS."""
+    return ("Settle", ["run", "settle-attempt", _operand(job.get("job_id", "unknown")), "--instance", instance, "--phase",
+                       _phase_operand(stage, job), "--attempt", _operand(stage.get("attempt_id")), "--request-id",
+                       "<stable-operation-id>", *flags], text)
+
+
+def unstarted_custody(stage):
+    """0E5: whether STAGE's current attempt never started (no runtime, not-started or fenced before start) and its
+    pre-launch custody (offer, assignment, cleanup) is still pending: `run settle-attempt` settles it, under an open
+    stop too, keeping the Run's line for a later Start."""
+    runtime = _mapping(stage.get("runtime"))
+    return (bool(stage.get("attempt_id")) and runtime.get("runtime_id") is None and runtime.get("cleanup") == "pending"
+            and runtime.get("execution_runtime") in ("not-started", "cancel-requested"))
+
+
+# 0E5: what a never-started attempt's settle exit says.
+SETTLE_UNSTARTED = ("nothing ran; settle this attempt's pre-launch custody now (works under an open stop), keeping the "
+                    "Run's line for a later start-phase")
 
 
 def _preview_exit(stage, job, instance):
@@ -4758,8 +4818,12 @@ def phase_views(document, job, *, fault_sentence=WORKER_FAULT_SENTENCE):
 
 def owed_actions(document, job):
     """0BB: every owner decision the Run JOB in a status DOCUMENT owes -- THE classifier (`decision_actions`) over its
-    phases, what status, the TUI and the monitor show; [] when nothing waits on the owner. `job decisions` reads it."""
-    return decision_actions(job, phase_views(document, job))
+    phases, what status, the TUI and the monitor show; [] when nothing waits on the owner. `job decisions` reads it.
+    0E5 (review r2 C-c): then each leftover's exits of a cancelled Run whose cleanup needs attention
+    (`cleanup_actions`, the facts `job_view` shows where detail opens), so the commands "run the commands shown for
+    each" promises are printed by `job status` and `job decisions` too; they never make the Run's word a DECISION."""
+    actions = decision_actions(job, phase_views(document, job))
+    return actions + [one for one in cleanup_actions(job) if one not in actions]
 
 
 def job_view(document, job, *, labels=None, fault_sentence=WORKER_FAULT_SENTENCE, row=None):

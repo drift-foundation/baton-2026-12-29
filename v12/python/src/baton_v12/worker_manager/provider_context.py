@@ -32,7 +32,7 @@ SERVING_RECEIPT_SCHEMA = "baton.provider-context-receipt/3"
 INVOCATION_KIND = "provider-context.invocation"
 DELIVERY_SCHEMA = "baton.provider-context-delivery/1"
 DELIVERY_MEMBERS = ("schema", "context_id", "use_id", "invocation_id", "attempt_id", "generation", "generation_digest", "mode", "conversation_id", "profile_digest", "delivery_digest", "invocation_binding_digest", "task_digest", "prompt_digest", "argv_digest", "cli_build", "model", "reported_model", "argv_policy_digest", "environment_policy_digest")
-ARGV_POLICY = {"program": "claude", "arguments": ["--print", "--dangerously-skip-permissions", "--output-format", "json"], "open": "--session-id", "restore": "--resume"}
+from ..provider_policy import CLAUDE_ARGV_POLICY as ARGV_POLICY  # noqa: E402  0DF: the one Claude argv policy
 ENVIRONMENT_POLICY = {"cwd": "/output", "home": "/run/baton/context/home", "keys": ["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "HOME", "PATH", "PYTHONPYCACHEPREFIX", "TMPDIR", "XDG_CACHE_HOME"], "ephemera": "fresh-per-child", "fixed": {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"}}
 REASONS = frozenset(("runtime-unknown", "invocation-unknown", "receipt-invalid", "custody-invalid", "generation-damaged", "retired"))
 _ACTION_KEYS = {

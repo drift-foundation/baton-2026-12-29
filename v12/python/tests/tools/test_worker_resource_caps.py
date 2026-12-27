@@ -360,15 +360,18 @@ class ResourceCaps(fixtures.JobManagerCase):
         self.assertEqual(raised["command"][1:], ["pool", "set-resources", "<worker-id>", "--cpus", "2", "--instance", "/i/instance.json"])
         [both, _] = job_words.caps_exits(need, "/i/instance.json", lane=[{"cpu_millis": 1000, "memory_bytes": 4 * 1024**3}])
         self.assertEqual(both["command"][4:8], ["--cpus", "2", "--memory", str(10 * 1024**3)])
-        # Two real workers, each short in one member: the exit raises one of them and shows ITS caps, never the
-        # lane's 4 CPUs / 16 GiB, which no worker has.
-        lane = [{"cpu_millis": 1000, "memory_bytes": 16 * 1024**3}, {"cpu_millis": 4000, "memory_bytes": 4 * 1024**3}]
+        # Two real workers, each short in one member (0DQ: equally close): one raise per worker, each by its worker id
+        # with ITS caps, never the lane's 4 CPUs / 16 GiB, which no worker has.
+        lane = [dict(worker_id="w-a", cpu_millis=1000, memory_bytes=16 * 1024**3), dict(worker_id="w-b", cpu_millis=4000, memory_bytes=4 * 1024**3)]
         with self.assertRaises(ContractRefusal) as refused:
             creation.fit_one_worker({"implementation": lane}, {"implementation": need}, selector="/i/instance.json")
-        [raised, _] = refused.exception.exits
-        self.assertEqual(raised["command"][4:6], ["--cpus", "2"])
-        self.assertIn("now at 1 CPU, 16 GiB", raised["text"])
-        self.assertNotIn("4 CPUs, 16 GiB", raised["text"])
+        [first, second, lower] = refused.exception.exits
+        self.assertEqual([one["label"] for one in refused.exception.exits], ["raise", "raise", "lower"])
+        self.assertEqual(first["command"][1:6], ["pool", "set-resources", "w-a", "--cpus", "2"])
+        self.assertEqual(second["command"][1:6], ["pool", "set-resources", "w-b", "--memory", str(10 * 1024**3)])
+        self.assertIn("raise worker w-a's short caps (now at 1 CPU, 16 GiB)", first["text"])
+        self.assertIn("or raise worker w-b's short caps (now at 4 CPUs, 4 GiB)", second["text"])
+        self.assertNotIn("4 CPUs, 16 GiB", first["text"] + second["text"])
         # A lane ceiling (a stage's `resource_bounds`) is no worker: the raise names only what is above it, no caps claimed.
         with self.assertRaises(ContractRefusal) as ceiling:
             worker_resources.resolve(need, {"cpu_millis": 4000, "memory_bytes": 4 * 1024**3})

@@ -657,9 +657,13 @@ class TheRequestWhileServing(InstalledCancellation):
         headline, reason = job_observation._job_headline(job, [])
         self.assertEqual(headline, "CANCELLED -- cleanup needs attention")
         facts = job_observation.cleanup_facts(job)
+        # 0E5 (review r2 C-c): "run the commands shown for each" -- each leftover's exit is an owed action, so `job
+        # status` (`job_status.run_words`), `job decisions`, the TUI and the monitor show its command.
+        owed = [one.get("argv") for one in job_observation.owed_actions({"jobs": [job]}, job)]
         for one in exits:
             if one["command"] is not None:
                 self.assertIn(job_observation.COMMAND_FACT + shlex.join(one["command"]), facts)
+                self.assertIn(one["command"], owed)
         return status, exits
 
     def finished_by_the_printed_commands(self):

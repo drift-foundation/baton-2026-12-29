@@ -301,6 +301,8 @@ class ExportedSurface(unittest.TestCase):
                     "reserve_work_job", "activate_work_job",
                     # 0CW: the owner's withdrawal of a reserved first Run that never started.
                     "withdraw_work_job",
+                    # 0E7: its receipt, read by the Job manager's prerequisite refresh (a withdrawn Run owns no Work).
+                    "work_job_withdrawal",
                     "work_selection", "work_snapshot", "job_runs",
                     # The stable compact operator-facing Work ID. `resolve_work`
                     # translates an operator's spelling -- compact or full --

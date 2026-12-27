@@ -345,7 +345,6 @@ def _installed(taken):
 def _no_owner(selector, job):
     """05O review R2/R3: a missing owner is an owner decision, not a scripted
     fix; an unreadable configuration is said as itself."""
-    import shlex
     from tools import instance
 
     places = instance.layout(selector["destination"])
@@ -355,8 +354,8 @@ def _no_owner(selector, job):
             "no owner is configured for this instance (" + places["install_inputs"] + " names no "
             "owner_participant), and no supported command sets one from here")
     return (said + "; configuring an owner is an owner decision, see " + RECONFIGURING
-            + ". Read this Job's labels meanwhile with `"
-            + shlex.join([places["command"], "job", "labels", job, "--instance", selector["path"]]) + "`")
+            + ". Read this Job's labels meanwhile with "
+            + command_errors.named([places["command"], "job", "labels", job, "--instance", selector["path"]]))
 
 
 def _grant_fix(authority, taken, verb, wanted):

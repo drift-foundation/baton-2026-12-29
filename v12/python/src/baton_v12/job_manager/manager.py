@@ -1245,16 +1245,12 @@ def _control(store, operations, now):
     controls = job_control.controls_of(store)
     if not controls:
         return acted
-    # 02T: THE WATERMARK ADVANCE IS ACCOUNTED AS BENIGN for the snapshot
-    # cache. It moves on every tick whose instant moved and changes no fact a
-    # snapshot derives: evaluation reads the LATER of `now` and the watermark,
-    # and on the connection that just wrote it `now` IS the later one. Only
-    # this exact row delta is discounted; every other write still invalidates.
-    before = store._connection.total_changes
+    # 02T/0E3: THE WATERMARK ADVANCE MOVES NO STORE WATERMARK (the facts mark,
+    # `store.FACTS_KEY`). It moves on every tick whose instant moved and
+    # changes no fact a snapshot derives: evaluation reads the LATER of `now`
+    # and the watermark, and on the connection that just wrote it `now` IS
+    # the later one.
     job_control.observe(store, now)
-    from . import projection_cache
-    projection_cache.note_benign_changes(
-        store, store._connection.total_changes - before)
     held = projection.stage_states(store, operations)
     over = {}
     for entry in held.values():
@@ -1731,8 +1727,9 @@ class SweepGate:
     leases, expiry, retries) are reached by the bounded fallback: a FULL tick
     (sweep and reclaim) whenever waiting one more `interval` would leave more
     than `ceiling` seconds since the last one, measured on `monotonic`, so
-    early wakes and the entry sweeps they cause (`swept(full=False)`) cannot
-    postpone the reclaim pass. Fails toward sweeping.
+    early wakes and the entry sweeps they cause cannot postpone the reclaim
+    pass (an entry whose fallback is due is itself the full tick, 0DS); the
+    ceiling is asked before and after the engine probe. Fails toward sweeping.
     """
 
     def __init__(self, marks, *, engine=None, live=None, ceiling, interval, monotonic=None):
@@ -1741,6 +1738,7 @@ class SweepGate:
         self._ceiling, self._interval = ceiling, interval
         self._monotonic = time.monotonic if monotonic is None else monotonic
         self._full, self._seen = self._monotonic(), None
+        self._began = self._full
         self._before = (None, None, None)
 
     def _digest(self):
@@ -1753,15 +1751,24 @@ class SweepGate:
         """The last digest this gate read, compared against what a sweep leaves."""
         return None if self._seen is None else self._seen[1]
 
+    def fallback_due(self, entry=False):
+        """Whether waiting one more `interval` would leave more than `ceiling`
+        seconds since the last full tick began (elapsed time, whatever woke the
+        loop). 0DS r1: an ENTRY's next chance is further off -- its own
+        `swept` asks the engine (up to one tick) before the wait -- so it
+        counts one more interval."""
+        return self._monotonic() - self._full + self._interval * (2 if entry else 1) > self._ceiling
+
     def due(self):
         """Whether this tick sweeps; a skipped tick reads only the marks and the digest."""
         marks = self._marks()
-        if self._seen is None or marks is None or marks != self._seen[0] \
-                or self._monotonic() - self._full + self._interval > self._ceiling:
+        if self._seen is None or marks is None or marks != self._seen[0] or self.fallback_due():
             self.begin(marks)
             return True
         digest = self._digest()
-        if digest is None or digest != self._seen[1] or self._marks() != marks:
+        # 0DS: the ceiling is asked again AFTER the probe: a slow unchanged engine
+        # answer (bounded by one tick) must not carry a due fallback past it.
+        if digest is None or digest != self._seen[1] or self._marks() != marks or self.fallback_due():
             self.begin(marks, digest)
             return True
         return False
@@ -1769,6 +1776,7 @@ class SweepGate:
     def begin(self, marks=None, digest=None):
         """Record the state a sweep starts from (an entry sweep, too). Without
         a digest read now, the last known one is what the sweep's end is compared with."""
+        self._began = self._monotonic()   # a full tick's ceiling counts from its decision
         self._before = (self._marks() if marks is None else marks,
                         self._known() if digest is None else digest, self._count())
 
@@ -1779,12 +1787,17 @@ class SweepGate:
         marks, live = self._marks(), self._count()
         before, digest = self._before, None
         moved = marks is None or live is None or (marks, live) != (before[0], before[2])
+        # 0DS r2: A PROBE THAT COULD CARRY THE NEXT DECISION PAST THE CEILING IS
+        # NOT ASKED. The engine answers within one tick and the wait is one
+        # more, so when both would pass it, the next tick sweeps unasked.
+        if not moved and self._monotonic() - (self._began if full else self._full) + 2 * self._interval > self._ceiling:
+            moved = True
         if not moved:
             digest = self._digest()
             moved = digest is None or (before[1] is not None and digest != before[1]) or self._marks() != marks
         self._seen = None if moved else (marks, digest)
         if full:
-            self._full = self._monotonic()
+            self._full = self._began
 
 
 def serve(store, operations, *, clock, sleep, should_continue,
@@ -1825,7 +1838,14 @@ def serve(store, operations, *, clock, sleep, should_continue,
     report = (reconcile(store, operations, now=clock()) if reconcile_first
               else sweep(store, operations, now=clock()))
     if gate is not None:
-        gate.swept(full=False)   # no reclaim ran: the fallback count goes on
+        # 0DS: AN ENTRY WHOSE FALLBACK IS DUE IS THE FULL TICK. A wait ended
+        # early every time (mail, requests) never reaches the tick below, so
+        # the reclaim pass runs here on elapsed time; otherwise no reclaim ran
+        # and the fallback count goes on.
+        full = gate.fallback_due(entry=True)
+        if full:
+            report = _reclaimed(report, reclaim, clock)
+        gate.swept(full=full)
     while should_continue():
         sleep(interval)
         # 0DR: A TICK WITH NOTHING THAT COULD HAVE CHANGED SWEEPS NOTHING
@@ -1852,12 +1872,16 @@ def serve(store, operations, *, clock, sleep, should_continue,
             # A held-or-refused outcome is the actionable part of an expiry tick --
             # which resources are still held and why -- and dropping it left an
             # operator with a sweep report that said nothing about expiry at all.
-            reclaimed = reclaim(now=clock())
-            if reclaimed is not None:
-                report = dict(report, reclaimed=reclaimed)
+            report = _reclaimed(report, reclaim, clock)
         if gate is not None:
             gate.swept()
     return report
+
+
+def _reclaimed(report, reclaim, clock):
+    """The sweep's report with the reclaim pass's own answer, when one ran."""
+    reclaimed = None if reclaim is None else reclaim(now=clock())
+    return report if reclaimed is None else dict(report, reclaimed=reclaimed)
 
 
 def _proved(operations, canonical_id, stage, job):
@@ -1909,6 +1933,9 @@ def _delegate(store, operations, owed, stage, job):
             # A DURABLE one did commit a journal row, so the act is settled
             # and the row below is what settles it here too.
             deferred = _deferred_reason(refusal)
+            # 0E7: a refused admit's exits are journalled as data, as every other refused owed act's are, so status
+            # prints its commands (`projection._deferral_exits`); one with none keeps the canonical identity.
+            journalled = _journal_exits(store, owed, refusal)
         else:
             deferred = None
         record = _proved(operations, canonical_id, stage, job)
@@ -1927,7 +1954,7 @@ def _delegate(store, operations, owed, stage, job):
                 # comment, and `projection._deferral`, which carries it beside
                 # the stage state without being allowed to decide one.
                 deferred = dict(deferred,
-                                **_noted(_defer(store, owed, deferred, operation_id=canonical_id)))
+                                **_noted(_defer(store, owed, deferred, operation_id=journalled or canonical_id)))
                 return documents.reconciliation(
                     stage_id=owed["stage_id"], episode=owed["episode"],
                     act=owed["act"], outcome="deferred",

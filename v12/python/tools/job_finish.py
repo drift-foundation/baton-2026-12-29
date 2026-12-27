@@ -279,7 +279,7 @@ def end_host_run(pin, rest, *, authority, selector, clock=None):
     if work.get("status") == "closed":
         refusal = command_errors.CommandRefusal(
             "Job " + job + " is already closed (" + str(work.get("outcome")) + "); archiving it ends its open host Runs: `"
-            + cli_renames.spelled(["job", "archive", job, *instance]) + "`; nothing was done")
+            + cli_renames.runnable(["job", "archive", job, *instance]) + "`; nothing was done")
         attach(refusal, [_exit("Archive", command_errors.installed_argv(["job", "archive", job, *instance]),
                                "archive the closed Job, which ends its open host Runs")])
         raise refusal
@@ -368,7 +368,7 @@ def complete_run(pin, rest, *, authority, selector, clock=None):
         refusal = command_errors.CommandRefusal("Run " + run + " of Job " + job + " is live (a worker may still execute it, or its "
                                                 "runtime cleanup is pending), so it cannot be completed; stop it (its command "
                                                 "below), then rerun this command once `"
-                                                + cli_renames.spelled(["job", "cancel-status", job, "--run", run]) + "` reports "
+                                                + cli_renames.runnable(["job", "cancel-status", job, "--run", run]) + "` reports "
                                                 "shutdown complete; nothing was done")
         attach(refusal, cancel)
         return refusal
@@ -724,19 +724,25 @@ def _waiting_dependents(pin, job, authority, selector, clock):
     from baton_v12 import command_line
     from baton_v12.job_manager import JobStore, job_archive, work_dependencies
     from tools import job_command
+    # 0DK (PushCoin): the note is for a Job closed satisfied-elsewhere (`--commit`, `--message`, a host fix) only. One
+    # closed satisfying on an integration or `job mark-done` is released by the manager's copy of that DONE; any other
+    # closure (cancelled, ...) has nothing to release its dependents with.
+    if authority.project_work(pin.work_id).get("outcome") != "satisfied-elsewhere":
+        return {}
     edges = [edge for edge in authority.dependents(pin.work_id)["edges"] if not edge.get("removal")]
     if not edges:
         return {}
+    # Review r2: the Job's SELECTED Run (`job_runs`), the one whose DONE satisfies its dependents -- never a superseded one.
+    selected = authority.job_runs(pin.work_id)["selected_job_id"]
     with JobStore.open_readonly(selector["job_store"], authority_uuid=selector["authority_uuid"],
                                 incarnation="job-finish-reader", clock=clock) as jobs:
+        # 0DK: a prerequisite already awaiting its Authority copy of a DONE is not waiting on J.
         waiting = [edge for edge in edges
-                   if any(one["edge_id"] == edge["edge_id"] and one["done"] is None
+                   if any(one["edge_id"] == edge["edge_id"] and one["done"] is None and one["reason"] != work_dependencies.AWAITING_AUTHORITY
                           for one in work_dependencies.evaluate(jobs, authority, edge["work_id"])["prerequisites"])]
     if not waiting:
         return {}
     shown = list(dict.fromkeys(authority.work_display_id(edge["work_id"]) or edge["work_id"] for edge in waiting))
-    # Review r2: the Job's SELECTED Run (`job_runs`), the one whose DONE satisfies its dependents -- never a superseded one.
-    selected = authority.job_runs(pin.work_id)["selected_job_id"]
     if selected is not None and selected in job_command.runs_of(pin, selector, clock=clock)["stage"]:
         steps = [("mark_done", dict(job=job, run=selected), "Release its dependents",
                   "record Job " + job + " successfully DONE, which satisfies the prerequisite of " + ", ".join(shown))]
@@ -972,7 +978,7 @@ def _close(pin, job, args, authority, selector, request, clock, operands):
         code = job_command.close(pin, close, authority=authority, selector=selector, clock=clock, refused=refused)
     if code != 0:
         _refuse("Job " + job + "'s closure was refused (see above); rerun `"
-                + cli_renames.spelled(["job", "finish", job]) + "` once the cause is fixed; nothing was archived")
+                + cli_renames.runnable(["job", "finish", job]) + "` once the cause is fixed; nothing was archived")
     return json.loads(out.getvalue())
 
 
@@ -1127,13 +1133,13 @@ def decisions(pin, rest, *, authority, selector, clock=None):
             if terminal:
                 answer["owner_action"] = disposition_command.CLOSURE_DUE
                 answer["due"] = ("Run " + run + "'s final disposition (" + str(how) + ") is recorded; `"
-                                 + cli_renames.spelled(["job", "finish", job]) + "` archives the Job")
+                                 + cli_renames.runnable(["job", "finish", job]) + "` archives the Job")
             elif verdict is not None:
                 answer["owner_action"] = disposition_command.INTEGRATION_DUE
                 answer["due"] = ("Run " + run + " has accepted candidate " + verdict["head_object"] + " on " + verdict["checkpoint_id"] + " (status: "
-                                 + INTEGRATE + "); write its diff with `" + cli_renames.spelled(["job", "candidate", job, "--diff", "<file>"])
+                                 + INTEGRATE + "); write its diff with `" + cli_renames.runnable(["job", "candidate", job, "--diff", "<file>"])
                                  + "`, commit it on main (one commit for this Job; your own edits go in a separate commit), record it with `"
-                                 + cli_renames.spelled(["job", "record-integration", job, "--candidate", verdict["head_object"],
+                                 + cli_renames.runnable(["job", "record-integration", job, "--candidate", verdict["head_object"],
                                                         "--commit", "<commit>", "--repository", "<repository>"])
                                  + "` (add `--reference refs/heads/main` when main moved past the candidate's base), which closes "
                                  "and archives the Job (0A8)")
@@ -1362,7 +1368,7 @@ def _candidate(pin, selector, args, directory, held_directory, clock):
                                  _replace_exits(job, run, instance))
     if verdict is None:
         raise _candidate_refusal("Job " + job + "'s Run " + run + " has no accepted candidate yet (" + why + "); wait until `"
-                                 + cli_renames.spelled(["job", "status", job]) + "` shows " + INTEGRATE, [status])
+                                 + cli_renames.runnable(["job", "status", job]) + "` shows " + INTEGRATE, [status])
     head, base = verdict["head_object"], verdict["base_object"]
     with ControlStore.open_readonly(selector["control_store"], incarnation="job-candidate-reader", clock=clock) as control:
         try:

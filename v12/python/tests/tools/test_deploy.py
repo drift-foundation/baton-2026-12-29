@@ -1747,8 +1747,8 @@ class ADeployRefusesBeforeStopping(DeployFixture):
 
     def test_an_attempt_held_for_the_owner_is_refused_naming_its_exits(self):
         """0BB: a provider failure held for the owner is not waited out: the refusal says it is held for the owner's
-        decision and carries the model's exits (Start, which settles and retries, then cancel) in the installed
-        runtime's own command."""
+        decision and carries the model's exits (0E5: settle-attempt and cancel now, Start after the move) in the
+        installed runtime's own command."""
         from tools import command_errors, job_observation
         place = self.instance()
         stage = {"stage_id": "job-a/implementation", "kind": "implementation", "state": "answering", "episode": 1,
@@ -1765,26 +1765,35 @@ class ADeployRefusesBeforeStopping(DeployFixture):
         self.assertIn("not settled: held for the owner's decision: Job job-a implementation (provider failure: exited 143; "
                       "raw error: Template, not runnable as shown; first replace <launch-home>/logs: `baton-v12-stack attempt logs "
                       "--logs '<launch-home>/logs' --attempt attempt-1 read --stream provider.stdout --text`; "
-                      "not acceptable work; owner start-phase settles the stopped runtime as non-work and retries the phase)", said)
+                      "not acceptable work; owner start-phase settles the stopped runtime as non-work and retries the phase"
+                      + job_observation.SETTLE_KEEPS + "; settle now, start after the move)", said)
         self.assertNotIn("to settle:", said)
         self.assertIn("never by waiting", said)
+        self.assertIn('then resume, then start each phase marked "settle now, start after the move".', said)
+        # 0E5: settle now (step 2), Start after the move (step 5, in the spelling of the runtime that serves after it).
         exits = refused.exception.exits
         self.assertEqual([one["label"] for one in exits],
-                         ["1. Prepare stop", "1. Confirm the stop", "2. Start Job job-a implementation",
-                          "2. Cancel Job job-a implementation", "3. Again", "4. Resume execution", "4. Resume admissions"])
+                         ["1. Prepare stop", "1. Confirm the stop", "2. Settle Job job-a implementation",
+                          "2. Cancel Job job-a implementation", "3. Again", "4. Resume execution", "4. Resume admissions",
+                          "5. Start Job job-a implementation"])
         command = str(place.parent / "distro" / "baton-v12-stack")
-        self.assertEqual(exits[2]["command"], [command, "run", "start-phase", "job-a", "--instance", str(place), "--phase",
-                                               "implementation", "--request-id", "<stable-operation-id>"])
+        self.assertEqual(exits[2]["command"], [command, "run", "settle-attempt", "job-a", "--instance", str(place), "--phase",
+                                               "implementation", "--attempt", "attempt-1", "--request-id", "<stable-operation-id>"])
         self.assertEqual(exits[3]["command"][:3], [command, "job", "cancel"])
         self.assertEqual(exits[3]["command"].count("--instance"), 1)
-        self.assertTrue(any("start-phase" in line for line in command_errors.exit_lines(refused.exception)))
+        self.assertEqual(exits[-1]["command"], [command, "run", "start-phase", "job-a", "--instance", str(place), "--phase",
+                                                "implementation", "--request-id", "<stable-operation-id>"])
+        self.assertTrue(exits[-1]["text"].startswith("after the move: "), exits[-1])
+        self.assertTrue(any("settle-attempt" in line for line in command_errors.exit_lines(refused.exception)))
 
     def test_a_held_attempt_of_an_escaped_identifier_keeps_its_exits_and_raw_operands(self):
         """0BBJ (review r1 EDGE): a Run whose id display escapes (`café`) is matched to its hold by stage, never by the
-        escaped display phase; stopped it is offered Start and Cancel, running only Cancel (never wait or pool lock);
+        escaped display phase; stopped it is offered Settle and Cancel (0E5: Start after the move), running only Cancel
+        (never wait or pool lock);
         every operand is the raw id."""
         place = self.instance()
-        for runtime, wanted in (("quiescent", ["Start", "Cancel"]), ("running", ["Cancel"])):
+        # 0E5: stopped, it is settled now (2.) and started after the move (5.).
+        for runtime, wanted in (("quiescent", ["Settle", "Cancel"]), ("running", ["Cancel"])):
             with self.subTest(runtime):
                 stage = {"stage_id": "café/implementation", "kind": "implementation", "state": "answering", "episode": 1,
                          "attempt_id": "attempt-1", "episodes": [{"episode": 1, "attempt_id": "attempt-1", "ended_state": None,

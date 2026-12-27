@@ -124,6 +124,57 @@ class TheRuntimeIsReplacedAndEverythingElseIsKept(Fixture):
         self.assertFalse((Path(self.destination) / runtime_upgrade.INTENT).exists())
         self.assertIn("retired runtime kept at", said_out)
 
+    def test_a_records_only_attempt_is_carried_and_recorded_for_the_first_start(self):
+        """0E5 DEPLOY RULE (owner 2026-12-26): a claimed phase whose attempt holds only records (the classifier,
+        `owner_settlement.records_only`, SIMULATED here as answering yes for it) does not refuse the upgrade: it is
+        printed "carried, settled by the new runtime at first start" and appended once to `CARRIED_JOURNAL`, which
+        `settle_carried` reads at the first start (review r5). Near miss: the same phase without that answer refuses."""
+        def held(_settings):
+            return dict(document(stage("implementation", "claimed", runtime=None)),
+                        admission_control={"stop": {"open": {"epoch": 7}}, "drain": {"open": None}})
+        with mock.patch.object(runtime_upgrade, "carried_reader", return_value=lambda one: False):
+            self.assertIn("job-a/implementation is claimed", self.refused(reader=held))
+        self.assertUnchanged()
+        self.assertFalse((Path(self.destination) / runtime_upgrade.CARRIED_JOURNAL).exists())
+        with mock.patch.object(runtime_upgrade, "carried_reader",
+                               return_value=lambda one: one["attempt_id"] == "attempt-implementation1"):
+            # Review r6: an upgrade its check passes and that is then refused (a retired runtime is in the way)
+            # records nothing for a first start.
+            os.mkdir(self.retired())
+            self.assertIn("a retired runtime is already at", self.refused(reader=held))
+            self.assertFalse((Path(self.destination) / runtime_upgrade.CARRIED_JOURNAL).exists())
+            os.rmdir(self.retired())
+            code, said_out = self.upgrade(reader=held)
+        self.assertEqual(code, 0, said_out)
+        self.assertIn("carried    attempt attempt-implementation1 of Run job-a, phase implementation (job-a/implementation "
+                      "is claimed): " + runtime_upgrade.CARRIED + "\n", said_out)
+        [record] = (Path(self.destination) / runtime_upgrade.CARRIED_JOURNAL).read_text().splitlines()
+        self.assertEqual({k: v for k, v in json.loads(record).items() if k != "recorded_at"},
+                         dict(job_id="job-a", stage_id="job-a/implementation", phase="implementation",
+                              attempt_id="attempt-implementation1", by="upgrade-runtime"))
+
+    def test_a_context_no_attempt_names_moves_with_the_store_and_never_crashes(self):
+        """Review r5 C-a: a provider context's retention blocker that no attempt names (stage None) is carried as the
+        control-store record it is -- said once, journaled for no attempt -- and never dereferenced as a stage.
+        Near miss: the same document with a claimed phase that is not records only still refuses."""
+        safety = {"blockers": [runtime_upgrade.CONTEXT_RETENTION + "context ctx-1"]}
+
+        def held(_settings):
+            return dict(document(), admission_control={"stop": {"open": {"epoch": 7}}, "drain": {"open": None},
+                                                        "safety": safety})
+
+        def claimed(_settings):
+            return dict(held(_settings), **{k: v for k, v in document(stage("implementation", "claimed", runtime=None)).items()
+                                            if k == "jobs"})
+        with mock.patch.object(runtime_upgrade, "carried_reader", return_value=lambda one: False):
+            self.assertIn("job-a/implementation is claimed", self.refused(reader=claimed))
+            self.assertUnchanged()
+            code, said_out = self.upgrade(reader=held)
+        self.assertEqual(code, 0, said_out)
+        self.assertIn("carried    " + runtime_upgrade.CONTEXT_RETENTION + "context ctx-1: records only, moved with the "
+                      "store as they are\n", said_out)
+        self.assertEqual((Path(self.destination) / runtime_upgrade.CARRIED_JOURNAL).read_text(), "")
+
     def test_the_pool_generation_is_re_derived_by_the_runtime_installed(self):
         """05C review R1: a new runtime may mint a new pool document (worker
         identity and cost tier frozen from its model catalog), so the upgrade
@@ -332,6 +383,95 @@ class ANotSettledRefusalNamesTheWorkingOrder(Fixture):
                                              "attempt-held1", "--request-id"]])
         self.assertRunnable(order)
 
+    def test_every_drain_status_blocker_is_named_with_its_exit(self):
+        """0E5 (a): the status read's `admission_control.safety` blockers the stage walk does not name are named too --
+        an older attempt's under its Run and phase with its settle-attempt, one with no recorded phase and any other
+        blocker said as they are, with the read that shows them; the stop fence's absence is step 1's. Review r2 C-a:
+        an attempt already named keeps its one finding and exits, its blockers said with it, never suppressed."""
+        status = underway({"epoch": 7})
+        status["admission_control"]["safety"] = {
+            "blockers": ["no active execution stop fence", "outstanding offer: offer-retry1", "unsettled resource use: attempt-retry1",
+                         "unsettled allocation: attempt-review1", "unsettled dispatch: intent-lost", "context retention incomplete: ctx-1"],
+            "attempts": [dict(attempt_id="attempt-retry1", blockers=["outstanding offer: offer-retry1", "unsettled resource use: attempt-retry1"],
+                              run="job-a", work_id="work-0ab", stage_id="job-a/implementation", phase="implementation"),
+                         dict(attempt_id="attempt-review1", blockers=["unsettled allocation: attempt-review1"],
+                              run="job-a", work_id="work-0ab", stage_id="job-a/review", phase="review"),
+                         dict(attempt_id="attempt-lost", blockers=["unsettled dispatch: intent-lost"],
+                              run=None, work_id=None, stage_id=None, phase=None)]}
+        said, order = self.refusal(status)
+        self.assertIn("to settle: Job 0AB implementation attempt attempt-retry1 (attempt attempt-retry1 still holds: outstanding "
+                      "offer: offer-retry1; unsettled resource use: attempt-retry1); attempt attempt-lost still holds: unsettled "
+                      "dispatch: intent-lost (no phase reservation is recorded for it)", said)
+        # 0E5 DEPLOY RULE (review r3 C-a): a context no attempt's use names is a record: carried, never refused.
+        self.assertIn("; " + runtime_upgrade.CARRIED + ": context retention incomplete: ctx-1.", said)
+        self.assertNotIn("no active execution stop fence", said)
+        self.assertIn("(job-a/review is running; still holds: unsettled allocation: attempt-review1)", said)
+        self.assertEqual([one["label"] for one in order if "review" in one["label"]], ["2. Job 0AB review"])
+        [settle] = [one for one in order if one["label"].startswith("2. Settle ")]
+        self.assertEqual(settle["command"][1:8], ["run", "settle-attempt", "job-a", "--phase", "implementation", "--attempt", "attempt-retry1"])
+        # Review r3 C-a: an attempt with no phase reservation says that no supported command settles it (a later Job).
+        from baton_v12.job_manager import admission_drain
+        [lost] = [one for one in order if one["label"] == "2. Settle"]
+        self.assertEqual(lost["command"], None)
+        self.assertIn("attempt attempt-lost still holds: unsettled dispatch: intent-lost", lost["text"])
+        self.assertIn(admission_drain.NO_RESERVATION, lost["text"])
+        self.assertFalse([one for one in order if "drain-status" in (one["command"] or ()) and one["label"] != "1. Confirm the stop"])
+        self.assertRunnable(order)
+        # Review r3 C-a: an observation that changed is resolved by running the upgrade again.
+        status["admission_control"]["safety"]["blockers"].append("owner evidence changed during observation")
+        _said, order = self.refusal(status)
+        [again] = [one for one in order if one["label"] == "2. Again"]
+        self.assertEqual(again["command"], next(one for one in order if one["label"] == "3. Again")["command"])
+        # Near miss: a never-started attempt settled (no runtime id, destroyed, complete, released) is no longer unsettled.
+        claimed = dict(stage("implementation", "claimed", runtime="destroyed"), attempt_id="attempt-retry2")
+        claimed["runtime"].update(runtime_id=None, cleanup="complete")
+        claimed["allocation"] = {"assignment_id": "attempt-retry2", "allocation_state": "released"}
+        self.assertEqual(runtime_upgrade.unresolved(dict(underway({"epoch": 7}), jobs=[{"job_id": "job-a", "stages": [claimed]}])), [])
+        claimed["runtime"]["runtime_id"] = "runtime-1"
+        self.assertTrue(runtime_upgrade.unresolved(dict(underway({"epoch": 7}), jobs=[{"job_id": "job-a", "stages": [claimed]}])))
+
+    def test_an_installed_legacy_read_without_safety_attempts_still_names_each_blocker_with_its_exit(self):
+        """0E5 review r2 C-d: an installed runtime from before this change publishes `safety.blockers` only (no `attempts`), so the
+        deploy guard maps each blocker by the identity it names (attempt, offer-ID of attempt-ID, dispatch intent) to
+        the phase recording that attempt, and gives each the same exit the newer read's attempts get."""
+        blockers = ["no active execution stop fence", "outstanding offer: offer-retry1",
+                    "live or uncertain runtime: attempt-retry1", "unsettled resource use: attempt-retry1",
+                    "unsettled allocation: attempt-review1",
+                    "unsettled dispatch: instance.dispatch-intent:launch:attempt-gone"]
+
+        def shaped(attempts):
+            # The retry attempt is recorded only in the implementation phase's allocation history.
+            status = underway({"epoch": 7})
+            status["jobs"][0]["stages"][0].update(kind="implementation", work_id="work-0ab", allocations=[
+                {"worker_id": "claude-1", "allocation_state": "released", "assignment_id": "attempt-implementation1"},
+                {"worker_id": "claude-1", "allocation_state": "reserved", "assignment_id": "attempt-retry1"}])
+            status["admission_control"]["safety"] = dict(blockers=blockers, **attempts)
+            return status
+        older, order = self.refusal(shaped({}))
+        self.assertIn("Job 0AB implementation attempt attempt-retry1 (attempt attempt-retry1 still holds: "
+                      "outstanding offer: offer-retry1; live or uncertain runtime: attempt-retry1; unsettled resource use: "
+                      "attempt-retry1)", older)
+        self.assertIn("(job-a/review is running; still holds: unsettled allocation: attempt-review1)", older)
+        [settle] = [one for one in order if one["label"].startswith("2. Settle ")]
+        self.assertEqual(settle["command"][1:8], ["run", "settle-attempt", "job-a", "--phase", "implementation", "--attempt", "attempt-retry1"])
+        [gone] = [one for one in order if one["label"] == "2. Settle"]
+        self.assertIn("attempt attempt-gone still holds: unsettled dispatch: instance.dispatch-intent:launch:attempt-gone "
+                      "(no phase reservation is recorded for it)", gone["text"])
+        self.assertRunnable(order)
+        # The newer read's own attempts give the same refusal.
+        place = dict(run="job-a", work_id="work-0ab", stage_id="job-a/implementation", phase="implementation")
+        newer, _ = self.refusal(shaped(dict(attempts=[
+            dict(attempt_id="attempt-retry1", blockers=blockers[1:4], **place),
+            dict(attempt_id="attempt-review1", blockers=blockers[4:5], run="job-a", work_id="work-0ab",
+                 stage_id="job-a/review", phase="review"),
+            dict(attempt_id="attempt-gone", blockers=blockers[5:], **dict.fromkeys(place))])))
+        self.assertEqual(newer, older)
+        # Near miss: a blocker naming no identity the read records is still said, with the upgrade again.
+        status = shaped({})
+        status["admission_control"]["safety"]["blockers"] = ["outstanding offer: stray"]
+        said, order = self.refusal(status)
+        self.assertIn("outstanding offer: stray", [one for one in order if one["label"] == "2. Again"][0]["text"])
+
     def test_an_unknown_admission_control_still_names_the_admission_resume_as_conditional(self):
         status = underway()
         del status["admission_control"]
@@ -351,6 +491,32 @@ class ANotSettledRefusalNamesTheWorkingOrder(Fixture):
         order = exits.exits_of(raised.exception)
         self.assertTrue(str(raised.exception).startswith("worker upgrade not settled: "))
         self.assertEqual(next(one["command"] for one in order if one["label"] == "3. Again"), again[0][0])
+
+    def test_a_worker_image_or_adapter_upgrade_carries_a_records_only_attempt_through_the_same_classifier(self):
+        """Review r5 C-d (the rule everywhere): the worker image and adapter check (`check_settled`) classifies
+        through the one records-only function (`carried_reader`, SIMULATED here): a records-only attempt passes it.
+        It records nothing itself (review r6: `upgrade` records once it has succeeded); `carry` for its worker
+        records it once however often it runs, and says it. Near miss: the same attempt not records-only refuses."""
+        from tools import adapter_policy_upgrade
+        document_ = instance.read(self.places["instance"])
+        status = dict(document(stage("implementation", "claimed", runtime=None)),
+                      admission_control={"stop": {"open": {"epoch": 7}}, "drain": {"open": None}})
+        journal = Path(self.destination) / runtime_upgrade.CARRIED_JOURNAL
+        with mock.patch.object(adapter_policy_upgrade, "carried_reader", return_value=lambda one: False), \
+                self.assertRaises(runtime_upgrade.UpgradeRefusal):
+            adapter_policy_upgrade.check_settled(status, {"workers": [{"worker": "codex-1"}]}, document_)
+        self.assertFalse(journal.exists())
+        with mock.patch.object(adapter_policy_upgrade, "carried_reader", return_value=lambda one: True):
+            adapter_policy_upgrade.check_settled(status, {"workers": [{"worker": "codex-1"}]}, document_)
+        self.assertFalse(journal.exists())
+        out = io.StringIO()
+        with mock.patch.object(runtime_upgrade, "carried_reader", return_value=lambda one: True):
+            for _ in range(2):
+                runtime_upgrade.carry(document_, status, by="upgrade-runtime", worker_ids=[None, "codex-1"], stream=out)
+        [record] = journal.read_text().splitlines()
+        self.assertEqual((json.loads(record)["attempt_id"], json.loads(record)["by"]),
+                         ("attempt-implementation1", "upgrade-runtime"))
+        self.assertEqual(out.getvalue().count("carried    attempt attempt-implementation1 of Run job-a"), 2, out.getvalue())
 
 
 class EndedExecutionCanKeepItsWorkflowHold(Fixture):

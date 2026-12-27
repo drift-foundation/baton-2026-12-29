@@ -1139,8 +1139,10 @@ class DecisionCommandAdmission(unittest.TestCase):
             self.case.drive(self.case.job, self.case.ops, 'implementation', 'exceptional')
         self.case.ops.close()
         row = self.view()
-        # 030: one action, answer-resume or cancel; no duplicate cancel row.
-        [action] = row['next_actions']
+        # 030: one action, answer-resume or cancel; no duplicate cancel row. 0E5: after the Settle of its
+        # never-started custody (works under an open stop).
+        [settle, action] = row['next_actions']
+        self.assertIn('run settle-attempt ', settle['command'], row)
         resume, cancel = action['command'].split('; ')
         self.assertTrue(resume.startswith('run start-phase '), row)
         self.assertTrue(cancel.startswith('job cancel '), row)  # 01L S6b: the Job verb, run as shown below

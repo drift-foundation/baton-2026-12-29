@@ -31,7 +31,7 @@ ENVIRONMENT = {"HOME": HOME, "PATH": "/usr/local/bin:/usr/bin:/bin",
 REALIZATIONS = {
     "claude": {
         "interaction": {"program": "claude", "before_permissions": ["--print"],
-                        "after_permissions": ["--output-format", "json"]},
+                        "after_permissions": ["--output-format", "stream-json", "--verbose"]},
         "tool_permission": ["--dangerously-skip-permissions"],
         "provider_sandbox": "container",
         "user_configuration": "private-home-managed-worker-instructions",
@@ -43,6 +43,20 @@ REALIZATIONS = {
 }
 # Pinned 0.169.0 inventory and authenticated detached-probe path evidence.
 # This source mapping is not native image/engine qualification.
+# 0DF: THE ONE CLAUDE ARGV POLICY -- the realization's fixed words, in the order
+# the adapter composes them (before, permission, after; `adapter_contract`'s
+# `fixed`), and its session operands. The worker adapter, the worker's context
+# check and the host's provider-context profile all read it here (this package
+# ships in the worker image), so the streaming argv is spelled once.
+def _fixed_arguments(realization):
+    """0DF: a realization's fixed argv words in the order the adapter composes them: before the permission
+    words, the permission words, after them. The one assembly (`adapter_contract`'s `fixed`, `CLAUDE_ARGV_POLICY`)."""
+    command = realization["interaction"]
+    return [*command["before_permissions"], *realization["tool_permission"], *command["after_permissions"]]
+
+
+CLAUDE_ARGV_POLICY = {"program": "claude", "arguments": _fixed_arguments(REALIZATIONS["claude"]),
+                      "open": "--session-id", "restore": "--resume"}
 REALIZATIONS["codex"] = {
     "interaction": {"program": "codex", "before_permissions": ["exec"],
                     "after_permissions": ["--ignore-user-config", "--ignore-rules", "--json"]},
@@ -372,7 +386,7 @@ def adapter(selected, *, network, tool_policy=None, research=False, design=False
         "network": network, "entrypoint": list(ENTRYPOINTS[provider]),
         "provider": provider,
         "argv_policy": {"program": command["program"],
-                        "fixed": [*command["before_permissions"], *realization["tool_permission"], *command["after_permissions"]],
+                        "fixed": _fixed_arguments(realization),
                         "model_argument": realization["model_substitution"]["selector_argument"],
                         "prompt": "last", "fallback": None},
         "environment_policy": deepcopy(realization["environment"]),

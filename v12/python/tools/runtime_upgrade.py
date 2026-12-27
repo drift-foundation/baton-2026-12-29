@@ -90,18 +90,37 @@ def _stopped(root):
             "nothing was changed.")
 
 
-def unresolved(status, *, worker_id=None, inert=None):
-    """`blocking`'s findings: every phase of a durable status document that is, or may be, executing."""
-    return blocking(status, worker_id=worker_id, inert=inert)[0]
+def unresolved(status, *, worker_id=None, inert=None, carried=None):
+    """`blocking`'s findings: every phase of a durable status document that is, or may be, executing. 0E5 DEPLOY
+    RULE: with CARRIED (`carried_reader`), a records-only attempt's findings are carried, not refused (`carried`)."""
+    return blocking(status, worker_id=worker_id, inert=inert, carried=carried)[0]
 
 
-def blocking(status, *, worker_id=None, inert=None, instance="<instance>"):
+def carried(status, *, carried, worker_id=None, inert=None):
+    """0E5 DEPLOY RULE (owner 2026-12-26, DESIGN): [{job_id, stage_id, phase, attempt_id, said}] of each attempt the
+    walk finds unsettled that holds only records (CARRIED, `carried_reader`: `owner_settlement.records_only`), once:
+    it moves with the store, and the new runtime settles it at its first start (`settle_carried`)."""
+    from tools import job_observation
+    kept, found = [], []
+    _unsettled(status, worker_id=worker_id, inert=inert, carried=carried, kept=kept)
+    for job, stage, said, _hold in kept:
+        if stage is None:
+            # Review r5 C-a: a record no attempt names (a context with no admitted use) moves as it is; nothing
+            # settles it at first start (`settle_carried` takes attempts only).
+            found.append(dict(job_id=None, stage_id=None, phase=None, attempt_id=None, said=said))
+        elif stage["attempt_id"] not in [one["attempt_id"] for one in found]:
+            found.append(dict(job_id=job.get("job_id"), stage_id=stage.get("stage_id"), attempt_id=stage["attempt_id"],
+                              phase=stage.get("kind") or job_observation.phase_name(stage, job)["name"], said=said))
+    return found
+
+
+def blocking(status, *, worker_id=None, inert=None, instance="<instance>", carried=None):
     """`(found, held)`: every phase of a durable status document that is, or may be, executing (`_unsettled`'s
     findings, said once per finding), and `held`, {stage_id: hold} of each such phase whose attempt is held for the
     owner's decision -- THE model answer (`job_observation.owner_holds`, its commands naming INSTANCE) that status and
     `job decisions` show, keyed by its raw stage id. A held phase this check settles (proved inert) is in neither."""
     found, held = [], {}
-    for _job, _stage, said, hold in _unsettled(status, worker_id=worker_id, inert=inert, instance=instance):
+    for _job, _stage, said, hold in _unsettled(status, worker_id=worker_id, inert=inert, instance=instance, carried=carried):
         found.append(said)
         if hold is not None:
             held[_stage.get("stage_id")] = hold  # 0BO: keyed by the raw stage id; `phase` is its display only
@@ -119,7 +138,7 @@ def owner_exits(held, argv=command_line.argv):
 HELD_REMEDY = " A held phase is settled only by one of its owner's exits (the commands below), never by waiting."
 
 
-def _unsettled(status, *, worker_id=None, inert=None, instance="<instance>"):
+def _unsettled(status, *, worker_id=None, inert=None, instance="<instance>", carried=None, kept=None):
     """THE ONE WALK of `blocking`/`unresolved`/`settle_refusal`: (job, stage, what is said, hold) per finding, job and
     stage None for the document's own.
 
@@ -142,12 +161,16 @@ def _unsettled(status, *, worker_id=None, inert=None, instance="<instance>"):
     held for the owner's decision or, 0BO, an open owner question asks about it (Preview first when its runtime is
     uncertain, then Answer), else None. Such a phase is never waited out: its state finding says "held for the
     owner's decision (<reason>)" and a refusal carries the hold's own exits.
+
+    0E5 DEPLOY RULE (owner 2026-12-26, DESIGN): `carried(stage)`, when given (`carried_reader`), is the runtime
+    owner's answer that the finding's attempt holds only records (`owner_settlement.records_only`); such a finding is
+    not answered but appended to KEPT (when given): the move carries it and the new runtime settles it.
     """
     if type(status) is not dict or status.get("canonical") is not True \
             or type(status.get("jobs")) is not list:
         return [(None, None, "the status read does not describe every Job", None)]
     from tools import job_observation
-    found = []
+    found, ended = [], set()
     for job in status["jobs"]:
         stages = job.get("stages") if type(job) is dict else None
         if type(stages) is not list:
@@ -168,7 +191,9 @@ def _unsettled(status, *, worker_id=None, inert=None, instance="<instance>"):
             state = stage.get("state")
             proven = inert is not None and _inert(stage, inert)
             said = name + " is " + job_observation.HELD_FOR_OWNER + " (" + str(hold["reason"]) + ")" if hold else None
-            if state not in SETTLED_STATES and not _execution_ended(stage) \
+            if proven or _execution_ended(stage):
+                ended.add(stage.get("attempt_id"))
+            if state not in SETTLED_STATES and not _execution_ended(stage) and not _never_started_settled(stage) \
                     and not (state in HELD_STATES and proven):
                 found.append((job, stage, said or name + " is " + str(state), hold))
                 continue
@@ -179,7 +204,107 @@ def _unsettled(status, *, worker_id=None, inert=None, instance="<instance>"):
                 else None
             if axis not in SETTLED_RUNTIMES and not proven:
                 found.append((job, stage, said or name + " (" + str(state) + ") has a runtime " + str(axis), hold))
-    return found
+    found = _safety_findings(status, found, ended)
+    if carried is None:
+        return found
+    moved = [one for one in found if (one[1] and type(one[1].get("attempt_id")) is str and carried(one[1]))
+             or (one[1] is None and str(one[2]).startswith(CONTEXT_RETENTION))]
+    if kept is not None:
+        kept += moved
+    return [one for one in found if not any(one is other for other in moved)]
+
+
+# 0E5: what a safety blocker's attempt with no phase reservation is said with (`_safety_findings`).
+NO_PHASE = " (no phase reservation is recorded for it)"
+
+
+# 0E5 DEPLOY RULE: a provider context is a control-store record; one no attempt's use names moves with the store.
+CONTEXT_RETENTION = "context retention incomplete: "
+
+
+# 0E5: the one safety blocker a refusal of unsettled work does not name: its own step 1 (prepare-stop) opens the fence.
+NO_STOP_FENCE = "no active execution stop fence"
+
+
+def _safety_findings(status, found, ended):
+    """0E5 (Drift 2026-12-26, 01B; review r2 C-a): FOUND with every blocker `scheduler drain-status` lists (the status
+    read's `admission_control.safety`, `_published_attempts`), none suppressed. An attempt FOUND already names keeps
+    its finding and exits, its blockers said with it (a hold's reason too); any other attempt is its own finding under
+    its Run and phase, settled by its `run settle-attempt` like any ended phase, or with no phase recorded said as it
+    is; any other blocker said as it is (`settle_refusal` gives each such its generic exit). An attempt whose
+    execution its phase proves ended (ENDED: `_execution_ended`, or proved inert) never refuses by itself -- its
+    reservations are the hold the walk accepts (Work 037) -- but is named whenever anything else refuses."""
+    safety = (status.get("admission_control") or {}).get("safety") if type(status.get("admission_control")) is dict else None
+    if type(safety) is not dict:
+        return found
+    found, extra, quiet = list(found), [], []
+    named = {}
+    for index, (_job, stage, _said, _hold) in enumerate(found):
+        if stage:
+            # Review r3 EDGE: the FIRST finding of an attempt (a worker upgrade may name its stage twice), the one
+            # `settle_refusal` renders.
+            named.setdefault(stage.get("attempt_id"), index)
+    jobs = {job.get("job_id"): job for job in status["jobs"] if type(job) is dict}
+    attempts = _published_attempts(status, safety)
+    for one in attempts:
+        still = "still holds: " + "; ".join(one["blockers"])
+        if one["attempt_id"] in named:
+            job, stage, said, hold = found[named[one["attempt_id"]]]
+            found[named[one["attempt_id"]]] = (job, stage, said + "; " + still,
+                                               hold and dict(hold, reason=str(hold["reason"]) + "; " + still))
+            continue
+        said = "attempt " + one["attempt_id"] + " " + still
+        if one["run"] is None:
+            entry = (None, None, said + NO_PHASE, None)
+        else:
+            stage = dict(stage_id=one["stage_id"], kind=one["phase"], attempt_id=one["attempt_id"], work_id=one["work_id"],
+                         blockers=one["blockers"])
+            entry = (jobs.get(one["run"], {"job_id": one["run"], "stages": [stage]}), stage, said, None)
+        (quiet if one["attempt_id"] in ended else extra).append(entry)
+    held = {blocker for one in attempts for blocker in one["blockers"]}
+    extra += [(None, None, blocker, None) for blocker in safety.get("blockers") or ()
+              if blocker not in held and blocker != NO_STOP_FENCE]
+    return found + extra + (quiet if found or extra else [])
+
+
+# 0E5 (review r2 C-d): the attempt-bound safety blockers an installed runtime from before this change publishes only as
+# sentences (`admission_drain.safety`), each with the attempt its identity names.
+ATTEMPT_BLOCKERS = ("outstanding host preparation", "live or uncertain runtime", "unsettled resource use",
+                    "unsettled allocation")
+
+
+def _published_attempts(status, safety):
+    """0E5: SAFETY's attempts as `admission_drain._held_attempts` gives them (attempt_id, blockers, run, work_id,
+    stage_id, phase). A read from this change on publishes them; an installed runtime from before it publishes only its
+    blocker sentences, so each is mapped by the identity it names: an attempt (`ATTEMPT_BLOCKERS`), a dispatch intent
+    `instance.dispatch-intent:ACTION:ATTEMPT[:N]`, an offer `offer-ID` of attempt `attempt-ID` (`episodes`), and
+    placed under the phase of STATUS that records that attempt (current or in its allocations)."""
+    if type(safety.get("attempts")) is list:
+        return safety["attempts"]
+    held = {}
+    # 0E5 (review r3 C-a): a context's attempt is the one its published use names (`safety.contexts`).
+    uses = {one.get("context_id"): one.get("attempt_id") for one in safety.get("contexts") or () if type(one) is dict}
+    for blocker in safety.get("blockers") or ():
+        what, _, named = str(blocker).partition(": ")
+        parts = named.split(":")
+        attempt = (named if what in ATTEMPT_BLOCKERS else
+                   uses.get(named) if what + ": " == CONTEXT_RETENTION else
+                   "attempt-" + named[len("offer-"):] if what == "outstanding offer" and named.startswith("offer-") else
+                   parts[2] if what == "unsettled dispatch" and len(parts) > 2 and parts[0] == "instance.dispatch-intent"
+                   else None)
+        if attempt:
+            held.setdefault(attempt, []).append(blocker)
+    places = {}
+    for job in status["jobs"]:
+        for stage in (job.get("stages") or ()) if type(job) is dict else ():
+            if type(stage) is not dict:
+                continue
+            for attempt in [stage.get("attempt_id")] + [row.get("assignment_id") for row in stage.get("allocations") or ()
+                                                        if type(row) is dict]:
+                places.setdefault(attempt, dict(run=job.get("job_id"), work_id=stage.get("work_id"),
+                                                stage_id=stage.get("stage_id"), phase=stage.get("kind")))
+    nowhere = dict.fromkeys(("run", "work_id", "stage_id", "phase"))
+    return [dict(attempt_id=attempt, blockers=blockers, **places.get(attempt, nowhere)) for attempt, blockers in held.items()]
 
 
 def _open(status, control):
@@ -222,7 +347,22 @@ def prepare_stop_exit(places, identity=None, label="1. Prepare stop"):
                       "(a drain holds only first dispatch); nothing running is cancelled", command_line.fill_of(argv))
 
 
-def settle_refusal(status, places, *, why, again=None, identity=None, after_identity=None, worker_id=None, inert=None):
+# 0E5: what a refusal says of a held phase it settles now and starts after the move (`_after_move`).
+SETTLE_NOW = "settle now, start after the move"
+
+
+def _after_move(hold):
+    """0E5: HOLD's exits as (now, after the move): a hold offering `Settle` beside `Start` (`job_observation.act_exits`)
+    keeps every exit but its Start for now, and starts after the move; any other hold keeps all of them now, so a
+    Start that is its only settlement is never deferred past the move it blocks."""
+    steps = [one[0] for one in hold["exits"]]
+    if "Settle" not in steps or "Start" not in steps:
+        return hold["exits"], []
+    return [one for one in hold["exits"] if one[0] != "Start"], [one for one in hold["exits"] if one[0] == "Start"]
+
+
+def settle_refusal(status, places, *, why, again=None, identity=None, after_identity=None, worker_id=None, inert=None,
+                   carried=None):
     """0BN (field report 2026-12-25): THE ONE WORKING ORDER of a refusal for unsettled or running work -- deploy,
     `instance upgrade-runtime`, the forward `upgrade`, a worker image or adapter upgrade, a store conversion -- as
     (prose, exits).
@@ -236,34 +376,47 @@ def settle_refusal(status, places, *, why, again=None, identity=None, after_iden
     out: it is named apart "held for the owner's decision" with exactly its hold's owner exits (`owner_exits`, the
     commands status and `job decisions` show); every other unsettled phase (quiescent, ended) is named apart "to
     settle", with its `run settle-attempt` (the settlement checks are `unresolved`'s, unchanged); (3) `again`, the refused command as (argv,
-    text) pairs (None: said in prose); (4) after it, `resume_exits`. Every command is the instance's own executable
+    text) pairs (None: said in prose); (4) after it, `resume_exits`; (5) 0E5: the Start of each held phase settled
+    now (`_after_move`: "settle now, start after the move"), on the runtime that serves after it. Every command is the instance's own executable
     (`places`, an `instance.layout`): steps 1-2 in the spelling the installed runtime speaks (`identity`), the resumes
-    in the spelling of the runtime that serves after `again` (`after_identity`; None: this build). `why` ends the
-    prose: what the refused command needs."""
+    and step 5 in the spelling of the runtime that serves after `again` (`after_identity`; None: this build). `why` ends the
+    prose: what the refused command needs. 0E5 DEPLOY RULE: with CARRIED (`carried_reader`), an attempt that holds
+    only records is named apart, `CARRIED`, with no exit: the move carries it."""
     from baton_v12 import exits
     from tools import job_observation, owner_settlement
-    order, running, held, settling = [], [], [], []
+    order, running, held, settling, later = [], [], [], [], []
 
     def own(label, words, text):
         argv = instance.own_argv(places, words, identity)
         return exits.exit(label, argv, text, command_line.fill_of(argv))
-    seen = []
-    for job, stage, text, hold in _unsettled(status, worker_id=worker_id, inert=inert, instance=str(places["instance"])):
+    seen, unmapped = [], []
+    kept = []
+    for job, stage, text, hold in _unsettled(status, worker_id=worker_id, inert=inert, instance=str(places["instance"]),
+                                             carried=carried, kept=kept):
         if stage is None:
             settling.append(text)
+            unmapped.append(text)
             continue
         if any(stage is one for one in seen):
             continue
         seen.append(stage)
         label = ("Job " + str(job_observation.job_display(status, job) or job.get("job_id")) + " "
-                 + str(job_observation.phase_name(stage, job)["name"]))
+                 + str(job_observation.phase_name(stage, job)["name"])
+                 # 0E5: a safety blocker's attempt (`_safety_findings`) need not be its phase's current one.
+                 + (" attempt " + str(stage["attempt_id"]) if "blockers" in stage else ""))
         worker = next((one.get("worker_id") for one in stage.get("allocations") or () if type(one) is dict
                        and one.get("allocation_state") in scheduler.LIVE_STATES and one.get("worker_id")), None)
         said = label + (" on worker " + worker if worker else "") + " (" + text + ")"
         if hold is not None:
-            held.append(label + " (" + str(hold["reason"]) + ")")
+            # 0E5: a hold offering settle-attempt beside Start is settled now and started after the move: the stop
+            # fences every Start's reservation until resume, and a Start belongs on the runtime that serves after it.
+            now, moved = _after_move(hold)
+            held.append(label + " (" + str(hold["reason"]) + ("; " + SETTLE_NOW if moved else "") + ")")
             order += [dict(one, label="2. " + one["label"] + " " + label) for one in owner_exits(
-                {hold["phase"]: hold}, lambda words: instance.spoken_argv(places, words, identity))]
+                {hold["phase"]: dict(hold, exits=now)}, lambda words: instance.spoken_argv(places, words, identity))]
+            later += [dict(one, label="5. " + one["label"] + " " + label, text="after the move: " + one["text"])
+                      for one in owner_exits({hold["phase"]: dict(hold, exits=moved)},
+                                             lambda words: instance.spoken_argv(places, words, after_identity))]
             continue
         if job_observation.confirmed_running(stage):
             running.append(said)
@@ -281,6 +434,9 @@ def settle_refusal(status, places, *, why, again=None, identity=None, after_iden
             "<settle request-id>"), "settle " + label + "'s ended attempt through its original owners")
                      if type(attempt) is str and attempt else
                      exits.exit("2. Settle " + label, None, "wait for " + label + " to settle"))
+    for text in unmapped:
+        # 0E5 (review r3 C-a): what names no phase gets the command that resolves it (`_unmapped_exit`).
+        order.append(_unmapped_exit(text, again))
     head = []
     if not (stop := _open(status, "stop")[1]):
         head = [prepare_stop_exit(places, identity),
@@ -292,19 +448,44 @@ def settle_refusal(status, places, *, why, again=None, identity=None, after_iden
     known, drain = _open(status, "drain")
     order += resume_exits(places, after_identity, stop_epoch=stop["epoch"] if stop else "<stop epoch>",
                           drain_epoch=drain["epoch"] if drain else (None if known else "<drain epoch>"))
+    order += later
     named = "; ".join(([("still running: " + "; ".join(running))] if running else [])
                       + ([(job_observation.HELD_FOR_OWNER + ": " + "; ".join(held))] if held else [])
-                      + ([("to settle: " + "; ".join(settling))] if settling else []))
+                      + ([("to settle: " + "; ".join(settling))] if settling else [])
+                      # 0E5 DEPLOY RULE: what holds only records is named, and moves with the store.
+                      + ([(CARRIED + ": " + "; ".join(text for _job, _stage, text, _hold in kept))] if kept else []))
     why += HELD_REMEDY if held else ""
     if stop:
         prose = ("execution stop epoch " + str(stop["epoch"]) + " is open (prepare-stop); " + named + ". " + why
                  + " Wait for each running attempt, or move it off, settle the rest, then run it again (the commands "
-                 "below).")
+                 "below)" + (", resume, then start each phase marked \"" + SETTLE_NOW + "\"." if later else "."))
     else:
         prose = ("not settled: " + named + ". " + why + " A drain alone does not settle it: admitted Runs still start "
                  "their next phases. In this order (the commands below): prepare-stop, wait for or move off each "
-                 "running attempt and settle the rest, run it again, then resume.")
+                 "running attempt and settle the rest, run it again, then resume"
+                 + (", then start each phase marked \"" + SETTLE_NOW + "\"." if later else "."))
     return prose, order
+
+
+# 0E5 DEPLOY RULE (owner 2026-12-26): what a refusal and the upgrade say of a records-only attempt.
+CARRIED = "carried, settled by the new runtime at first start"
+
+
+def _unmapped_exit(text, again):
+    """0E5 (review r3 C-a): THE exit of a blocker that names no phase (`settle_refusal` step 2): an observation that
+    changed or a read that did not describe everything is resolved by running the refused command again (`again`,
+    its first command); a missing or unreadable owner store by restoring it, which no command here does -- said so,
+    with the store it needs."""
+    from baton_v12 import exits
+    from baton_v12.job_manager import admission_drain
+    if text.endswith(NO_PHASE):
+        return exits.exit("2. Settle", None, text + ": " + admission_drain.NO_RESERVATION)
+    if text.startswith(("durable owner storage is missing", "runtime and context evidence unavailable")):
+        return exits.exit("2. Restore", None, text + ": no command here recreates an owner store; restore it "
+                          "from the instance's snapshot beside it, then run this again")
+    argv = (again or [(None, None)])[0][0]
+    return exits.exit("2. Again", argv, text + ": run this again; it reads every owner's evidence anew",
+                      command_line.fill_of(argv or ()))
 
 
 def _inert(stage, inert):
@@ -326,6 +507,19 @@ def _inert(stage, inert):
         if type(row) is not dict or (row.get("allocation_state") in scheduler.LIVE_STATES and row.get("assignment_id") != attempt):
             return False
     return inert(stage) is True
+
+
+def _never_started_settled(stage):
+    """0E5: the stage's current attempt positively never started and is settled (`owner_settlement.never_started`'s
+    settlement: no runtime id, its never-started axis terminal, cleanup complete, its own allocation released and no
+    live one beside it). Nothing of it can execute; the phase concludes once execution resumes."""
+    def mapping(value):
+        return value if type(value) is dict else {}
+    attempt, runtime, allocation = stage.get("attempt_id"), mapping(stage.get("runtime")), mapping(stage.get("allocation"))
+    return (isinstance(attempt, str) and bool(attempt) and "runtime_id" in runtime and runtime["runtime_id"] is None
+            and runtime.get("execution_runtime") in SETTLED_RUNTIMES and runtime.get("cleanup") == "complete"
+            and allocation.get("assignment_id") == attempt and allocation.get("allocation_state") == "released"
+            and all(type(row) is dict and row.get("allocation_state") not in scheduler.LIVE_STATES for row in stage.get("allocations") or ()))
 
 
 def _execution_ended(stage):
@@ -394,19 +588,33 @@ def _execution_ended(stage):
             and all(row.get("allocation_state") == "released" for row in allocations))
 
 
-def _inert_reader(document):
-    """`attempts.execution_inert` over a read-only open of the control store."""
-    from baton_v12.worker_manager import ControlStore, attempts
+def _control_reader(document, answer):
+    """THE read-only question to the runtime owner of `document`'s instance: `answer(control, attempt_id)` over a
+    read-only open of its control store, per stage. Fails closed: a read this build cannot make proves nothing."""
+    from baton_v12.worker_manager import ControlStore
 
-    def inert(stage):
-        # Fails closed: a read this build cannot make proves nothing.
+    def ask(stage):
         try:
             with ControlStore.open_readonly(instance.settings(document)["BATON_V12_CONTROL_STORE"],
                                             incarnation="runtime-upgrade-check", clock=_now) as control:
-                return attempts.execution_inert(control, stage["attempt_id"])
+                return answer(control, stage["attempt_id"]) is True
         except Exception:                                    # noqa: BLE001
             return False
-    return inert
+    return ask
+
+
+def _inert_reader(document):
+    """`attempts.execution_inert` over a read-only open of the control store."""
+    from baton_v12.worker_manager import attempts
+    return _control_reader(document, attempts.execution_inert)
+
+
+def carried_reader(document):
+    """0E5 DEPLOY RULE (owner 2026-12-26): `owner_settlement.records_only` -- the one classifier -- over a read-only
+    open of the control store: whether a finding's attempt holds only records, so the move carries it. THIS code
+    reads the stores (their schema is the same for an installed runtime from before this change), whatever runtime is installed."""
+    from baton_v12.job_manager import owner_settlement
+    return _control_reader(document, owner_settlement.records_only)
 
 
 def _quiet(document, reader, *, worker_id=None, again=None):
@@ -415,7 +623,9 @@ def _quiet(document, reader, *, worker_id=None, again=None):
     It opens the stores read-only and composes the deployment exactly as the
     status reader does, so a store or a configuration this build cannot read
     refuses here rather than at the first start. 0BN: a refusal names the
-    working order (`settle_refusal`; `again`, the refused command as (argv, text) pairs).
+    working order (`settle_refusal`; `again`, the refused command as (argv, text) pairs). 0E5 DEPLOY RULE (review
+    r5: every upgrade and replacement): an attempt that holds only records is carried, never refused; the
+    replacement records it for the new runtime's first start (`carry`) only once it has succeeded (review r6).
     """
     try:
         status = reader(instance.settings(document))
@@ -424,14 +634,50 @@ def _quiet(document, reader, *, worker_id=None, again=None):
             "this runtime cannot read the instance's stores and configuration ("
             + type(failure).__name__ + ": " + str(failure)[:400]
             + "); nothing was changed.") from failure
-    if unresolved(status, worker_id=worker_id, inert=(inert := _inert_reader(document))):
+    moved = carried_reader(document)
+    if unresolved(status, worker_id=worker_id, inert=(inert := _inert_reader(document)), carried=moved):
         from baton_v12 import exits
         prose, order = settle_refusal(status, instance.layout(document["destination"]), worker_id=worker_id,
-                                      inert=inert, again=again, identity=document.get("identity"),
+                                      inert=inert, again=again, identity=document.get("identity"), carried=moved,
                                       why="A runtime is replaced only when nothing is, or may be, executing. "
                                           "Nothing was changed.")
         raise exits.attach(UpgradeRefusal(prose), order)
     return status
+
+
+# 0E5 DEPLOY RULE: THE journal of attempts a replacement carried, beside the instance (`carry`, `settle_carried`).
+CARRIED_JOURNAL = "carried-attempts.jsonl"
+
+
+def carry(document, status, *, by, worker_ids=(None,), reader=None, stream=None):
+    """0E5 DEPLOY RULE (owner 2026-12-26; review r5: THE one step and printer of every replacement -- deploy's
+    upgrade-runtime with its worker image and adapter upgrades, the forward upgrade through it, `pool upgrade-image`;
+    review r6: taken only once the stack was found stopped and the replacement SUCCEEDED, so a refused or failed one
+    schedules nothing): each attempt of STATUS that holds only records (`carried`, through
+    `owner_settlement.records_only`, for each of WORKER_IDS) is appended once to `CARRIED_JOURNAL` (BY the
+    replacement), so the new runtime settles it at its first start, and said once on STREAM. Answers what it
+    carried."""
+    reader, inert, moved, seen = reader or carried_reader(document), _inert_reader(document), [], set()
+    for worker_id in worker_ids:
+        for one in carried(status, carried=reader, worker_id=worker_id, inert=inert):
+            if (one["attempt_id"] or one["said"]) not in seen:
+                seen.add(one["attempt_id"] or one["said"])
+                moved.append(one)
+    journal = Path(document["destination"]) / CARRIED_JOURNAL
+    known = {one.get("attempt_id") for one in _history(journal)}
+    with os.fdopen(os.open(journal, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC, 0o644), "a") as appending:
+        for one in moved:
+            if one["attempt_id"] is not None and one["attempt_id"] not in known:
+                known.add(one["attempt_id"])
+                appending.write(json.dumps(dict({key: one[key] for key in ("job_id", "stage_id", "phase", "attempt_id")},
+                                                by=by, recorded_at=_now()), sort_keys=True) + "\n")
+        appending.flush()
+        os.fsync(appending.fileno())
+    for one in moved if stream is not None else ():
+        print("carried    " + ("attempt " + one["attempt_id"] + " of Run " + str(one["job_id"]) + ", phase " + str(one["phase"])
+                               + " (" + one["said"] + ")" if one["attempt_id"] else one["said"]) + ": "
+              + (CARRIED if one["attempt_id"] else "records only, moved with the store as they are"), file=stream)
+    return moved
 
 
 def _upgrade_id(intent):
@@ -443,20 +689,26 @@ def _upgrade_id(intent):
         operands, sort_keys=True).encode("utf-8")).hexdigest()
 
 
-def _completed(journal, upgrade_id):
-    """The committed history record for this upgrade, if one was appended."""
+def _history(journal):
+    """THE reader of the upgrade history JOURNAL: each committed record in order ([] when there is none)."""
     try:
         lines = journal.read_text().splitlines()
     except FileNotFoundError:
-        return None
+        return []
+    found = []
     for line in lines:
         try:
             record = json.loads(line)
         except ValueError:
             continue       # a torn final line is not a completion record
-        if type(record) is dict and record.get("upgrade_id") == upgrade_id:
-            return record
-    return None
+        if type(record) is dict:
+            found.append(record)
+    return found
+
+
+def _completed(journal, upgrade_id):
+    """The committed history record for this upgrade, if one was appended."""
+    return next((record for record in _history(journal) if record.get("upgrade_id") == upgrade_id), None)
 
 
 def _running_is(distro):
@@ -604,9 +856,9 @@ def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now, w
             if batch:
                 if policy.file_identity(batch) != intent.get("workers_digest"):
                     raise UpgradeRefusal("pending worker configuration digest differs")
-                policy.validate(document, batch, reader, again=again)
+                status = policy.validate(document, batch, reader, again=again)
             else:
-                _quiet(document, reader, again=again)
+                status = _quiet(document, reader, again=again)
             holds = intent.get("holds") or []
             print("resuming   the recorded upgrade "
                   + intent["from"]["runtime"]["digest"][:16] + " -> "
@@ -645,10 +897,11 @@ def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now, w
                 _current_images(document, place, distro, image_reader, deployment=batch["after"][1], held=held)
             kept_all = False
             if batch:
-                policy.validate(document, batch, reader, again=again)
+                status = policy.validate(document, batch, reader, again=again)
             else:
                 try:
-                    _quiet(document, reader, again=again)
+                    # 0E5 DEPLOY RULE: what holds only records moves with the store (`carry`, once this succeeded).
+                    status = _quiet(document, reader, again=again)
                 except UpgradeRefusal as refusal:
                     # 0AS round 3 rule 3: A HOLD NEVER MAKES THE MOVE REFUSE. Changed instructions refuse a stored
                     # adapter; with a held worker and no --worker-images, every worker is kept at its image and its
@@ -660,7 +913,7 @@ def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now, w
                                        installed_worker.images_of(document["destination"], distro).context())
                     try:
                         batch = policy.prepare(document, place, kept, prior_reader=prior_reader, held=held, again=again)
-                        policy.validate(document, batch, reader, again=again)
+                        status = policy.validate(document, batch, reader, again=again)
                     except UpgradeRefusal:
                         raise refusal from None
                     wanted, kept_all = kept, True
@@ -783,6 +1036,11 @@ def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now, w
         # INSTALLED, so `just start` and the rest keep working across the
         # command rename. Idempotent: a rerun rewrites nothing.
         bootstrap.rewrite_justfile(places, intent["to"]["identity"], stream)
+        # 0E5 DEPLOY RULE (review r6): THE CARRIED ATTEMPTS ARE RECORDED NOW -- the stack found stopped and the
+        # runtime (and the selected workers) replaced -- from the settled read above, before the completion record,
+        # so an interruption here is finished by rerunning this upgrade; a refused upgrade recorded nothing.
+        carry(document, status, by="upgrade-runtime", stream=stream,
+              worker_ids=[None, *(row["worker"] for row in (wanted or {}).get("workers") or ())])
         # ONCE PER INTENT (review 2026-11-27 [2]): a record already committed
         # for this intent is the completion; only the intent's removal remains.
         journal = Path(places["destination"]) / HISTORY
@@ -821,3 +1079,73 @@ def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now, w
             print("stores, Jobs, Runs and configuration unchanged; start the stack "
                   "to serve them with the new runtime", file=stream)
         return 0
+
+
+def carried_operation(attempt_id):
+    """0E5: THE request id of the first-start settlement of one carried attempt, one per attempt: a restart, or a
+    second replacement that carried it again, replays the same settlement and never settles twice."""
+    return "first-start-" + hashlib.sha256(str(attempt_id).encode()).hexdigest()[:32]
+
+
+def first_start(configuration, store, control, *, clock, stream):
+    """0E5 DEPLOY RULE (review r6): THE serving manager's first-start pass, AFTER its acknowledgement and before its
+    serving loop admits anything (the stop epoch still open): `settle_carried` through the normal lifecycle lock,
+    which `instance start` has released by then, then `stack.FIRST_START_SETTLED`, the line `instance start` waits
+    for before repeating the pass's lines on its own output (`stack.first_start`)."""
+    done = settle_carried(configuration, store, control, clock=clock, stream=stream)
+    print(stack.FIRST_START_SETTLED + (", ".join(attempt + " " + how for attempt, how in done) or "nothing carried"),
+          file=stream, flush=True)
+    return done
+
+
+def settle_carried(configuration, store, control, *, clock, stream):
+    """0E5 DEPLOY RULE (owner 2026-12-26, DESIGN): at the serving manager's start (`first_start`: after its
+    acknowledgement, before it serves -- the stop epoch still open, execution not resumed) THIS runtime settles each attempt a
+    replacement carried (`CARRIED_JOURNAL`, `carry`) with its own code: the owner never-started settlement
+    (`tools.owner_settlement._perform`, the act `run settle-attempt` performs) under `carried_operation`'s request
+    id, so a restart replays and settles each once, resuming from what an interrupted one committed
+    (`owner_settlement.resuming`). An attempt that no longer holds only records (an owner settled it, or it launched)
+    and no interrupted settlement of it is left to its owners. Each line starts with
+    `stack.FIRST_START`, so `instance start` repeats it on its own output: one per attempt settled now; one it
+    cannot settle with its refusal's exits -- it stays a held attempt status shows with them, never dropped.
+    Answers [(attempt_id, "settled" | "replayed" | "refused" | "left")]."""
+    import io
+    from baton_v12.contracts import ContractRefusal
+    from baton_v12.job_manager import owner_settlement as owner
+    from tools import command_errors, owner_settlement
+    if "state_root" not in configuration:
+        return []
+    places = instance.layout(Path(configuration["state_root"]).parent)
+    done, seen = [], set()
+
+    def say(text):
+        for line in text.splitlines():
+            print(stack.FIRST_START + line, file=stream, flush=True)
+    for one in _history(Path(places["destination"]) / CARRIED_JOURNAL):
+        if one.get("attempt_id") in seen or not one.get("attempt_id"):
+            continue
+        seen.add(one["attempt_id"])
+        operands = dict(job_id=one["job_id"], phase=one["phase"], attempt_id=one["attempt_id"],
+                        operation_id=carried_operation(one["attempt_id"]))
+        said = "carried attempt " + one["attempt_id"] + " of Run " + one["job_id"] + ", phase " + one["phase"]
+        if store.operation_record(owner.identity(operands)) is not None:
+            done.append((one["attempt_id"], "replayed"))
+            continue
+        if not owner.records_only(control, one["attempt_id"]) and not owner.resuming(store, operands):
+            done.append((one["attempt_id"], "left"))
+            continue
+        try:
+            owner_settlement._perform(places["instance"], operands, clock=clock)
+        except Exception as failure:                         # noqa: BLE001 -- one attempt never stops the manager
+            from baton_v12 import exits
+            refused = failure if isinstance(failure, ContractRefusal) else exits.attach(
+                RuntimeError(), [owner_settlement._retry_exit(operands, places["instance"])])
+            shown = io.StringIO()
+            command_errors.print_exits(refused, shown)
+            say("not settled " + said + ": " + ("" if isinstance(failure, ContractRefusal) else type(failure).__name__ + ": ")
+                + str(failure)[:400] + "\n" + shown.getvalue())
+            done.append((one["attempt_id"], "refused"))
+            continue
+        say("settled    " + said + " (never prepared on the host), at this runtime's first start")
+        done.append((one["attempt_id"], "settled"))
+    return done

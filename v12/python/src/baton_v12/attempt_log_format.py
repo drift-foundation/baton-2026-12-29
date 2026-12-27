@@ -86,9 +86,11 @@ NATIVE = "native"
 # `provider.session` (Job 05K) is the adapter's invocation ledger: one JSON
 # line per provider invocation and per resume outcome, which the manager
 # settles each attempt's provider-session record from.
+# `provider.stream` (0DF) is Claude's whole `stream-json` output as it was
+# produced; `provider.stdout` keeps only its terminal `result` lines.
 STREAMS = ("worker.stdout", "worker.stderr",
            "provider.stdout", "provider.stderr", "provider.invocation",
-           "provider.session",
+           "provider.session", "provider.stream",
            "verification.stdout", "verification.stderr")
 
 # THE FOUR A WRITER MAY DECLARE. Completion is not among them by accident:

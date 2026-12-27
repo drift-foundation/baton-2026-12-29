@@ -1,9 +1,12 @@
 """Retained timeout proposal cancellation over disposable stores and synthetic runtime I/O."""
 from contextlib import contextmanager
+import contextlib
 import copy
 import json
 import os
 import subprocess
+import sys
+import shlex
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -12,6 +15,31 @@ from baton_v12.job_manager import sweep
 from baton_v12.worker_manager import model_attribution
 from tests.job_manager import fixtures
 from tests.tools import test_provider_selection as providers
+
+# 0DF r2: the CAPTURED real Claude transcript (TESTING.md: provider output is proved against captured output).
+TRANSCRIPTS = Path(__file__).resolve().parents[1] / "fixtures" / "transcripts"
+CLAUDE_REAL = "11111111-2222-4333-8444-555555555555"
+
+
+def _stream_replay():
+    """0DF: A SIMULATED `--output-format stream-json` replay. No captured stream-json exists in the tree (only the
+    captured, sanitized session TRANSCRIPT above; a live capture needs the owner), so the ENVELOPE is the CLI's
+    documented event shape -- a `system`/`init` event naming the session, then one `user`/`assistant` event per
+    conversation message -- while every MESSAGE is the captured transcript's own (`message` of its `user` and
+    `assistant` records), cut to those events. The terminal `result` line is the harness's (`fake.terminal`)."""
+    events = [{"type": "system", "subtype": "init", "session_id": CLAUDE_REAL, "cwd": "/output"}]
+    for line in (TRANSCRIPTS / (CLAUDE_REAL + ".jsonl")).read_bytes().splitlines():
+        record = json.loads(line)
+        if record.get("type") in ("user", "assistant") and type(record.get("message")) is dict:
+            events.append({"type": record["type"], "message": record["message"], "parent_tool_use_id": None,
+                           "session_id": CLAUDE_REAL, "uuid": record.get("uuid")})
+    return b"".join(json.dumps(one).encode() + b"\n" for one in events)
+
+
+STREAM = _stream_replay()
+# 0E5: the fixture's label for a status read as an installed runtime from before this change publishes it
+# (drain-status safety blockers only, no `attempts`); a description, never a release number (07J).
+INSTALLED_LEGACY = "installed-legacy"
 
 
 class RetainedProposalCancellation(unittest.TestCase):
@@ -506,11 +534,16 @@ def _admitted(control, attempt):
     return count
 
 
-def _signal_ended_claude(test, returncode=143):
+def _signal_ended_claude(test, returncode=143, oom=None, stream=b"", reported=None):
     """Job 086 (D44): a fresh implementation whose fake Claude provider exits 143
     (SIGTERM) after a partial edit, on the owner-start fixture. Real owners; the
     provider and engine are this suite's simulations, never a live run. Job 0DG:
-    `returncode=-9` is a child SIGKILL ended, as Python reports it."""
+    `returncode=-9` is a child SIGKILL ended, as Python reports it. 0DF: `oom`
+    (a bool) is what the simulated engine's inspection says of the container:
+    `State.OOMKilled` and a 4 GiB `HostConfig.Memory`. 0DF r2: `stream` is what the
+    simulated CLI writes to its stdout before its terminal (`reported`, the fake
+    terminal's contributors, or none), and it writes the captured real Claude
+    transcript into the HOME it was given, as the CLI does (`case.homes`)."""
     from tests.tools import test_owner_phase_start as owner_tests
     base = providers.SelectedBase
 
@@ -522,6 +555,12 @@ def _signal_ended_claude(test, returncode=143):
             run = base.provider(self, **operands)
 
             def invoke(argv, **opts):
+                if argv[0] == "claude" and argv != ["claude", "--version"]:
+                    os.write(opts["stdout"], stream)
+                    place = Path(opts["env"]["HOME"], ".claude", "projects", "-output")
+                    place.mkdir(parents=True, exist_ok=True)
+                    (place / (CLAUDE_REAL + ".jsonl")).write_bytes((TRANSCRIPTS / (CLAUDE_REAL + ".jsonl")).read_bytes())
+                    self.homes.append(opts["env"]["HOME"])
                 answer = run(argv, **opts)
                 if argv[0] == "claude" and argv != ["claude", "--version"]:
                     return subprocess.CompletedProcess(argv, returncode)
@@ -535,14 +574,22 @@ def _signal_ended_claude(test, returncode=143):
 
     case = Fixture('test_standalone_implementation_settlement')
     test.addCleanup(case.doCleanups)
+    case.homes = []
     case.setUp()
-    case.reported = None
+    case.reported = reported
     real_engine = type(case.engine).__call__
 
     def filtered(engine, argv, **kwargs):
         if argv[1] == 'ps' and any(str(word).startswith('name=') for word in argv):
             return engine.answer(stdout='')
-        return real_engine(engine, argv, **kwargs)
+        answer = real_engine(engine, argv, **kwargs)
+        if oom is not None and argv[1] == 'inspect' and argv[2:4] == ['--type', 'container'] and answer['status'] == 0:
+            body = json.loads(answer['stdout'])
+            for one in (body if type(body) is list else [body]):
+                one['State']['OOMKilled'] = oom
+                one['HostConfig'] = dict(one.get('HostConfig') or {}, Memory=4 << 30)
+            answer = engine.answer(stdout=json.dumps(body))
+        return answer
     case.enterContext(mock.patch.object(type(case.engine), '__call__', filtered))
     case.reconnect()
     case.drive(case.job, case.ops, 'implementation', 'waiting')
@@ -550,6 +597,70 @@ def _signal_ended_claude(test, returncode=143):
     case.turn(case.control, 'implementation', attempt, case.mounted(case.ops, 'implementation', attempt),
               edits={'harness.py': "print('partial work')\n"})
     return case, attempt
+
+
+def _held_retry(test, *, prepared_failed):
+    """0E5 (Drift 2026-12-26, 01B): attempt 1's provider is killed (-9), the owner Starts a retry, and the retry never
+    starts: with PREPARED_FAILED its preparation is refused on the -9 (SIMULATED as `test_a_run_failed_by_the_negative_
+    exit_recovers_with_the_offered_start` does), else its launch call dies before any preparation (SIMULATED: the
+    manager is killed inside `StageExecution.launch`). Answers (case, attempt 1, the retry), the stores closed."""
+    from baton_v12.worker_manager import session_continuity
+    from tools import stage_execution
+
+    class Raw:
+        @staticmethod
+        def exit_status(value):
+            return value if type(value) is int else None
+
+    def died(_self, _stage, _job):
+        raise KeyboardInterrupt("SIMULATED: the manager is killed before preparing the retry")
+    with contextlib.ExitStack() as patched:
+        if prepared_failed:
+            patched.enter_context(mock.patch("claude_agent._exit_status", Raw.exit_status))
+            patched.enter_context(mock.patch.object(session_continuity, "exit_status", Raw.exit_status))
+        case, attempt = _signal_ended_claude(test, returncode=-9)
+        for _ in range(3):
+            sweep(case.job, case.ops, now=fixtures.NOW)
+        retry = case.select("implementation", "after-sigkill", "Continue after the provider was killed.")["attempt_id"]
+        case.reconnect()
+        if not prepared_failed:
+            patched.enter_context(mock.patch.object(stage_execution.StageExecution, "launch", died))
+        for _ in range(3):
+            try:
+                sweep(case.job, case.ops, now=fixtures.NOW)
+            except KeyboardInterrupt:
+                pass
+    case.ops.close()
+    return case, attempt, retry
+
+
+def _installed(case, *words):
+    """(exit status, output) of one installed command on CASE's instance, at the fixture's clock."""
+    import io
+    from contextlib import redirect_stderr, redirect_stdout
+    from tools import job_manager, stack_command
+    out = io.StringIO()
+    with mock.patch.object(job_manager, "_utc_clock", return_value=lambda: fixtures.NOW), redirect_stdout(out), redirect_stderr(out):
+        code = stack_command.main([*words, "--instance", case.places["instance"]])
+    return code, out.getvalue()
+
+
+def _printed(case, out, *needles):
+    """0E5 (review r2 C-d): the one command OUT prints holding every NEEDLE, run as printed (`_as_printed`)."""
+    import shlex
+    [line] = [line for line in out.splitlines() if all(needle in line for needle in needles)]
+    return _as_printed(case, shlex.split(line[line.index(case.places["command"]):]))
+
+
+def _as_printed(case, argv):
+    """0E5 (review r2 C-c, C-d): one printed command ARGV run on CASE's instance: its own executable and instance
+    checked, each <placeholder> replaced by a fresh id. (exit status, output)."""
+    import uuid
+    words = list(argv)
+    test = unittest.TestCase()
+    test.assertEqual((words[0], words[words.index("--instance") + 1]), (case.places["command"], case.places["instance"]))
+    del words[words.index("--instance"):words.index("--instance") + 2]
+    return _installed(case, *[str(uuid.uuid4()) if word.startswith("<") and word.endswith(">") else word for word in words[1:]])
 
 
 class ProviderSignalConclusion(unittest.TestCase):
@@ -645,8 +756,9 @@ class ProviderSignalConclusion(unittest.TestCase):
         self.assertIn("provider exited 143 (SIGTERM)", declared)
         self.assertLess(declared.index("provider exited 143"), declared.index("provider bound"))
         actions = job_observation.decision_actions(job, view["phases"])
-        # 0BB: the held attempt's exits, each the installed command's argv: Start, then cancel this Run.
-        self.assertEqual([one["command"].split()[1:3] for one in actions], [["run", "start-phase"], ["job", "cancel"]], actions)
+        # 0BB: the held attempt's exits, each the installed command's argv: 0E5 settle-attempt, Start, then cancel this Run.
+        self.assertEqual([one["command"].split()[1:3] for one in actions],
+                         [["run", "settle-attempt"], ["run", "start-phase"], ["job", "cancel"]], actions)
         self.assertIn("provider exited 143 (SIGTERM)", actions[0]["reason"])
 
     def test_an_owner_start_after_a_provider_sigkill_starts_the_next_attempt(self):
@@ -667,7 +779,8 @@ class ProviderSignalConclusion(unittest.TestCase):
         job = document["jobs"][0]
         view = job_observation.job_view(document, job)
         actions = job_observation.decision_actions(job, view["phases"])
-        self.assertEqual(actions[0]["command"].split()[1:3], ["run", "start-phase"], actions)
+        # 0E5: settle-attempt (keeping the kept work for a later Start) is offered first, Start beside it.
+        self.assertEqual([one["command"].split()[1:3] for one in actions[:2]], [["run", "settle-attempt"], ["run", "start-phase"]], actions)
         chosen = case.select("implementation", "after-sigkill", "Continue after the provider was killed.")
         successor = chosen["attempt_id"]
         self.assertNotEqual(successor, attempt)
@@ -677,6 +790,471 @@ class ProviderSignalConclusion(unittest.TestCase):
         stage = status(case.job, case.ops, observed_at=fixtures.NOW)["jobs"][0]["stages"][0]
         self.assertNotIn("negative", json.dumps(stage))
         self.assertNotEqual(stage["state"], "failed", stage)
+
+    def test_a_sigkill_at_the_container_memory_limit_names_the_limit_and_the_raise(self):
+        """0DF (Drift 02R): Docker reports the container's OOM kill, so the SIGKILL
+        reads as the memory limit with its size, and the owner's exits raise the
+        phase's memory (`job set-resources --memory`) before the Start."""
+        from baton_v12.job_manager import status
+        from tools import job_observation
+        case, attempt = _signal_ended_claude(self, returncode=-9, oom=True)
+        for _ in range(3):
+            sweep(case.job, case.ops, now=fixtures.NOW)
+        said = "provider exited 137 (SIGKILL): killed by the container memory limit (4 GiB)"
+        failure = model_attribution.provider_failure(case.control, attempt)
+        self.assertEqual((failure["kind"], failure["memory_limit"]), (said, 4 << 30))
+        document = status(case.job, case.ops, observed_at=fixtures.NOW)
+        job = document["jobs"][0]
+        stage = job["stages"][0]
+        self.assertEqual(stage["runtime"]["provider_failure"], said)
+        self.assertIn(said, job_observation._declared_ending(stage))
+        view = job_observation.job_view(document, job)
+        actions = job_observation.decision_actions(job, view["phases"])
+        self.assertEqual([one["command"].split()[1:3] for one in actions],
+                         [["job", "set-resources"], ["run", "start-phase"], ["job", "cancel"]], actions)
+        self.assertIn("--memory 'implementation=<size>'", actions[0]["command"])
+        self.assertIn("killed by the container memory limit", actions[0]["reason"])
+
+    def test_a_sigkill_neither_baton_nor_the_memory_limit_sent_says_so(self):
+        """0DF: Docker reports NO OOM kill and Baton ordered no stop: the SIGKILL
+        says plainly it came from neither, and the exits stay the ordinary retry."""
+        from baton_v12.job_manager import status
+        from tools import job_observation
+        case, attempt = _signal_ended_claude(self, returncode=-9, oom=False)
+        for _ in range(3):
+            sweep(case.job, case.ops, now=fixtures.NOW)
+        failure = model_attribution.provider_failure(case.control, attempt)
+        self.assertEqual(failure["kind"], "provider exited 137 (SIGKILL): not sent by Baton and not the container memory "
+                                          "limit (Docker reports no OOM kill)")
+        self.assertNotIn("memory_limit", failure)
+        document = status(case.job, case.ops, observed_at=fixtures.NOW)
+        job = document["jobs"][0]
+        # 0E5: the stopped attempt's recorded custody is unsettled (allocation still reserved, cleanup not done), so
+        # settle-attempt comes first, then the ordinary retry and cancel.
+        stage = job["stages"][0]
+        self.assertEqual(stage["runtime"]["execution_runtime"], "quiescent")
+        self.assertEqual(stage["allocation"]["allocation_state"], "reserved")
+        self.assertNotIn(stage["runtime"].get("cleanup"), ("complete", "retained"))
+        actions = job_observation.decision_actions(job, job_observation.job_view(document, job)["phases"])
+        self.assertEqual([one["command"].split()[1:3] for one in actions],
+                         [["run", "settle-attempt"], ["run", "start-phase"], ["job", "cancel"]], actions)
+
+    def test_a_streaming_turn_keeps_every_event_and_the_terminal_record_alone_in_stdout(self):
+        """0DF r2, through the provider boundary: the real adapter entered by `baton_worker` runs its production
+        stream-json argv, the scripted CLI replays a stream (SIMULATED envelope around the captured transcript's
+        messages, `_stream_replay`) then its terminal record, and the attempt's logs hold the whole stream in
+        `provider.stream` and exactly the terminal line in `provider.stdout`."""
+        self.assertGreater(STREAM.count(b'"type": "assistant"'), 0, "the replay carries the captured assistant messages")
+        from baton_v12.worker_manager import attempt_logs
+        from tests.manager import provider_fixtures as fake
+        case, attempt = _signal_ended_claude(self, returncode=0, stream=STREAM, reported=["fixture-reported"])
+        self.assertIn(["--output-format", "stream-json", "--verbose"],
+                      [argv[3:6] for argv in case.invocations if argv != ["claude", "--version"]])
+        logs = attempt_logs.AttemptLogs(root=model_attribution.selection_of(case.control, attempt)["logs_root"], attempt_id=attempt)
+        terminal = fake.terminal("fixture-reported")
+        self.assertEqual(attempt_logs.read(logs, "provider.stream")["text"].encode(), STREAM + terminal)
+        self.assertEqual(attempt_logs.read(logs, "provider.stdout")["text"].encode(), terminal + b"\n")
+
+    def test_a_killed_streaming_turn_keeps_its_events_and_its_transcript_stays_home(self):
+        """0DF r2, through the provider boundary (the SIMULATED replay `_stream_replay`, no terminal record):
+        a SIGKILLed turn's events are in `provider.stream`, nothing is
+        invented in stdout, the raw-error exit reads the stream, and the captured transcript the CLI wrote stays in
+        the retained HOME -- it is never copied into the attempt's logs (DESIGN transcript rule, SEC-3)."""
+        from baton_v12.worker_manager import attempt_logs
+        case, attempt = _signal_ended_claude(self, returncode=-9, stream=STREAM)
+        for _ in range(3):
+            sweep(case.job, case.ops, now=fixtures.NOW)
+        logs = attempt_logs.AttemptLogs(root=model_attribution.selection_of(case.control, attempt)["logs_root"], attempt_id=attempt)
+        self.assertEqual(attempt_logs.read(logs, "provider.stream")["text"].encode(), STREAM)
+        self.assertEqual(attempt_logs.read(logs, "provider.stdout")["text"], "")
+        self.assertEqual(attempt_logs.locators(logs)["native"]["entries"], [])
+        self.assertTrue(case.homes and Path(case.homes[-1], ".claude", "projects", "-output", CLAUDE_REAL + ".jsonl").is_file())
+        failure = model_attribution.provider_failure(case.control, attempt)
+        self.assertEqual(failure["raw_error"][-3:], ["--stream", "provider.stream", "--text"])
+
+    def test_only_a_sigkill_is_read_against_the_memory_limit(self):
+        """0DF near miss: Docker reports an OOM kill, but the provider ended on SIGTERM -- the memory limit
+        sends SIGKILL, so the text stays the signal's and no raise is offered."""
+        case, attempt = _signal_ended_claude(self, returncode=143, oom=True)
+        for _ in range(3):
+            sweep(case.job, case.ops, now=fixtures.NOW)
+        failure = model_attribution.provider_failure(case.control, attempt)
+        self.assertEqual(failure["kind"], "provider exited 143 (SIGTERM)")
+        self.assertNotIn("memory_limit", failure)
+        self.assertEqual(model_attribution.memory_of(case.control, attempt), {"oom_killed": True, "memory_bytes": 4 << 30})
+
+    def test_a_sigkill_held_attempt_under_prepare_stop_is_settled_now_and_started_after_the_move(self):
+        """Job 0E5 (Drift 2026-12-26, Job 02R): under an open prepare-stop the deploy refused a SIGKILL-held attempt
+        offering only Start (which the old runtime fails) and cancel (which loses the kept work). Now status, decisions
+        and the refusal offer settle-attempt; the refusal says "settle now, start after the move" with Start after the
+        resumes; after the owner's settle-attempt the guard accepts, and Start is still offered. Real owners; the
+        provider (killed, -9) and the engine are this suite's simulations."""
+        import io
+        from contextlib import redirect_stdout
+        from baton_v12.job_manager import status
+        from tools import instance, job_manager, job_observation, job_status, runtime_upgrade, stack_command
+        case, attempt = _signal_ended_claude(self, returncode=-9)
+        for _ in range(3):
+            sweep(case.job, case.ops, now=fixtures.NOW)
+        selector = case.places["instance"]
+        document = status(case.job, case.ops, observed_at=fixtures.NOW)
+        job = document["jobs"][0]
+        actions = job_observation.decision_actions(job, job_observation.job_view(document, job)["phases"])
+        self.assertEqual([one["command"].split()[1:3] for one in actions],
+                         [["run", "settle-attempt"], ["run", "start-phase"], ["job", "cancel"]], actions)
+        self.assertIn(job_observation.SETTLE_KEEPS, actions[0]["reason"])
+        case.ops.close()
+        with mock.patch.object(job_manager, "_utc_clock", return_value=lambda: fixtures.NOW), redirect_stdout(io.StringIO()):
+            self.assertEqual(stack_command.main(["instance", "prepare-stop", "--instance", selector, "--request-id", "stop",
+                                                 "--reason", "deploy"]), 0)
+        held = instance.read(selector)
+        # The deploy's own guard (`release.deploy`: `unresolved`, then `settle_refusal`) over the status read.
+        found = job_status.read(instance.settings(held))
+        self.assertTrue(runtime_upgrade.unresolved(found))
+        # 0E5 DEPLOY RULE, negative: an attempt whose runtime started (a container, host custody) is host state; the
+        # deploy's classifier never carries it, and the refusal keeps its exits.
+        self.assertTrue(runtime_upgrade.unresolved(found, carried=runtime_upgrade.carried_reader(held)))
+        self.assertEqual(runtime_upgrade.carried(found, carried=runtime_upgrade.carried_reader(held)), [])
+        said, order = runtime_upgrade.settle_refusal(found, instance.layout(held["destination"]), why="Nothing was stopped.",
+                                                     again=[(["just", "deploy"], "then run this deploy again")],
+                                                     carried=runtime_upgrade.carried_reader(held))
+        self.assertIn("execution stop epoch 1 is open (prepare-stop); held for the owner's decision: ", said)
+        self.assertIn("; " + runtime_upgrade.SETTLE_NOW + ")", said)
+        self.assertIn(', resume, then start each phase marked "' + runtime_upgrade.SETTLE_NOW + '".', said)
+        self.assertEqual([one["label"].split(" Job ")[0] for one in order],
+                         ["2. Settle", "2. Cancel", "3. Again", "4. Resume execution", "5. Start"])
+        settle, start = order[0]["command"], order[-1]["command"]
+        self.assertEqual(settle[1:6], ["run", "settle-attempt", "job-a", "--instance", selector])
+        self.assertEqual(settle[settle.index("--attempt") + 1], attempt)
+        self.assertEqual(start[1:3], ["run", "start-phase"])
+        self.assertTrue(order[-1]["text"].startswith("after the move: "), order[-1])
+        # The owner settles (the printed command, its request id filled), and the guard then accepts the deploy.
+        case.settle_exact(attempt, phase="implementation", operation="settle-before-deploy")
+        settled = job_status.read(instance.settings(held))
+        self.assertEqual(runtime_upgrade.unresolved(settled), [])
+        # Start after the move: what is left to do is Start (or cancel), never another settle.
+        job = settled["jobs"][0]
+        actions = job_observation.decision_actions(job, job_observation.job_view(settled, job)["phases"])
+        self.assertEqual([one["command"].split()[1:3] for one in actions], [["run", "start-phase"], ["job", "cancel"]], actions)
+
+    def test_a_resume_over_a_pending_dispatch_intent_names_it_and_its_exit(self):
+        """Job 0E5 (Drift 2026-12-26): `instance resume-execution --epoch 7` refused "dispatch effects require
+        reconciliation before execution resume" naming nothing. Now the refusal names each pending
+        instance.dispatch-intent (action, Job, attempt, phase) with its settle-attempt and the resume again; after
+        that settle the resume reconciles the intent and succeeds. SIMULATED: the launch call's recorded end is lost
+        (as a manager killed mid-call leaves it); the provider (killed, -9) and engine are this suite's simulations."""
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from baton_v12.job_manager import admission_drain
+        from tools import job_manager, stack_command
+        end = admission_drain.end_effect
+
+        def lost(store, intent):
+            if intent["action"] != "launch":
+                return end(store, intent)
+        with mock.patch.object(admission_drain, "end_effect", side_effect=lost):
+            case, attempt = _signal_ended_claude(self, returncode=-9)
+            for _ in range(3):
+                sweep(case.job, case.ops, now=fixtures.NOW)
+        self.assertEqual([(one["action"], one["attempt_id"]) for one in admission_drain.pending_effects(case.job)],
+                         [("launch", attempt)])
+        case.ops.close()
+        selector = case.places["instance"]
+
+        def control(*words):
+            out = io.StringIO()
+            with mock.patch.object(job_manager, "_utc_clock", return_value=lambda: fixtures.NOW), \
+                    redirect_stdout(out), redirect_stderr(out):
+                code = stack_command.main(["instance", *words, "--instance", selector])
+            return code, out.getvalue()
+        self.assertEqual(control("prepare-stop", "--request-id", "stop", "--reason", "deploy")[0], 0)
+        code, said = control("resume-execution", "--request-id", "resume", "--epoch", "1")
+        self.assertEqual(code, 2, said)
+        # Review r1: the Run is named as the Run, beside its Job and phase.
+        self.assertIn(admission_drain.PENDING_EFFECTS + "; each has no recorded end: launch of attempt " + attempt
+                      + " of Run job-a (Job ", said)
+        self.assertIn("), phase implementation. Settle each attempt", said)
+        command = case.places["command"]
+        self.assertIn(" run settle-attempt job-a --phase implementation --attempt " + attempt + " --instance " + selector
+                      + " --request-id ", said)
+        # Review r2 #2: the retry carries a FRESH request id (the refused one is answered), runnable as printed.
+        import re
+        [fresh] = re.findall(re.escape(command) + r" instance resume-execution --request-id (\S+) --epoch 1 --instance "
+                             + re.escape(selector), said)
+        self.assertNotEqual(fresh, "resume")
+        # The serving manager's answer to a queued request ends with the same retry, under its own fresh id.
+        from tools import admission_control, instance as instances, project_catalog
+        held = instances.read(selector)
+        admission_drain.request_resume_execution(case.job, project_catalog._authenticate(held, selector),
+                                                 operation_id="served", instance_id=held["destination"], epoch=1)
+        admission_control.answer_lossless_requests(case.job, case.control, resume=True)
+        [served] = [one for one in admission_drain._records(case.job._connection, "instance.execution-resume-answer")
+                    if one["operation_id"] == "served"]
+        again = served["exits"][-1]
+        self.assertEqual((again["label"], again["command"][1:3]), ("Again", ["instance", "resume-execution"]))
+        self.assertNotIn(again["command"][again["command"].index("--request-id") + 1], ("served", fresh))
+        # Near miss: a resume under the wrong epoch still refuses on the epoch, never by reconciling anything.
+        self.assertIn("is not open; the open one is 1", control("resume-execution", "--request-id", "other", "--epoch", "2")[1])
+        case.settle_exact(attempt, phase="implementation", operation="settle-before-resume")
+        code, said = control("resume-execution", "--request-id", fresh, "--epoch", "1")
+        self.assertEqual(code, 0, said)
+        self.assertEqual(admission_drain.pending_effects(case.job), [])
+        self.assertIsNone(admission_drain.execution_state(case.job)["open"])
+
+    def guard(self, case, *, installed=None):
+        """The status read and the deploy guard's answer over it (`release.deploy`: `unresolved`, `settle_refusal`).
+        INSTALLED_LEGACY: the read as an installed runtime from before this change publishes it -- review r2 C-d: `release.deploy`
+        reads the INSTALLED runtime's status, whose drain-status safety carries its blockers only, no `attempts`."""
+        from tools import instance, job_status, runtime_upgrade
+        held = instance.read(case.places["instance"])
+        found = job_status.read(instance.settings(held))
+        if installed == INSTALLED_LEGACY:
+            del found["admission_control"]["safety"]["attempts"]
+        said, order = runtime_upgrade.settle_refusal(found, instance.layout(held["destination"]), why="Nothing was stopped.",
+                                                     again=[(["just", "deploy"], "then run this deploy again")])
+        return found, runtime_upgrade.unresolved(found), said, order
+
+    def deployed_from_legacy(self, case, retry):
+        """0E5 DEPLOY RULE (owner 2026-12-26; review r5): a deploy over an INSTALLED_LEGACY read (its drain-status
+        safety: blockers only, no `attempts`) that replaces the runtime AND the worker's image carries RETRY, which
+        holds only records: both checks (`runtime_upgrade._quiet`'s `carry`, the worker image and adapter
+        `check_settled`) classify it through the one records-only function and journal it once. The new runtime's
+        first start settles it: killed after the settlement's custody committed and before its receipt (a restart),
+        the next start resumes from what is committed and settles it, a third replays -- exactly once. SIMULATED: the
+        kill (an exception where its launch effects end); every check, journal and settlement is the real code path.
+        Answers the status read after the resume."""
+        import io
+        from baton_v12.job_manager import owner_settlement, scheduler
+        from baton_v12.worker_manager import attempts
+        from tools import adapter_policy_upgrade, instance, job_status, runtime_upgrade, stack
+        held = instance.read(case.places["instance"])
+        found = job_status.read(instance.settings(held))
+        del found["admission_control"]["safety"]["attempts"]
+        reader = runtime_upgrade.carried_reader(held)
+        self.assertTrue(runtime_upgrade.unresolved(found), "without the rule this deploy refused")
+        self.assertEqual(runtime_upgrade.unresolved(found, carried=reader), [])
+        worker = scheduler.allocation_of(case.job, retry)["worker_id"]
+        adapter_policy_upgrade.check_settled(found, {"workers": [{"worker": worker}]}, held)
+        # The upgrade succeeded (SIMULATED: its success step, `carry`, for the runtime and the worker's image).
+        moved = runtime_upgrade.carry(held, found, by="upgrade-runtime", reader=reader, worker_ids=[None, worker])
+        runtime_upgrade.carry(held, found, by="worker-image-upgrade", reader=reader, worker_ids=[worker])
+        self.assertEqual([one["attempt_id"] for one in moved], [retry])
+        journal = Path(held["destination"], runtime_upgrade.CARRIED_JOURNAL).read_text().splitlines()
+        self.assertEqual([(json.loads(one)["attempt_id"], json.loads(one)["by"]) for one in journal], [(retry, "upgrade-runtime")])
+        configuration = json.loads(Path(held["deployment"]).read_text())
+        operands = dict(job_id="job-a", phase="implementation", attempt_id=retry,
+                        operation_id=runtime_upgrade.carried_operation(retry))
+
+        def first_start():
+            out = io.StringIO()
+            return runtime_upgrade.settle_carried(configuration, case.job, case.control, clock=lambda: fixtures.NOW,
+                                                  stream=out), out.getvalue()
+        # A restart: the first start was killed after the settlement committed the attempt's custody and capacity,
+        # before its launch effects ended and its receipt; it says so, with the settle that repeats it.
+        from baton_v12.job_manager import admission_drain
+        with mock.patch.object(admission_drain, "settle_failed_launches", side_effect=RuntimeError("killed")):
+            done, said = first_start()
+        self.assertEqual(done, [(retry, "refused")])
+        self.assertTrue(said.startswith(stack.FIRST_START + "not settled carried attempt " + retry
+                                        + " of Run job-a, phase implementation: RuntimeError: killed\n"), said)
+        self.assertIn(" run settle-attempt job-a --phase implementation --attempt " + retry, said)
+        self.assertTrue(all(line.startswith(stack.FIRST_START) for line in said.splitlines()))
+        self.assertEqual(attempts.attempt_runtime_of(case.control, retry)["cleanup"], "complete")
+        self.assertIsNone(case.job.operation_record(owner_settlement.identity(operands)))
+        self.assertFalse(owner_settlement.records_only(case.control, retry), "custody committed: no longer looks unsettled")
+        self.assertTrue(owner_settlement.resuming(case.job, operands))
+        # The next start, through `instance start` itself: it settles the attempt and lists it on its own output.
+        settled = ("settled    carried attempt " + retry + " of Run job-a, phase implementation (never prepared on "
+                   "the host), at this runtime's first start\n")
+        said = self.started(case, held, configuration)
+        self.assertEqual(said.count(settled), 1, said)
+        self.assertLess(said.index("ready:"), said.index(settled))
+        self.assertEqual(scheduler.allocation_of(case.job, retry)["allocation_state"], "released")
+        # Restarted again: settled once, replayed silently.
+        said = self.started(case, held, configuration)
+        self.assertIn("ready:", said)
+        self.assertNotIn("carried attempt", said)
+        self.assertIsNotNone(case.job.operation_record(owner_settlement.identity(operands)))
+        found = job_status.read(instance.settings(held))
+        self.assertEqual(found["admission_control"]["safety"]["blockers"], [])
+        self.assertEqual(_installed(case, "instance", "resume-execution", "--request-id", "resume", "--epoch", "1")[0], 0)
+        return found
+
+    def started(self, case, held, configuration):
+        """`instance start` (`stack.start`, the real lifecycle lock and readiness gate) of HELD, answering its output.
+        SIMULATED: the manager process -- a sleeping process stands for it, and a thread does what `job_manager
+        serve` does after composing: acknowledge, then its first-start pass (`runtime_upgrade.first_start`) over its
+        own store handles, into its log; the publisher's snapshot. The lock, the settlement and `start` are real.
+        Its processes are then gone, so the next call is a restart."""
+        import datetime
+        import io
+        import threading
+        import time
+        from baton_v12.job_manager import JobStore
+        from baton_v12.worker_manager import ControlStore
+        from tools import instance, runtime_upgrade, stack
+        state, children, threads = Path(held["state"]), [], []
+
+        def manager(log, named):
+            with open(log, "a") as writing:
+                writing.write(stack.SERVING_ACKNOWLEDGEMENT + repr(named) + "\n")
+                writing.flush()
+                with JobStore.open(held["job_store"], authority_uuid=held["authority_uuid"], incarnation="serving",
+                                   clock=lambda: fixtures.NOW) as store, \
+                        ControlStore.open(held["control_store"], incarnation="serving", clock=lambda: fixtures.NOW) as control:
+                    runtime_upgrade.first_start(configuration, store, control, clock=lambda: fixtures.NOW, stream=writing)
+
+        def spawn(root, name, argv, environ, extra=None):
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"], stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            children.append(child)
+            place = stack.log_path(root, name)
+            record = dict({"schema": stack.SCHEMA, "name": name, "pid": child.pid, "started_at": stack.started_at(child.pid),
+                           "argv": argv, "log_from": place.stat().st_size if place.exists() else 0, "log": str(place)},
+                          **(extra or {}))
+            stack.write_record(root, name, record)
+            if name == stack.MANAGER:
+                threads.append(threading.Thread(target=manager, args=(str(place), argv[argv.index("--incarnation") + 1])))
+                threads[-1].start()
+            else:
+                observed = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+                stack.snapshot_path(root).write_text(json.dumps({"schema": stack.STATUS_SCHEMA, "canonical": True,
+                                                                 "incarnation": "fixture", "observed_at": observed, "jobs": []}))
+            return record
+        out = io.StringIO()
+        try:
+            with mock.patch.object(stack, "_spawn", spawn):
+                self.assertEqual(stack.start(state, instance.settings(held), stream=out, ready_seconds=20,
+                                             sleep=lambda _: time.sleep(0.02)), 0, out.getvalue())
+        finally:
+            for one in threads:
+                one.join(60)
+            for child in children:
+                child.kill()
+                child.wait(5)
+        return out.getvalue()
+
+    def test_a_legacy_deploy_carries_a_preparation_failed_retry_and_the_first_start_settles_it_keeping_the_edit(self):
+        """0E5 DEPLOY RULE (a): a retry whose preparation failed (never prepared on the host) under an open stop is
+        carried by a deploy from an installed runtime from before this change and settled at the new runtime's first start; the owner's Start after the
+        resume keeps the killed writer's earlier edit."""
+        from baton_v12.job_manager import episodes
+        case, attempt, retry = _held_retry(self, prepared_failed=True)
+        self.assertEqual(_installed(case, "instance", "prepare-stop", "--request-id", "stop", "--reason", "deploy")[0], 0)
+        self.deployed_from_legacy(case, retry)
+        chosen = case.select("implementation", "after-the-move", "Continue after the deploy.")["attempt_id"]
+        self.assertNotIn(chosen, (attempt, retry))
+        case.reconnect()
+        case.drive(case.job, case.ops, "implementation", "waiting")
+        self.assertEqual(episodes.live_of(case.job, case.JOB_ID + "/implementation")["attempt_id"], chosen)
+        workspace = case.mounted(case.ops, "implementation", chosen)["workspace"]
+        self.assertEqual(Path(workspace, "harness.py").read_text(), "print('partial work')\n")
+
+    def test_a_legacy_deploy_carries_a_cancelled_never_prepared_round_and_the_first_start_settles_it(self):
+        """0E5 DEPLOY RULE (b): a cancelled Run whose next round never prepared (its launch died before preparation:
+        a claimed offer, a reserved allocation, a launch intent with no end) is carried and settled at first start;
+        its cancellation's cleanup is then done and no dispatch effect is left."""
+        from baton_v12.job_manager import admission_drain
+        case, _attempt, retry = _held_retry(self, prepared_failed=False)
+        self.assertEqual(_installed(case, "instance", "prepare-stop", "--request-id", "stop", "--reason", "deploy")[0], 0)
+        work = self.guard(case)[0]["jobs"][0]["stages"][0]["work_id"]
+        self.assertEqual(_installed(case, "job", "cancel", work, "--run", "job-a", "--reason", "deploy")[0], 0)
+        found = self.deployed_from_legacy(case, retry)
+        self.assertEqual(found["jobs"][0]["cancellation"]["cleanup"], {"state": "done"})
+        self.assertEqual(admission_drain.pending_effects(case.job), [])
+
+    def test_a_prepared_workspace_is_host_state_and_never_carried(self):
+        """0E5 DEPLOY RULE, negative: an attempt whose host preparation completed (a workspace) is never records-only
+        (`owner_settlement.records_only`), even when it never started. SIMULATED: the preparation record is read as
+        present."""
+        from baton_v12.job_manager import owner_settlement
+        from baton_v12.worker_manager import workspaces
+        case, _attempt, retry = _held_retry(self, prepared_failed=True)
+        self.assertTrue(owner_settlement.records_only(case.control, retry))
+        with mock.patch.object(workspaces, "preparation_completed", return_value={"workspace": "/w"}):
+            self.assertFalse(owner_settlement.records_only(case.control, retry))
+            self.assertTrue(owner_settlement.never_started(case.control, retry))
+
+    def test_a_retry_failed_in_preparation_is_named_by_the_deploy_and_settled_under_an_open_stop(self):
+        """Job 0E5 (a), (d): under an open prepare-stop the held retry that failed in preparation holds an offer, an
+        unsettled runtime and resource use. The deploy refusal names every blocker drain-status lists, with the
+        retry's settle-attempt; status offers the same settle; settle-attempt settles it (never "requires recorded
+        completed host preparation"), drain-status is then clear, the guard accepts, and after the resume the owner's
+        Start keeps the killed writer's earlier edit."""
+        from baton_v12.job_manager import episodes
+        from tools import job_observation
+        case, attempt, retry = _held_retry(self, prepared_failed=True)
+        self.assertEqual(_installed(case, "instance", "prepare-stop", "--request-id", "stop", "--reason", "deploy")[0], 0)
+        found, unresolved, said, order = self.guard(case)
+        blockers = found["admission_control"]["safety"]["blockers"]
+        self.assertEqual(sorted(one.split(":")[0] for one in blockers),
+                         ["live or uncertain runtime", "outstanding offer", "unsettled resource use"], blockers)
+        self.assertEqual([one["attempt_id"] for one in found["admission_control"]["safety"]["attempts"]], [retry])
+        self.assertTrue(unresolved)
+        for blocker in blockers:
+            self.assertIn(blocker, said)
+        [settle] = [one for one in order if one["label"].startswith("2. Settle ")]
+        self.assertTrue(settle["label"].endswith(" attempt " + retry), settle)
+        self.assertEqual(settle["command"][settle["command"].index("--attempt") + 1], retry)
+        job = found["jobs"][0]
+        actions = job_observation.decision_actions(job, job_observation.job_view(found, job)["phases"])
+        self.assertIn("--attempt " + retry, actions[0]["command"])
+        # Review r2 C-d: the deploy reads the INSTALLED_LEGACY runtime's status; it names the same blockers and exit.
+        older, older_unresolved, older_said, older_order = self.guard(case, installed=INSTALLED_LEGACY)
+        self.assertNotIn("attempts", older["admission_control"]["safety"])
+        self.assertTrue(older_unresolved)
+        for blocker in blockers:
+            self.assertIn(blocker, older_said)
+        [older_settle] = [one for one in older_order if one["label"].startswith("2. Settle ")]
+        self.assertEqual(older_settle["command"], settle["command"])
+        # The owner follows the printed exit, its placeholder filled, under the open stop.
+        from tools import command_errors
+        from baton_v12 import exits
+        printed = "\n".join(command_errors.exit_lines(exits.attach(RuntimeError(), [older_settle])))
+        code, out = _printed(case, printed, " run settle-attempt ", retry)
+        self.assertEqual(code, 0, out)
+        found, unresolved, _said, _order = self.guard(case)
+        self.assertEqual((found["admission_control"]["safety"]["blockers"], unresolved), ([], []))
+        self.assertEqual(_installed(case, "instance", "resume-execution", "--request-id", "resume", "--epoch", "1")[0], 0)
+        chosen = case.select("implementation", "after-the-move", "Continue after the deploy.")["attempt_id"]
+        self.assertNotIn(chosen, (attempt, retry))
+        case.reconnect()
+        case.drive(case.job, case.ops, "implementation", "waiting")
+        self.assertEqual(episodes.live_of(case.job, case.JOB_ID + "/implementation")["attempt_id"], chosen)
+        workspace = case.mounted(case.ops, "implementation", chosen)["workspace"]
+        self.assertEqual(Path(workspace, "harness.py").read_text(), "print('partial work')\n")
+
+    def test_a_never_prepared_retry_settles_open_or_cancelled_and_its_launch_intent_ends(self):
+        """Job 0E5 (b), (c): a retry whose launch died before any preparation (no runtime record, a claimed offer, a
+        reserved allocation and a launch intent with no end). Under an open stop the deploy refusal names it with its
+        settle-attempt; that settle (a cancelled Run's too, after `job cancel --run`) succeeds instead of refusing
+        "stopped settlement requires recorded completed host preparation"; the cancellation's cleanup is then done,
+        drain-status is clear, the guard accepts and execution resumes."""
+        case, _attempt, retry = _held_retry(self, prepared_failed=False)
+        from baton_v12.job_manager import admission_drain
+        self.assertEqual([one["action"] for one in admission_drain.pending_effects(case.job)], ["launch"])
+        self.assertEqual(_installed(case, "instance", "prepare-stop", "--request-id", "stop", "--reason", "deploy")[0], 0)
+        found, unresolved, said, order = self.guard(case)
+        self.assertEqual(sorted(one.split(":")[0] for one in found["admission_control"]["safety"]["blockers"]),
+                         ["outstanding offer", "unsettled allocation", "unsettled dispatch"])
+        self.assertTrue(unresolved)
+        self.assertTrue(any(one["command"] and retry in one["command"] and "settle-attempt" in one["command"] for one in order), order)
+        work = found["jobs"][0]["stages"][0]["work_id"]
+        self.assertEqual(_installed(case, "job", "cancel", work, "--run", "job-a", "--reason", "deploy")[0], 0)
+        # Review r2 C-c: the owner runs the settle the deploy refusal printed -- a cancelled Run's too -- never a
+        # hand-built one.
+        _found, _unresolved, _said, order = self.guard(case)
+        from tools import command_errors
+        from baton_v12 import exits
+        printed = "\n".join(command_errors.exit_lines(exits.attach(RuntimeError(), order)))
+        code, out = _printed(case, printed, " run settle-attempt ", retry)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("requires recorded completed host preparation", out)
+        found, unresolved, _said, _order = self.guard(case)
+        self.assertEqual((found["admission_control"]["safety"]["blockers"], unresolved), ([], []))
+        self.assertEqual(found["jobs"][0]["cancellation"]["cleanup"], {"state": "done"})
+        self.assertEqual(admission_drain.pending_effects(case.job), [])
+        self.assertEqual(_installed(case, "instance", "resume-execution", "--request-id", "resume", "--epoch", "1")[0], 0)
 
     def test_a_run_failed_by_the_negative_exit_recovers_with_the_offered_start(self):
         """Job 0DG recovery: a Run that already FAILED this way (attempt 2's preparation refused on the -9;
@@ -703,7 +1281,11 @@ class ProviderSignalConclusion(unittest.TestCase):
         job = document["jobs"][0]
         self.assertEqual(job["stages"][0]["state"], "exceptional")
         view = job_observation.job_view(document, job)
-        [action] = job_observation.decision_actions(job, view["phases"])
+        # 0E5: first the never-started retry's settle-attempt (it works under an open stop), then the DECISION.
+        settle, action = job_observation.decision_actions(job, view["phases"])
+        self.assertEqual(settle["command"].split()[1:3], ["run", "settle-attempt"], settle)
+        self.assertIn("--attempt " + failed, settle["command"])
+        self.assertIn(job_observation.SETTLE_UNSTARTED, settle["reason"])
         self.assertIn("NON-NEGATIVE", action["reason"])
         # Two alternatives in one DECISION, each its own command: retry with the owner Start, or cancel the Run.
         retry, cancel = action["command"].split("; ")

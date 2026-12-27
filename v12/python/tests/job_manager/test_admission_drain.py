@@ -740,8 +740,43 @@ class InstanceSafety(_DrainCase):
         self.assertFalse(safety["safe_to_stop"])
         self.assertIn("unsettled dispatch: " + controls.EFFECT_KIND + ":launch:launched", safety["blockers"])
         self.assertEqual(controls.reconcile_effects(self.jobs, self.control), [])
-        with self.assertRaisesRegex(ContractRefusal, "dispatch effects require reconciliation"):
+        with self.assertRaisesRegex(ContractRefusal, "dispatch effects require reconciliation") as refused:
             controls.resume_execution(self.jobs, self.owner, operation_id="resume", instance_id=self.instance_id, epoch=1)
+        # 0E5 (no dead ends): the refusal names the effect (action, Job, attempt) and its exit, here the plain statement
+        # that no settle-attempt can name an attempt with no phase reservation, then the caller's own retry.
+        self.assertIn("each has no recorded end: launch of attempt launched (no phase reservation is recorded for it)",
+                      str(refused.exception))
+        self.assertEqual([(one["label"], one["command"]) for one in refused.exception.exits], [("Settle launched", None)])
+        self.assertIn("no supported command settles this attempt", refused.exception.exits[0]["text"])
+        from baton_v12 import exits
+        again = exits.exit("Again", ["baton", "instance", "resume-execution", "--epoch", "1"], "run it again")
+        with self.assertRaises(ContractRefusal) as refused:
+            controls.resume_execution(self.jobs, self.owner, operation_id="resume", instance_id=self.instance_id, epoch=1, again=again)
+        self.assertEqual(refused.exception.exits[-1], again)
+        # Review r1: the serving manager's answer keeps the refusal's exits, so drain-status shows what it promises.
+        accepted = controls.request_resume_execution(self.jobs, self.owner, operation_id="served", instance_id=self.instance_id, epoch=1)
+        controls.answer_lossless_refusal(self.jobs, accepted, refused.exception, kind="instance.execution-resume-answer")
+        [answer] = controls.report(self.jobs, self.control, self.authority, self.instance_id)["execution_resume_answers"]
+        self.assertEqual(answer["exits"], refused.exception.exits)
+
+    def test_a_resume_refusal_over_many_pending_effects_stays_within_its_bound(self):
+        """0E5 review r1 EDGE: 30 pending launches (UUID attempts) named six in the sentence and counted, every one in
+        the exits; the refusal is never cut and never over the bound."""
+        import uuid
+        from baton_v12.contracts.errors import MESSAGE_LIMIT
+        launched = ["attempt-" + str(uuid.UUID(int=index)) for index in range(30)]
+        for attempt in launched:
+            with self.assertRaises(RuntimeError):
+                with controls.effect(self.jobs, dict(attempt_id=attempt, job_id="job-" + attempt[-12:]), "launch"):
+                    raise RuntimeError("adapter lost")
+        controls.prepare_stop(self.jobs, self.owner, operation_id="stop", instance_id=self.instance_id, reason="maintenance")
+        with self.assertRaises(ContractRefusal) as refused:
+            controls.resume_execution(self.jobs, self.owner, operation_id="resume", instance_id=self.instance_id, epoch=1)
+        said = str(refused.exception)
+        self.assertLess(len(said), MESSAGE_LIMIT)
+        self.assertIn(" and 24 more (each in the commands below)", said)
+        self.assertEqual(sum(one in said for one in launched), controls.NAMED_EFFECTS)
+        self.assertEqual([one["label"] for one in refused.exception.exits], ["Settle " + one for one in launched])
 
     def test_missing_effect_ack_reconciles_only_positive_runtime_settlement(self):
         from unittest.mock import patch

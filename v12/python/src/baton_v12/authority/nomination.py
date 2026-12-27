@@ -95,6 +95,13 @@ def reserve_work_job(core, owner, *, capture, source, job_id, request_digest, ro
 WITHDRAWN = 'work-job-withdrawn:'
 
 
+def withdrawal(core, job_id):
+    """0CW/0E7: the committed receipt of the owner's withdrawal of first Run JOB_ID (`withdraw_work_job`), or None.
+    A withdrawn Run never comes back, so its Job-store binding owns no Work. A reader."""
+    _uuid(job_id)
+    return core.operation_result(WITHDRAWN + job_id)
+
+
 def withdraw_work_job(core, owner, *, work_id, job_id, reason):
     """0CW (owner, no dead-end fences): withdraw Job WORK_ID's first Run JOB_ID while it is only RESERVED -- a
     `--source-base ready` Run that has not taken its base, so no Run store Job exists and nothing ran. The reservation

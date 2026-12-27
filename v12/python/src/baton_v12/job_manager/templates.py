@@ -1212,7 +1212,7 @@ def resolve(request, *, configuration=None, installed=None):
     for stage, role in zip(stages, definition["roles"]):
         selection = dict(role.get("resource_limits", {}))
         selection.update(requested.get(stage["kind"], {}))
-        effective[stage["kind"]] = worker_resources.resolve(selection, stage.get("resource_bounds"))
+        effective[stage["kind"]] = worker_resources.resolve(selection, stage.get("resource_bounds"), phase=stage["kind"])
     limits["worker_resources"] = effective
     submission = _submission(definition, task, source, scope, stages,
                              dict(overrides, execution_limits=limits), control)

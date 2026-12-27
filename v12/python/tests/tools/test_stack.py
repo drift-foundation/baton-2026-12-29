@@ -1773,6 +1773,66 @@ class ServingAcknowledgement(Fixture):
                 self.assertEqual(stack.start(self.root, self.environ, stream=quiet, ready_seconds=0.5, sleep=sleep), 0)
         self.assertEqual(seen, [True])
 
+    def test_start_repeats_what_the_manager_settled_at_its_first_start_on_its_own_output(self):
+        """0E5 DEPLOY RULE (review r6): when attempts were carried (`runtime_upgrade.CARRIED_JOURNAL`), `start`
+        RELEASES its lifecycle lock (the manager's settlement takes it), waits for the manager's
+        `FIRST_START_SETTLED` and prints that pass's `FIRST_START` lines, prefix removed, after `ready:`. Near
+        misses: a line a previous run wrote is not this start's; with nothing carried `start` waits for nothing."""
+        import fcntl
+        import io
+        from tools import runtime_upgrade
+        line = ("settled    carried attempt a-1 of Run job-a, phase implementation (never prepared on the host), at this "
+                "runtime's first start")
+        with open(stack.log_path(self.root, stack.MANAGER), "a") as writing:
+            writing.write(stack.FIRST_START + "settled    carried attempt attempt-old (a previous run)\n")
+        Path(self.config.parent, runtime_upgrade.CARRIED_JOURNAL).write_text('{"attempt_id": "a-1"}\n')
+        calls, free = [], []
+
+        def sleep(_seconds):
+            calls.append(1)
+            if len(calls) == 1:
+                self.acknowledge()
+            elif self.published_once() and not free:
+                # The manager's settlement pass: it can take the lifecycle lock now.
+                handle = os.open(str(stack.lock_path(self.root)), os.O_RDWR)
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    free.append(True)
+                except OSError:
+                    return             # still inside `start`'s admission: the pass would wait for the lock
+                finally:
+                    os.close(handle)
+                with open(stack.log_path(self.root, stack.MANAGER), "a") as writing:
+                    writing.write("an ordinary manager line\n" + stack.FIRST_START + line + "\n"
+                                  + stack.FIRST_START_SETTLED + "a-1 settled\n")
+
+        stream = io.StringIO()
+        with mock.patch.object(stack, "_spawn", self.fake_spawn(acknowledge=False, publish=True)):
+            self.assertEqual(stack.start(self.root, self.environ, stream=stream, ready_seconds=5, sleep=sleep), 0)
+        said = stream.getvalue()
+        self.assertEqual(free, [True])
+        self.assertEqual(said.count(line + "\n"), 1, said)
+        self.assertLess(said.index("ready:"), said.index(line))
+        self.assertNotIn("attempt-old", said)
+        self.assertNotIn(stack.FIRST_START, said)
+        self.assertNotIn("an ordinary manager line", said)
+
+    def published_once(self):
+        return stack.snapshot_path(self.root).exists()
+
+    def test_start_says_when_the_first_start_settlement_has_not_finished(self):
+        """Review r6, the bounded wait: attempts carried and no `FIRST_START_SETTLED` within the start's bound --
+        `start` still returns, saying the pass goes on and the status command that shows each held attempt."""
+        import io
+        from tools import runtime_upgrade
+        Path(self.config.parent, runtime_upgrade.CARRIED_JOURNAL).write_text('{"attempt_id": "a-1"}\n')
+        stream = io.StringIO()
+        with mock.patch.object(stack, "_spawn", self.fake_spawn()):
+            self.assertEqual(stack.start(self.root, self.environ, stream=stream, ready_seconds=0.3,
+                                         sleep=lambda _: time.sleep(0.01)), 0)
+        self.assertIn("the manager has not finished settling the carried attempts within 0.3s", stream.getvalue())
+        self.assertIn(stack._lifecycle("status", self.root), stream.getvalue())
+
     def restarted_manager(self, *, publish_after):
         """0AP: a publisher already running publishes while a newly started manager is still composing; the
         manager acknowledges later, and the publisher publishes again only when `publish_after`."""
@@ -2810,15 +2870,46 @@ class _PublisherStores(unittest.TestCase):
         self.assertTrue(stack.publish_once(self.root, self.settings, runner=self.child, gate=self.gate))
         return json.loads(stack.snapshot_path(self.root).read_bytes())
 
-    def commit_from_another_process(self):
-        # Two REAL commits that leave the content as it was: SQLite moves
-        # `data_version` only for a commit that changed a page, and a no-op
-        # UPDATE changes none (which is exactly "nothing changed").
+    def commit_from_another_process(self, also_clock=None):
+        # One REAL committed act by another connection (0E3: an act moves the
+        # facts mark; commits that leave every row as it was, or only advance
+        # the trusted-clock watermark, are re-rendered -- see
+        # `TheIdleSchedulersClockAdvanceIsReRendered`). `also_clock` advances
+        # the watermark inside that same act, as an admission does.
+        from tests.job_manager import fixtures
+        from baton_v12.job_manager import job_archive, job_control, job_signature
+        other = fixtures.JobStore.open(self.jobs_path, authority_uuid=fixtures.UUID, incarnation="other", clock=lambda: fixtures.NOW)
+        try:
+            self.commits = getattr(self, "commits", 0) + 1
+            result = dict(job_id="test-commit-%d" % self.commits, archived=True)
+
+            def act(connection):
+                if also_clock is not None:
+                    job_control.advance_watermark(connection, also_clock)
+                return result
+            other.transact(result["job_id"], job_archive.LEGACY_KIND, job_signature(job_archive.LEGACY_KIND, result), act)
+        finally:
+            other.close()
+
+    def unchanged_commits_from_another_process(self):
+        # Two REAL commits by a plain connection (no `JobStore`) that leave the
+        # content as it was: `data_version` moves, the facts mark does not.
         subprocess.run([sys.executable, "-c", "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); "
                         "was = c.execute(\"SELECT value FROM meta WHERE key = 'schema_version'\").fetchone()[0]; "
                         "c.execute(\"UPDATE meta SET value = 'moved' WHERE key = 'schema_version'\"); c.commit(); "
                         "c.execute(\"UPDATE meta SET value = ? WHERE key = 'schema_version'\", (was,)); c.commit()",
                         self.jobs_path], check=True)
+
+    def clock_advance_from_another_process(self, instant):
+        # The idle scheduler's only write: its fallback sweep advances the
+        # trusted-clock watermark (`job_control.observe`) in its own commit.
+        from tests.job_manager import fixtures
+        from baton_v12.job_manager import job_control
+        other = fixtures.JobStore.open(self.jobs_path, authority_uuid=fixtures.UUID, incarnation="scheduler", clock=lambda: instant)
+        try:
+            job_control.observe(other, instant)
+        finally:
+            other.close()
 
 
 
@@ -2901,6 +2992,78 @@ class TheIdlePublisherReRendersAnUnchangedStore(_PublisherStores):
         self.assertEqual(len(self.reads), 2)
 
 
+class TheIdleSchedulersClockAdvanceIsReRendered(_PublisherStores):
+    """0E3: an idle scheduler's fallback sweep advances the trusted-clock
+    watermark once a minute -- the only write of an idle instance. It moves
+    `PRAGMA data_version` but not the Job store's facts mark
+    (`store.facts_in`, moved by every other write through a `JobStore`), so it is
+    re-rendered; `render` re-reads the watermark through each control report.
+    Any committed act, or another store moving, is read.
+
+    SIMULATION LABEL: the status child is the fake runner; the Job store, the
+    publisher's held connections, the facts mark, the watermark advance and
+    the acts committed by another connection are real."""
+
+    def test_a_watermark_only_commit_is_re_rendered_with_the_new_watermark(self):
+        from baton_v12.job_manager import JobStore, job_control
+        first = self.cycle()
+        self.clock_advance_from_another_process("2026-12-14T18:01:00.000Z")
+        later = self.cycle(at="2026-12-14T18:00:30.000Z")
+        self.assertEqual((len(self.reads), self.gate.renders), (1, 1), "the clock advance alone is not re-read")
+        with JobStore.open_readonly(self.jobs_path, authority_uuid=self.settings["BATON_V12_AUTHORITY_UUID"],
+                                    incarnation="check", clock=lambda: "2026-12-14T18:00:30.000Z") as store:
+            self.assertEqual(later["jobs"][0]["control"], job_control.report(store, self.job_id, now="2026-12-14T18:00:30.000Z"))
+        self.assertEqual(later["jobs"][0]["control"]["watermark"], "2026-12-14T18:01:00.000Z")
+        self.assertNotEqual(later["jobs"][0]["control"], first["jobs"][0]["control"])
+        self.unchanged_commits_from_another_process()
+        self.cycle()
+        self.assertEqual(len(self.reads), 1, "nor are commits that leave every row as it was")
+
+    def test_an_act_beside_the_watermark_or_another_store_moving_is_read(self):
+        self.cycle()
+        self.commit_from_another_process(also_clock="2026-12-14T18:01:00.000Z")
+        self.cycle()
+        self.assertEqual(len(self.reads), 2, "the near miss: an act that also advances the clock")
+        self.cycle()
+        self.assertEqual(len(self.reads), 2)
+        import sqlite3
+        held = sqlite3.connect(self.control_path)
+        self.addCleanup(held.close)
+        held.execute("INSERT INTO meta (key, value) VALUES ('test.control-moved', '1')")
+        held.commit()
+        self.clock_advance_from_another_process("2026-12-14T18:02:00.000Z")
+        self.cycle()
+        self.assertEqual(len(self.reads), 3, "the clock advance beside a control-store commit")
+
+    def test_on_an_upgraded_store_a_deferral_is_read_and_the_clock_re_rendered(self):
+        """0E3 r2 C-c: a store from before the mark (no facts row), a deferral written outside any act."""
+        from tests.job_manager import fixtures
+        from baton_v12.job_manager import job_control, manager
+        fixtures.as_before_the_facts_mark(self.jobs_path)
+        self.cycle()
+        self.clock_advance_from_another_process("2026-12-14T18:01:00.000Z")
+        self.cycle()
+        self.assertEqual((len(self.reads), self.gate.renders), (1, 1), "the clock advance alone, before any act")
+        other = fixtures.JobStore.open(self.jobs_path, authority_uuid=fixtures.UUID, incarnation="scheduler", clock=lambda: fixtures.NOW)
+        try:
+            manager._defer(other, dict(stage_id=self.job_id + "/implementation", episode=1, act="conclude", attempt_id="attempt-1"),
+                           dict(category="busy", code="quiescing", message="the runtime is still quiescing"))
+            job_control.observe(other, "2026-12-14T18:02:00.000Z")
+        finally:
+            other.close()
+        self.cycle()
+        self.assertEqual(len(self.reads), 2, "the deferral beside a clock advance is read")
+
+    def test_the_backstop_still_reads_after_clock_only_re_renders(self):
+        self.cycle()
+        for minute in range(1, 5):
+            self.clock_advance_from_another_process("2026-12-14T18:%02d:00.000Z" % minute)
+            self.cycle(seconds=60)
+        self.assertEqual(len(self.reads), 1)
+        self.cycle(seconds=60)
+        self.assertEqual(len(self.reads), 2, "FULL_READ_SECONDS after the read, whatever was re-rendered")
+
+
 class TheReRenderEqualsAFullReadAtTheSameInstant(_PublisherStores):
     """047c review: on an unchanged store, the skip path's document at T2 is
     the document a REAL full read at T2 publishes, field for field, except
@@ -2979,9 +3142,9 @@ class _FakeRead:
 
 class AManualBudgetExpiresWithNoStoreWrite(_PublisherStores):
     """0C6 r5 (owner 2026-12-25): a MANUAL Job's selected phase charges its budget by the clock, so it turns BUDGET
-    EXHAUSTED at its deadline with no store write. The publisher never re-renders a MANUAL Job (whichever member,
-    `mode` or `control_mode`, says so), and both plain `status` and `--until-change` show the expiry after the next
-    publication. NOT A SIMULATION of the read: the publisher's child is the real shared status read
+    EXHAUSTED at its deadline with no store write. 0E3: the publisher re-renders a MANUAL Job with its wall budget
+    recomputed at the cycle's instant (`manual.budget_in`), so both plain `status` and `--until-change` show the expiry
+    after the next publication without a full read. NOT A SIMULATION of the read: the publisher's child is the real shared status read
     (`job_status.read`) over real stores at the cycle's instant; only the child process is replaced by that call."""
 
     def setUp(self):
@@ -2991,11 +3154,14 @@ class AManualBudgetExpiresWithNoStoreWrite(_PublisherStores):
         jobs = fixtures.JobStore.open(self.jobs_path, authority_uuid=fixtures.UUID, incarnation="manual", clock=lambda: fixtures.NOW)
         self.addCleanup(jobs.close)
         fixtures.admitted_manual(jobs, "research", {"scope": ["docs"], "wall_seconds": 20})
-        manual.add_phase(jobs, "research", "routing", {
-            "kind": "research", "statement": "Inspect the scoped findings.", "scope": ["docs/routing"], "depends_on": [],
-            "work_id": "work-routing", "profile_name": "researcher", "profile_digest": "sha256:" + "a" * 64,
-            "input_digest": "sha256:" + "b" * 64, "policy_digest": "sha256:" + "c" * 64})
+        fixtures.research_phase(jobs, "research", "routing")
         manual.start_phase(jobs, "research", "routing")          # selected at NOW: the deadline is NOW + 20 s
+
+    def jobs_store(self):
+        from tests.job_manager import fixtures
+        store = fixtures.JobStore.open_readonly(self.jobs_path, authority_uuid=fixtures.UUID, incarnation="check", clock=lambda: fixtures.NOW)
+        self.addCleanup(store.close)
+        return store
 
     def child(self, *_args, **_kwargs):
         from tools import job_status
@@ -3016,8 +3182,11 @@ class AManualBudgetExpiresWithNoStoreWrite(_PublisherStores):
         from tools import status_wait
         before = self.cycle(at=self.at(5))
         self.assertEqual(self.word(before), "QUEUED")
-        self.cycle(at=self.at(10))
-        self.assertEqual(len(self.reads), 2, "a MANUAL Job is read every cycle, never re-rendered")
+        rendered = self.cycle(at=self.at(10))
+        self.assertEqual((len(self.reads), self.gate.renders), (1, 1), "0E3: a MANUAL Job is re-rendered, not re-read")
+        from baton_v12.job_manager import manual
+        budget, = [job["budget"] for job in rendered["jobs"] if job["job_id"] == "research"]
+        self.assertEqual(budget, manual.snapshot(self.jobs_store(), self.at(10))[0]["budget"])
         # --until-change, through `stack.main`: it wakes on the next publication.
         out, codes = io.StringIO(), []
         with mock.patch.object(status_wait, "POLL_SECONDS", 0.01):
@@ -3225,20 +3394,15 @@ class TheFullReadRunsBesideTheCycle(_PublisherStores):
         self.assertEqual(len(self.started), 3)
         self.assertEqual(self.gate.renders, renders)
 
-    def test_a_manual_job_blocks_the_restamp_at_landing_and_during_a_read(self):
+    def test_0E3_a_run_under_manual_takeover_is_restamped_like_any_other(self):
+        # A takeover carries nothing clock-derived beyond its control report, which `render` recomputes.
         self.manual = True
-        self.assertIsNone(self.step())
-        self.step()
-        self.started[-1].finished = True
-        landed = self.step()
+        landed = self.first_document()
         self.assertEqual(landed["jobs"][0]["control_mode"], "MANUAL")
-        self.assertEqual(self.age(landed), 2 * stack.PUBLISH_SECONDS, "landed at its own start, not now")
-        written = self.written()
         for _ in range(3):
-            self.step()
-            self.assertEqual(self.written(), written, "no restamp while the next read runs")
-        self.assertEqual(len(self.started), 2)
-        self.assertEqual(self.gate.renders, 0)
+            later = self.step()
+            self.assertEqual((self.age(later), later["jobs"][0]["control_mode"]), (0.0, "MANUAL"))
+        self.assertEqual(len(self.started), 1, "re-rendered, never read again")
 
     def test_a_read_that_is_not_a_document_keeps_the_last_one_and_is_retried(self):
         self.first_document()

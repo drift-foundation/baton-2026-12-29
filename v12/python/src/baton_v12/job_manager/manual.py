@@ -317,8 +317,9 @@ def phase_for_execution(store, execution_job_id):
     return None if row is None else _phase_snapshot(row)
 
 
-def snapshot_in(connection, now):
-    watermark = job_control.watermark_in(connection)
+def snapshot_in(connection, now, clock=None):
+    """Every MANUAL Job at `now`; 0E3: the trusted-clock watermark from `clock` (a live connection) when given."""
+    watermark = job_control.watermark_in(connection if clock is None else clock)
     result = []
     for job in read_rows(connection, 'manual_jobs', order=('job_id',)):
         document = json.loads(job["document"])
@@ -329,6 +330,14 @@ def snapshot_in(connection, now):
                            created_at=job["created_at"], closed_at=job["closed_at"], document=document, phases=phases,
                            budget=_budget(document["wall_seconds"], rows, now, watermark)))
     return result
+
+
+def budget_in(connection, job_id, now):
+    """0E3: one MANUAL Job's wall budget at `now` (`snapshot_in`'s), or None for no such Job -- the publisher's re-render."""
+    job = read_rows(connection, 'manual_jobs', columns=('document',), equal=(('job_id', job_id),)).fetchone()
+    if job is None:
+        return None
+    return _budget(json.loads(job["document"])["wall_seconds"], _phase_rows(connection, job_id), now, job_control.watermark_in(connection))
 
 
 def snapshot(store, now=None):

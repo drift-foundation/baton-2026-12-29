@@ -2208,6 +2208,30 @@ class CodexToClaude(SelectedBase):
         with mock.patch.object(worker_image_upgrade.installed_worker, "_docker", side_effect=engine):
             self.assertEqual(pool.main(argv, stream=stream), 0, stream.getvalue())
 
+    def test_a_refused_image_upgrade_records_nothing_for_the_first_start_and_a_completed_one_records_it(self):
+        """0E5 DEPLOY RULE (review r6): `pool upgrade-image` records what it carries (`runtime_upgrade.carry`) only
+        once the stack was found stopped and the switch succeeded. SIMULATED: the classification answers one
+        records-only attempt. A switch refused after its settled check (the wrong CLI build) records nothing; the
+        completed switch records it once and says it."""
+        import io
+        from tools import pool, runtime_upgrade, worker_image_upgrade
+        places, _, document = self.image_upgrade_instance()
+        self.implemented().composed.close()
+        journal = Path(self.root) / runtime_upgrade.CARRIED_JOURNAL
+        moved = [dict(job_id="job-a", stage_id="job-a/review", phase="review", attempt_id="attempt-carried", said="simulated")]
+        with mock.patch.object(runtime_upgrade, "carried", return_value=moved):
+            argv, engine, _, build = self.image_upgrade_engine(places, document, "codex", "codex-cli 0.168.0")
+            self.assert_upgrade_refused(places, argv, engine, f"codex in the selected image did not report CLI build {build}")
+            self.assertFalse(journal.exists())
+            argv, engine, _, _ = self.image_upgrade_engine(places, document, "codex")
+            stream = io.StringIO()
+            with mock.patch.object(worker_image_upgrade.installed_worker, "_docker", side_effect=engine):
+                self.assertEqual(pool.main(argv, stream=stream), 0, stream.getvalue())
+        [record] = journal.read_text().splitlines()
+        self.assertEqual((json.loads(record)["attempt_id"], json.loads(record)["by"]), ("attempt-carried", "worker-image-upgrade"))
+        self.assertIn("carried    attempt attempt-carried of Run job-a, phase review (simulated): " + runtime_upgrade.CARRIED,
+                      stream.getvalue())
+
     def interrupted_image_upgrade(self, places, selector, document, argv, scripted):
         import io
         from tools import instance, pool, stack, worker_image_upgrade
@@ -2924,18 +2948,22 @@ class ProviderFailureRetry(unittest.TestCase):
         case.ops.close()
         return case, attempt
 
-    # 0BB: the held attempt's exits as status prints them (`job_observation.held_for_owner`), Start then cancel.
+    # 0BB: the held attempt's exits as status prints them (`job_observation.held_for_owner`), Start then cancel; 0E5:
+    # settle-attempt first while its stopped custody is unsettled (it keeps the retained work for a later Start).
     # The installed command's argv (`command_line.argv`), the cancel naming exactly this Run (`cancel_run`).
     START = "baton-v12-stack run start-phase job-a --instance '<instance>' --phase implementation --request-id '<stable-operation-id>'"
+    SETTLE = "baton-v12-stack run settle-attempt job-a --instance '<instance>' --phase implementation --attempt "
 
     def held_exits(self, actions):
-        self.assertEqual([one['command'] for one in actions][:1], [ProviderFailureRetry.START], actions)
-        self.assertEqual(len(actions), 2, actions)
-        self.assertTrue(actions[1]['command'].startswith('baton-v12-stack job cancel '), actions)
-        self.assertTrue(actions[1]['command'].endswith(" --run job-a --instance '<instance>' --reason '<reason>'"), actions)
-        self.assertEqual([one['fill'] for one in actions], [['<instance>', '<stable-operation-id>'], ['<instance>', '<reason>']])
-        self.assertEqual(actions[0]['reason'], actions[1]['reason'])
-        self.assertEqual([one['label'].split(':')[0] for one in actions], ['Start', 'Cancel'])
+        self.assertTrue(actions[0]['command'].startswith(ProviderFailureRetry.SETTLE), actions)
+        self.assertTrue(actions[0]['command'].endswith(" --request-id '<stable-operation-id>'"), actions)
+        self.assertEqual([one['command'] for one in actions][1:2], [ProviderFailureRetry.START], actions)
+        self.assertEqual(len(actions), 3, actions)
+        self.assertTrue(actions[2]['command'].startswith('baton-v12-stack job cancel '), actions)
+        self.assertTrue(actions[2]['command'].endswith(" --run job-a --instance '<instance>' --reason '<reason>'"), actions)
+        self.assertEqual([one['fill'] for one in actions], [['<instance>', '<stable-operation-id>']] * 2 + [['<instance>', '<reason>']])
+        self.assertEqual(len({one['reason'] for one in actions}), 1, actions)
+        self.assertEqual([one['label'].split(':')[0] for one in actions], ['Settle', 'Start', 'Cancel'])
 
     def decided(self, case):
         from baton_v12.job_manager import status
@@ -3009,11 +3037,13 @@ class ProviderFailureRetry(unittest.TestCase):
         self.assertEqual(runtime_upgrade.unresolved(document), found)
         self.assertIn('owner start-phase settles the stopped runtime', held['job-a/implementation']['reason'])
         exits = runtime_upgrade.owner_exits(held, lambda words: ['old-baton', *words])
-        self.assertEqual([one['label'] for one in exits], ['Start', 'Cancel'])
-        self.assertEqual(exits[0]['command'], ['old-baton', 'run', 'start-phase', 'job-a', '--instance', '<instance>', '--phase',
+        self.assertEqual([one['label'] for one in exits], ['Settle', 'Start', 'Cancel'])
+        self.assertEqual(exits[0]['command'], ['old-baton', 'run', 'settle-attempt', 'job-a', '--instance', '<instance>', '--phase',
+                                               'implementation', '--attempt', attempt, '--request-id', '<stable-operation-id>'])
+        self.assertEqual(exits[1]['command'], ['old-baton', 'run', 'start-phase', 'job-a', '--instance', '<instance>', '--phase',
                                                'implementation', '--request-id', '<stable-operation-id>'])
-        self.assertEqual(exits[1]['command'][:3], ['old-baton', 'job', 'cancel'])
-        self.assertEqual(exits[1]['command'][4:6], ['--run', 'job-a'])
+        self.assertEqual(exits[2]['command'][:3], ['old-baton', 'job', 'cancel'])
+        self.assertEqual(exits[2]['command'][4:6], ['--run', 'job-a'])
         # Proved inert, the held phase is settled and offers nothing.
         self.assertEqual(runtime_upgrade.blocking(document, inert=inert), ([], {}))
         # The upgrade's own refusal (`_quiet`) carries them as data, said once.
@@ -3023,18 +3053,21 @@ class ProviderFailureRetry(unittest.TestCase):
                  mock.patch.object(runtime_upgrade.instance, 'settings', lambda document: {}):
                 runtime_upgrade._quiet({'destination': '/i'}, lambda settings: document)
         self.assertRegex(str(refused.exception), "not settled: held for the owner's decision: Job [^ ]+ Implementation \\("
-                         + re.escape(held['job-a/implementation']['reason']) + "\\)")
+                         + re.escape(held['job-a/implementation']['reason'] + "; " + runtime_upgrade.SETTLE_NOW) + "\\)")
         self.assertNotIn('to settle:', str(refused.exception))
         self.assertIn(runtime_upgrade.HELD_REMEDY, str(refused.exception))
         # 0BBJ: the one working order (0BN's `settle_refusal`), the hold's own exits in place of a generic settle.
         self.assertEqual([one['label'].split(' Job ')[0] for one in refused.exception.exits],
-                         ['1. Prepare stop', '1. Confirm the stop', '2. Start', '2. Cancel', '3. Again', '4. Resume execution',
-                          '4. Resume admissions'])
+                         ['1. Prepare stop', '1. Confirm the stop', '2. Settle', '2. Cancel', '3. Again', '4. Resume execution',
+                          '4. Resume admissions', '5. Start'])
+        # 0E5: settle now, start after the move -- the same commands status and decisions offer.
         places = runtime_upgrade.instance.layout('/i')
-        self.assertEqual([one['command'] for one in refused.exception.exits[2:4]],
-                         [one['command'] for one in runtime_upgrade.owner_exits(runtime_upgrade.blocking(
-                             document, instance=places['instance'])[1], lambda words: [places['command'], *words])])
-        self.assertTrue(any('start-phase' in line for line in command_errors.exit_lines(refused.exception)))
+        settle, start, cancel = runtime_upgrade.owner_exits(runtime_upgrade.blocking(document, instance=places['instance'])[1],
+                                                            lambda words: [places['command'], *words])
+        self.assertEqual([one['command'] for one in refused.exception.exits[2:4] + refused.exception.exits[-1:]],
+                         [settle['command'], cancel['command'], start['command']])
+        self.assertIn(runtime_upgrade.SETTLE_NOW, str(refused.exception))
+        self.assertTrue(any('settle-attempt' in line for line in command_errors.exit_lines(refused.exception)))
         # EDGE (review r1): an inert held phase beside another Run's executing phase offers no exits; only that one blocks.
         busy = copy.deepcopy(document)
         busy['jobs'].append({'job_id': 'job-b', 'stages': [{'stage_id': 'job-b/implementation', 'state': 'running',
@@ -3467,8 +3500,11 @@ class OwnerDecisionsAreDue(unittest.TestCase):
     def test_a_cancelling_run_offers_no_start_and_no_second_cancel(self):
         failed = self.stage(runtime=dict(execution_runtime='quiescent', model_attribution_hold='model-attribution-missing',
                                          provider_failure='exited 143'))
-        self.assertEqual(self.labels(self.document(failed)), [['Start', 'Cancel']])
-        self.assertEqual(self.held(self.document(failed, cancellation=dict(requested_at='t'))), [])
+        # 0E5: its stopped custody is unsettled, so settle-attempt is offered beside Start.
+        self.assertEqual(self.labels(self.document(failed)), [['Settle', 'Start', 'Cancel']])
+        # Cancelling (review r1): no Start and no second cancel, but its unsettled custody is still offered settle-attempt.
+        self.assertEqual([[one[0] for one in act['exits']] for act in self.held(self.document(failed, cancellation=dict(requested_at='t')))],
+                         [['Settle']])
         # Before cessation the owner may still cancel; nothing it would refuse is offered.
         running = self.stage(runtime=dict(execution_runtime='running', model_attribution_hold='model-attribution-missing',
                                           provider_failure='exited 143'))
@@ -3637,11 +3673,11 @@ class OwnerDecisionsAreDue(unittest.TestCase):
     def test_an_unprintable_run_id_withholds_its_commands_and_keeps_the_raw_argv(self):
         """0BBJ (review r2 C-d): a Run id with no one-line rendering (`a\\tb`) never crashes the readers: each exit keeps
         its raw argv, its printed command is None and every reader says the shared withholding notice instead --
-        stopped (Start, Cancel) and running (Cancel) alike."""
+        stopped (Settle, Start, Cancel) and running (Cancel) alike."""
         import copy
         from tools import job_observation, job_status
         states = self.held_states()
-        for name, wanted in (('provider failure, stopped', ['Start', 'Cancel']), ('provider failure, running', ['Cancel'])):
+        for name, wanted in (('provider failure, stopped', ['Settle', 'Start', 'Cancel']), ('provider failure, running', ['Cancel'])):
             with self.subTest(name):
                 document = copy.deepcopy(states[name])
                 run = document['jobs'][0]

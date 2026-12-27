@@ -100,10 +100,16 @@ MANUAL_STATUS_SCHEMA = "baton.v12.job-status/10"
 # observer reading a valid empty store, so publication alone accepted a stack
 # that had not initialized.
 SERVING_ACKNOWLEDGEMENT = "serving initialization complete: incarnation="
+# 0E5 DEPLOY RULE (review r5 EDGE): the prefix of each line the manager prints, before its acknowledgement, about an
+# attempt an upgrade carried (`runtime_upgrade.settle_carried`); `start` repeats them on its own output (`first_start`).
+FIRST_START = "first start: "
+# Review r6: the line ending that pass (`runtime_upgrade.first_start`), printed after the acknowledgement; `start`,
+# its lifecycle lock released, waits for it when attempts were carried (`_first_start_settled`).
+FIRST_START_SETTLED = "first start settlement complete: "
 
 STOP_GRACE_SECONDS = 10.0
 PUBLISH_SECONDS = 5
-# 04B: while a read is in flight, or a live runtime (or MANUAL Job, or a
+# 04B: while a read is in flight, or a live runtime (or a
 # pending change) makes every document need a read, the publisher cycles at
 # this floor instead of `PUBLISH_SECONDS`: a read that lands is published at
 # once and the next one starts a floor later, so the published age stays
@@ -646,16 +652,26 @@ def acknowledged(record):
     answer for it.
     """
     named = record.get("incarnation")
-    if type(named) is not str:
-        return False
+    written = _written(record) if type(named) is str else None
+    return written is not None and (SERVING_ACKNOWLEDGEMENT + repr(named)).encode() in written
+
+
+def _written(record):
+    """THE read of a manager RECORD's log from the offset this start opened it at (bytes; None when unreadable)."""
     try:
         with open(record["log"], "rb") as handle:
             handle.seek(record.get("log_from") or 0)
-            written = handle.read()
+            return handle.read()
     except OSError:
-        return False
-    wanted = (SERVING_ACKNOWLEDGEMENT + repr(named)).encode()
-    return wanted in written
+        return None
+
+
+def first_start(record):
+    """0E5 DEPLOY RULE: the `FIRST_START` lines a manager RECORD's log holds from this start's offset (the same read
+    as `acknowledged`), in order, prefix removed -- what its runtime settled at its first start."""
+    written = _written(record) if type(record.get("incarnation")) is str else None
+    return [line[len(FIRST_START):] for line in (written or b"").decode("utf-8", "replace").splitlines()
+            if line.startswith(FIRST_START)]
 
 
 def _await_ready(root, mark, expecting, *, started, require_snapshot,
@@ -822,14 +838,19 @@ def start(root, environ=None, *, stream=sys.stdout, ready_seconds=None,
         raise StackRefusal(str(refusal)) from None
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
+    after = []
     with admission(root, sleep=sleep, monotonic=monotonic):
-        return _start_admitted(root, settings, environ, stream=stream,
+        code = _start_admitted(root, settings, environ, stream=stream,
                                ready_seconds=ready_seconds, sleep=sleep,
-                               monotonic=monotonic, selector=selector)
+                               monotonic=monotonic, selector=selector, after=after)
+    # Review r6: OUTSIDE THE LOCK, which the manager's first-start settlement takes (`_first_start_settled`).
+    for step in after:
+        step()
+    return code
 
 
 def _start_admitted(root, settings, environ, *, stream, ready_seconds, sleep,
-                    monotonic, selector=None):
+                    monotonic, selector=None, after=None):
     if (Path(settings[CONFIG_ENV]).parent / "runtime-upgrade.json").exists():
         raise StackRefusal("retry the pending runtime upgrade before starting this instance")
     if (Path(settings[CONFIG_ENV]).parent / "pool-policy-transition.json").exists():
@@ -930,8 +951,39 @@ def _start_admitted(root, settings, environ, *, stream, ready_seconds, sleep,
     print("ready: every manager this start ran acknowledged that its deployment "
           "composed, and the publisher wrote a valid, freshly observed snapshot",
           file=stream)
-    _started(root, selector, stream)
+
+    def finish():
+        _first_start_settled(root, settings, started, stream=stream, ready_seconds=ready_seconds, sleep=sleep,
+                             monotonic=monotonic)
+        _started(root, selector, stream)
+    if after is None:
+        finish()
+    else:
+        after.append(finish)
     return 0
+
+
+def _first_start_settled(root, settings, started, *, stream, ready_seconds, sleep, monotonic):
+    """0E5 DEPLOY RULE (review r6): when a replacement carried attempts (`runtime_upgrade.CARRIED_JOURNAL` beside the
+    deployment), wait -- the lifecycle lock released -- for the manager this start ran to end its first-start
+    settlement (`FIRST_START_SETTLED`), then print each line of that pass (`first_start`): one per attempt settled,
+    or not settled with its exits. Past READY_SECONDS it says the pass continues, with the status that shows each
+    attempt still held and its exits."""
+    from tools import runtime_upgrade
+    journal = Path(settings[CONFIG_ENV]).parent / runtime_upgrade.CARRIED_JOURNAL
+    managers = [record for record in started if record["name"] == MANAGER]
+    if not managers or not journal.is_file() or not journal.stat().st_size:
+        return
+    deadline = monotonic() + ready_seconds
+    while FIRST_START_SETTLED.encode() not in (_written(managers[0]) or b""):
+        if monotonic() >= deadline:
+            print("first start: the manager has not finished settling the carried attempts within %gs; it goes on, "
+                  "and `%s` shows each one still held with its exits" % (ready_seconds, _lifecycle("status", root)),
+                  file=stream)
+            break
+        sleep(0.1)
+    for line in first_start(managers[0]):
+        print(line, file=stream)
 
 
 def _job_presence(document):
@@ -1613,7 +1665,8 @@ class PublisherGate:
     THE MARK. One LONG-LIVED read-only SQLite connection per store (Job,
     control, Authority and, when configured, integration), each answering
     `PRAGMA data_version`, which moves whenever ANOTHER connection commits
-    to that database -- and only then, so an idle store keeps it still. It
+    to that database -- and only then, so an idle store keeps it still; the
+    Job store answering its facts mark instead (0E3, `marks`). It
     compares only within one connection, so the connections are held for the
     gate's life; a store file REPLACED under the same path (a different
     device or inode) is reopened, and every (re)open bumps a generation in
@@ -1621,14 +1674,14 @@ class PublisherGate:
     An unreadable store answers no mark: the full read runs.
 
     WHEN THE FULL READ IS SKIPPED. Every mark equals the one read just before
-    the last full read, no attempt's runtime is live (`QUIET_RUNTIMES`), no
-    Job is under manual control (its budgets are clock-evaluated inside the
-    projection), and that full read is younger than `FULL_READ_SECONDS`.
+    the last full read, no attempt's runtime is live (`QUIET_RUNTIMES`), and
+    that full read is younger than `FULL_READ_SECONDS`.
 
     WHAT THE SKIP STILL REFRESHES (`render`): every value the read derives
     from the clock -- the document's observation instants, each live Job's
-    control evaluation (deadlines, elapsed time, timing) re-read from the
-    Job store's durable rows at the new instant, an unsettled cancellation's
+    control evaluation (deadlines, elapsed time, timing) and each MANUAL
+    Job's wall budget (0E3) re-read from the Job store's durable rows at the
+    new instant, an unsettled cancellation's
     elapsed shutdown time, and every attempt token's `expired` (judged, or
     the clock at or past `expires_at`). The archive is not touched.
     """
@@ -1641,6 +1694,7 @@ class PublisherGate:
         self._generation = 0
         self._jobs = None
         self._cached = None
+        self._runtimes = None
         self.full_reads = 0
         self.renders = 0
 
@@ -1669,42 +1723,60 @@ class PublisherGate:
         return connection
 
     def marks(self, paths, mail=None):
-        """Every store's `(name, path, data_version)` plus the open generation, or None; 092 M4: with `mail`, the
-        mailbox's mark (`mail_mark`) as one more `("mail", None, mark)`."""
+        """Every store's `(name, path, mark)` plus the open generation, or None; 092 M4: with `mail`, the
+        mailbox's mark (`mail_mark`) as one more `("mail", None, mark)`. A store's mark is its `data_version`;
+        0E3: the Job store's is its facts mark (`store.facts_in`, the one `projection_cache.store_watermark`
+        reads), which the idle scheduler's trusted-clock advance does not move -- `render` re-reads that
+        watermark through each control report."""
         import sqlite3
+        from baton_v12.job_manager.store import facts_in
+
+        def mark(name, path):
+            connection = self._connection(path)
+            if name != "jobs":
+                # `fetchall`, never `fetchone`: an unfinished statement would keep
+                # a read transaction (and its snapshot) open on the held connection.
+                return connection.execute("PRAGMA data_version").fetchall()[0][0]
+            facts = facts_in(connection)
+            if facts is None:
+                raise sqlite3.OperationalError("the Job store's facts mark is unreadable")
+            return facts
         try:
-            # `fetchall`, never `fetchone`: an unfinished statement would keep
-            # a read transaction (and its snapshot) open on the held connection.
-            found = tuple((name, path, self._connection(path).execute("PRAGMA data_version").fetchall()[0][0])
-                          for name, path in paths)
+            found = tuple((name, path, mark(name, path)) for name, path in paths)
         except (OSError, sqlite3.Error):
             self.close()
             return None
         return (self._generation, found + ((("mail", None, mail),) if mail is not None else ()))
 
-    def _live(self, control):
+    def _live(self, control, marks):
+        """Whether any attempt's runtime is live, asked once per control-store version (0E3: the runtime axis
+        moves only by a control-store commit, so an unchanged store is not scanned again every cycle)."""
         import sqlite3
+        version = next((one for name, _path, one in marks[1] if name == "control"), None)
+        key = (marks[0], version)
+        if version is not None and self._runtimes is not None and self._runtimes[0] == key:
+            return self._runtimes[1]
         quiet = ", ".join("?" for _ in QUIET_RUNTIMES)
         try:
-            return self._connection(control).execute(
+            live = self._connection(control).execute(
                 "SELECT 1 FROM attempts WHERE execution_runtime NOT IN (%s) LIMIT 1" % quiet,
                 QUIET_RUNTIMES).fetchall() != []
         except (OSError, sqlite3.Error):
             return True
+        self._runtimes = (key, live)
+        return live
 
     def current(self, marks, settings):
         """The cached document is still the stores' as far as a re-render can
-        tell: every mark equal, no Job under MANUAL control (its budgets are
-        `manual.snapshot_in(now)`, which `render` does not recompute) and no
-        live runtime (its exchange and activity files move without a store
-        write). No age bound: `reusable` and `Publisher` each add their own."""
+        tell: every mark equal and no live runtime (its exchange and activity
+        files move without a store write). 0E3: a MANUAL Job no longer forces a
+        read -- `render` recomputes its clock-derived wall budget, and a Run
+        under manual takeover carries nothing clock-derived beyond its control.
+        No age bound: `reusable` and `Publisher` each add their own."""
         held = self._cached
         if held is None or marks is None or marks != held["marks"]:
             return False
-        if any("MANUAL" in (job.get("control_mode"), job.get("mode")) for job in held["live"].get("jobs") or ()
-               if isinstance(job, dict)):
-            return False
-        return not self._live(settings["BATON_V12_CONTROL_STORE"])
+        return not self._live(settings["BATON_V12_CONTROL_STORE"], marks)
 
     def reusable(self, marks, settings):
         held = self._cached
@@ -1733,7 +1805,7 @@ class PublisherGate:
 
     def render(self, settings):
         """The cached live document at THIS instant; the stores are not re-read."""
-        from baton_v12.job_manager import job_control
+        from baton_v12.job_manager import job_control, manual
         held = self._cached
         live, previous, now = held["live"], held["observed_at"], self._clock()
         _restamp(live, previous, now)
@@ -1741,6 +1813,14 @@ class PublisherGate:
         store = self._job_store(settings)
         for job in live.get("jobs") or ():
             if isinstance(job, dict) and isinstance(job.get("job_id"), str):
+                if job.get("mode") == "MANUAL":
+                    # 0E3: a MANUAL Job's wall budget at this instant, as the read derives it (`manual.snapshot_in`).
+                    with store.read_snapshot():
+                        job["budget"] = manual.budget_in(store._connection, job["job_id"], now)
+                    for stage in job.get("stages") or ():      # each phase's execution cancellation (`manual_status`)
+                        if isinstance(stage, dict):
+                            _recount_cancellation(stage.get("execution_cancellation"), now)
+                    continue
                 job["control"] = job_control.report(store, job["job_id"], now=now)
                 _recount_cancellation(job.get("cancellation"), now)
         _rejudge_tokens(live, now)
@@ -2096,7 +2176,7 @@ class Publisher:
       it starts, and its document lands carrying them.
     - WHILE IT RUNS the cached document is re-rendered (`PublisherGate.render`)
       ONLY when `PublisherGate.current` holds -- every store's mark still
-      equals the cached document's, no live runtime, no MANUAL Job: the
+      equals the cached document's, no live runtime: the
       backstop's case. A real change pending writes NOTHING, so the published
       age honestly grows until the document that includes the change lands.
     - A CHANGE DURING A READ (marks now differ from those the read began at)
@@ -2155,8 +2235,8 @@ class Publisher:
         gate = self.gate
         marks = _gate_marks(gate, self.settings)
         answer = self._cycle(gate, marks)
-        # Every document needs a read (a live runtime, a MANUAL Job, a
-        # pending change): cycle at the floor so the next read starts soon.
+        # Every document needs a read (a live runtime, a pending change):
+        # cycle at the floor so the next read starts soon.
         self.eager = gate._cached is None or not gate.current(marks, self.settings) or self.pending()
         return answer
 
@@ -2279,9 +2359,10 @@ def _gated_stores(settings, configuration):
 def _published_mark(marks):
     """047c: the four-store mark a document was derived at, as `data_version`.
 
-    Each store's `PRAGMA data_version` on the publisher's held connection and
-    the connection generation; comparable only between documents of one
-    publisher process (a restarted publisher opens new connections).
+    Each store's `PRAGMA data_version` on the publisher's held connection (the
+    Job store's facts mark, 0E3: also an integer) and the connection
+    generation; comparable only between documents of one publisher process (a
+    restarted publisher opens new connections).
     """
     if marks is None:
         return None

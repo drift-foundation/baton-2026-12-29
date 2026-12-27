@@ -470,7 +470,9 @@ class AbsoluteInstance(unittest.TestCase):
         self.assertEqual(set(reads), {self.selector})
         # J was found through this instance's Authority (an unknown Run is `<Job-of-Run-R>`).
         self.assertNotIn('<Job-of-Run-', str(refused.exception))
-        self.assertIn('--instance=' + self.selector, str(refused.exception))
+        # 0DP (owner 2026-12-26): the printed retry names the selector as the operator gave it (absolute; the kernel's
+        # `..` kept), never its resolved target -- the reads above are the real path.
+        self.assertIn('--instance=' + os.path.join(self.cwd, 'stores-link/../instance.json'), str(refused.exception))
         self.assertEqual(manual_takeover.owner.queued(self.case.job), [])
 
     def test_a_link_and_kernel_dotdot_reach_the_verb_as_the_real_path(self):
@@ -525,9 +527,12 @@ class AbsoluteInstance(unittest.TestCase):
                     results.append(self.installed([*argv, selector]))
                     self.assertTrue(reads)
                     self.assertEqual(set(reads), {self.selector})
-            self.assertEqual(results[0], results[1])
+            # 0DP (owner 2026-12-26): what is PRINTED names the link the operator gave (its next move repoints it), the
+            # reads above the real path; otherwise the two runs agree exactly.
+            linked, real = os.path.join(self.cwd, os.path.dirname(typed)), os.path.dirname(self.selector)
+            self.assertEqual((results[1][0], *[text.replace(linked, real) for text in results[1][1:]]), results[0])
             self.assertNotIn('unrecognized', results[1][2])
-            self.assertNotIn(typed, ''.join(results[1][1:]))
+            self.assertNotIn(self.selector, ''.join(results[1][1:]))
         # account list completes; pool check reaches its pool preflight (the fixture's inputs are not production's).
         self.assertEqual(results[0][0], 0, results[0])
         self.assertIn(str(broker), results[0][1])

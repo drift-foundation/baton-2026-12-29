@@ -50,16 +50,17 @@ unchanged store is therefore reached on the next read, and no `valid-until`
 bookkeeping has to predict it. A store holding manual Jobs is never retained
 at all: manual budgets are clock-evaluated inside their own snapshot rows.
 
-THE WATERMARK WRITE THE SWEEP ITSELF MAKES IS DISCOUNTED, NOT HIDDEN.
+THE TRUSTED-CLOCK WATERMARK WRITE IS NOT A STORE CHANGE.
 `job_control.observe` advances the persisted trusted-clock watermark on every
 tick whose instant moved; that write changes no RETAINED fact (the retained
 snapshot holds no clock-derived member, and every control evaluation reads
 the watermark live, so the advance is seen by the very next read without
 invalidating anything), and counting it would re-derive the whole projection
-once per tick forever. The sweep reports the exact row delta through
-`note_benign_changes`, and only that accounted delta is subtracted -- any
-other write, including a watermark advance from another process, still
-invalidates.
+once per tick forever. 0E3: so the JOB STORE's watermark is its facts mark
+(`store.facts_in`), which every other row write through a writable
+`JobStore` moves, in any process, and that one row never does; it replaces
+02T's in-process benign-delta account, which another process could not see.
+The control store, which has no such write, keeps the counter pair.
 
 SHARED DOCUMENTS. A cache hit answers the SAME snapshot and observation
 objects the previous derivation held. Every consumer in this tree already
@@ -69,10 +70,9 @@ annotates a per-derivation copy in `stage_states`, so no consumer writes into
 a retained row. A consumer that wants a private copy takes one.
 """
 
-import sqlite3
 
 __all__ = ["ObservationCache", "cached_snapshot", "evaluated_controls", "journal_memo",
-           "note_benign_changes", "retain_snapshot", "store_watermark"]
+           "retain_snapshot", "store_watermark"]
 
 # The runtime-axis values no live worker process can advance without a manager
 # act. `running`, `start-requested`, `cancel-requested` and `uncertain` are
@@ -82,46 +82,10 @@ __all__ = ["ObservationCache", "cached_snapshot", "evaluated_controls", "journal
 # deterministic fixtures' terminal word for a frozen attempt.
 QUIET_RUNTIME = ("quiescent", "destroyed", "absent", "not-started", "ended")
 
-_BENIGN = "_projection_benign_changes"
 _SNAPSHOT = "_projection_snapshot_cache"
 
 
-def connection_watermark(connection):
-    """`(data_version, total_changes)` of one live connection, or `None`.
-
-    `None` is the honest answer for anything that is not an open SQLite
-    connection -- a detached `Records` snapshot, a closed handle -- and every
-    caller treats `None` as "do not cache".
-    """
-    execute = getattr(connection, "execute", None)
-    if execute is None:
-        return None
-    try:
-        row = execute("PRAGMA data_version").fetchone()
-    except (sqlite3.Error, RuntimeError):
-        # `Records.execute` raises RuntimeError by contract; a closed or
-        # contended handle answers its own error. Neither is a cache key.
-        return None
-    if row is None:
-        return None
-    return (row[0], connection.total_changes)
-
-
-def store_watermark(store):
-    """One store's change watermark, with the sweep's accounted benign delta
-    subtracted so the trusted-clock advance alone does not invalidate."""
-    held = connection_watermark(getattr(store, "_connection", None))
-    if held is None:
-        return None
-    return (held[0], held[1] - getattr(store, _BENIGN, 0))
-
-
-def note_benign_changes(store, delta):
-    """Account rows the caller proved carry no projectable fact (02T: the
-    trusted-clock watermark upsert). Only the exact reported delta is
-    discounted; every unreported write still invalidates."""
-    if delta:
-        setattr(store, _BENIGN, getattr(store, _BENIGN, 0) + delta)
+from ..records import connection_watermark, store_watermark  # 0E3: one definition, shared with `watermark_memo`
 
 
 from ..records import MEMO_ATTRIBUTE as _JOURNAL  # 047b: one attribute for every watermark memo
@@ -130,8 +94,7 @@ from ..records import MEMO_ATTRIBUTE as _JOURNAL  # 047b: one attribute for ever
 def journal_memo(store, key, compute, *, copy=True):
     """047: one whole-journal derivation per store CHANGE, not per call.
 
-    Keyed exactly like the retained snapshot (02T): the live connection's
-    `(data_version, total_changes)` less the accounted benign clock delta,
+    Keyed exactly like the retained snapshot (02T, `store_watermark`),
     read BEFORE the derivation, so a commit landing meanwhile can only
     over-invalidate. Any write by this connection or a commit by another
     moves the key and the next call derives fresh: an unchanged store
@@ -171,9 +134,11 @@ def cached_snapshot(store, stages, job_ids):
     # snapshot per refresh; a reused one must shed that memo or a control
     # store that changed while the Job store did not would be served stale.
     snapshot["store"].__dict__.pop("_status_controls", None)
+    now = store._now()
     return dict(snapshot,
-                controls=evaluated_controls(snapshot, store._now(), store),
-                work_dependency_gates=dependency_gates(snapshot))
+                controls=evaluated_controls(snapshot, now, store),
+                work_dependency_gates=dependency_gates(snapshot),
+                **evaluated_manual(snapshot, now, store))
 
 
 def dependency_gates(snapshot):
@@ -190,6 +155,24 @@ def dependency_gates(snapshot):
             for job in snapshot["jobs"]}
 
 
+def evaluated_manual(snapshot, now, live):
+    """0E3: every MANUAL Job (`manual_jobs`) and each stage's MANUAL phase selection (`owned[..]["manual_phase"]`)
+    at THIS instant, never retained -- a MANUAL wall budget is clock-derived exactly as a control evaluation is
+    (`evaluated_controls`, the same live watermark), so a store holding MANUAL Jobs, open or long closed, keeps its
+    retained snapshot like any other. Only the stages a MANUAL phase executes get a fresh entry."""
+    from . import manual
+    detached = snapshot["store"]
+    manual_jobs = manual.snapshot_in(detached._connection, now, clock=live._connection)
+    selections = {phase["execution_job_id"]: dict(job_id=job["job_id"], phase=phase["phase"], state=phase["state"],
+                                                 expired=job["budget"]["expired"], timing=job["budget"]["timing"])
+                  for job in manual_jobs for phase in job["phases"]}
+    owned = snapshot["owned"]
+    if selections:
+        owned = {stage_id: dict(entry, manual_phase=selections[entry["stage"]["job_id"]])
+                 if entry["stage"]["job_id"] in selections else entry for stage_id, entry in owned.items()}
+    return {"manual_jobs": manual_jobs, "owned": owned}
+
+
 def evaluated_controls(snapshot, now, live):
     """Each controlled Job's evaluation at THIS instant, never retained.
 
@@ -200,9 +183,9 @@ def evaluated_controls(snapshot, now, live):
 
     THE TRUSTED-CLOCK WATERMARK IS READ LIVE from `live`, the store the
     caller serves, on EVERY read -- one `meta` row -- never from the
-    snapshot's detached copy (owner ruling 2026-12-14). The sweep's own
-    watermark advance is deliberately discounted from the event watermark
-    (`note_benign_changes`), so the detached copy's row can sit behind the
+    snapshot's detached copy (owner ruling 2026-12-14). The watermark
+    advance moves no store watermark (`store_watermark`), so the detached
+    copy's row can sit behind the
     live store's while the snapshot stays valid; rollback evaluation against
     the retained row would then trust a clock the store has already seen
     passed. A caller that HAS no live handle passes the detached store
@@ -235,9 +218,10 @@ def retain_snapshot(store, mark, snapshot):
     """Keep one whole-store snapshot beside its pre-derivation mark.
 
     `snapshot` must carry no clock-derived member: the caller composes
-    `controls` on its returned copy through `evaluated_controls`, never here.
+    `controls` and the MANUAL budgets on its returned copy through
+    `evaluated_controls` and `evaluated_manual`, never here.
     """
-    if mark is not None and not snapshot.get("manual_jobs"):
+    if mark is not None:
         setattr(store, _SNAPSHOT, {"mark": mark, "snapshot": snapshot})
     return snapshot
 
@@ -255,10 +239,18 @@ def quiescent(observed):
 
 
 def _settled_integration(observed):
-    """0DR: a COMPLETED integration over a quiescent runtime. Still never
-    cached (04I), but nothing about it can move without a store write, so it
-    does not keep `manager.SweepGate` sweeping every tick."""
-    integration = observed.get("integration") if type(observed) is dict else None
+    """0DR: a COMPLETED integration over a quiescent runtime; 0E3: or one
+    nothing has claimed or started (no claim, runtime, exchange or
+    integration account) -- an integration stage still waiting on its
+    dependencies. An unclaimed attempt's observation is `unobserved()`
+    whatever the coordinator holds (`delegation._bound`), and only a claim, a
+    control-store write, changes that. Still never cached (04I), but neither
+    keeps `manager.SweepGate` sweeping every tick."""
+    if type(observed) is not dict:
+        return False
+    integration = observed.get("integration")
+    if integration is None:
+        return observed.get("claimed_by") is None and quiescent(observed)
     return type(integration) is dict and integration.get("state") == "completed" \
         and quiescent(dict(observed, integration=None))
 

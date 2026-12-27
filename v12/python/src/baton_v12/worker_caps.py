@@ -40,10 +40,14 @@ def text(value):
     """`2 CPUs, 4 GiB`: one worker's or one attempt's caps in an owner's words, exact."""
     whole, fraction = divmod(value["cpu_millis"], 1000)
     cpus = str(whole) + ("." + str(fraction).rjust(3, "0").rstrip("0") if fraction else "")
-    size = value["memory_bytes"]
+    return cpus + (" CPU" if value["cpu_millis"] == 1000 else " CPUs") + ", " + memory_text(value["memory_bytes"])
+
+
+def memory_text(size):
+    """`4 GiB`: a byte count in the largest binary unit that holds it exactly (0DF: also a container's memory limit)."""
     unit = next(((name, scale) for name, scale in (("TiB", 1024**4), ("GiB", 1024**3), ("MiB", 1024**2), ("KiB", 1024))
                  if size % scale == 0), ("bytes", 1))
-    return cpus + (" CPU" if value["cpu_millis"] == 1000 else " CPUs") + ", " + str(size // unit[1]) + " " + unit[0]
+    return str(size // unit[1]) + " " + unit[0]
 
 
 def phase_request(limits, kind):

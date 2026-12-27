@@ -3520,7 +3520,7 @@ def context_delivery(document):
             refuse()
     elif type(generation) is not str or len(generation) != 71 or not generation.startswith("sha256:") or any(c not in "0123456789abcdef" for c in generation[7:]):
         refuse()
-    argv = {"program": "claude", "arguments": ["--print", "--dangerously-skip-permissions", "--output-format", "json"], "open": "--session-id", "restore": "--resume"}
+    from provider_policy import CLAUDE_ARGV_POLICY as argv   # 0DF: the one Claude argv policy, shipped beside this file
     env = {"cwd": "/output", "home": "/run/baton/context/home", "keys": ["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "HOME", "PATH", "PYTHONPYCACHEPREFIX", "TMPDIR", "XDG_CACHE_HOME"], "ephemera": "fresh-per-child", "fixed": {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"}}
     if held["argv_policy_digest"] != digest(argv) or held["environment_policy_digest"] != digest(env) or digest({key: value for key, value in held.items() if key != "invocation_binding_digest"}) != held["invocation_binding_digest"]:
         refuse()

@@ -364,7 +364,9 @@ def attempt_runtime_of(store, attempt_id):
             **({"provider_failure": failure["kind"],
                 # 0BU: the provider's own message, its provider and the words that read its raw error, beside the kind.
                 "provider_failure_detail": {"message": failure["detail"], "provider": failure["provider"],
-                                            "raw_error": failure["raw_error"]}}
+                                            "raw_error": failure["raw_error"],
+                                            # 0DF: the container memory limit that killed the provider, when Docker says so.
+                                            **({"memory_limit": failure["memory_limit"]} if "memory_limit" in failure else {})}}
                if selected is not None and account is not None and account["outcome"] == "held"
                and (failure := model_attribution.provider_failure(store, attempt_id)) is not None else {}),
             # 05C (SCH-3b): whether the provider reported the model it ran.
@@ -3605,8 +3607,10 @@ def _observed(adapter, runtime_id, *, store=None, attempt_id=None):
             f"{name_value(state)} is not a runtime observation; the four this "
             f"build reads are {', '.join(sorted(OBSERVED_RUNTIME))}")
     if store is not None and state in ("running", "quiescent"):
-        from . import image_receipts
+        from . import image_receipts, model_attribution
         image_receipts.retain(store, attempt_id, runtime_id, answer.get("image_observation"))
+        # 0DF: and whether Docker killed anything in it at its memory limit, before the container is removed.
+        model_attribution.retain_memory(store, attempt_id, runtime_id, answer, ended=state == "quiescent")
     return state, OBSERVED_RUNTIME[state], why
 
 

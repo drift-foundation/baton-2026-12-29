@@ -140,14 +140,45 @@ def read_documents(connection, table, **selection):
 
 
 MEMO_ATTRIBUTE = "_journal_memo"
-_BENIGN_ATTRIBUTE = "_projection_benign_changes"  # projection_cache.note_benign_changes
+
+
+def connection_watermark(connection):
+    """`(data_version, total_changes)` of one live connection, or `None`.
+
+    `None` is the honest answer for anything that is not an open SQLite
+    connection -- a detached `Records` snapshot, a closed handle -- and every
+    caller treats `None` as "do not cache".
+    """
+    import sqlite3
+    execute = getattr(connection, "execute", None)
+    if execute is None:
+        return None
+    try:
+        row = execute("PRAGMA data_version").fetchone()
+    except (sqlite3.Error, RuntimeError):
+        # `Records.execute` raises RuntimeError by contract; a closed or
+        # contended handle answers its own error. Neither is a cache key.
+        return None
+    if row is None:
+        return None
+    return (row[0], connection.total_changes)
+
+
+def store_watermark(store):
+    """One store's change watermark: a Job store's facts mark
+    (`JobStore.change_mark`, unmoved by the trusted-clock advance), any other
+    store's `connection_watermark`; `None` when unreadable."""
+    mark = getattr(store, "change_mark", None)
+    if mark is not None:
+        return mark()
+    return connection_watermark(getattr(store, "_connection", None))
 
 
 def watermark_memo(store, key, compute, *, copy=True, also=None):
     """047/047b: one derivation per store CHANGE, not per call.
 
-    Keyed on the live connection's `(data_version, total_changes)` (less the
-    benign clock delta `projection_cache` accounts), read BEFORE the
+    Keyed on the live connection's `(data_version, total_changes)` -- a Job
+    store's on its facts mark (`change_mark`, 0E3) -- read BEFORE the
     derivation, so a commit landing meanwhile can only over-invalidate. Any
     write by this connection or a commit by another moves the key. A detached
     `Records` snapshot cannot change, so its answer is kept on the snapshot.
@@ -164,7 +195,6 @@ def watermark_memo(store, key, compute, *, copy=True, also=None):
     A Records snapshot with `also` is not memoized: files move under it.
     """
     import copy as copying
-    import sqlite3
     connection = getattr(store, "_connection", None)
     if isinstance(connection, Records):
         if connection.warm is not None:
@@ -179,11 +209,10 @@ def watermark_memo(store, key, compute, *, copy=True, also=None):
         return copying.deepcopy(held) if copy else held
     if connection is None or getattr(connection, "in_transaction", False) or not hasattr(store, "__dict__"):
         return compute(store)
-    try:
-        version = connection.execute("PRAGMA data_version").fetchone()
-        mark = (version[0], connection.total_changes - getattr(store, _BENIGN_ATTRIBUTE, 0), also)
-    except (sqlite3.Error, RuntimeError, TypeError, AttributeError):
+    changed = store_watermark(store)
+    if changed is None:
         return compute(store)
+    mark = (changed, also)
     memo = store.__dict__.setdefault(MEMO_ATTRIBUTE, {})
     held = memo.get(key)
     if held is None or held[0] != mark:

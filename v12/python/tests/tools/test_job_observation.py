@@ -304,7 +304,21 @@ class SharedObservation(unittest.TestCase):
         stage["runtime"].update(execution_runtime="quiescent", provider_failure="error",
                                 provider_failure_detail={"message": "stream disconnected", "provider": "codex", "raw_error": raw})
         self.assertTrue(model._owner_hold(stage).startswith("provider failure: error: stream disconnected; raw error: "))
-        self.assertEqual([one[0] for one in model.held_for_owner(stage, doc["jobs"][0], "attempt-a")["exits"]], ["Start", "Cancel"])
+        # 0E5 (no dead ends): stopped with its custody unsettled, it is offered settle-attempt beside Start, said too.
+        held = model.held_for_owner(stage, doc["jobs"][0], "attempt-a")
+        self.assertEqual([one[0] for one in held["exits"]], ["Settle", "Start", "Cancel"])
+        self.assertEqual(held["exits"][0][1][:2], ["run", "settle-attempt"])
+        self.assertTrue(held["reason"].endswith(model.SETTLE_KEEPS), held["reason"])
+        # Near miss: custody already settled (allocation released, runtime retained) -- Start alone, no second settle.
+        stage["runtime"].update(execution_runtime="destroyed", cleanup="retained")
+        stage["allocation"].update(allocation_state="released")
+        held = model.held_for_owner(stage, doc["jobs"][0], "attempt-a")
+        self.assertEqual([one[0] for one in held["exits"]], ["Start", "Cancel"])
+        self.assertNotIn(model.SETTLE_KEEPS, held["reason"])
+        # The credential fault is offered the same settle-attempt while its custody is unsettled.
+        stage["runtime"].update(execution_runtime="quiescent", cleanup="pending", provider_failure="credential")
+        stage["allocation"].update(allocation_state="reserved")
+        self.assertEqual([one[0] for one in model.held_for_owner(stage, doc["jobs"][0], "attempt-a")["exits"]], ["Settle", "Start", "Cancel"])
 
     def test_a_provider_exit_leads_any_conclude_refusal_and_names_its_time(self):
         """Job 086 (D44): the first cause, never the 64-preparation bound in its place."""

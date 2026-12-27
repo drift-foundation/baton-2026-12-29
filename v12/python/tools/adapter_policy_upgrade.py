@@ -9,7 +9,7 @@ import tempfile
 
 from baton_v12 import provider_policy
 from tools import instance, pool, worker_image_upgrade as images
-from tools.runtime_upgrade import UpgradeRefusal, settle_refusal, unresolved
+from tools.runtime_upgrade import UpgradeRefusal, carried_reader, settle_refusal, unresolved
 from tools.worker_image_upgrade import file_identity
 
 
@@ -176,12 +176,15 @@ def prepare(document, place, wanted, *, prior_reader=None, held=(), again=None):
 
 def check_settled(status, wanted, document, again=None):
     """0BN: a worker still running refuses naming the working order (`settle_refusal`; `again`, the refused upgrade
-    as (argv, text) pairs) as exits."""
+    as (argv, text) pairs) as exits. 0E5 DEPLOY RULE (review r5): classified by the one records-only function
+    (`carried_reader`); an attempt that holds only records is carried, never refused -- recorded and said by the
+    upgrade once it has succeeded (`runtime_upgrade.carry`, review r6)."""
     from baton_v12 import exits
+    moved = carried_reader(document)
     for row in wanted["workers"]:
-        if unresolved(status, worker_id=row["worker"]):
+        if unresolved(status, worker_id=row["worker"], carried=moved):
             prose, order = settle_refusal(status, instance.layout(document["destination"]), worker_id=row["worker"],
-                                          identity=document.get("identity"), again=again,
+                                          identity=document.get("identity"), again=again, carried=moved,
                                           why="A worker's image or adapter is replaced only when nothing on it is, or "
                                               "may be, executing. Nothing was changed.")
             raise exits.attach(UpgradeRefusal("worker upgrade " + prose), order)
@@ -198,6 +201,7 @@ def validate(document, batch, reader, again=None):
         draft.flush()
         status = reader(instance.settings(dict(document, deployment=draft.name)))
     check_settled(status, batch["request"], document, again)
+    return status   # 0E5 (review r6): the settled read, which the upgrade's success step carries from
 
 
 def publish(document, batch):

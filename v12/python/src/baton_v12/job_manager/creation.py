@@ -937,7 +937,16 @@ def _resolved(asked, derivation, held=None, *, project_source=None):
         configuration['verification_profiles'] = derived['verification_profiles']
         if 'project_uuid' in asked['request'] and configuration['verification_profiles']['project'] != asked['request']['project_uuid']:
             _refuse('Verifier setup error: profile-unavailable; configure the selected project verifier registry')
-    resolution = templates.resolve(request, configuration=configuration, installed=installed)
+    from . import worker_resources
+    try:
+        resolution = templates.resolve(request, configuration=configuration, installed=installed)
+    except worker_resources.CeilingRefusal as refused:
+        # 0DQ: a phase's effective request (template caps and the Job's) above its lane's ceiling (a stage's
+        # `resource_bounds`, no real worker) fits no one worker; the one cap check refuses it naming the lane's real
+        # workers. Any other refusal stands.
+        if derived.get(WORKER_BOUNDS_MEMBER) is not None and refused.phase is not None:
+            fit_one_worker(derived[WORKER_BOUNDS_MEMBER], {refused.phase: refused.asked})
+        raise
     _fits_one_worker(derived, resolution)
     return derived, resolution
 

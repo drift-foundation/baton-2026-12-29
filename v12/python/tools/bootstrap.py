@@ -1355,7 +1355,10 @@ def owner_repair_argv(selector_path):
     stack serves."""
     from tools import instance
     places = instance.layout(instance.read(selector_path)["destination"])
-    return [places["command"], "instance", "upgrade-runtime", "--instance", str(selector_path), "--distro", places["distro"]]
+    from baton_v12 import command_line
+    # 0DP: the runtime directory is printed through the link the operator reached the instance by (`shown_path`).
+    return [places["command"], "instance", "upgrade-runtime", "--instance", str(selector_path), "--distro",
+            str(command_line.shown_path(places["distro"]))]
 
 
 def owner_refusal(authority, participant, capability, scope, selector_path, said, *, retry=None, tail="nothing was changed"):

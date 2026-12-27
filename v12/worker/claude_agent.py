@@ -345,8 +345,13 @@ PROVIDER_PROGRAM = "claude"
 # would still be refused by the manager. That is the right outcome and would be
 # its own finding; the retained evidence shows no such directory.
 PROVIDER_UMASK = 0o077
-PROVIDER_ARGUMENTS = ("--print", "--dangerously-skip-permissions",
-                      "--output-format", "json")
+# 0DF (owner 2026-12-26): `stream-json` (which `--print` takes only with
+# `--verbose`), so every event reaches the attempt's `provider.stream` log as
+# it is produced -- a killed turn keeps what it did. `provider.stdout` still
+# holds exactly the terminal `result` line(s) `json` printed, so every reader
+# of the final answer reads the same bytes as before (`_UsageMeter.take`).
+from provider_policy import CLAUDE_ARGV_POLICY as _CLAUDE_ARGV  # noqa: E402  (the one policy, shared with the host)
+PROVIDER_ARGUMENTS = tuple(_CLAUDE_ARGV["arguments"])
 
 # HOW MUCH OF THE PROVIDER'S STRUCTURED STDOUT IS EVER HELD, and W39357's
 # deleted ceilings are NOT back: those bounded a window onto prose that was
@@ -6413,6 +6418,18 @@ class ClaudeAgent:
         if self.provider_program == "codex":
             from provider_policy.codex import TurnObservation
             observer = TurnObservation()
+        # 0DF: CLAUDE STREAMS (`--output-format stream-json`): every byte goes to
+        # `provider.stream` as it arrives, and `provider.stdout` gets only the
+        # terminal `result` lines, the bytes `json` printed. Codex is unchanged.
+        streamed = _Captured(room, fmt, "provider.stream") if observer is None else None
+        # 0DF r2: A PROVIDER RUNNING UNDER ANOTHER HOME (a selected provider's
+        # retained one) keeps its transcript THERE: DESIGN's transcript rule
+        # ("it never leaves the HOME of the worker whose stage made it") and
+        # SEC-3 (no private transcript in logs). Nothing is copied from it;
+        # the stream's first line names the session whose transcript it is.
+        home = (env or {}).get("HOME")
+        native_scratch = (scratch if scratch is not None and (type(home) is not str or os.path.normpath(home)
+                                                              == os.path.normpath(os.path.join(scratch, "home"))) else None)
         # Job 05K: every invocation's own usage and elapsed time, counted from
         # every byte as it arrives (the returned record is a bounded prefix).
         meter = _UsageMeter(self.provider_program)
@@ -6444,12 +6461,12 @@ class ClaudeAgent:
                     # its `finally`, which is the case the selected scope names.
                     # This thread already ticks on its own clock, so the
                     # retention rides it and appends only what is new.
-                    if scratch is not None:
+                    if native_scratch is not None:
                         # THE SAME MAP EVERY TICK. It is mutated in place, so
                         # a poll appends only what is new -- discarding a
                         # returned copy is what duplicated `abc` seventeen
                         # times in the reviewer's probe.
-                        _retain_native(scratch, room, fmt, retained)
+                        _retain_native(native_scratch, room, fmt, retained)
                     if deadline is None and ended.is_set():
                         deadline = time.monotonic() + PROVIDER_DRAIN_SECONDS
                     waiting = PROVIDER_DRAIN_SLICE
@@ -6482,18 +6499,26 @@ class ClaudeAgent:
                     if observer is not None:
                         observer.feed(piece)
                     meter.feed(piece)
-                    counted[0] += len(piece)
-                    stream_hash.update(piece)
-                    recorded.wrote(piece)
-                    space = MAX_PROVIDER_RECORD - len(held)
-                    if space > 0:
-                        held.extend(piece[:space])
-                    if len(piece) > max(space, 0):
-                        # READ AND DROPPED, which is the whole difference
-                        # between a bound on memory and a bound on the child.
-                        partial[0] = True
+                    if streamed is None:
+                        stdout(piece)
+                    else:
+                        streamed.wrote(piece)
+                        for line in meter.take():
+                            stdout(line)
             finally:
                 os.close(read_fd)
+
+        def stdout(piece):
+            counted[0] += len(piece)
+            stream_hash.update(piece)
+            recorded.wrote(piece)
+            space = MAX_PROVIDER_RECORD - len(held)
+            if space > 0:
+                held.extend(piece[:space])
+            if len(piece) > max(space, 0):
+                # READ AND DROPPED, which is the whole difference
+                # between a bound on memory and a bound on the child.
+                partial[0] = True
 
         reader = threading.Thread(target=drain, daemon=True)
         reader.start()
@@ -6527,9 +6552,12 @@ class ClaudeAgent:
             ended.set()
             reader.join()
             self._turn_observation = observer.finish(eof.is_set()) if observer else None
+            self._turn_usage = meter.finish(eof.is_set())
+            if streamed is not None:
+                for line in meter.take():   # 0DF: a last result line with no newline after it
+                    stdout(line)
             self._turn_record, self._turn_partial = bytes(held), partial[0]
             self._turn_stdout_bytes = counted[0]
-            self._turn_usage = meter.finish(eof.is_set())
             self._turn_elapsed_ms = int((time.monotonic() - started) * 1000)
             self._provider_raw_digest = "sha256:" + stream_hash.hexdigest()
             self._provider_log_retained = room is not None and fmt is not None and not recorded._lost
@@ -6547,6 +6575,9 @@ class ClaudeAgent:
                 outcome if outcome == _Outcome.NEVER_STARTED
                 else (_Outcome.INTERRUPTED if (not eof.is_set() if observer else partial[0])
                       else _Outcome.COMPLETED))
+            if streamed is not None:
+                streamed.declare(outcome if outcome == _Outcome.NEVER_STARTED
+                                 else _Outcome.COMPLETED if eof.is_set() else _Outcome.INTERRUPTED)
             # STDERR'S WORD IS THE CHILD'S, because this process never touches
             # that descriptor: the child writes to the log directly.
             complaint.declare(outcome)
@@ -6558,11 +6589,11 @@ class ClaudeAgent:
             # bytes are both complete and still there. A failure to start wrote
             # none, which is why the outcome decides whether this is even
             # attempted.
-            if scratch is not None:
+            if native_scratch is not None:
                 # ONE LAST PASS, so whatever arrived after the final tick is
                 # retained too. `retained` carries what the drain already
                 # copied, so this appends rather than repeats.
-                found = _retain_native(scratch, room, fmt, retained)
+                found = _retain_native(native_scratch, room, fmt, retained)
                 _declare_native(room, fmt, found, outcome)
             if room is not None:
                 try:
@@ -7699,6 +7730,8 @@ class _UsageMeter:
         self.pending = bytearray()
         self.skipping = self.overflow = self.seen = False
         self.usage, self.cost, self.priced, self.results, self.turns = {}, 0, 0, 0, None
+        # 0DF: Claude's terminal `result` lines, raw, as they complete (`take`).
+        self.terminals = []
 
     def feed(self, piece):
         self.pending.extend(piece)
@@ -7727,6 +7760,7 @@ class _UsageMeter:
             counted = value.get("usage") if value.get("type") == "turn.completed" else None
         elif value.get("type") == "result":
             self.results += 1
+            self.terminals.append(line)
             counted = value.get("usage")
             price = value.get("total_cost_usd")
             if type(price) in (int, float) and not isinstance(price, bool) and 0 <= price < 1e9:
@@ -7743,9 +7777,15 @@ class _UsageMeter:
                 if type(number) is int and number >= 0:
                     self.usage[name] = self.usage.get(name, 0) + number
 
+    def take(self):
+        """0DF: the terminal lines completed since the last call, each as one `provider.stdout` line."""
+        taken, self.terminals = self.terminals, []
+        return [line + b"\n" for line in taken]
+
     def finish(self, whole):
         if self.pending and not self.skipping:
             self._line(bytes(self.pending))
+            self.pending.clear()
         complete = whole and not self.overflow
         priced = (not self.codex and self.priced > 0 and self.priced == self.results)
         return {"usage": dict(self.usage),

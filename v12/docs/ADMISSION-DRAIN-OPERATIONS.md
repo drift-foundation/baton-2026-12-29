@@ -63,13 +63,26 @@ names this order as exits, filled in for the instance's own command:
    deploy). A phase whose attempt is held for the owner's decision is never
    waited out: it is named apart, held for the owner's decision with its
    reason, with exactly that hold's owner exits (the commands status and `job
-   decisions` show); `upgrade` refuses at once rather than waiting. Any other
+   decisions` show); `upgrade` refuses at once rather than waiting. A held
+   attempt that has stopped with its custody unsettled (a provider failure,
+   for example a SIGKILL) offers `run settle-attempt`, which keeps its retained
+   work: "settle now, start after the move". Any other
    phase that is not settled but not running (quiescent, ended) is named
-   apart, to settle, with its `run settle-attempt`.
+   apart, to settle, with its `run settle-attempt`. An attempt that holds only
+   records (never prepared on the host) is not refused: it is listed "carried,
+   settled by the new runtime at first start", and the new runtime's manager
+   settles it when it starts, before execution resumes (DESIGN, DEPLOY RULE).
 3. The deploy or upgrade again.
 4. After it, in the new runtime's spelling: `instance resume-execution --epoch
    <stop epoch>`, and `scheduler resume --epoch <drain epoch>` when a drain is
-   open.
+   open. A resume refused because a dispatch effect has no recorded end names
+   each one (action, Job, attempt, phase) with its `run settle-attempt`, then
+   the resume again under a fresh request id (the refused one is answered),
+   which reconciles each settled effect first. Every blocker `scheduler
+   drain-status` lists is named by the deploy or upgrade refusal with its exit,
+   whichever runtime is installed.
+5. The `run start-phase` of each held phase settled in step 2, on the new
+   runtime.
 
 With prepare-stop already open, the refusal says so and names only what still
 runs.

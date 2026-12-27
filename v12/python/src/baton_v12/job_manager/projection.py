@@ -823,10 +823,6 @@ def materialized(store, stages=None, *, job_ids=None, holders=()):
     store = load(store, job_ids, holders) if holders else load(store, job_ids)
     with store.read_snapshot():
         now = store._now()
-        manual_jobs = manual.snapshot_in(store._connection, now)
-        selections = {phase["execution_job_id"]: dict(job_id=job["job_id"], phase=phase["phase"], state=phase["state"],
-                                                     expired=job["budget"]["expired"], timing=job["budget"]["timing"])
-                      for job in manual_jobs for phase in job["phases"]}
         rows = stages if stages is not None else submission.stage_rows(store)
         jobs = submission.job_rows(store)
         owned = {}
@@ -859,7 +855,8 @@ def materialized(store, stages=None, *, job_ids=None, holders=()):
                 # 084C4: the Job's frozen stage records for an adopting owner start, and the lookup's refusal
                 # when they cannot be read (kept for the closed gate's state).
                 **dict(zip(("frozen_stages", "frozen_stages_refusal"), _adopting_stages(store, stage["job_id"], starts))),
-                "stage": stage, "episode": live, "manual_phase": selections.get(stage["job_id"]),
+                # 0E3: a MANUAL phase's selection carries its clock-derived budget, set per read (`evaluated_manual`).
+                "stage": stage, "episode": live, "manual_phase": None,
                 # 084B3: whether this stage is a review by its frozen kind, the one predicate a response
                 # dependency reads (`native_handoffs.response_satisfies_dependency`); 084B2c: and whether it is the
                 # Job's delivery review, the one answer INTEGRATE is read from (`job["delivery_review"]`).
@@ -983,7 +980,7 @@ def materialized(store, stages=None, *, job_ids=None, holders=()):
             grouped.setdefault(stage["job_id"], []).append(stage)
         snapshot = {"store": store, "closures": {job["job_id"]: owner_closure.receipt_in(store._connection, job["job_id"]) for job in jobs},
                 "takeovers": {job["job_id"]: manual_takeover.receipt_of(store, job["job_id"]) for job in jobs},
-                "archives": job_archive.states(store), "legacy_archives": job_archive.legacy_states(store), "jobs": jobs, "stages": rows, "owned": owned, "manual_jobs": manual_jobs,
+                "archives": job_archive.states(store), "legacy_archives": job_archive.legacy_states(store), "jobs": jobs, "stages": rows, "owned": owned,
                 "project_bindings": {job["job_id"]: project_views.binding(store, job["job_id"]) for job in jobs},
                 "verification_profiles": {job["job_id"]: verification_profiles.for_job(store, job["job_id"]) or {"state": "legacy-unselected"} for job in jobs},
                 "display_names": {job["job_id"]: creation.display_name_of(store, job["job_id"]) for job in jobs},
@@ -1012,7 +1009,8 @@ def materialized(store, stages=None, *, job_ids=None, holders=()):
         # `source` -- the live store -- on this and every later read.
         return dict(snapshot, controls=projection_cache.evaluated_controls(
             snapshot, now, source),
-            work_dependency_gates=projection_cache.dependency_gates(snapshot))
+            work_dependency_gates=projection_cache.dependency_gates(snapshot),
+            **projection_cache.evaluated_manual(snapshot, now, source))
 
 
 def _dependency_gate(snapshot, store, job_id):

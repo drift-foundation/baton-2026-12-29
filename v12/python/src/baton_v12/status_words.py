@@ -22,6 +22,14 @@ def cancel_run(job, run, selector, *, reason):
     return ["job", "cancel", job, "--run", run, "--instance", selector, "--reason", reason]
 
 
+def set_resources(job, selector, *, cpus=(), memory=(), run=None, request="<new-request-id>"):
+    """0DM: `job set-resources J [--cpus [PHASE=]N]... [--memory [PHASE=]SIZE]... [--run R] --request-id ID`. Here
+    (0DF) so the status model names the same command as the manager (`baton_v12.job_manager.job_words` re-exports it)."""
+    return ["job", "set-resources", job, *[word for one in cpus or () for word in ("--cpus", one)],
+            *[word for one in memory or () for word in ("--memory", one)], *(["--run", run] if run else []),
+            "--request-id", request, "--instance", selector]
+
+
 def replace_run(job, run, selector, *, request, reason, tier=None):
     """`job replace-run J --expect-run R`: a new Run of Job `job` on the same text, acceptance and source. Here (J10)
     so the status model names the same command as the manager (`baton_v12.job_manager.job_words` re-exports it)."""
@@ -48,6 +56,8 @@ CONTENT_REFUSAL = "content refusal"
 LAUNCH_LOGS = "<launch-home>/logs"
 # 0BU: where a provider's raw error is read: its whole stdout, as text.
 RAW_ERROR = ("read", "--stream", "provider.stdout", "--text")
+# 0DF: a Claude turn killed before its terminal record left only its event stream.
+RAW_STREAM = ("read", "--stream", "provider.stream", "--text")
 
 
 def attempt_logs(logs_root, attempt_id, *rest):

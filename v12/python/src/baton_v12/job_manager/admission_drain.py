@@ -6,6 +6,7 @@ runtime. Unknown evidence never supplies a safety answer.
 """
 
 from ..records import read_rows
+from ..exits import exit as _exit
 import json
 import os
 import threading
@@ -183,7 +184,9 @@ def prepare_stop(store, owner, *, operation_id, instance_id, reason):
     return store.transact(operation_id, KIND, job_signature(KIND, operands), perform)
 
 
-def resume_execution(store, owner, *, operation_id, instance_id, epoch):
+def resume_execution(store, owner, *, operation_id, instance_id, epoch, again=None):
+    """Close exactly the named open stop epoch. 0E5 (no dead ends): refused while a dispatch effect has no recorded
+    end, naming each (`pending_effects_refusal`), its exit, then `again` (the caller's exit repeating this command)."""
     actor = _owner(store, owner)
     if type(epoch) is not int or epoch < 1:
         _refuse("execution resume requires a positive stop epoch")
@@ -193,7 +196,7 @@ def resume_execution(store, owner, *, operation_id, instance_id, epoch):
         if held is None or held["epoch"] != epoch or held["instance_id"] != instance_id:
             _refuse("stop epoch is closed, unknown or belongs to another instance")
         if pending_effects(store):
-            _refuse("dispatch effects require reconciliation before execution resume")
+            raise pending_effects_refusal(store, pending_effects(store), again)
         return dict(schema="baton.v12.execution-resume/1", operation_id=operation_id, at=store._now(), **operands)
     return store.transact(operation_id, KIND, job_signature(KIND, operands), perform)
 
@@ -295,8 +298,10 @@ def lossless_stop(store, control, owner, *, operation_id, instance_id, epoch, ow
 
 
 def answer_lossless_refusal(store, request, refusal, *, kind=LOSSLESS_ANSWER):
+    from ..exits import exits_of
+    # 0E5 (review r1): the refusal's exits travel with its answer, so drain-status shows the commands it promises.
     value = dict(operation_id=request["operation_id"], state="refused",
-                 code=refusal.code, blockers=str(refusal))
+                 code=refusal.code, blockers=str(refusal), exits=exits_of(refusal))
     return store.transact(kind + ":" + request["operation_id"], kind,
                           job_signature(kind, request), lambda connection: value)
 
@@ -595,14 +600,17 @@ def _settled_runtime(item):
             and token is not None and token.get("returned") is True and not token.get("activating", True))
 
 
+def _settled_unstarted(control, item):
+    """Work 030: a settled never-started attempt holds no token and no runtime; its positive absence with terminal
+    cleanup settles it (0E5: its offer, and its runtime and resource use in `safety`, alike)."""
+    from ..worker_manager import owner_phase_start as custody
+    return (item["runtime"]["cleanup"] in ("complete", "retained") and item["token"] is None
+            and item["runtime"]["runtime_id"] is None and custody._ceased(control, item))
+
+
 def _unsettled_offers(control, runtimes):
     from ..worker_manager import offers
-    from ..worker_manager import owner_phase_start as custody
-    # Work 030: a settled never-started attempt holds no token and no runtime;
-    # its positive absence with terminal cleanup settles its claimed offer.
-    settled = {item["attempt_id"] for item in runtimes if _settled_runtime(item)
-               or (item["runtime"]["cleanup"] in ("complete", "retained") and item["token"] is None
-                   and item["runtime"]["runtime_id"] is None and custody._ceased(control, item))}
+    settled = {item["attempt_id"] for item in runtimes if _settled_runtime(item) or _settled_unstarted(control, item)}
     # A claimed offer is immutable claim history, not evidence that its exact
     # runtime outlives the positive cleanup/resource-owner settlement.
     return [item for item in offers.outstanding_offers(control)
@@ -667,7 +675,8 @@ def reconcile_effects(store, control):
     for intent in pending_effects(store):
         attempt = intent["attempt_id"]
         observed = runtimes.get(attempt)
-        if _unstarted_admit(intent, runtimes, offered, preparing):
+        if _unstarted_admit(intent, runtimes, offered, preparing) or failed_before_runtime(store, intent, control):
+            # 0E5: and a launch or dispatch whose attempt was released having started nothing.
             ended.append(intent)
             continue
         if observed is None or attempt in offered | preparing:
@@ -919,6 +928,60 @@ def retire_ceased_writers(store, operations, control):
     return dict(retired=retired, refused=refused)
 
 
+PENDING_EFFECTS = "dispatch effects require reconciliation before execution resume"
+# 0E5 (review r1): how many pending effects a resume refusal names in its sentence (each is in its exits regardless).
+NAMED_EFFECTS = 6
+
+
+def attempt_stage(store, attempt_id):
+    """0E5: the validated stage row (`submission.stage_row`) whose allocation is ATTEMPT_ID, or None."""
+    from . import scheduler, submission
+    allocation = scheduler.allocation_of(store, attempt_id)
+    return None if allocation is None else submission.stage_row(store, allocation["stage_id"])
+
+
+# 0E5: what is said of an attempt no supported command settles (no recorded phase reservation).
+NO_RESERVATION = ("no supported command settles this attempt: it holds no recorded phase reservation, so neither "
+                  "settle-attempt nor the serving manager's failed-launch pass can end it")
+
+
+def attempt_exits(store, attempt_id, stage):
+    """0E5: the exit that settles ATTEMPT_ID of STAGE (`attempt_stage`): its ordinary settlement
+    (`owner_settlement.ordinary_exits`), or, with no recorded phase reservation, the plain statement that no supported
+    command settles it."""
+    from . import owner_settlement
+    if stage is None:
+        return [_exit("Settle " + attempt_id, None, NO_RESERVATION)]
+    return owner_settlement.ordinary_exits(store, dict(job_id=stage["job_id"], phase=stage["kind"], attempt_id=attempt_id),
+                                           label="Settle " + attempt_id)
+
+
+def attempt_named(attempt_id, stage):
+    """0E5: ATTEMPT_ID as a refusal names it: its Run, Job and phase (`attempt_stage`)."""
+    if stage is None:
+        return "attempt " + attempt_id + " (no phase reservation is recorded for it)"
+    return "attempt " + attempt_id + " of Run " + stage["job_id"] + " (Job " + stage["work_id"] + "), phase " + stage["kind"]
+
+
+def pending_effects_refusal(store, pending, again=None):
+    """0E5 (no dead ends): the refusal of an execution resume over PENDING dispatch intents (`pending_effects`): each
+    named by its action, Run, Job, attempt and phase (the first `NAMED_EFFECTS` in the sentence, the rest counted),
+    with the exit that ends it (`attempt_exits`), after which the resume reconciles it (`reconcile_effects`) -- then
+    AGAIN, the caller's exit repeating the resume (None: said in prose)."""
+    from ..exits import refusal
+    named, found = [], []
+    for intent in pending:
+        stage = attempt_stage(store, intent["attempt_id"])
+        named.append(intent["action"] + " of " + attempt_named(intent["attempt_id"], stage))
+        found += attempt_exits(store, intent["attempt_id"], stage)
+    more = len(named) - NAMED_EFFECTS
+    listed = "; ".join(named[:NAMED_EFFECTS]) + (" and " + str(more) + " more (each in the commands below)" if more > 0 else "")
+    found += [] if again is None else [again]
+    return refusal("refused", "precondition", PENDING_EFFECTS + "; each has no recorded end: " + listed + ". Settle "
+                   "each attempt (the commands below), then run resume-execution again: it reconciles each effect "
+                   "whose runtime its owners record settled.", found)
+
+
 def pending_effects(store):
     """Dispatch effects with no recorded end; one journal decode per store change (047)."""
     from .projection_cache import journal_memo
@@ -942,7 +1005,12 @@ def safety(store, control):
     from . import scheduler
     before = revision(store)
     stopped = execution_state(store)
-    blockers = []
+    blockers, attempts_held = [], {}
+
+    def held(blocker, attempt):
+        # 0E5: a blocker that names an attempt is also kept by attempt (`held` below), so a refusal names its exit.
+        blockers.append(blocker)
+        attempts_held.setdefault(attempt, []).append(blocker)
     from pathlib import Path
     for owner_store in (store, control):
         if owner_store is not None and not Path(owner_store.database).is_file():
@@ -958,22 +1026,34 @@ def safety(store, control):
         runtimes = attempts.runtime_recovery_inventory(control)
         live_offers = _unsettled_offers(control, runtimes)
         contexts = provider_context.contexts(control)
-        blockers.extend("outstanding host preparation: " + item["attempt_id"] for item in workspaces.outstanding_preparations(control))
+        for item in workspaces.outstanding_preparations(control):
+            held("outstanding host preparation: " + item["attempt_id"], item["attempt_id"])
     unsettled = pending_effects(store)
     if control is not None:
         inventory = {item["attempt_id"]: item for item in runtimes}
         offered_now = {item["runtime_attempt_id"] for item in live_offers}
         preparing_now = {item["attempt_id"] for item in workspaces.outstanding_preparations(control)}
         unsettled = [item for item in unsettled if not _unstarted_admit(item, inventory, offered_now, preparing_now)]
-    blockers.extend("unsettled dispatch: " + item["operation_id"] for item in unsettled)
-    blockers.extend("outstanding offer: " + item["offer_id"] for item in live_offers)
+    for item in unsettled:
+        held("unsettled dispatch: " + item["operation_id"], item["attempt_id"])
+    for item in live_offers:
+        held("outstanding offer: " + item["offer_id"], item["runtime_attempt_id"])
     for item in runtimes:
         runtime, token = item["runtime"], item["token"]
+        if _settled_unstarted(control, item):
+            continue  # 0E5: a settled never-started attempt used nothing and holds nothing
         if runtime["execution_runtime"] not in ("quiescent", "destroyed") or runtime["cleanup"] not in ("complete", "retained"):
-            blockers.append("live or uncertain runtime: " + item["attempt_id"])
+            held("live or uncertain runtime: " + item["attempt_id"], item["attempt_id"])
         if token is None or token.get("returned") is not True or token.get("activating", True):
-            blockers.append("unsettled resource use: " + item["attempt_id"])
-    blockers.extend("context retention incomplete: " + item["context_id"] for item in contexts if item["status"] not in ("ready", "retired"))
+            held("unsettled resource use: " + item["attempt_id"], item["attempt_id"])
+    for item in contexts:
+        if item["status"] not in ("ready", "retired"):
+            # 0E5 (review r3 C-a): a context is its attempt's (`provider_context.context_use_of`), so a refusal names
+            # that attempt's exit, or carries it with a records-only attempt; one with no admitted use is said alone.
+            if item.get("attempt_id"):
+                held("context retention incomplete: " + item["context_id"], item["attempt_id"])
+            else:
+                blockers.append("context retention incomplete: " + item["context_id"])
     known_attempts = {item["attempt_id"] for item in runtimes}
     offered = {item["runtime_attempt_id"] for item in live_offers}
     # An admit that ended (or is provably unstarted) leaves only a reservation,
@@ -988,12 +1068,24 @@ def safety(store, control):
         if row["allocation_state"] == "reserved" and attempt not in known_attempts | offered | effects and control is not None:
             held_unstarted.append(attempt)
         else:
-            blockers.append("unsettled allocation: " + attempt)
+            held("unsettled allocation: " + attempt, attempt)
     if before != revision(store) or (control is not None and runtime_before != revision(control)):
         blockers.append("owner evidence changed during observation")
     return dict(safe_to_stop=not blockers, blockers=blockers, stop=stopped,
                 job_revision=before, runtime_revision=runtime_before, observed_at=store._now(),
-                held_unstarted=held_unstarted, contexts=contexts)
+                held_unstarted=held_unstarted, contexts=contexts, attempts=_held_attempts(store, attempts_held))
+
+
+def _held_attempts(store, held):
+    """0E5: each attempt `safety`'s blockers name, with its blockers and its Run, Job, stage and phase
+    (`attempt_stage`; None when no phase reservation is recorded), so a deploy or upgrade refusal names it and its
+    exit -- every blocker drain-status lists, never only the phases a status read shows unsettled."""
+    found = []
+    for attempt, blockers in held.items():
+        stage = attempt_stage(store, attempt)
+        found.append(dict(attempt_id=attempt, blockers=blockers, **({key: None for key in ("run", "work_id", "stage_id", "phase")} if stage is None else
+                          dict(run=stage["job_id"], work_id=stage["work_id"], stage_id=stage["stage_id"], phase=stage["kind"]))))
+    return found
 
 
 def revision(store):

@@ -627,6 +627,9 @@ def upgrade(args, stream):
                 raise pool.PoolRefusal("existing image upgrade receipt conflicts with the pending selection")
         else:
             instance.create(receipt, evidence)
+        # 0E5 DEPLOY RULE (review r6): what holds only records is recorded for the first start only now -- the stack
+        # found stopped and the image switched -- before the intent goes, so an interruption reruns this step.
+        runtime_upgrade.carry(selector, status, by="worker-image-upgrade", worker_ids=[args.worker_id], stream=stream)
         pending.unlink()
         mark_plans(root, selected)
         print(f"upgraded   {args.worker_id} to {args.image}, CLI {args.cli_build}; receipt {receipt}", file=stream)

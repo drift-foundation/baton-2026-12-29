@@ -55,11 +55,8 @@ def ending_exit(job, run, selector, *, cancelled):
     return word_exit("cancel", cancel_run(job, run, selector, reason="<reason>"), "cancel Run " + run + " first")
 
 
-def set_resources(job, selector, *, cpus=(), memory=(), run=None, request="<new-request-id>"):
-    """0DM: `job set-resources J [--cpus [PHASE=]N]... [--memory [PHASE=]SIZE]... [--run R] --request-id ID`."""
-    return ["job", "set-resources", job, *[word for one in cpus or () for word in ("--cpus", one)],
-            *[word for one in memory or () for word in ("--memory", one)], *(["--run", run] if run else []),
-            "--request-id", request, "--instance", selector]
+# 0DM `job set-resources`, defined with the status words (0DF) so the status model's memory-kill exit names it too.
+from ..status_words import set_resources  # noqa: E402,F401
 
 
 def worker_caps(worker_id, selector, *, caps=None, cpus=None, memory=None):
@@ -78,16 +75,21 @@ def worker_caps(worker_id, selector, *, caps=None, cpus=None, memory=None):
 def caps_exits(caps, selector, *, lower=None, lane=()):
     """0DM: the exits of a phase's caps CAPS that no eligible worker holds: raise one worker's (`worker_caps`) or ask
     for less (LOWER, the asking command's words with lower caps to fill, else in prose). The worker to raise is the
-    one of LANE (each eligible worker's OWN caps, never a lane ceiling) short of CAPS in the fewest members, its real
-    caps shown; each member's target is the most of its current value and the need, so the command names every member
-    that is short and never one already enough. Without a lane, every member of CAPS, and no worker's caps claimed."""
+    one of LANE (each eligible worker's OWN caps, never a lane ceiling; `worker_resources.lane_entry`, by its worker id)
+    short of CAPS in the fewest members, its real caps shown -- 0DQ: one raise per worker when several are equally
+    close; each member's target is the most of its current value and the need, so the command names every member that
+    is short and never one already enough. Without a lane, every member of CAPS, and no worker's caps claimed."""
     from .worker_resources import text
     short = lambda own: {key: value for key, value in caps.items() if own.get(key, 0) < value}  # noqa: E731
-    closest = min(lane, key=lambda own: len(short(own)), default=None)
-    raised = caps if closest is None else short(closest)
-    named = "" if closest is None else " (the eligible worker now at " + text(closest) + ")"
-    return [word_exit("raise", worker_caps("<worker-id>", selector, caps=raised),
-                      "raise one eligible worker's short caps" + named + " with the instance stopped, then ask again"),
+    fewest = min((len(short(own)) for own in lane), default=None)
+    closest = list({(own.get("worker_id"), text(own)): own for own in lane if len(short(own)) == fewest}.values())
+    raises = [word_exit("raise", worker_caps(own.get("worker_id", "<worker-id>"), selector, caps=short(own)),
+                        ("or " if at else "") + "raise " + ("worker " + own["worker_id"] if "worker_id" in own else "one eligible worker")
+                        + "'s short caps (now at " + text(own) + ") with the instance stopped, then ask again")
+              for at, own in enumerate(closest)] or [
+        word_exit("raise", worker_caps("<worker-id>", selector, caps=caps),
+                  "raise one eligible worker's short caps with the instance stopped, then ask again")]
+    return [*raises,
             word_exit("lower", lower, "or ask for caps an eligible worker holds") if lower is not None
             else _exit("lower", None, "or ask for caps an eligible worker holds (--cpus/--memory)")]
 

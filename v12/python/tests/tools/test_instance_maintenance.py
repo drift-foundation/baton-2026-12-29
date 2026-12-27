@@ -374,8 +374,10 @@ class ForwardUpgrade(Fixture):
         self.assertIn("held for the owner's decision: Job job-a implementation (provider failure: exited 143", str(raised.exception))
         from baton_v12 import exits
         labels = [one['label'] for one in exits.exits_of(raised.exception)]
-        self.assertIn('2. Start Job job-a implementation', labels)
-        self.assertNotIn('2. Settle Job job-a implementation', labels)
+        # 0E5: a stopped hold settles now (step 2, its retained work kept) and starts after the move (`SETTLE_NOW`).
+        self.assertIn('2. Settle Job job-a implementation', labels)
+        self.assertNotIn('2. Start Job job-a implementation', labels)
+        self.assertEqual(labels[-1], '5. Start Job job-a implementation')
         self.assertFalse(any(call[0] == 'stop' for call in self.calls))
 
     def test_failed_conversion_leaves_original_runnable_and_retryable(self):

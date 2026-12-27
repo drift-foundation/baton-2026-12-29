@@ -247,13 +247,15 @@ def own_argv(places, words, identity=None, selector=None):
     (`verify` refuses any other executable), in the spelling its runtime speaks (`identity`; None is this build),
     naming the instance by `selector` or its layout's instance.json. 06C review r3 K: a command printed for ANOTHER
     instance than the running one names it so (14.2 assembly: shared with `lifecycle_argv`)."""
-    return [*spoken_argv(places, words, identity), "--instance", str(selector or places["instance"])]
+    return spoken_argv(places, [*words, "--instance", str(selector or places["instance"])], identity)
 
 
 def spoken_argv(places, words, identity=None):
     """`own_argv` without the instance operand: for words that already name it (0BB: an owner hold's exits)."""
+    from baton_v12 import command_line
     from tools import cli_renames
-    return [places["command"], *cli_renames.spoken_by(identity or {"cli_spelling": cli_renames.SPELLING}, words)]
+    # 0DP: printed (`command_line.printed`) through the link the operator reached the instance by.
+    return command_line.printed(places["command"], cli_renames.spoken_by(identity or {"cli_spelling": cli_renames.SPELLING}, words))
 
 
 def own_command(places, words, identity=None):
@@ -357,10 +359,17 @@ def own_selector():
     from tools import stack_command
     if stack_command.frozen():
         for executable in (os.path.abspath(sys.executable), os.path.realpath(sys.executable)):
-            candidate = Path(executable).parent.parent / FILENAME
-            if Path(executable).parent.name == DISTRO and candidate.is_file():
+            candidate = beside(executable)
+            if candidate is not None and candidate.is_file():
                 return selector_path(str(candidate))
     raise InstanceRefusal(NO_OWN)
+
+
+def beside(executable):
+    """THE ONE LAYOUT of an installed command and its instance: `<destination>/distro/baton-v12-stack` beside
+    `<destination>/instance.json` -- that path (not checked to exist), or None for a command outside a distro."""
+    executable = Path(executable)
+    return executable.parent.parent / FILENAME if executable.parent.name == DISTRO else None
 
 
 NO_OWN = ("this command is not running from an installed instance, so it has no instance of its own; "

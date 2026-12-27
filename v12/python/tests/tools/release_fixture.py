@@ -359,6 +359,13 @@ class Fixture(unittest.TestCase):
         self.base = self.top / "opt-baton"
         self.run = Runner(self)
         self.stream = io.StringIO()
+        # 0D8: a release asks test-all's engine-images check before its clone; the stubbed suite (and every module on
+        # this fixture, deploys included) needs no real image or group.
+        from unittest import mock
+        from tools import engine_images
+        held = mock.patch.dict(os.environ, {name: "1" for name in engine_images.NAMES})
+        held.start()
+        self.addCleanup(held.stop)
 
     def build(self, sha=None, **operands):
         return release.build(sha or self.commit, base=self.base, repository=self.repository, stream=self.stream,

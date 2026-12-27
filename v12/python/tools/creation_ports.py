@@ -868,7 +868,7 @@ class DeploymentDerivation:
     @staticmethod
     def _own_bounds(worker):
         from baton_v12.job_manager import worker_resources
-        return worker_resources.of_worker(worker)
+        return worker_resources.lane_entry(worker)
 
     def _profile(self, kind, found):
         named = {(one["deployment"]["profile_name"],

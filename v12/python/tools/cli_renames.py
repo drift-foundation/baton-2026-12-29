@@ -458,7 +458,18 @@ _VALUED = {"--store", "--incarnation", "--authority-uuid", "--logs", "--attempt"
 
 
 def spelled(words):
-    return shlex.join([COMMAND, *words])
+    """The bare installed command NAME with WORDS (`command_line.text` with the bare name, never the frozen executable
+    path): parser prog names and help listings, which split it on spaces. A command a reader RUNS is `runnable`."""
+    from baton_v12 import command_line
+    return command_line.text(words, bundled=False)
+
+
+def runnable(words):
+    """0DP (owner rule, review r4): THE printed line of a runnable installed command with WORDS (`command_line.text`):
+    the executable as the operator invoked it (never a resolved link, never a bare name resting on PATH) and the
+    instance selector as given. Every command a refusal or retry prints goes through it."""
+    from baton_v12 import command_line
+    return command_line.text(words)
 
 
 def nouns():
@@ -575,7 +586,7 @@ def run_close_spelling(rest, run):
         value, _ = _take(rest, flag)
         if value is not None:
             kept += [said, value]
-    return spelled(["run", "close", run, *kept])
+    return runnable(["run", "close", run, *kept])
 
 
 def _close_job_refusal(operands, run):
@@ -584,14 +595,14 @@ def _close_job_refusal(operands, run):
     filled in when the instance names the owning Job."""
     job = _job_of_run(operands, run) if run else None
     comment, _ = _take(operands, "--comment")
-    line = spelled(["job", "close", job or "<J>", "--instance", _take(operands, "--instance")[0] or "<instance.json>",
+    line = runnable(["job", "close", job or "<J>", "--instance", _take(operands, "--instance")[0] or "<instance.json>",
                     "--participant", "<owner-participant>", "--request-id", "<new-uuid>", "--outcome", "<outcome>",
                     "--rationale", comment or "<text>"])
     said = ("renamed: `manager close-job` is now `job close J`: a Run that a Job owns closes with its Job (its ended or "
             "owner-held Runs first, then the Job), with the operands below; use `" + line + "`")
     if job is None:
         said += ("; J is the Job that owns Run " + (run or "R") + ", which this refusal could not read: list Jobs with their Runs with `"
-                 + spelled(["status", "--instance", "<instance.json>"]) + "`")
+                 + runnable(["status", "--instance", "<instance.json>"]) + "`")
     return said + "; a MANUAL research container that belongs to no Job closes with `" + run_close_spelling(operands, run or "R") + "`"
 
 
@@ -648,7 +659,7 @@ def refusal(argv, moved_only=False):
         homes = None if moved_only or not words else _gone(words[0])
         if homes:
             return ("renamed: the `" + words[0] + "` commands moved to " + " and ".join("`" + home + "`" for home in homes)
-                    + "; see " + " and ".join("`" + spelled([home, "--help"]) + "`" for home in homes))
+                    + "; see " + " and ".join("`" + runnable([home, "--help"]) + "`" for home in homes))
         return None
     row, new = found
     if moved_only and row.new[0] in ("job", "run"):
@@ -660,10 +671,10 @@ def refusal(argv, moved_only=False):
             return ("renamed: `manager close-job` of a Run that belongs to no Job is now `run close R`; use `"
                     + run_close_spelling(operands, run) + "`")
         return _close_job_refusal(operands, run)
-    said = "renamed: `" + " ".join(row.old) + "` is now `" + " ".join(row.new) + _item(row) + "`; use `" + spelled(flag_user(request_spelling(new))) + "`"
+    said = "renamed: `" + " ".join(row.old) + "` is now `" + " ".join(row.new) + _item(row) + "`; use `" + runnable(flag_user(request_spelling(new))) + "`"
     if row.flag in ("--job", "--prior-job") and any(word.startswith("<Job-of-Run-") for word in new):
         said += ("; J is the Job that owns that Run, which this refusal could not read: list Jobs with their Runs with `"
-                 + spelled(["status", "--instance", "<instance.json>"]) + "`")
+                 + runnable(["status", "--instance", "<instance.json>"]) + "`")
     return said
 
 

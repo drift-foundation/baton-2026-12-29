@@ -1227,7 +1227,12 @@ class OwnerPhaseStart(native.HandoffJobCase):
         job = next(one for one in document['jobs'] if one['job_id'] == self.JOB_ID)
         view = job_observation.job_view(document, job)
         actions = [one for one in job_observation.decision_actions(job, view['phases']) if one['phase'] == 'job-a/implementation']
-        self.assertEqual(len(actions), 1, actions)
+        # 0E5: its never-started custody is settled first (works under an open stop), then Start or Cancel.
+        self.assertEqual(len(actions), 2, actions)
+        settle, actions = actions[0], actions[1:]
+        self.assertEqual(settle['exit']['label'], 'Settle')
+        self.assertEqual(settle['exit']['command'][1:3], ['run', 'settle-attempt'])
+        self.assertIn(job_observation.SETTLE_UNSTARTED, settle['reason'])
         self.assertIn('preparation refused before the runtime started (policy/denied): fixture credential registry mode refusal', actions[0]['reason'])
         self.assertEqual(actions[0]['command'], 'run start-phase job-a --instance <instance> --phase implementation'
                          ' --request-id <stable-operation-id> --body <answer>; job cancel 0000000a-W1 --instance <instance> --reason <reason>')

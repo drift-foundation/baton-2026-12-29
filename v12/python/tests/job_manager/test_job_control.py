@@ -1645,11 +1645,8 @@ class ManualSelectionAndBudget(JobManagerCase):
         admitted_manual(self.jobs, "research", {"scope": ["docs"], "wall_seconds": 100})
 
     def add(self, phase, depends=()):
-        return self.manual.add_phase(self.jobs, "research", phase, {
-            "kind": "research", "statement": "Inspect the scoped findings.",
-            "scope": ["docs/" + phase], "depends_on": list(depends), "work_id": "work-" + phase,
-            "profile_name": "researcher", "profile_digest": "sha256:" + "a" * 64,
-            "input_digest": "sha256:" + "b" * 64, "policy_digest": "sha256:" + "c" * 64})
+        from tests.job_manager.fixtures import research_phase
+        return research_phase(self.jobs, "research", phase, depends)
 
     def restart(self):
         self.jobs.close()

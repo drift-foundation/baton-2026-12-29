@@ -392,6 +392,8 @@ def main(argv=None):
         # names its Authority by store and UUID: that pair is checked before any default (05O).
         chosen = _own()
         resolved.append(chosen)
+        # 0DP: printed as the instance beside the command the operator ran (its project link kept); read as resolved.
+        chosen = instance_shown(chosen)
     # 09K (round 3): THE ONE resolution of the default instance. The leaf that takes a selection is handed it as its
     # own selector operand (`command_line.OWN`, `command_errors.own_instance`, `job_finish.with_own_instance`); no
     # leaf resolves it. Asked only when a leaf takes it, so a selector combination is still refused before any
@@ -401,6 +403,14 @@ def main(argv=None):
     token, owned = command_line.SELECTED.set(chosen), command_line.OWN.set(handed)
     try:
         return _selected_main(argv)
+    except Exception as error:
+        # 0DP review r2: a refusal's exits are printed after this invocation's selector is gone (`command_errors.run`);
+        # each argv is put in its printed form now, while the typed selector is known.
+        from baton_v12 import exits
+        for one in exits.carried(error):
+            if type(one) is dict and command_line.is_argv(one.get("command")):
+                one["command"] = command_line.shown_argv(one["command"])
+        raise
     finally:
         command_line.OWN.reset(owned)
         command_line.SELECTED.reset(token)
@@ -408,6 +418,15 @@ def main(argv=None):
 
 # 05O: the Authority named by its store and UUID instead of --instance.
 AUTHORITY_PAIR = ("--authority-store", "--authority-uuid")
+
+
+def instance_shown(own):
+    """0DP: this command's own instance OWN, named by the path of the command as the operator ran it
+    (`command_line.as_invoked`, then the one layout `instance.beside`) when that is the same file; else OWN."""
+    from baton_v12 import command_line
+    from tools import instance
+    shown = None if own is None else instance.beside(command_line.executable(True))
+    return str(shown) if shown is not None and os.path.realpath(shown) == os.path.realpath(own) else own
 
 
 def _own():

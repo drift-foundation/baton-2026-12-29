@@ -1545,12 +1545,13 @@ STACK_SAMPLE_SECONDS = "BATON_V12_STACK_SAMPLE_SECONDS"
 
 
 def _serving_marks(store, control):
-    """047b: both stores' change marks (the Job store's less its benign clock
-    delta), or `None` when either is unreadable or inside a transaction."""
+    """047b: both stores' change marks (`projection_cache.store_watermark`: the
+    Job store's facts mark, 0E3), or `None` when either is unreadable or
+    inside a transaction."""
     from baton_v12.job_manager import projection_cache
     if getattr(store._connection, "in_transaction", False) or getattr(control._connection, "in_transaction", False):
         return None
-    jobs, held = projection_cache.store_watermark(store), projection_cache.connection_watermark(control._connection)
+    jobs, held = projection_cache.store_watermark(store), projection_cache.store_watermark(control)
     return None if jobs is None or held is None else (jobs, held)
 
 
@@ -1566,16 +1567,18 @@ def _engine_states(engine, run, *, authority_uuid, seconds):
 
 
 def _sweep_gate(taken, store, control, operations, monotonic=None):
-    """0DR: the serving loop's gate, or `None` with `--idle-sweep-seconds 0`
-    (every tick sweeps, as before). `operations` is a callable, so a
+    """0DR: the serving loop's gate. With `--idle-sweep-seconds 0` every tick
+    sweeps, as before, through a gate that reads nothing (no marks, no engine)
+    and whose fallback is always due, so a re-entry also runs the reclaim pass
+    however often waits are interrupted (0DS r1). `operations` is a callable, so a
     recomposed deployment's observation cache and engine runner are the ones
     asked. The engine is asked through the runner the composition runs its
     containers with; a composition without one has no containers to ask about.
     The fallback never exceeds the configured seconds, early wakes included."""
     from baton_v12.job_manager import manager
-    if taken.idle_sweep_seconds <= 0:
-        return None
     tick = max(1, taken.interval)                            # serve refuses a bad interval
+    if taken.idle_sweep_seconds <= 0:
+        return manager.SweepGate(lambda: None, ceiling=0, interval=tick, monotonic=monotonic)
 
     def engine():
         run = getattr(getattr(operations(), "deployment", None), "_engine_run", None)
@@ -1592,11 +1595,12 @@ class _QuietPoll:
     """047: the serving wait's request poll, gated on the store's watermark.
 
     Every predicate the poll runs reads only this store, so while its
-    `(data_version, total_changes)` stands where the last all-false answer
-    was read, the answer is still false and nothing is scanned. Any commit --
-    a CLI request from another process moves `data_version`, this process's
-    own writes move `total_changes` -- runs the predicates on the next poll.
-    A store whose watermark is unreadable is asked every time.
+    watermark (`projection_cache.store_watermark`, 0E3: the facts mark) stands
+    where the last all-false answer was read, the answer is still false and
+    nothing is scanned. Any write -- a CLI request from another process, this
+    process's own -- runs the predicates on the next poll; the trusted-clock
+    advance alone does not. A store whose watermark is unreadable is asked
+    every time.
     """
 
     def __init__(self, store, predicate):
@@ -1612,7 +1616,7 @@ class _QuietPoll:
             # 047 review: an open transaction's mark can be rolled back to.
             self._quiet = None
             return bool(self._predicate())
-        mark = projection_cache.connection_watermark(connection)
+        mark = projection_cache.store_watermark(self._store)   # 0E3: the one mark `_serving_marks` reads
         if mark is not None and mark == self._quiet:
             return False
         found = bool(self._predicate())
@@ -1738,6 +1742,13 @@ def _serve(taken, clock, stream):
                 # 092 M1 (r1 C-a): A TEAM WITH MAIL SET UP IS REGISTERED WHEN ITS MANAGER STARTS, idle or not.
                 from tools import mail_command
                 mail_command.serving_registration()
+                # 0E5 DEPLOY RULE (owner 2026-12-26; review r6): AFTER THE ACKNOWLEDGEMENT and before the loop below
+                # admits anything -- the stop epoch still open, execution not resumed -- this runtime settles each
+                # records-only attempt its upgrade carried, with its own code, under the lifecycle lock `instance
+                # start` has released; `instance start` waits for this pass and repeats its lines.
+                from tools import runtime_upgrade
+                runtime_upgrade.first_start(getattr(operations, "configuration", {}), store, control, clock=clock,
+                                            stream=sys.stderr)
                 running = [True]
 
                 def stop(number, frame):

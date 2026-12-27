@@ -90,7 +90,43 @@ def move_exits(export_argv, export_text, load_argv=None, load_fill=()):
 # constructing no Authority at all.
 _META_AUTHORITY_UUID = "authority_uuid"
 
+# 0E3: THE FACTS MARK, this store's one change mark (`facts_in`): a counter
+# every row write through a writable `JobStore` moves (`_mark_facts`, TEMP
+# triggers, so an act, a deferral and any other write alike) and the
+# trusted-clock watermark advance never does. `PRAGMA data_version` moves for
+# both, so the projection cache, the serving gate, its request poll and the
+# publisher all mark this store by this row and a clock-only commit is quiet.
+FACTS_KEY = "store.facts"
+
 _SIGNATURE_MEMBERS = ("kind", "operands")
+
+
+def facts_in(connection):
+    """0E3: the facts mark of the Job store open on `connection` (0 before its
+    first write in a store written before the facts mark existed), or `None` when it cannot be read: a detached
+    `Records` snapshot, a closed or contended handle -- never a cache key."""
+    try:
+        row = connection.execute("SELECT value FROM meta WHERE key = ?", (FACTS_KEY,)).fetchall()
+    except (sqlite3.Error, RuntimeError, AttributeError):
+        return None
+    return int(row[0][0]) if row else 0
+
+
+def _mark_facts(connection):
+    """0E3: TEMP triggers (this connection only, nothing in the store's schema)
+    moving `FACTS_KEY` on every row written to any table, except the
+    trusted-clock watermark row and the mark itself."""
+    from .job_control import WATERMARK_KEY
+    bump = ("INSERT INTO meta (key, value) VALUES ('%s', '1') ON CONFLICT(key) DO "
+            "UPDATE SET value = CAST(value AS INTEGER) + 1;" % FACTS_KEY)
+    quiet = "'%s', '%s'" % (WATERMARK_KEY, FACTS_KEY)
+    tables = [row[0] for row in connection.execute(
+        "SELECT name FROM main.sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").fetchall()]
+    for table in tables:
+        for event, row in (("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")):
+            when = " WHEN %s.key NOT IN (%s)" % (row, quiet) if table == "meta" else ""
+            connection.execute('CREATE TEMP TRIGGER IF NOT EXISTS "facts_%s_%s" AFTER %s ON main."%s"%s BEGIN %s END'
+                               % (table, event.lower(), event, table, when, bump))
 
 
 def _is_contention(failure):
@@ -203,6 +239,20 @@ class JobStore:
         # is actually open.
         self.database = self._path_of(connection)
 
+    def change_mark(self):
+        """0E3: this store's one change mark (`facts_in`); see `FACTS_KEY`. Read
+        again only once the connection's `(data_version, total_changes)` moved
+        -- the mark cannot move otherwise -- so an unchanged store costs the
+        pragma alone."""
+        from .projection_cache import connection_watermark
+        moved = connection_watermark(self._connection)
+        if moved is None:
+            return None
+        held = self.__dict__.get("_facts_seen")
+        if held is None or held[0] != moved:
+            held = self._facts_seen = (moved, facts_in(self._connection))
+        return held[1]
+
     @property
     def schema_version(self):
         """The generation THIS STORE records, read off its own meta row.
@@ -265,6 +315,7 @@ class JobStore:
             else:
                 cls._initialize(connection, authority_uuid)
             cls._request_wal(connection)
+            _mark_facts(connection)
             store = cls(connection, authority_uuid=authority_uuid,
                         incarnation=incarnation, clock=clock)
             store._writable = True

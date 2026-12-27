@@ -120,9 +120,12 @@ def main(argv, *, stream=None, clock=None, prog=None, command=None):
                     if jobs.operation_record(args.operation_id) is not None:
                         result = admission_drain.resume_execution(jobs, owner, epoch=args.epoch, **common)
                     else:
+                        # 0E5: a refusal naming pending dispatch effects ends with this command again, which
+                        # reconciles each settled effect first.
+                        again = _again("resume-execution", _fresh(), paths, args.epoch, RESUME_AGAIN)
                         with ownership.held():
                             admission_drain.reconcile_effects(jobs, control)
-                            result = admission_drain.resume_execution(jobs, owner, epoch=args.epoch, **common)
+                            result = admission_drain.resume_execution(jobs, owner, epoch=args.epoch, again=again, **common)
                 except workspaces.ManagerActive:
                     result = accepted
                 except ContractRefusal as refusal:
@@ -175,6 +178,24 @@ def _answered_later(result, places):
     return dict(result, answer=said, exits=[_status_exit(places, "shows 'execution: stopped epoch N'")])
 
 
+def _again(verb, request, places, epoch, text):
+    """0CT, 0E5: THE `Again` exit of a control command: VERB under REQUEST (its request id) and EPOCH. 0E5 (review r2
+    #2): a resume-execution refused over pending dispatch effects is retried under a FRESH id (`RESUME_AGAIN`), the
+    CLI's and the serving manager's alike -- the refused one is answered, so the serving manager never takes it up."""
+    from baton_v12 import exits
+    retry = ["manager", verb, *command_errors.option("--operation-id", request), "--epoch", str(epoch)]
+    return exits.exit("Again", instance.own_argv(places, retry), text)
+
+
+# 0E5: what the fresh-id retry of a refused resume-execution says (`_again`).
+RESUME_AGAIN = "then run it again under its own new request id: it reconciles each settled effect, then resumes"
+
+
+def _fresh():
+    import uuid
+    return str(uuid.uuid4())
+
+
 def _epoch(args, jobs, places, stream):
     """0CT (owner 2026-12-25, no dead ends): the epoch lossless-stop, resume-execution or resume-admissions acts on.
 
@@ -195,8 +216,7 @@ def _epoch(args, jobs, places, stream):
         return opened["epoch"]
     retry = ["manager", args.command, *command_errors.option("--operation-id", args.operation_id)]
     if opened is not None:
-        again = exits.exit("Again", instance.own_argv(places, retry + ["--epoch", str(opened["epoch"])]),
-                           "run it under the open " + what)
+        again = _again(args.command, args.operation_id, places, opened["epoch"], "run it under the open " + what)
         raise exits.refusal("refused", "precondition", what + " " + str(args.epoch) + " is not open; the open one is "
                             + str(opened["epoch"]), [again])
     shown = _status_exit(places, "shows 'execution: stopped epoch N'" if stop else "shows 'Admission: drained epoch N'")
@@ -292,7 +312,8 @@ def answer_lossless_requests(jobs, control, *, resume=False):
                 with ownership.held():
                     admission_drain.reconcile_effects(jobs, control)
                     admission_drain.resume_execution(jobs, owner, operation_id=request["operation_id"],
-                        instance_id=identity["root"], epoch=request["epoch"])
+                        instance_id=identity["root"], epoch=request["epoch"],
+                        again=_again("resume-execution", _fresh(), instance.layout(request["instance_id"]), request["epoch"], RESUME_AGAIN))
             else:
                 admission_drain.lossless_stop(jobs, control, owner, operation_id=request["operation_id"],
                     instance_id=identity["root"], epoch=request["epoch"], ownership=ownership)

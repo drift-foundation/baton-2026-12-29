@@ -32,6 +32,7 @@ from tests.tools import release_fixture  # noqa: E402
 JUST = "just --justfile " + str(_DISTRIBUTION.parent / "justfile") + " "
 
 Fixture = release_fixture.Fixture
+
 # 07J: fixture data -- example versions a fixture repository writes into its own VERSION (never the real one).
 V, V2, V3 = release_fixture.EXAMPLES
 RC1, RC13 = release_fixture.HISTORY
@@ -400,6 +401,25 @@ class OneReleaseCommand(Fixture):
         self.assertIn("not green", str(refused.exception))
         self.assertFalse((self.base / "releases" / V).exists())
         self.assertFalse([c for c in self.run.calls if c[0] == "just" and "build" in c])
+
+    def test_unset_engine_images_are_refused_with_exits_from_the_owners_checkout(self):
+        """0D8: asked before the clone, so every printed command names this checkout's justfile, never the clone's."""
+        from baton_v12 import exits
+        from tools import engine_images
+        with mock.patch.dict(os.environ, {engine_images.GROUP: ""}):
+            with self.assertRaises(release.ReleaseRefusal) as refused:
+                self.release()
+        self.assertIn(engine_images.GROUP + " is not set", str(refused.exception))
+        self.assertEqual(self.run.test_runs, 0)
+        self.assertFalse([c for c in self.run.calls if c[:2] == ["git", "clone"]])
+        commands = [one["command"] for one in exits.exits_of(refused.exception) if one["command"][0] == "just"]
+        self.assertEqual([c[1:3] for c in commands], [["--justfile", str(_DISTRIBUTION.parent / "justfile")]] * len(commands))
+        self.assertEqual(commands[-1][3:], ["release"])
+        # Review r1 EDGE: a refused `--retest` retries the retest, never a reuse of the recorded evidence.
+        with mock.patch.dict(os.environ, {engine_images.GROUP: ""}):
+            with self.assertRaises(release.ReleaseRefusal) as refused:
+                self.release(retest=True)
+        self.assertEqual(exits.exits_of(refused.exception)[-1]["command"][3:], ["release", "--retest"])
 
     def test_a_skip_outside_optional_skips_is_not_released(self):
         self.run.suite["skip"] = "tests.beta.test_b.C.test_two"

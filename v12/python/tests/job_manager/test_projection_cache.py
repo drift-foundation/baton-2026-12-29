@@ -434,13 +434,10 @@ class IdleCostIsProportionalToChange(CacheCase):
         submit(self.jobs, controlled("job-w"))
         sweep(self.jobs, self.acts, now=NOW)
         kept = getattr(self.jobs, "_projection_snapshot_cache")["snapshot"]
-        # THE SWEEP'S OWN DISCOUNTED ADVANCE, exactly `manager._control`'s
-        # sequence: the event watermark does not move, so the next read is
-        # a cache HIT over a detached copy whose watermark row is behind.
-        before = self.jobs._connection.total_changes
+        # THE SWEEP'S OWN ADVANCE, exactly `manager._control`'s call: the
+        # store watermark (0E3: the facts mark) does not move, so the next read
+        # is a cache HIT over a detached copy whose watermark row is behind.
         self.assertEqual(job_control.observe(self.jobs, at(1000)), at(1000))
-        projection_cache.note_benign_changes(
-            self.jobs, self.jobs._connection.total_changes - before)
         self.assertEqual(job_control.watermark_in(kept["store"]._connection),
                          NOW)
         self.instants.append(at(500))
@@ -455,6 +452,46 @@ class IdleCostIsProportionalToChange(CacheCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AManualBudgetIsEvaluatedPerRead(CacheCase):
+    """0E3: a store holding a MANUAL Job keeps its retained snapshot (it used
+    to be re-derived on every read, closed MANUAL Jobs included). The MANUAL
+    wall budget and each phase's selection are clock-derived and evaluated
+    per read, never retained, so a budget running out between two reads of an
+    unchanged store is expired on the cache hit."""
+
+    def test_the_cache_hit_reads_the_budget_at_its_own_instant(self):
+        from baton_v12.job_manager import manual
+        from tests.job_manager.fixtures import admitted_manual, research_phase
+        from tests.job_manager.test_job_control import at
+        admitted_manual(self.jobs, "research", {"scope": ["docs"], "wall_seconds": 20})
+        research_phase(self.jobs, "research", "routing")
+        manual.start_phase(self.jobs, "research", "routing")      # selected at NOW: the budget ends at NOW + 20 s
+        submit(self.jobs, submission(jobs=[job("job-a")]))
+        execution = manual.execution_job_id("research", "routing")
+        # The selected phase's execution stage (its submission needs the host lineage this case has not):
+        # one owned entry naming it, beside the store's real ones.
+        executing = {"stage": {"job_id": execution, "stage_id": execution + "/research"}, "manual_phase": None}
+
+        def read(seconds):
+            self.instants.append(at(seconds))
+            held = projection.materialized(self.jobs)
+            self.assertTrue(all(entry["manual_phase"] is None for entry in held["owned"].values()), "no stage executes a phase")
+            snapshot = dict(getattr(self.jobs, "_projection_snapshot_cache")["snapshot"])
+            snapshot["owned"] = dict(snapshot["owned"], executing=executing)
+            phase = projection_cache.evaluated_manual(snapshot, self.jobs._now(), self.jobs)["owned"]["executing"]["manual_phase"]
+            return held, phase, held["manual_jobs"][0]["budget"]
+        held, phase, budget = read(5)
+        retained = getattr(self.jobs, "_projection_snapshot_cache")["snapshot"]
+        self.assertEqual((phase["expired"], budget["expired"], budget["remaining_seconds"]), (False, False, 15))
+        self.assertEqual((phase["job_id"], phase["phase"], phase["state"], phase["timing"]), ("research", "routing", "selected", "trusted"))
+        self.assertNotIn("manual_jobs", retained, "nothing clock-derived is retained")
+        self.assertIsNone(executing["manual_phase"], "a fresh entry per read, the retained one untouched")
+        held, phase, budget = read(25)
+        self.assertIs(getattr(self.jobs, "_projection_snapshot_cache")["snapshot"], retained, "the unchanged store's cache hit")
+        self.assertEqual((phase["expired"], budget["expired"], budget["remaining_seconds"]), (True, True, 0))
+        self.assertEqual(held["manual_jobs"], manual.snapshot(self.jobs, at(25)), "the hit is the fresh derivation")
 
 
 def grow_journal(store, size, job_id):
@@ -554,6 +591,41 @@ class JournalScansAreKeyedOnTheWatermark(JobManagerCase):
         self.assertTrue(found())
         self.assertTrue(found())  # a true answer is never remembered
         self.assertEqual(len(calls), 4)
+
+
+class TheFactsMarkMovesWithEveryWriteButTheClock(JobManagerCase):
+    """0E3: the Job store's one change mark (`projection_cache.store_watermark`,
+    `store.facts_in`) -- read by the projection cache, the serving gate, its
+    request poll and the publisher -- moves with every row written through a
+    writable `JobStore`, a committed act and a deferral written outside any
+    act alike, and not with the trusted-clock advance of an idle fallback
+    sweep; also on a store from before the mark (no row yet)."""
+
+    def test_an_act_and_a_deferral_move_it_and_a_clock_advance_does_not(self):
+        from baton_v12.job_manager import job_control, manager
+        from tests.job_manager.fixtures import as_before_the_facts_mark
+        from tests.job_manager.test_job_control import at
+        jobs = self.store()
+        submit(jobs, submission())
+        as_before_the_facts_mark(self.job_path)
+        self.assertEqual(projection_cache.store_watermark(jobs), 0)
+        for instant in (at(3600), at(7200)):
+            clock = job_control.watermark_in(jobs._connection)
+            job_control.observe(jobs, instant)
+            self.assertNotEqual(job_control.watermark_in(jobs._connection), clock, "the clock advanced and committed")
+            self.assertEqual(projection_cache.store_watermark(jobs), 0, "a clock-only commit leaves the mark")
+        owed = dict(stage_id="job-a/implementation", episode=1, act="conclude", attempt_id="attempt-1")
+        manager._defer(jobs, owed, dict(category="busy", code="quiescing", message="the runtime is still quiescing"))
+        deferred = projection_cache.store_watermark(jobs)
+        self.assertNotEqual(deferred, 0, "a deferral, written outside any act, moves it")
+        manager._defer(jobs, owed, dict(category="busy", code="quiescing", message="the runtime is still quiescing"))
+        self.assertEqual(projection_cache.store_watermark(jobs), deferred, "an unchanged repeat writes nothing")
+        submit(jobs, submission(submission_id="sub-2", jobs=[job("job-c")]))
+        self.assertNotEqual(projection_cache.store_watermark(jobs), deferred, "an act moves it")
+        other = self.store(incarnation="cli")
+        before = projection_cache.store_watermark(jobs)
+        submit(other, submission(submission_id="sub-3", jobs=[job("job-d")]))
+        self.assertNotEqual(projection_cache.store_watermark(jobs), before, "another connection's act moves it")
 
 
 class AnOpenTransactionIsNeverCached(JobManagerCase):
@@ -657,11 +729,9 @@ class _Engine:
         return {"status": self.status, "stdout": self.listing, "stderr": ""}
 
 
-class IdleServingSweepsNothing(CacheCase):
-    """0DR: a serving tick sweeps only when something it reads could have
-    changed. SIMULATION LABEL: real Job store, real sweep and serve loop, the
-    real `_sweep_gate` composition over real SQLite watermarks; the engine is
-    the simulated runner above, the provider side `WatermarkedFake`."""
+class _IdleServing(CacheCase):
+    """0DR: the serving loop driven tick by tick over the real `_sweep_gate`
+    (helpers shared by `IdleServingSweepsNothing` and 0E3's measured case)."""
 
     INTERVAL, IDLE = 5, 60          # 12 ticks per fallback sweep
 
@@ -672,10 +742,11 @@ class IdleServingSweepsNothing(CacheCase):
         self.acts.deployment = types.SimpleNamespace(_engine_run=self.engine)
         self.taken = types.SimpleNamespace(idle_sweep_seconds=self.IDLE, interval=self.INTERVAL, engine="docker")
         self.seconds = [0.0]                # the gate's monotonic clock, advanced by each wait
+        self.control = self.marked          # the control store whose mark the gate reads
 
     def gate(self, taken=None):
         from tools.job_manager import _sweep_gate
-        return _sweep_gate(taken or self.taken, self.jobs, self.marked, lambda: self.acts, monotonic=lambda: self.seconds[0])
+        return _sweep_gate(taken or self.taken, self.jobs, self.control, lambda: self.acts, monotonic=lambda: self.seconds[0])
 
     def large(self):
         """The acceptance shape (50 Jobs, all completed) plus a 5,000-row journal."""
@@ -705,6 +776,13 @@ class IdleServingSweepsNothing(CacheCase):
             manager.serve(self.jobs, self.acts, clock=lambda: self.instants[-1], sleep=wait, reconcile_first=False,
                           should_continue=lambda: tick[0] < ticks, gate=chosen)
         return [one for one in swept if one > 0]
+
+
+class IdleServingSweepsNothing(_IdleServing):
+    """0DR: a serving tick sweeps only when something it reads could have
+    changed. SIMULATION LABEL: real Job store, real sweep and serve loop, the
+    real `_sweep_gate` composition over real SQLite watermarks; the engine is
+    the simulated runner above, the provider side `WatermarkedFake`."""
 
     def test_an_idle_loop_over_a_large_store_sweeps_nothing_and_reads_only_marks(self):
         self.large()
@@ -822,6 +900,95 @@ class IdleServingSweepsNothing(CacheCase):
         self.assertTrue(reclaimed)
         self.assertTrue(all(later - earlier <= self.IDLE for earlier, later in zip([0.0] + reclaimed, reclaimed)), reclaimed)
 
+    def test_a_wait_interrupted_every_time_still_reclaims_on_elapsed_time(self):
+        """0DS: mail ending EVERY wait (no tick ever reaches its gate) still gets
+        the reclaim pass and the fallback sweep within the ceiling."""
+        from unittest import mock
+        from baton_v12.job_manager import manager
+        acceptance_fixture(self)
+        gate = self.gate()
+        reclaimed, swept = [], []
+
+        class Woken(Exception):
+            """Mail at the end of every interval, as production's `Asked` raises."""
+
+        def wait(seconds):
+            self.seconds[0] += seconds
+            raise Woken()
+        while self.seconds[0] < 4 * self.IDLE:
+            try:
+                with mock.patch.object(manager, "sweep", side_effect=lambda *a, **k: swept.append(self.seconds[0]) or {}):
+                    report = manager.serve(self.jobs, self.acts, clock=lambda: NOW, sleep=wait, reconcile_first=False, gate=gate,
+                                           should_continue=lambda: True, reclaim=lambda now: reclaimed.append(self.seconds[0]) or ["held"])
+            except Woken:
+                pass
+        self.assertGreaterEqual(len(reclaimed), 3, reclaimed)
+        self.assertTrue(all(later - earlier <= self.IDLE for earlier, later in zip([0.0] + reclaimed, reclaimed)), reclaimed)
+        self.assertLess(len(reclaimed), len(swept), "an entry not yet due reclaims nothing")
+        # The entry's reclaim answer is kept in its report, as the tick's is.
+        self.seconds[0] += self.IDLE
+        with mock.patch.object(manager, "sweep", side_effect=lambda *a, **k: {}):
+            report = manager.serve(self.jobs, self.acts, clock=lambda: NOW, sleep=wait, reconcile_first=False, gate=gate,
+                                   should_continue=lambda: False, reclaim=lambda now: ["held"])
+        self.assertEqual(report, {"reclaimed": ["held"]})
+
+    def test_a_slow_unchanged_engine_answer_never_carries_the_fallback_past_its_ceiling(self):
+        """0DS: the ceiling is asked after the probe too; an engine answering
+        unchanged after up to one tick still leaves full ticks <= the ceiling apart."""
+        import types
+        for interval, answer in ((5, 5), (7, 4), (20, 20), (45, 20)):   # 0DS r2: a 20 s probe before a 45 s wait
+            self.seconds[0] = 0.0
+            gate = self.gate(types.SimpleNamespace(idle_sweep_seconds=60, interval=interval, engine="docker"))
+            original = self.engine
+
+            def slow(argv, *, seconds=None):
+                self.seconds[0] += answer           # bounded by one tick (`seconds=interval`)
+                return original(argv, seconds=seconds)
+            self.acts.deployment = types.SimpleNamespace(_engine_run=slow)
+            gate.begin()
+            gate.swept()
+            decided = [0.0]                   # every full tick's decision, the sweep's own probe included between them
+            while self.seconds[0] < 600:
+                self.seconds[0] += interval
+                if gate.due():
+                    decided.append(self.seconds[0])
+                    gate.swept()
+            gaps = [later - earlier for earlier, later in zip(decided, decided[1:])]
+            self.assertTrue(gaps and max(gaps) <= 60, (interval, answer, gaps))
+
+    def test_interrupted_waits_and_a_slow_engine_together_still_reclaim_within_the_ceiling(self):
+        """0DS r1 C-d: every wait cut short after 5 s AND every engine answer taking 4 s
+        (entries 9 s apart, the review's case): reclaims stay <= the ceiling apart."""
+        import types
+        from unittest import mock
+        from baton_v12.job_manager import manager
+        acceptance_fixture(self)
+        original = self.engine
+
+        def slow(argv, *, seconds=None):
+            self.seconds[0] += 4
+            return original(argv, seconds=seconds)
+        self.acts.deployment = types.SimpleNamespace(_engine_run=slow)
+        gate = self.gate()
+        reclaimed = []
+
+        class Woken(Exception):
+            """Mail ending every wait early, as production's `Asked` does."""
+
+        def wait(seconds):
+            self.seconds[0] += 5
+            raise Woken()
+        while self.seconds[0] < 5 * self.IDLE:
+            try:
+                with mock.patch.object(manager, "sweep", side_effect=lambda *a, **k: {}):
+                    manager.serve(self.jobs, self.acts, clock=lambda: NOW, sleep=wait, reconcile_first=False, gate=gate,
+                                  should_continue=lambda: True, reclaim=lambda now: reclaimed.append(self.seconds[0]))
+            except Woken:
+                pass
+        gaps = [later - earlier for earlier, later in zip([0.0] + reclaimed, reclaimed)]
+        self.assertGreaterEqual(len(reclaimed), 4, reclaimed)
+        self.assertLessEqual(max(gaps), self.IDLE, gaps)
+
     def test_the_fallback_never_exceeds_the_configured_seconds(self):
         import types
         for interval in (5, 7, 45, 90):
@@ -878,6 +1045,17 @@ class IdleServingSweepsNothing(CacheCase):
             cache.observed(stage_doc, lambda one=unsettled: one)
         self.assertEqual(cache.uncached, 2)
 
+    def test_an_unclaimed_integration_is_quiet_and_a_claimed_one_is_not(self):
+        """0E3: an integration stage waiting on its dependencies (nothing claimed it) no longer counts as live."""
+        from baton_v12.job_manager.delegation import unobserved
+        cache = projection_cache.ObservationCache(self.marked)
+        stage_doc = {"stage_id": "job-a/integration", "episode": 1, "attempt_id": "a-1", "offer_id": "o-1", "kind": "integration"}
+        for _ in range(2):
+            cache.observed(stage_doc, unobserved)
+        self.assertEqual(cache.uncached, 0)
+        cache.observed(stage_doc, lambda: dict(unobserved(), claimed_by="o-1"))
+        self.assertEqual(cache.uncached, 1, "a claimed one is still live: its import can complete with no control-store write")
+
     def test_a_live_attempt_is_swept_every_tick(self):
         submit(self.jobs, submission(jobs=[job("job-e")]))
         sweep(self.jobs, self.acts, now=NOW)
@@ -892,11 +1070,30 @@ class IdleServingSweepsNothing(CacheCase):
         swept = self.serve(6)
         self.assertNotIn(6, swept)
 
-    def test_zero_turns_the_gate_off_and_the_default_is_a_minute(self):
+    def test_zero_sweeps_every_tick_and_the_default_is_a_minute(self):
         import types
+        from unittest import mock
+        from baton_v12.job_manager import manager
         from tools import job_manager
-        self.assertIsNone(job_manager._sweep_gate(types.SimpleNamespace(idle_sweep_seconds=0, interval=5, engine="docker"),
-                                                  self.jobs, self.marked, lambda: self.acts))
+        zero = types.SimpleNamespace(idle_sweep_seconds=0, interval=5, engine="docker")
+        acceptance_fixture(self)
+        self.assertEqual(self.serve(4, chosen=self.gate(zero)), [1, 2, 3, 4])
+        self.assertEqual(self.engine.vectors, [], "0 asks the engine nothing")
+        # 0DS r1: and with every wait interrupted, each re-entry still reclaims (no gate state can starve it).
+        reclaimed = []
+
+        class Woken(Exception):
+            """Mail ending every wait."""
+
+        def wait(seconds):
+            self.seconds[0] += 1
+            raise Woken()
+        gate = self.gate(zero)
+        for _ in range(3):
+            with self.assertRaises(Woken), mock.patch.object(manager, "sweep", side_effect=lambda *a, **k: {}):
+                manager.serve(self.jobs, self.acts, clock=lambda: NOW, sleep=wait, reconcile_first=False, gate=gate,
+                              should_continue=lambda: True, reclaim=lambda now: reclaimed.append(now))
+        self.assertEqual(len(reclaimed), 3)
         import argparse
         parser = argparse.ArgumentParser()
         job_manager._serve_options(parser)
@@ -905,6 +1102,158 @@ class IdleServingSweepsNothing(CacheCase):
         # A composition with no engine runner has no containers to ask about.
         self.acts.deployment = None
         self.assertEqual(self.gate()._digest(), ())
+
+
+def pad_control(path, rows, unchecked=0):
+    """SIMULATED history: `rows` committed control-store operations of ~0.5 KB,
+    the last `unchecked` of them left in the WAL (autocheckpoint off), as a
+    long-running instance's control store holds them."""
+    import json
+    connection = sqlite3.connect(path, isolation_level=None)
+    connection.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+    try:
+        columns = list(connection.execute("PRAGMA table_info(operations)"))
+        names = [column[1] for column in columns]
+        blob = json.dumps({"pad": "x" * 400})
+        fixed = {"state": "committed", "refusal": None, "kind": "history.pad"}
+
+        def value(column, n):
+            if column[1] == "operation_id":
+                return "history-%d" % n
+            if column[1] in fixed:
+                return fixed[column[1]]
+            return n if "INT" in (column[2] or "").upper() else blob
+        insert = "INSERT INTO operations (%s) VALUES (%s)" % (",".join(names), ",".join("?" * len(names)))
+        for first in range(0, rows, 2000):
+            if first >= rows - unchecked:
+                connection.execute("PRAGMA wal_autocheckpoint = 0")
+            connection.execute("BEGIN")
+            connection.executemany(insert, [[value(column, n) for column in columns] for n in range(first, min(rows, first + 2000))])
+            connection.execute("COMMIT")
+    finally:
+        connection.close()
+
+
+class AnIdleInstanceOnALargeStoreCostsNearlyNothing(_IdleServing):
+    """0E3 acceptance, MEASURED, on a PushCoin-shaped store scaled down:
+    archived and visible Jobs over a long journal, a Job whose integration
+    stage waits on its implementation, a closed MANUAL Job, a controlled Job,
+    and a control store with history and a non-empty WAL that the gate and the
+    observation cache read. Over ten simulated minutes the scheduler sweeps
+    only at its fallback, each fallback sweep answers the retained snapshot,
+    and the publisher reads once and re-renders until the backstop, across the
+    fallback sweeps' trusted-clock advances; each process costs under a few
+    percent of a core.
+
+    SIMULATION LABEL: real Job and control stores, the real serving loop over
+    `_sweep_gate`, the real `PublisherGate`/`Publisher` and, as the
+    publisher's read, the real warm status read (`reading.read_status` with
+    `WarmReads`) run in-process instead of as its child; the engine is the
+    simulated runner, the provider side `WatermarkedFake`, the control history
+    `pad_control`'s rows. CPU is process time per simulated second, so host
+    load does not count."""
+
+    VISIBLE, ARCHIVED, JOURNAL, CONTROL, UNCHECKED, MINUTES = 40, 160, 20000, 6000, 1000, 10
+    SHARE = 0.03            # "below a few percent" of one core, each process
+
+    def setUp(self):
+        super().setUp()
+        from baton_v12.job_manager import manual
+        from baton_v12.worker_manager import ControlStore
+        from tests.job_manager.fixtures import admitted_manual, archive_receipt
+        from tests.job_manager.test_job_control import controlled
+        documents = acceptance_fixture(self, jobs_count=self.VISIBLE + self.ARCHIVED)
+        for document in documents[:self.ARCHIVED]:
+            for one in document["stages"]:
+                archive_receipt(self.jobs, one["work_id"])
+        grow_journal(self.jobs, self.JOURNAL, "job-000")
+        self.session.open_work("0000000a-W9000")
+        submit(self.jobs, submission(submission_id="integrate", jobs=[job("job-integrate", stages=[
+            stage("implementation", "0000000a-W9000"),
+            stage("integration", "0000000a-W9000", depends_on=[{"job_id": "job-integrate", "kind": "implementation"}])])]))
+        submit(self.jobs, controlled("job-controlled", submission_id="controlled"))   # its fallback sweep advances the trusted clock
+        admitted_manual(self.jobs, "host-closed", {"scope": ["docs"], "wall_seconds": 100})
+        manual.close_job(self.jobs, "host-closed")
+        self.control = ControlStore.open(self.control_path, incarnation="control", clock=self.clock)
+        self.addCleanup(self.control.close)
+        pad_control(self.control_path, self.CONTROL, self.UNCHECKED)
+        self.acts.observation_cache = projection_cache.ObservationCache(self.control)
+
+    def settle(self):
+        """The new Jobs' admissions settle first: then nothing moves but the clock."""
+        for _ in range(5):
+            settled = projection_cache.store_watermark(self.jobs)
+            sweep(self.jobs, self.acts, now=NOW)
+            if projection_cache.store_watermark(self.jobs) == settled:
+                return
+        self.fail("the store never settled")
+
+    def idle(self, minutes, read=None, io=None):
+        """Serve `minutes` idle minutes beside a publisher cycling each tick; answers (swept, reads, gate, CPU shares)
+        plus, with `io` (a `(bytes, read calls)` counter of this process), each side's `(bytes, read calls)`.
+        `read(status_read)`, when given, wraps the publisher's in-process status read."""
+        import json
+        import subprocess
+        from baton_v12.job_manager import reading
+        from baton_v12.job_manager.reading import WarmReads
+        from tests.job_manager.test_job_control import at
+        from tests.tools.test_stack import _FakeRead
+        from tools import stack
+        warm, spent = WarmReads(), {"reads": [], "publisher": 0.0, "io": [0, 0]}
+        self.addCleanup(warm.close)
+
+        def status_read(now):
+            return reading.read_status(self.job_path, authority_uuid=self.jobs.authority_uuid, incarnation="publisher",
+                                       clock=lambda: now, control_store=self.control_path, warm=warm)
+
+        def start(_command, **_kwargs):
+            now = at(self.seconds[0])
+            spent["reads"].append(now)
+            document = status_read(now) if read is None else read(lambda: status_read(now))
+            return _FakeRead(subprocess.CompletedProcess([], 0, stdout=json.dumps(document), stderr=""), finished=True)
+        settings = {"BATON_V12_JOB_STORE": self.job_path, "BATON_V12_CONTROL_STORE": self.control_path,
+                    "BATON_V12_AUTHORITY_UUID": self.jobs.authority_uuid}
+        gate = stack.PublisherGate(clock=lambda: at(self.seconds[0]), monotonic=lambda: self.seconds[0])
+        self.addCleanup(gate.close)
+        state = os.path.join(self.root, "state")
+        os.makedirs(state, exist_ok=True)
+        publisher = stack.Publisher(state, settings, gate=gate, start=start)
+        self.addCleanup(publisher.close)
+
+        def cycle(_tick):
+            self.instants.append(at(self.seconds[0]))
+            before = io() if io is not None else (0, 0)
+            started = time.process_time()
+            publisher.cycle()
+            spent["publisher"] += time.process_time() - started
+            after = io() if io is not None else (0, 0)
+            spent["io"] = [spent["io"][n] + after[n] - before[n] for n in range(2)]
+        ticks = minutes * 60 // self.INTERVAL
+        before = io() if io is not None else (0, 0)
+        started = time.process_time()
+        swept = self.serve(ticks, during=cycle)
+        total = time.process_time() - started
+        after = io() if io is not None else (0, 0)
+        seconds = ticks * self.INTERVAL
+        answer = (swept, spent["reads"], gate, (total - spent["publisher"]) / seconds, spent["publisher"] / seconds)
+        if io is None:
+            return answer
+        return answer + (tuple(after[n] - before[n] - spent["io"][n] for n in range(2)), tuple(spent["io"]))
+
+    def test_ten_idle_minutes_cost_each_process_under_a_few_percent(self):
+        self.settle()
+        retained = getattr(self.jobs, "_projection_snapshot_cache")["snapshot"]
+        swept, reads, gate, scheduler, publishing = self.idle(self.MINUTES)
+        ticks = self.MINUTES * 60 // self.INTERVAL
+        self.assertEqual(swept, list(range(self.IDLE // self.INTERVAL, ticks + 1, self.IDLE // self.INTERVAL)),
+                         "the scheduler sweeps only at its fallback, the waiting integration stage included")
+        self.assertIsNotNone(projection_cache.cached_snapshot(self.jobs, None, None), "the retained snapshot is current")
+        self.assertIs(getattr(self.jobs, "_projection_snapshot_cache")["snapshot"], retained,
+                      "every fallback sweep answers the retained snapshot, a closed MANUAL Job held")
+        self.assertEqual(len(reads), 2, "the publisher reads once, then at the backstop: %s" % reads)
+        self.assertGreaterEqual(gate.renders, ticks - 4, "every other cycle re-rendered")
+        self.assertLess(scheduler, self.SHARE, "scheduler %.2f%% of a core" % (100 * scheduler))
+        self.assertLess(publishing, self.SHARE, "publisher %.2f%% of a core" % (100 * publishing))
 
 
 class TheStackSamplerIsOptIn(unittest.TestCase):

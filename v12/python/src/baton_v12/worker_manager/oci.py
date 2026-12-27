@@ -4844,6 +4844,14 @@ class OciAdapter:
         answer = {"state": found["state"], "why": found["why"],
                   "mounts": mounts,
                   "candidates": ({"runtime_id": runtime_id, **found},)}
+        # 0DF: DOCKER'S OWN ACCOUNT OF A MEMORY-LIMIT KILL, from this same
+        # inspection: `State.OOMKilled` (set by the engine on the container's
+        # OOM event) and the limit it enforced (`HostConfig.Memory`). Retained
+        # by the manager (`model_attribution.retain_memory`); never inferred
+        # from a signal number.
+        killed, limit = state.get("OOMKilled"), (document.get("HostConfig") or {}).get("Memory") if type(document.get("HostConfig")) is dict else None
+        if type(killed) is bool:
+            answer["memory_observation"] = {"oom_killed": killed, "memory_bytes": limit if type(limit) is int and limit > 0 else None}
         if self.codex_image_receipt:
             answer["image_observation"] = self._image_observation(document, runtime_id)
         return answer

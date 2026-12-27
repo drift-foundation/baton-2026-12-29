@@ -4,6 +4,8 @@ The installer fixture supplies an inert runtime; no provider or engine runs.
 Capture, nomination and mark-done are the real owner operations.
 """
 import io
+import shlex
+import sys
 import re
 import os
 import unittest
@@ -454,6 +456,38 @@ class RefusalCommandsParse(unittest.TestCase):
         self.assertIn('--phase=-review', words)
         self.assertIn('--reason=-urgent', shlex.split(job_archive.step('cancel', job='J', run='R', reason='-urgent').split('`')[1]))
 
+    def test_a_selector_link_is_printed_once_whatever_path_it_is_given(self):
+        """J12: `command_line.shown_path` is idempotent. A selector link INSIDE its own instance directory (`D/link`
+        -> `D`) spells a path already shown through it unchanged -- never `D/link/link/...` -- and the resolved path
+        and its siblings once through the link; a FILE link beside the instance still maps the resolved file."""
+        import tempfile
+        from baton_v12 import command_line
+        with tempfile.TemporaryDirectory(prefix="v12-shown-") as temporary:
+            root = os.path.realpath(temporary)
+            Path(root, "instance.json").write_text("{}")
+            Path(root, "link").symlink_to(root, target_is_directory=True)
+            Path(root, "alias.json").symlink_to(Path(root, "instance.json"))
+            given = os.path.join(root, "link", "instance.json")
+            token = command_line.SELECTED.set(given)
+            try:
+                shown = command_line.shown_path
+                self.assertEqual(shown(given), given)
+                self.assertEqual(shown(shown(given)), given)
+                self.assertEqual(shown(os.path.join(root, "instance.json")), given)
+                self.assertEqual(shown(os.path.join(root, "link", "distro")), os.path.join(root, "link", "distro"))
+                self.assertEqual(shown(os.path.join(root, "distro")), os.path.join(root, "link", "distro"))
+                self.assertEqual(command_line.printed("x", ["--instance", given])[-1], given)
+            finally:
+                command_line.SELECTED.reset(token)
+            alias = os.path.join(root, "alias.json")
+            token = command_line.SELECTED.set(alias)
+            try:
+                # Near miss: the file link's directory IS the instance directory, so the resolved file maps to the link.
+                self.assertEqual(command_line.shown_path(os.path.join(root, "instance.json")), alias)
+                self.assertEqual(command_line.shown_path(alias), alias)
+            finally:
+                command_line.SELECTED.reset(token)
+
     def test_refusals_name_commands_only_through_steps(self):
         import ast, importlib, re
         for name in self.MODULES:
@@ -492,10 +526,8 @@ class MultiRunArchive(unittest.TestCase):
         work = 'w-simulated'
 
         def journal(archived, revision=None):
-            operation = str(uuid4())
-            receipt = dict(work_id=work, archived=archived, operation_id=operation, **({'authority_revision': revision} if revision else {}))
-            self.store.transact(operation, job_archive.KIND, job_signature(job_archive.KIND, receipt), lambda connection: receipt)
-            return job_archive.states(self.store)[work]['archived']
+            from tests.job_manager.fixtures import archive_receipt
+            return archive_receipt(self.store, work, archived, **({'authority_revision': revision} if revision else {}))
         self.assertTrue(journal(True, 1))        # a loaded archive (Authority revision 1)
         self.assertFalse(journal(False))         # the owner's native restore follows it
         self.assertFalse(journal(False, 2))      # an Authority restore, revision 2
@@ -874,6 +906,78 @@ class HostRunEnd(JobArchiveCase):
         self.ok(*archive[1:])
         self.assertIsNotNone(self.host(run)["closure"])
 
+    def test_0dp_every_printed_command_keeps_the_typed_executable_and_the_link_selector(self):
+        """0DP (owner rule, review r4): ONE table over every site 0DP touched. The bundled command (SIMULATED frozen at the
+        two `frozen` readers; sys.executable the instance's real command, argv[0] the same file through the project link,
+        not on PATH) run with a symlinked --instance: each printed command names the executable as typed and the
+        selector as given -- never the resolved target, never the bare name resting on PATH."""
+        from unittest import mock
+        from baton_v12 import command_line
+        from tools import bootstrap, instance, stack_command, work_command
+        job = self.display(1)
+        self.open_host()
+        real = os.path.realpath(self.selector)
+        places = instance.layout(instance.read(real)["destination"])
+        link = Path(self.root, "project-link-table")
+        link.symlink_to(os.path.dirname(real), target_is_directory=True)
+        typed = str(link / os.path.basename(real))
+        typed_exec = str(link / os.path.relpath(places["command"], os.path.dirname(real)))
+
+        def under_selector(build):
+            token = command_line.SELECTED.set(typed)
+            try:
+                return build()
+            finally:
+                command_line.SELECTED.reset(token)
+
+        def cli(*argv):
+            return lambda: self.stack(*argv)[2]
+        rows = [
+            ("manager prepare-stop (rename retry)", cli("manager", "prepare-stop", "--instance", typed)),
+            ("manager close-job (rename refusal)", cli("manager", "close-job", "--job", str(uuid4()), "--instance", typed, "--comment", "done")),
+            ("job candidate --diff into a missing directory (r2)", cli("job", "candidate", job, "--instance", typed, "--diff",
+                                                                         str(Path(self.root, "no-such-dir", "x.diff")))),
+            ("bootstrap owner repair (r2)", lambda: under_selector(lambda: command_line.argv_text(bootstrap.owner_repair_argv(real)))),
+            ("work_command labels hint (r2)", lambda: under_selector(lambda: work_command._no_owner(dict(instance.read(real), path=real), job))),
+            ("instance lifecycle (pool's running-instance refusal)",
+             lambda: under_selector(lambda: shlex.join(instance.own_argv(places, ["instance", "stop"], selector=real)))),
+        ]
+        with mock.patch.object(command_line, "frozen", lambda: True), mock.patch.object(stack_command, "frozen", lambda: True), \
+                mock.patch.object(sys, "executable", places["command"]), mock.patch.object(sys, "argv", [typed_exec]), \
+                mock.patch.dict(os.environ, {"PATH": "/nonexistent"}):
+            for name, said in rows:
+                with self.subTest(name):
+                    text = said()
+                    # Each printed Baton command: backticked in prose, an exit's line, or the row's own line.
+                    commands = re.findall(r"`([^`]+)`", text) + [line.split(": ", 1)[1] for line in text.splitlines()
+                                                                 if line.startswith(("Run exactly as shown: ", "Template, not runnable"))]
+                    commands = [one for one in commands or [text] if "--instance" in one]
+                    self.assertTrue(commands, text)
+                    for one in commands:
+                        self.assertTrue(one.startswith(typed_exec + " "), one)
+                        # The selector as given; a template that never knew one keeps its `<instance.json>` blank.
+                        self.assertTrue(" --instance " + typed in one or " --instance=" + typed in one or "'<instance.json>'" in one, one)
+                        self.assertNotIn(os.path.dirname(real) + os.sep, one)
+            # Last row needs the Job closed: `job end-host-run` names `job archive J` in its prose and exit.
+            self.satisfied_elsewhere()
+            text = self.stack("job", "end-host-run", job, "--instance", typed)[2]
+            self.assertIn("`" + typed_exec + " job archive " + job + " --instance " + typed + "`", text)
+            self.assertNotIn(os.path.dirname(real) + os.sep, text)
+
+    def test_0dp_a_closed_job_through_a_project_link_names_the_link(self):
+        """0DP review r3: `job end-host-run` through a symlinked instance path prints the link in its prose and exit."""
+        job = self.display(1)
+        self.open_host()
+        self.satisfied_elsewhere()
+        real = os.path.realpath(self.selector)
+        link = Path(self.root, "project-link-r4")
+        link.symlink_to(os.path.dirname(real), target_is_directory=True)
+        typed = str(link / os.path.basename(real))
+        code, out, err = self.stack("job", "end-host-run", job, "--instance", typed)
+        self.assertEqual((code, out), (2, ""), err)
+        self.assertIn("`baton-v12-stack job archive " + job + " --instance " + typed + "`", err)
+        self.assertNotIn(real, err)
+
 
 def _keys(value):
     """Every mapping key in a JSON document, recursively."""
@@ -1000,6 +1104,54 @@ class JobFinish(JobArchiveCase):
         self.assertTrue(self.released())
         self.assertNotIn("releases", self.finish())
 
+    def test_0dk_a_finish_after_record_integration_names_no_release_before_the_managers_copy(self):
+        """0DK (PushCoin): record-integration then `job finish J` with a dependent, before any manager pass copies the
+        DONE to Authority: the dependent awaits that copy, so no note names `job mark-done`; the --commit finish above
+        (test_0ak_a_satisfied_elsewhere_...) still names its release steps."""
+        from tools import job_finish
+        head, landed = self.candidate("Integrate (" + self.display(1) + ")")
+        self.grant()
+        self.dependent()
+        out, err = self.record_integration(head, landed)
+        self.assertNotIn("still wait", err)
+        answer = self.finish()
+        self.assertEqual(answer["result"], "already finished and archived")
+        self.assertNotIn("releases", answer)
+        self.assertNotIn("dependents_unread", answer)
+        self.assertNotIn("still wait", job_finish._human(answer))
+        self.assertFalse(self.released())           # nothing copied yet: readiness itself is unchanged (0B7)
+
+    def cancelled_with_dependent(self):
+        from unittest import mock
+        from tools import instance
+        self.grant()
+        self.dependent()
+        self.start()
+        with mock.patch.object(instance, "own_selector", return_value=self.selector):
+            self.assertEqual(self.stack("job", "cancel", self.display(1), "--reason", "dropped")[0], 0)
+
+    def test_0dk_a_message_finish_with_a_dependent_still_names_its_release_steps(self):
+        """0DK: a --message finish closes satisfied-elsewhere, which satisfies no prerequisite: the steps are named."""
+        from tools import job_finish
+        self.cancelled_with_dependent()
+        answer = self.finish("--message", "Fixed by hand on main")
+        self.assertEqual(answer["outcome"], "satisfied-elsewhere")
+        self.assertEqual(answer["waiting_dependents"], [self.display(0)])
+        [step] = answer["releases"]
+        self.assertEqual(step["command"][1:3], ["job", "mark-done"])
+        self.assertIn("note: " + self.display(0) + " still waits on " + self.display(1), job_finish._human(answer))
+
+    def test_0dk_a_finish_after_a_cancelled_closure_names_no_release(self):
+        """0DK review r1: a Job closed cancelled is not satisfied anywhere; finish recommends no release of its dependents."""
+        self.cancelled_with_dependent()
+        code, out, err = self.cmd("close", "--participant", "baton.slaw", "--request-id", str(uuid4()), "--outcome", "cancelled",
+                                  "--rationale", "Dropped")
+        self.assertEqual(code, 0, err)
+        answer = self.finish()
+        self.assertEqual(answer["result"], "already closed")
+        self.assertNotIn("releases", answer)
+        self.assertNotIn("dependents_unread", answer)
+
     def test_0ak_a_host_only_job_names_the_edge_removal(self):
         """0AK (review r1 2): a Job with host Runs only has no Run `job mark-done` can mark; the dependent's edge removal
         is named instead, and runs as printed."""
@@ -1037,6 +1189,90 @@ class JobFinish(JobArchiveCase):
         answer = self.finish("--commit", self.land("Unnamed host fix"))
         self.assertNotIn("releases", answer)
         self.assertNotIn("dependents_unread", answer)
+
+    def test_0dp_printed_commands_keep_the_symlinked_instance_path_the_operator_gave(self):
+        """0DP (owner 2026-12-26): run through a project link (`~/baton-instances/<project>` -> its release directory),
+        every printed command names the link, never its resolved target, so it survives the next move."""
+        self.grant()
+        self.host_run()
+        self.land("Unrelated (0ZZ)")
+        link = Path(self.root, "project-link")
+        link.symlink_to(os.path.dirname(os.path.realpath(self.selector)), target_is_directory=True)
+        typed = str(link / os.path.basename(self.selector))
+        code, out, err = self.stack("job", "finish", self.display(1), "--instance", typed)
+        self.assertEqual((code, out), (2, ""), err)
+        self.assertIn("baton-v12-stack job finish " + self.display(1) + " --instance " + typed + " --commit '<commit>'", err)
+        self.assertNotIn(os.path.realpath(self.selector), err)
+        # A path with no link in it is printed as it is.
+        code, out, err = self.cmd("finish")
+        self.assertIn(" --instance " + self.selector + " --commit '<commit>'", err)
+
+    def test_0dp_lifecycle_and_rename_lines_keep_the_link_and_other_operands_stay(self):
+        """0DP review r1: the instance's own commands (`instance.own_argv`, the running-instance refusal of `pool ...`),
+        a rename refusal, and only the selector operand: a --message naming the resolved path is printed as written."""
+        from baton_v12 import command_line
+        from tools import instance
+        real = os.path.realpath(self.selector)
+        link = Path(self.root, "project-link-r2")
+        link.symlink_to(os.path.dirname(real), target_is_directory=True)
+        typed = str(link / os.path.basename(real))
+        code, out, err = self.stack("manager", "prepare-stop", "--instance", typed)
+        self.assertEqual(code, 2, err)
+        self.assertIn("instance prepare-stop --instance=" + typed, err)
+        self.assertNotIn(real, err)
+        token = command_line.SELECTED.set(typed)
+        try:
+            places = instance.layout(instance.read(real)["destination"])
+            stop = instance.own_argv(places, ["instance", "stop"], selector=real)
+            self.assertEqual((stop[0], stop[-2:]), (str(link / os.path.relpath(places["command"], os.path.dirname(real))), ["--instance", typed]))
+            said = command_line.argv(["job", "finish", "J", "--instance", real, "--message", real])
+            self.assertEqual(said[-4:], ["--instance", typed, "--message", real])
+            # Review r2: a PREBUILT argv (an owner's exit, a command named in prose) prints the same way.
+            from tools import command_errors
+            prebuilt = ["baton-v12-stack", "job", "labels", "J", "--instance", real]
+            self.assertEqual(command_line.argv_text(prebuilt), "baton-v12-stack job labels J --instance " + typed)
+            self.assertEqual(command_errors.named(prebuilt), "`baton-v12-stack job labels J --instance " + typed + "`")
+        finally:
+            command_line.SELECTED.reset(token)
+        # End to end: `job candidate --diff` into a missing directory, through the link, names the link in its exit.
+        code, out, err = self.stack("job", "candidate", self.display(1), "--instance", typed, "--diff", str(Path(self.root, "no-such-dir", "x.diff")))
+        self.assertEqual(code, 2, err)
+        self.assertIn("--instance " + typed, err)
+        self.assertNotIn(real, err)
+
+    def test_0dp_manager_close_job_through_a_project_link_names_the_link(self):
+        """0DP review r3: the `manager close-job` rename refusal through a symlinked instance path names the link."""
+        real = os.path.realpath(self.selector)
+        link = Path(self.root, "project-link-close")
+        link.symlink_to(os.path.dirname(real), target_is_directory=True)
+        typed = str(link / os.path.basename(real))
+        code, out, err = self.stack("manager", "close-job", "--job", str(uuid4()), "--instance", typed, "--comment", "done")
+        self.assertNotEqual(code, 0, err)
+        self.assertIn("--instance " + typed, err)
+        self.assertNotIn(real, err)
+
+    def test_0dp_the_frozen_command_and_its_own_instance_are_named_as_invoked(self):
+        """0DP: the bundled command run as <link>/distro/baton-v12-stack (SIMULATED frozen: argv[0] and sys.executable at
+        the one reader, `command_line.as_invoked`) prints that path, and its own instance beside it; a different file
+        keeps the resolved one."""
+        from unittest import mock
+        from baton_v12 import command_line
+        from tools import stack_command
+        real = Path(self.root, "baton-release", "instance")
+        (real / "distro").mkdir(parents=True)
+        (real / "distro" / "baton-v12-stack").write_text("")
+        (real / "instance.json").write_text("{}")
+        link = Path(self.root, "baton")
+        link.symlink_to(real.parent, target_is_directory=True)
+        ran = str(link / "instance" / "distro" / "baton-v12-stack")
+        with mock.patch.object(command_line.sys, "argv", [ran]), \
+                mock.patch.object(command_line.sys, "executable", str(real / "distro" / "baton-v12-stack")):
+            self.assertEqual(command_line.executable(True), ran)
+            self.assertEqual(stack_command.instance_shown(str(real / "instance.json")), str(link / "instance" / "instance.json"))
+            self.assertEqual(stack_command.instance_shown(self.selector), self.selector)
+        with mock.patch.object(command_line.sys, "argv", ["/elsewhere/baton-v12-stack"]), \
+                mock.patch.object(command_line.sys, "executable", str(real / "distro" / "baton-v12-stack")):
+            self.assertEqual(command_line.executable(True), str(real / "distro" / "baton-v12-stack"))
 
     def test_a_host_fix_finishes_from_a_main_commit_naming_the_job(self):
         self.grant()
@@ -2860,7 +3096,11 @@ class OneRunWordInstalled(JobArchiveCase):
                             self.assertEqual(said, word)
                         if why is not None:
                             self.assertIn(reason, why)
-                            self.assertEqual(why, found["job status"][1])
+                            # 08Z: `job status` says the same reason, then each owed action's exit (`run_words`).
+                            self.assertEqual(why, found["job status"][1][:len(why)])
+                if name.startswith("cleanup: "):
+                    # 0E5 (review r2 C-c): "run the commands shown for each" -- `job status` shows each leftover's.
+                    self.assertIn("; remove: remove it; Run exactly as shown: docker rm -f ", found["job status"][1])
                 if index is not None:
                     self.assertEqual(found["TUI"][2], index)
                 self.assertIn(word, found["viewer"][2])

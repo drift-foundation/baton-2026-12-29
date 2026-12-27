@@ -1326,9 +1326,15 @@ class AChildThatNeverRanIsNOTACapture(LogRoom):
         self.assertEqual(found["provider.stderr"]["state"], "failed")
         self.assertEqual(found["provider.stdout"]["state"], "failed")
 
+    INIT = b'{"type": "system", "subtype": "init", "session_id": "s-0df"}\n'
+    STEP = b'{"type": "assistant", "session_id": "s-0df", "message": {"content": "working"}}\n'
+    RESULT = b'{"type": "result", "subtype": "success", "is_error": false, "session_id": "s-0df", "result": "ok"}\n'
+
     def test_a_PROVIDER_that_ran_retains_its_stdout_byte_identically(self):
+        """0DF: Claude's `stream-json` reaches `provider.stream` whole, and
+        `provider.stdout` holds exactly the terminal record `json` printed."""
         def spoke(argv, **named):
-            os.write(named["stdout"], b'{"result": "ok"}\n')
+            os.write(named["stdout"], self.INIT + self.STEP + self.RESULT)
             return SimpleNamespace(returncode=0)
 
         with self.in_the_room():
@@ -1337,13 +1343,47 @@ class AChildThatNeverRanIsNOTACapture(LogRoom):
         self.assertEqual(status, 0)
         self.assertFalse(partial)
         # THE PARSED RECORD AND THE RETAINED BYTES ARE THE SAME BYTES.
-        self.assertEqual(record, b'{"result": "ok"}\n')
+        self.assertEqual(record, self.RESULT)
         self.assertEqual(
             attempt_logs.read(self.delivery, "provider.stdout")["text"],
-            '{"result": "ok"}\n')
+            self.RESULT.decode())
         self.assertEqual(
-            attempt_logs.capture_state(self.delivery,
-                                       "provider.stdout")["state"], "captured")
+            attempt_logs.read(self.delivery, "provider.stream")["text"],
+            (self.INIT + self.STEP + self.RESULT).decode())
+        for stream in ("provider.stdout", "provider.stream"):
+            self.assertEqual(attempt_logs.capture_state(self.delivery, stream)["state"], "captured", stream)
+
+    def test_a_KILLED_provider_keeps_its_stream_and_its_transcript_stays_home(self):
+        """0DF (Drift 01B/02R): a turn SIGKILLed mid-way left 0 bytes and no
+        session. Every event it produced is in `provider.stream` (its first line
+        names the session), its stdout is empty (no terminal record, nothing
+        invented), and NOTHING is copied out of the RETAINED home it ran under:
+        DESIGN's transcript rule keeps a transcript in its worker's HOME, and
+        SEC-3 keeps it and the credential mounted there out of logs."""
+        scratch = os.path.join(self.home, "scratch")
+        os.makedirs(os.path.join(scratch, "home"))
+        retained = os.path.join(self.home, "provider-home")
+        projects = os.path.join(retained, ".claude", "projects", "-output")
+        os.makedirs(projects)
+        with open(os.path.join(retained, ".claude", ".credentials.json"), "w") as handle:
+            handle.write("A SECRET NOBODY MAY COPY")       # a bind-mounted regular file in a retained home
+        with open(os.path.join(projects, "earlier.jsonl"), "w") as handle:
+            handle.write('{"an": "earlier session"}\n')
+
+        def killed(argv, **named):
+            os.write(named["stdout"], self.INIT + self.STEP)
+            with open(os.path.join(projects, "s-0df.jsonl"), "w") as handle:
+                handle.write('{"turn": 1}\n')
+            return SimpleNamespace(returncode=-9)
+
+        with self.in_the_room():
+            status, record, partial = self.agent(killed)._ran_provider(
+                ["claude"], cwd=self.home, seconds=5, env={"HOME": retained}, scratch=scratch)
+        self.assertEqual((status, record), (137, b""))
+        self.assertEqual(attempt_logs.read(self.delivery, "provider.stream")["text"], (self.INIT + self.STEP).decode())
+        self.assertEqual(attempt_logs.read(self.delivery, "provider.stdout")["text"], "")
+        self.assertEqual(attempt_logs.locators(self.delivery)["native"]["entries"], [])
+        self.assertTrue(os.path.isfile(os.path.join(projects, "s-0df.jsonl")), "the transcript stays in its HOME")
 
     # -- the provider's own session files ------------------------------------
 

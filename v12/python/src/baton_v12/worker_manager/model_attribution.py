@@ -235,14 +235,21 @@ def _provider_failure(control, attempt):
     if found is None:
         return None
     # Review r2 EDGE: a stdout longer than one read is read from its last window, where its terminal records are.
-    try:
-        size = attempt_logs.capture_state(attempt_logs.AttemptLogs(root=selected["logs_root"], attempt_id=attempt),
-                                          "provider.stdout")["bytes"]
-    except (ContractRefusal, OSError):
-        size = 0
+    # 0DF r2: a Claude turn that wrote no terminal record (killed) is read from its event stream, where its
+    # evidence is, rather than from the empty stdout.
+    delivery = attempt_logs.AttemptLogs(root=selected["logs_root"], attempt_id=attempt)
+
+    def size_of(stream):
+        try:
+            return attempt_logs.capture_state(delivery, stream)["bytes"] or 0
+        except (ContractRefusal, OSError):
+            return 0
+    words, size = status_words.RAW_ERROR, size_of("provider.stdout")
+    if size == 0 and provider == "claude" and size_of("provider.stream") > 0:
+        words, size = status_words.RAW_STREAM, size_of("provider.stream")
     tail = ("--from-byte", str(size - attempt_logs.MAX_READ)) if size > attempt_logs.MAX_READ else ()
     return dict(found, provider=provider,
-                raw_error=status_words.attempt_logs(selected["logs_root"], attempt, *status_words.RAW_ERROR, *tail))
+                raw_error=status_words.attempt_logs(selected["logs_root"], attempt, *words, *tail))
 
 
 def _terminal_failure(selected, attempt, provider):
@@ -302,7 +309,9 @@ def _declared_timeout(control, attempt):
     """
     from . import failure_cause
     try:
-        held = failure_cause.declaration_of(failure_cause.attempt_failure_cause_of(control, attempt))
+        composed = failure_cause.attempt_failure_cause_of(control, attempt)
+        held = failure_cause.declaration_of(composed)
+        ordered = failure_cause.answer_of(composed) != "unknown"   # 0DF: Baton ordered a cessation
     except ContractRefusal:
         return None
     if held is None:
@@ -320,9 +329,58 @@ def _declared_timeout(control, attempt):
         # Job 086 (D44): A PROVIDER A SIGNAL ENDED is a provider failure too, named
         # by its exit (`provider exited 143 (SIGTERM)`), never an attribution question.
         exited = failure_cause.provider_exit_text(status[1]) if status[0] else None
-        return None if exited is None else {"kind": exited, "detail": exited}
+        if exited is None:
+            return None
+        # 0DF: A SIGKILL IS READ AGAINST DOCKER'S OWN MEMORY-KILL ACCOUNT (`memory_of`): the container memory limit,
+        # with the limit (`memory_limit`, 0 when Docker named none) for the raise exit; or, when Baton ordered no
+        # cessation, plainly neither. Without Docker's account, or for any other signal, only the signal.
+        from ..provider_policy import exit_signal
+        from ..worker_caps import memory_text
+        memory = memory_of(control, attempt) if exit_signal(status[1]) == 9 else None
+        if memory is not None and memory["oom_killed"]:
+            size = memory["memory_bytes"]
+            said = exited + ": killed by the container memory limit" + (" (" + memory_text(size) + ")" if size else "")
+            return {"kind": said, "detail": said, "memory_limit": size or 0}
+        if memory is not None and not ordered:
+            exited += ": not sent by Baton and not the container memory limit (Docker reports no OOM kill)"
+        return {"kind": exited, "detail": exited}
     at = str(bound[1]) + "s" if bound[0] and type(bound[1]) is int else "its bound"
     return {"kind": "timeout", "detail": "provider timed out at " + at}
+
+
+MEMORY_KIND = "provider.memory-observation"
+MEMORY_SCHEMA = "baton.memory-observation/1"
+
+
+def retain_memory(control, attempt, runtime_id, observed, *, ended):
+    """0DF: Docker's memory-kill account of ATTEMPT's container (the `memory_observation` of an `oci` observation
+    OBSERVED), retained once: when it reports a kill, or at the ended container's inspection (the last one before
+    removal). Best effort, like the image receipt beside it: a journal refusal records nothing and the lifecycle
+    observation goes on."""
+    observation = observed.get("memory_observation") if type(observed) is dict else None
+    size = observation.get("memory_bytes") if type(observation) is dict else None
+    if (type(observation) is not dict or type(observation.get("oom_killed")) is not bool
+            or not (size is None or (type(size) is int and size > 0)) or not (observation["oom_killed"] or ended)):
+        return None
+    try:
+        if _present(control, MEMORY_KIND, attempt):
+            return None
+        return _write(control, MEMORY_KIND, attempt, {"schema": MEMORY_SCHEMA, "runtime_id": runtime_id,
+                                                      "oom_killed": observation["oom_killed"], "memory_bytes": size})
+    except ContractRefusal:
+        return None
+
+
+def memory_of(control, attempt):
+    """0DF: the retained memory-kill account of ATTEMPT (`retain_memory`), or None when Docker was never asked."""
+    try:
+        held = _read(control, MEMORY_KIND, attempt)
+    except ContractRefusal:
+        return None
+    if type(held) is not dict or held.get("schema") != MEMORY_SCHEMA or type(held.get("oom_killed")) is not bool:
+        return None
+    size = held.get("memory_bytes")
+    return {"oom_killed": held["oom_killed"], "memory_bytes": size if type(size) is int and size > 0 else None}
 
 
 # Job 0BS: the attribution outcomes whose provider stream itself shows the turn faulted: an error event of the turn

@@ -763,6 +763,42 @@ def admitted_submit(store, document, *, request_id=None):
             source_commit='f' * 40, project_admission=port, ownership=ownership)
 
 
+def as_before_the_facts_mark(path):
+    """SIMULATED upgrade: the Job store at `path` as a store written before the facts mark existed left it, with no
+    facts row (`store.FACTS_KEY`), removed by a plain connection behind every
+    `JobStore`'s triggers."""
+    import sqlite3
+    from baton_v12.job_manager.store import FACTS_KEY
+    connection = sqlite3.connect(path, isolation_level=None)
+    try:
+        connection.execute("DELETE FROM meta WHERE key = ?", (FACTS_KEY,))
+    finally:
+        connection.close()
+
+
+def archive_receipt(store, work_id, archived=True, **extra):
+    """SIMULATED: a Job-level archive receipt journalled as `job_archive.change`
+    commits it, without the Authority checks; answers the Job's archive state."""
+    from uuid import uuid4
+    from baton_v12.job_manager import job_archive
+    from baton_v12.job_manager.store import job_signature
+    operation = str(uuid4())
+    receipt = dict(work_id=work_id, archived=archived, operation_id=operation, **extra)
+    store.transact(operation, job_archive.KIND, job_signature(job_archive.KIND, receipt), lambda connection: receipt)
+    return job_archive.states(store)[work_id]["archived"]
+
+
+def research_phase(store, job_id, phase, depends=()):
+    """One report-only research phase added to MANUAL Job `job_id` (`manual.add_phase`), scoped to `docs/<phase>` on
+    Work `work-<phase>`; the shared phase document of every MANUAL case."""
+    from baton_v12.job_manager import manual
+    return manual.add_phase(store, job_id, phase, {
+        "kind": "research", "statement": "Inspect the scoped findings.",
+        "scope": ["docs/" + phase], "depends_on": list(depends), "work_id": "work-" + phase,
+        "profile_name": "researcher", "profile_digest": "sha256:" + "a" * 64,
+        "input_digest": "sha256:" + "b" * 64, "policy_digest": "sha256:" + "c" * 64})
+
+
 def admitted_manual(store, job_id, document):
     """Explicit synthetic host/source selection; real container admission."""
     from pathlib import Path
@@ -900,8 +936,10 @@ def acceptance_fixture(case, jobs_count=50):
             stage("review", work_b,
                   depends_on=[{"job_id": job_id,
                                "kind": "implementation"}])]))
-    admitted_submit(case.jobs, submission(submission_id="acceptance-100",
-                                          jobs=documents))
+    # 0E3: a submission admits at most 64 Jobs, so a larger shape is submitted 50 at a time.
+    for first in range(0, jobs_count, 50):
+        admitted_submit(case.jobs, submission(submission_id="acceptance-100" + ("-%d" % first if first else ""),
+                                              jobs=documents[first:first + 50]))
     sweep(case.jobs, case.acts, now=NOW)
 
     def completed(kind):

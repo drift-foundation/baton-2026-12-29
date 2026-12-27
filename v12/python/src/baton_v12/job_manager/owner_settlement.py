@@ -242,21 +242,22 @@ def _recorded_ceased(control, stage):
             and runtime['execution_runtime'] in ('quiescent', 'destroyed'))
 
 
-def ordinary_exits(store, operands):
+def ordinary_exits(store, operands, *, label='settle'):
     """05R round 3 (G3), round 4 (G3a): the ORDINARY settlement of this
     attempt as one complete installed command, STRUCTURED like every exit
     (`[{label, command, text}]`, `command` the argv): `run settle-attempt R
     --phase P --attempt A --instance I --request-id K`, the Run first, as that
     command takes it, naming this store's instance; or, with `command` None,
     the plain statement that none can be printed. The request id is
-    derived from the act, so a paste replays."""
+    derived from the act, so a paste replays. 0E5: `label` names it among
+    several (an execution resume's pending effects)."""
     from . import temp_space_ledger, worker_lock
     text = "settle this attempt with its ordinary settlement"
     selector = worker_lock.selector_of(store)
     if selector is None:
-        return [_exit('settle', None, text + '; ' + worker_lock.NO_SELECTOR)]
+        return [_exit(label, None, text + '; ' + worker_lock.NO_SELECTOR)]
     words = ['run', 'settle-attempt', operands['job_id'], '--phase', operands['phase'], '--attempt', operands['attempt_id']]
-    return [_exit('settle', [worker_lock.executable(), *words, '--instance', selector,
+    return [_exit(label, [worker_lock.executable(), *words, '--instance', selector,
                             '--request-id', worker_lock.request_id(*words, 'ordinary-settlement')], text)]
 
 
@@ -297,6 +298,11 @@ def settle(store, control, operations, operands, actor, binding, *, installed=No
         return store.transact(operation, KIND, signature, lambda _: result)
     if operands.get('accept_attribution') is not None:
         return _accept_unconfirmed(store, control, operations, stage, given, operation, signature)
+    if stage['kind'] != 'integration' and (never_started(control, stage['attempt_id']) or resuming(store, operands)):
+        # 0E5 (no dead ends): an attempt whose runtime positively never started (its preparation failed, or nothing
+        # was prepared) has no stopped execution to settle; its pre-launch custody settles through its owners,
+        # in an open Run or a cancelled one (whose cleanup then has nothing of it left).
+        return _settle_never_started(store, control, operations, stage, given, operation, signature)
     if _cancelled(store, stage) and getattr(operations, 'clean_up_cancelled', None) is not None and (
             operands.get('ending') is None or _managed_root(store, stage) is not None):
         # 06A (H3/H4): A CANCELLED RUN'S ATTEMPT is settled by running its cleanup
@@ -382,6 +388,83 @@ def settle(store, control, operations, operands, actor, binding, *, installed=No
         result['integration_failure'] = failed
     return store.transact(operation, KIND, signature, lambda _: result)
 
+
+
+def never_started(control, attempt_id):
+    """0E5: whether the runtime owner positively records that this attempt's runtime never started, so only its
+    pre-launch custody is left: nothing attached, live or uncertain and no preparation under way
+    (`admission_drain._started_nothing`), and either no runtime record and no completed host preparation (a launch
+    that died before preparing), or no runtime id, not-started (or fenced before start), cleanup pending and either
+    its own never-start proof (`ended_before_start`: a recorded failed preparation or a committed pre-attach fence) or
+    no completed host preparation."""
+    from ..worker_manager import attempts, workspaces
+    from .admission_drain import _started_nothing
+    if control is None or not _started_nothing(control, attempt_id):
+        return False
+    runtime = attempts.attempt_runtime_of(control, attempt_id)
+    unprepared = workspaces.preparation_completed(control, attempt_id) is None
+    if runtime is None:
+        return unprepared
+    return (runtime['runtime_id'] is None and runtime['cleanup'] == 'pending'
+            and runtime['execution_runtime'] in ('not-started', 'cancel-requested')
+            and (unprepared or attempts.ended_before_start(control, attempt_id)))
+
+
+def records_only(control, attempt_id):
+    """0E5 DEPLOY RULE (owner 2026-12-26, DESIGN): THE ONE classifier of what a deploy or upgrade carries. An attempt
+    that holds only records -- it never started (`never_started`) and no host preparation of it ever completed, so it
+    has no workspace, container or host custody -- moves with the store, and the new runtime settles it at its first
+    start through this module's never-started settlement. Anything else (a live or uncertain runtime, a prepared
+    workspace, host custody) is host state the move could lose or duplicate: the deploy refuses it. Round 6: and its
+    runtime owner holds its pre-launch custody (a runtime record, or the claimed offer its fence ends) -- a bare
+    reservation, or a phase the control store does not know, is not carried, since no first start could settle it."""
+    from ..worker_manager import attempts, offers, workspaces
+    return (never_started(control, attempt_id) and workspaces.preparation_completed(control, attempt_id) is None
+            and (attempts.attempt_runtime_of(control, attempt_id) is not None
+                 or len(offers.claimed_offers_for(control, attempt_id)) == 1))
+
+
+# 0E5: the reason an owner's settlement of a never-started attempt carries to the Authority's fence.
+NEVER_STARTED = 'owner settle-attempt: this attempt never started'
+# Review r5 C-d: the kind of the intent a never-started settlement commits before its first effect (`resuming`).
+NEVER_STARTED_INTENT = KIND + '.never-started-intent'
+
+
+def resuming(store, operands):
+    """Review r5 C-d: whether THIS settlement request (its `identity`) committed a never-started settlement's intent
+    and no receipt yet -- interrupted after some of its acts committed (its custody, its capacity) -- so the same
+    request resumes it from what is committed (each act replays or is skipped as done), never refused because its
+    attempt no longer looks never-started."""
+    record = store.operation_record(identity(operands) + ':intent')
+    return record is not None and record['state'] == 'committed' and record['kind'] == NEVER_STARTED_INTENT
+
+
+def _settle_never_started(store, control, operations, stage, given, operation, signature):
+    """0E5: settle a never-started attempt of an open Run, by the acts a cancelled Run's never-started attempt is
+    settled by (`settle_prelaunch_custody`: its review attachment released, its assignment fenced at the Authority
+    unless the Authority shows it ended, then the fenced never-started settlement, which returns a writer's line to
+    the checkpoint it held, untouched), then its capacity. Nothing ran, so nothing of the Run's line is lost: a
+    later Start continues from it."""
+    from ..worker_manager import attempts
+    from . import admission_drain
+    settle, fence = getattr(operations, 'settle_prelaunch_custody', None), getattr(operations, 'fence_unstarted_attempt', None)
+    if settle is None or fence is None:
+        refuse('this deployment composes no never-started settlement for this attempt')
+    store.transact(operation + ':intent', NEVER_STARTED_INTENT, job_signature(NEVER_STARTED_INTENT, given), lambda _: dict(given))
+    if not attempts.ended_before_start(control, stage['attempt_id']):
+        # Nothing records why it never started (its launch died before preparing): the Authority fences its exact
+        # assignment first, after which no start can commit -- the pre-attach fence is then its never-start proof.
+        fence(stage, reason=NEVER_STARTED)
+    ended = settle(stage, reason=NEVER_STARTED)
+    if scheduler.allocation_of(store, stage['attempt_id'])['allocation_state'] != 'released':
+        scheduler.release_settled(store, stage['attempt_id'], admission_drain.FAILED_BEFORE_RUNTIME)
+    # Its launch or dispatch call, if one was left in flight, can no longer act: ended now (`failed_before_runtime`).
+    admission_drain.settle_failed_launches(store, control)
+    _clear_settled_hold(store, stage)
+    result = dict(given, operation_id=operation, job_id=stage['job_id'], work_id=stage['work_id'],
+                  stage_id=stage['stage_id'], episode=stage['episode'], attempt_id=stage['attempt_id'],
+                  never_started=ended, allocation=scheduler.allocation_of(store, stage['attempt_id']), recorded_at=store._now())
+    return store.transact(operation, KIND, signature, lambda _: result)
 
 
 def _cancelled(store, stage):

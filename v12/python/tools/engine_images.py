@@ -164,11 +164,17 @@ def _write(place, lines):
     durable.replace(place, "".join(line + "\n" for line in lines).encode(), mode=0o600, exact_mode=0o600)
 
 
+def release_exit(text="certify the release (it runs the full suite)", retest=False):
+    """The `release` recipe as an argv exit, `--retest` kept when asked (0D8: also `just release`'s own up-front refusal,
+    `release.certify`, whose retry repeats the retest the operator asked for)."""
+    return _recipe_exit("release", ["release", *(["--retest"] if retest else [])], text)
+
+
 def next_steps(place):
     """What to run with the written lines, as exits: source them, then the full run or the release."""
     return [_source(place),
             _recipe_exit("test", ["test-all", "<absolute-log>"], "the full suite with the engine gates"),
-            _recipe_exit("release", ["release"], "certify the release (it runs the full suite)")]
+            release_exit()]
 
 
 def _refused(refusal, stderr):

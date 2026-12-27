@@ -32,7 +32,7 @@ def set_resources(selector_path, *, said, run, operation_id, clock):
         stages = submission.stages_of(jobs, run)
         named = worker_resources.resolved(held, [stage["kind"] for stage in stages])
         # Each phase's lane: the workers THE ONE ELIGIBILITY admits for it under the Run's bindings, whatever caps.
-        eligible = {stage["kind"]: [worker_resources.of_worker(one) for one in stage_execution.phase_workers(given, jobs, stage)]
+        eligible = {stage["kind"]: [worker_resources.lane_entry(one) for one in stage_execution.phase_workers(given, jobs, stage)]
                     for stage in stages if stage["kind"] in named}
         from baton_v12.job_manager.episodes import episodes_of
         runtimes = {}

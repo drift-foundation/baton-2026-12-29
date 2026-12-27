@@ -251,7 +251,8 @@ def _snapshot(place, *, stream, output=None, include_data=False):
                 # settled; online consistency applies to stores/config only.
                 runtime_upgrade._stopped(Path(document["state"]))
                 from tools.adapter_policy_upgrade import prior_status
-                _require(not runtime_upgrade.unresolved(prior_status(document, place)),
+                _require(not runtime_upgrade.unresolved(prior_status(document, place),
+                                                        carried=runtime_upgrade.carried_reader(document)),
                          "optional data still has writers; drain and stop before snapshot --include-data")
                 for name in ("repo", "workers", "deployment-state", "logs"):
                     source = Path(document["destination"]) / name
@@ -363,7 +364,8 @@ def _converted_status_reader(document, snapshot, status_file):
         _require(source_identity.digest_file(Path(document["destination"]) / name) == record["files"][name]["sha256"],
                  "configuration changed after the pre-conversion read; investigate before retrying upgrade")
     status = json.loads(Path(status_file).read_bytes())
-    _require(not runtime_upgrade.unresolved(status), "pre-conversion status is not settled; inspect upgrade-settled-status.json")
+    _require(not runtime_upgrade.unresolved(status, carried=runtime_upgrade.carried_reader(document)),
+             "pre-conversion status is not settled; inspect upgrade-settled-status.json")
     return status
 
 
@@ -380,12 +382,14 @@ def upgrade(place, distro, *, stream, worker_images=None, wait_seconds=600, comm
                  (["--worker-images", str(worker_images)] if worker_images else [])
                  + (["--wait-seconds", str(wait_seconds)] if wait_seconds != 600 else []))  # 0BN r2: kept on retry
         retry = shlex.join(again)
+        # 0E5 DEPLOY RULE (review r5): the one records-only classifier; such an attempt is carried, never refused.
+        moved = runtime_upgrade.carried_reader(document)
 
         def unsettled(status):
             # 0BN: attempts that have not ended refuse with the one working order (`settle_refusal`): prepare-stop,
             # each running attempt waited for or moved off, this upgrade again (it resumes its journal), the resumes.
             from baton_v12 import exits
-            prose, order = runtime_upgrade.settle_refusal(status, paths, identity=document.get("identity"),
+            prose, order = runtime_upgrade.settle_refusal(status, paths, identity=document.get("identity"), carried=moved,
                                                           again=[(again, "then run this upgrade again")],
                                                           why="An upgrade replaces the runtime only when nothing is, "
                                                               "or may be, executing.")
@@ -445,7 +449,7 @@ def upgrade(place, distro, *, stream, worker_images=None, wait_seconds=600, comm
                 deadline = monotonic() + wait_seconds
                 while True:
                     status = json.loads(command(old_command, ["status", *common, "--json", "--archive", "all"]))
-                    found, held = runtime_upgrade.blocking(status)
+                    found, held = runtime_upgrade.blocking(status, carried=moved)
                     if not found:
                         break
                     # 0BBJ (review r1): an attempt held for the owner's decision is never waited out.
@@ -456,7 +460,7 @@ def upgrade(place, distro, *, stream, worker_images=None, wait_seconds=600, comm
             if record["phase"] == "stop":
                 command(old_command, spoken(document, ["stop", *common]))
                 status = json.loads(command(old_command, ["status", *common, "--json", "--archive", "all"]))
-                if runtime_upgrade.unresolved(status):
+                if runtime_upgrade.unresolved(status, carried=moved):
                     raise unsettled(status)
                 status_file = Path(document["destination"]) / "upgrade-settled-status.json"
                 _publish(status_file, status)

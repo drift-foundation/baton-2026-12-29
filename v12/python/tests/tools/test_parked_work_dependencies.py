@@ -992,6 +992,83 @@ class JoinedDependencies(nomination.JoinedNomination):
     stack = Dependencies.stack
     with_job = Dependencies.with_job
     capture_c = Dependencies.capture_c
+    lane = Dependencies.lane
+    job_verb = Dependencies.job_verb
+    revise = Dependencies.revise
+    serve = Dependencies.serve
+    declare = Dependencies.declare
+
+    def test_0e7_a_rescheduled_first_run_after_a_withdrawal_is_admitted_and_a_live_nomination_still_refuses(self):
+        """0E7 (PushCoin, 0CW regression), through the serving scheduler: a `--source-base ready` first Run whose
+        creation was refused after its binding still owns its Job (a refusal is no withdrawal); once the owner withdraws
+        it with `job cancel`, the Job revised and scheduled again is admitted when its prerequisite is DONE, by the
+        Authority's withdrawal receipt -- the withdrawn binding stays in the journal. Read without that receipt, the admit
+        is deferred naming `job status` and `job cancel` of the binding's Run, and retried when the receipt is read.
+        Another Job on the same Work, beside the live nomination, is still refused."""
+        from baton_v12.job_manager import creation, creation_requests, episodes, projection
+        from tests.tools.test_parked_work_nomination import commit
+        held = self.deployment()
+        self.capture_pair()
+        work = self.captures[1]['work_id']
+        with Authority.open_readonly(self.owned['authority_store']) as authority:
+            shown = authority.work_display_id(work)
+        self.add()
+        refused = self.job
+        self.assertEqual(self.lane(request_file=str(Path(self.root, 'refused.json')))['state'], 'waiting')
+        store = held['jobs']
+        with mock.patch.object(nomination.ProjectAdmission, 'ready_source', side_effect=ContractRefusal('refused', 'precondition', 'base unreadable')):
+            self.assertIsNone(self.serve(store))
+        self.assertEqual(creation_requests.status(store, refused)['state'], 'refused')
+        self.assertIsNotNone(creation.project_binding_of(store, refused))
+        with Authority.open(self.owned['authority_store']) as authority:
+            self.assertEqual(authority.work_selection(work)['selection']['job_id'], refused)
+            self.assertIsNone(authority.work_job_withdrawal(refused), 'a refusal after binding is not a withdrawal')
+            self.assertEqual(work_dependencies._withdrawn(store, authority, {work}, str(uuid4())), [])
+        # The owner withdraws it, revises and schedules again.
+        self.assertEqual(self.job_verb('cancel', shown, '--run', refused, '--reason', 'owner revises first')['state'], 'withdrawn')
+        with Authority.open(self.owned['authority_store']) as authority:
+            self.assertEqual(work_dependencies._withdrawn(store, authority, {work}, str(uuid4())), [refused])
+        self.assertEqual(self.revise('Revised after the withdrawal')['revision'], 2)
+        self.job = str(uuid4())
+        self.assertEqual(self.lane(request_file=str(Path(self.root, 'rescheduled.json')))['state'], 'waiting')
+        self.mark(self.start(work=self.captures[0]['work_id'], job_id=str(uuid4()), request_file=str(Path(self.root, 'a.json')))['job_id'])
+        self.declare(commit(self.source, 'A integrated'))
+        self.assertIsNotNone(self.serve(store))
+        self.assertEqual(creation_requests.status(store, self.job)['state'], 'created')
+        self.adopted(held)
+        # Without the withdrawal receipt (an installed runtime from before this change read none) the admit is deferred, its exits journalled as data...
+        with mock.patch.object(Authority, 'work_job_withdrawal', return_value=None):
+            self.ticked(held, rounds=2)
+        def deferrals():
+            job = next(one for one in projection.status(store, held['composed'], observed_at=store._now())['jobs'] if one['job_id'] == self.job)
+            return [one for stage in job['stages'] for one in stage.get('deferral') or () if one['act'] == 'admit']
+        deferral, = deferrals()
+        self.assertEqual(deferral['message'], 'captured Work belongs to another nominated Job')
+        self.assertEqual([one['command'][1:] for one in deferral['exits']],
+                         [['job', 'status', work, '--instance', self.selector],
+                          ['job', 'cancel', work, '--run', refused, '--instance', self.selector, '--reason', '<reason>']])
+        self.assertEqual(scheduler.allocation_rows(held['jobs'], self.job + '/implementation'), [])
+        # ...and retried by the next sweep once the receipt is read: admitted, the deferral cleared.
+        implementation = self.driven(held, self.job)
+        self.assertEqual(deferrals(), [])
+        self.assertEqual(implementation['work_id'], work)
+        self.assertEqual(len(scheduler.allocation_rows(held['jobs'], self.job + '/implementation')), 1)
+        self.assertEqual(work_dependencies.observation(store, self.job)['withdrawn'], [refused])
+        # Another Job on the same Work, beside the live nomination: refused, naming that Run.
+        document = json.loads(json.dumps(creation.resolution_of(store, self.job)['submission']))
+        document['submission_id'] = document['jobs'][0]['job_id'] = 'generic-alias'
+        for stage in document['jobs'][0]['stages']:
+            for dependency in stage.get('depends_on', []):
+                dependency['job_id'] = 'generic-alias'
+        admitted_document(store, document)
+        self.adopted(held)
+        self.ticked(held, rounds=1)
+        self.assertEqual(work_dependencies.observation(store, 'generic-alias')['withdrawn'], [refused])
+        row = submission.stages_of(store, 'generic-alias')[0]
+        with self.assertRaisesRegex(ContractRefusal, 'captured Work belongs to another nominated Job') as other:
+            scheduler.reserve(store, episodes.attempting(row, episodes.live_of(store, row['stage_id'])))
+        self.assertEqual(other.exception.exits[1]['command'][1:6], ['job', 'cancel', work, '--run', self.job])
+        self.assertEqual(scheduler.allocation_rows(held['jobs'], 'generic-alias/implementation'), [])
 
     def test_owner_removal_releases_running_scheduler_without_restart(self):
         from baton_v12.job_manager import reading

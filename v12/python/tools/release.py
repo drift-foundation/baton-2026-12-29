@@ -903,6 +903,14 @@ def certify(commit, tree, *, base, repository, stream, run=_run, retest=False, n
             return path, proof
         except ReleaseRefusal as stale:
             print("rerun    the recorded evidence does not certify this tree: " + str(stale)[:300], file=stream)
+    # 0D8: test-all's up-front engine-images refusal is asked HERE, from the owner's checkout, so its exits name this
+    # checkout's justfile -- asked inside the disposable clone they named the clone's, gone once this returns.
+    from baton_v12 import exits
+    from tools import engine_images
+    unset = engine_images.check()
+    if unset is not None:
+        raise exits.attach(ReleaseRefusal(str(unset) + " the release; nothing was tested or released"), exits.exits_of(unset)
+                           + [engine_images.release_exit("then rerun the release", retest=retest)])
     runs = places["evidence"] / "runs" / (tree + "-" + _stamp(now()))
     runs.mkdir(parents=True, exist_ok=True)
     places["work"].mkdir(parents=True, exist_ok=True)
@@ -1511,7 +1519,11 @@ def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None, rea
         raise ReleaseRefusal("this instance's own status read failed, so whether anything is executing is unknown; "
                              "nothing was stopped. See: " + shlex.join([old_command, "status", *common])
                              + " ; then " + retry + ". " + (done.stderr or "")[-400:])
-    unsettled = not resuming and runtime_upgrade.unresolved(status)
+    # 0E5 DEPLOY RULE (owner 2026-12-26): only what the move could lose or duplicate refuses; an attempt that holds
+    # only records is carried (this code's one classifier, over the stores whatever runtime is installed) and the
+    # new runtime settles it at its first start (`runtime_upgrade.settle_carried`).
+    carried = runtime_upgrade.carried_reader(document)
+    unsettled = not resuming and runtime_upgrade.unresolved(status, carried=carried)
     layout(base)["work"].mkdir(parents=True, exist_ok=True)
     unpacked = Path(tempfile.mkdtemp(prefix="deploy-", dir=layout(base)["work"]))
     try:
@@ -1530,7 +1542,7 @@ def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None, rea
             prose, order = runtime_upgrade.settle_refusal(
                 found, instance.layout(document["destination"]), identity=instance.read(place)["identity"],
                 after_identity=coming, why=why,
-                again=[([str(word) for word in again.words], "then run this deploy again: " + again.text)])
+                again=[([str(word) for word in again.words], "then run this deploy again: " + again.text)], carried=carried)
             return exits.attach(ReleaseRefusal(prose), order)
         if unsettled:
             raise unsettled_refusal(status, "A runtime is replaced only while nothing is executing; nothing was stopped.")
@@ -1561,7 +1573,7 @@ def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None, rea
                     # 0BN (review r2 #8): work that appeared after the preflight refused the upgrade. Its own exits
                     # name the unpacked runtime this deploy deletes, so the deploy's own order is said instead.
                     found = read_status()[0] if restarted.returncode == 0 else None
-                    if found is not None and runtime_upgrade.unresolved(found):
+                    if found is not None and runtime_upgrade.unresolved(found, carried=carried):
                         raise unsettled_refusal(found, "Work started after the first check, so upgrade-runtime refused "
                                                 "and the installed runtime was started again; nothing was replaced.")
                     stream.write(done.stderr or "")

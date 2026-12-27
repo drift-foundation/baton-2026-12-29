@@ -121,7 +121,24 @@ def of_worker(worker):
     return caps(worker["deployment"].get("resource_bounds", DEFAULT))
 
 
-def resolve(request=None, ceiling=None, *, generation=3):
+def lane_entry(worker):
+    """0DQ: one entry of a phase's lane -- the worker's own caps (`of_worker`) with its `worker_id`, so a remedy names a
+    real worker. `bound_of` reads the caps back."""
+    return dict(of_worker(worker), worker_id=worker["worker_id"])
+
+
+def bound_of(entry):
+    """0DQ: the caps of a lane entry (`lane_entry`, or bare caps)."""
+    return caps({key: entry[key] for key in MEMBERS})
+
+
+class CeilingRefusal(ContractRefusal):
+    """0DQ: `resolve`'s refusal of caps above its ceiling, carrying the phase's EFFECTIVE request (`asked`, its template's
+    caps with the Job's over its generation's defaults) and the `phase` named, so a caller holding the lane's real workers
+    re-asks the one cap check (`creation.fit_one_worker`) with exactly that request to name them."""
+
+
+def resolve(request=None, ceiling=None, *, generation=3, phase=None):
     fallback = defaults(generation)
     bound = caps(ceiling) if ceiling is not None else fallback
     effective = merged(request, generation)
@@ -133,8 +150,9 @@ def resolve(request=None, ceiling=None, *, generation=3):
             from .. import command_line, exits
             from . import job_words
             above = {name: effective[name] for name in MEMBERS if effective[name] > bound[name]}
-            raise exits.refusal("integrity", "limit", f"worker {key} exceeds profile ceiling {bound[key]}",
-                                job_words.caps_exits(above, command_line.instance()))
+            refused = CeilingRefusal("integrity", "limit", f"worker {key} exceeds profile ceiling {bound[key]}")
+            refused.asked, refused.phase = effective, phase
+            raise exits.attach(refused, job_words.caps_exits(above, command_line.instance()))
     return effective
 
 
@@ -147,7 +165,7 @@ def lane_ceiling(bounds):
 def fits(request, ceiling):
     """02O / 0DM: whether ONE worker's own caps `ceiling` hold a phase's `request` (`resolve` does not refuse)."""
     try:
-        resolve(request, caps(ceiling))
+        resolve(request, bound_of(ceiling))
     except ContractRefusal:
         return False
     return True

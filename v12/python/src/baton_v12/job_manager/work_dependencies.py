@@ -77,13 +77,37 @@ def require_ready(store, job_id):
     from .job_control import run_lineage_in
     lineage = run_lineage_in(store._connection, job_id)
     works = {row['work_id'] for row in submission.stages_of(store, job_id)}
-    for row in store._connection.execute("SELECT result FROM operations WHERE kind=? AND state='committed'", (creation.PROJECT_BIND_KIND,)):
-        bound = json.loads(row[0])
-        if 'prerequisites' in bound and bound['work_id'] in works and bound['job_id'] not in lineage and bound != continuation:
-            raise ContractRefusal('refused', 'precondition', 'captured Work belongs to another nominated Job')
+    # 0E7: a first Run the owner withdrew (0CW) owns nothing -- its binding stays in the journal; the Authority's
+    # withdrawal receipt, read by `refresh`, names it in this Job's observation.
+    withdrawn = set((observation(store, job_id) or {}).get('withdrawn') or ())
+    for bound in _nominated_bindings(store, works):
+        if bound['job_id'] not in lineage and bound != continuation and bound['job_id'] not in withdrawn:
+            from . import job_words, mail_delivery
+            from .job_archive import STEPS
+            from .. import command_line
+            selector = mail_delivery.selector(store)
+            raise ContractRefusal('refused', 'precondition', 'captured Work belongs to another nominated Job', exits=[
+                job_words.word_exit('Status', command_line.filled(STEPS['view'], job=bound['work_id'], instance=selector), 'read the Job and the Run that holds it'),
+                job_words.word_exit('cancel', job_words.cancel_run(bound['work_id'], bound['job_id'], selector, reason='<reason>'),
+                                    'cancel the Run that holds this Job; one not yet started is withdrawn')])
     held = gate(store, job_id)
     if held is not None and not held['open']:
         raise ContractRefusal('refused', 'precondition', held['state'])
+
+
+def _nominated_bindings(store, works):
+    """Every committed Job-store binding with prerequisites (a nominated Run) whose Work is in WORKS. A reader."""
+    for row in store._connection.execute("SELECT result FROM operations WHERE kind=? AND state='committed'", (creation.PROJECT_BIND_KIND,)):
+        bound = json.loads(row[0])
+        if 'prerequisites' in bound and bound['work_id'] in works:
+            yield bound
+
+
+def _withdrawn(store, authority, works, job_id):
+    """0E7: the other first Runs nominated on WORKS that the owner withdrew (0CW), by the Authority's own withdrawal
+    receipt of that exact selection (`Authority.work_job_withdrawal`), sorted."""
+    return sorted(bound['job_id'] for bound in _nominated_bindings(store, works)
+                  if bound['job_id'] != job_id and (authority.work_job_withdrawal(bound['job_id']) or {}).get('selection') == bound)
 
 
 def _evaluated(store, authority, work_id):
@@ -109,7 +133,7 @@ def _evaluated(store, authority, work_id):
             if runs['revision'] <= 1 and selected and selected['activation'] and bound == selected['selection'] and submission.stages_of(store, job_id) and all(row['work_id'] == edge['requires'] for row in submission.stages_of(store, job_id)):
                 # A Job-store DONE not yet copied to Authority is not DONE here;
                 # refresh copies it through its owner (`record_satisfying`).
-                reason = 'DONE, awaiting its Authority record' if successful_done.receipt_of(store, job_id) else 'not DONE'
+                reason = AWAITING_AUTHORITY if successful_done.receipt_of(store, job_id) else 'not DONE'
             else:
                 reason = ('not DONE' if bound and 'replacement' in bound
                           else _not_started(store, authority, edge['requires']) or 'Job association unavailable or admission incomplete')
@@ -121,6 +145,11 @@ def _evaluated(store, authority, work_id):
                             # 04O review r2: the prerequisite's own Job status, read here whatever a view's filter shows.
                             status=authority.project_work(edge['requires']).get('status')))
     return graph, details
+
+
+# A prerequisite DONE in the Job store whose satisfying record the manager's next pass copies to Authority (0B7):
+# not DONE yet for readiness, but nothing more is owed by anyone (0DK).
+AWAITING_AUTHORITY = 'DONE, awaiting its Authority record'
 
 
 def evaluate(store, authority, work_id):
@@ -232,6 +261,9 @@ def refresh(store, authority):
                 elif not selection or selection['selection'] != binding or not selection['activation']:
                     raise ValueError('dependent nomination unavailable')
                 value = evaluate(store, authority, binding['work_id'])
+            withdrawn = _withdrawn(store, authority, {row['work_id'] for row in submission.stages_of(store, job_id)}, job_id)
+            if withdrawn:
+                value['withdrawn'] = withdrawn
         except (OSError, ValueError, ContractRefusal, Refusal, sqlite3.Error) as exc:
             last = _latest(store, OBSERVE, job_id, lambda one: 'graph' in one)
             value = dict(ready=False, reason='prerequisite evidence unavailable: ' + str(exc), last_evidence=last)

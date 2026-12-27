@@ -1039,7 +1039,8 @@ class WhatItRefusesBeforeAnyEffect(CreationCase):
                 types = piece.type.elts if isinstance(piece.type, ast.Tuple) else [piece.type]
                 for caught in types:
                     named = caught.attr if isinstance(caught, ast.Attribute) else getattr(caught, "id", None)
-                    self.assertIn(named, ("ContractRefusal", "IntegrityError", "ValueError", "Refusal"),
+                    # 0DQ: `CeilingRefusal` is the one `ContractRefusal` of caps above a lane's ceiling, re-asked and re-raised.
+                    self.assertIn(named, ("ContractRefusal", "IntegrityError", "ValueError", "Refusal", "CeilingRefusal"),
                                   f"{node.name} catches {named}")
 
     def test_owners_answering_for_two_instances_refuse(self):
@@ -1090,6 +1091,53 @@ class AResourceRequestMustFitOneWorkersOwnBounds(CreationCase):
                       str(caught))
         self.assertEqual(self.binding.created, [])
         self.assertEqual(self.rows(), [])
+
+    def test_0dq_a_request_above_the_lane_ceiling_names_the_closest_real_worker_and_all_its_short_members(self):
+        """0DQ (0DM review r5 EDGE): workers 1 CPU/16 GiB and 4 CPUs/4 GiB, 5 CPUs/10 GiB asked. The lane's ceiling (4
+        CPUs, 16 GiB) refuses first, at resolution; the creation re-asks the one cap check, so the raise names the real
+        worker short in the fewest members with every member it lacks -- never `<worker-id>` raised in CPU alone."""
+        from baton_v12.job_manager import worker_resources
+        a = dict(worker_id="w-a", cpu_millis=1000, memory_bytes=16 * 1024**3)
+        b = dict(worker_id="w-b", cpu_millis=4000, memory_bytes=4 * 1024**3)
+        profiles = json.loads(json.dumps(self.derivation.answer["profiles"]))
+        profiles["review"]["resource_bounds"] = worker_resources.lane_ceiling([a, b])
+        self.derivation.answer["profiles"] = profiles
+        self.derivation.answer["worker_bounds"]["review"] = [a, b]
+        caught = self.refused(request=self.asking({"cpu_millis": 5000, "memory_bytes": 10 * 1024**3}))
+        self.assertIn("no configured review worker's own resource bounds", str(caught))
+        [raised, lower] = caught.exits
+        self.assertEqual(raised["command"][1:6], ["pool", "set-resources", "w-a", "--cpus", "5"])
+        self.assertEqual(raised["command"][6], "--instance")
+        self.assertIn("raise worker w-a's short caps (now at 1 CPU, 16 GiB)", raised["text"])
+        self.assertEqual(lower["label"], "lower")
+        self.assertEqual(self.binding.created, [])
+        self.assertEqual(self.rows(), [])
+        # Without the lane (no derivation bounds) the ceiling's own refusal stands: no worker's caps claimed.
+        del self.derivation.answer["worker_bounds"]
+        caught = self.refused(request=self.asking({"cpu_millis": 5000, "memory_bytes": 10 * 1024**3}))
+        self.assertIsInstance(caught, worker_resources.CeilingRefusal)
+        self.assertEqual(caught.exits[0]["command"][3], "<worker-id>")
+
+    def test_0dq_the_effective_request_with_template_caps_is_the_one_judged(self):
+        """0DQ review r1: the template's 5 CPUs with the Job's --memory 10G (workers 1 CPU/16 GiB and 4 CPUs/4 GiB): the
+        raise names A in CPUs -- never the Job's words alone, which suggested A to 2 CPUs or B to 10 GiB."""
+        import copy
+        from unittest import mock
+        from baton_v12.job_manager import templates, worker_resources
+        a = dict(worker_id="w-a", cpu_millis=1000, memory_bytes=16 * 1024**3)
+        b = dict(worker_id="w-b", cpu_millis=4000, memory_bytes=4 * 1024**3)
+        profiles = json.loads(json.dumps(self.derivation.answer["profiles"]))
+        profiles["review"]["resource_bounds"] = worker_resources.lane_ceiling([a, b])
+        self.derivation.answer["profiles"] = profiles
+        self.derivation.answer["worker_bounds"]["review"] = [a, b]
+        definition = copy.deepcopy(templates.template_document(templates.IMPLEMENTATION_REVIEW))
+        definition["roles"][1]["resource_limits"] = {"cpu_millis": 5000}
+        with mock.patch.object(templates, "TEMPLATES", dict(templates.TEMPLATES, **{templates.IMPLEMENTATION_REVIEW: definition})):
+            caught = self.refused(request=self.asking({"memory_bytes": 10 * 1024**3}))
+        [raised, lower] = caught.exits
+        self.assertEqual(raised["command"][1:6], ["pool", "set-resources", "w-a", "--cpus", "5"])
+        self.assertEqual(raised["command"][6], "--instance")
+        self.assertEqual(self.binding.created, [])
 
     def test_a_request_one_worker_holds_is_created(self):
         self.created(request=self.asking(self.A))
