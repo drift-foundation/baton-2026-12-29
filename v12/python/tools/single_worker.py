@@ -4885,7 +4885,8 @@ class _SingleWorker:
         expect = runtime["assignment"]
         released = intake.release_prelaunch_review(self.control, attempt_id=attempt_id) \
             if runtime["cleanup"] == "pending" else None
-        if runtime["execution_runtime"] == "not-started":
+        if runtime["execution_runtime"] == "not-started" and runtime["cleanup"] == "pending":
+            # 0EB: one that already ended with nothing started (`attempts.ended_without_start`) is finished below.
             if self._assignment_ended(expect):
                 finished = intake.finish_prelaunch_unfenced(self.control, attempt_id=attempt_id)
                 self._credential_converged(attempt_id)
@@ -4950,9 +4951,7 @@ class _SingleWorker:
             # NO START WAS EVER JOURNALLED (it is journalled before Docker is asked), so no
             # container can exist: released once the pre-start owners settled its custody,
             # None (theirs, nothing to ask Docker) until then.
-            held = next((one["token"] for one in attempts.runtime_recovery_inventory(self.control)
-                         if one["attempt_id"] == attempt_id), None)
-            if state["cleanup"] in ("retained", "complete") and not (held and not held["returned"]):
+            if attempts.ended_without_start(self.control, attempt_id):
                 return {"attempt_id": attempt_id, "state": "released", "inspect": None, "acted": False}
             return None
 

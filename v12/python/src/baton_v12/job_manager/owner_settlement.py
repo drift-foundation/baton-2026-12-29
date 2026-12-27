@@ -396,7 +396,10 @@ def never_started(control, attempt_id):
     (`admission_drain._started_nothing`), and either no runtime record and no completed host preparation (a launch
     that died before preparing), or no runtime id, not-started (or fenced before start), cleanup pending and either
     its own never-start proof (`ended_before_start`: a recorded failed preparation or a committed pre-attach fence) or
-    no completed host preparation."""
+    no completed host preparation. 0EB (Drift 034): or no completed host preparation and its runtime owner records
+    it ended with nothing started (`attempts.ended_without_start`: no runtime, no committed start, terminal cleanup --
+    the worker's never-started settlement, or a cleanup of an installed runtime from before this change that journalled
+    none), whatever its allocation's settlement still owes (an earlier refused settle-attempt's hold)."""
     from ..worker_manager import attempts, workspaces
     from .admission_drain import _started_nothing
     if control is None or not _started_nothing(control, attempt_id):
@@ -405,9 +408,10 @@ def never_started(control, attempt_id):
     unprepared = workspaces.preparation_completed(control, attempt_id) is None
     if runtime is None:
         return unprepared
-    return (runtime['runtime_id'] is None and runtime['cleanup'] == 'pending'
-            and runtime['execution_runtime'] in ('not-started', 'cancel-requested')
-            and (unprepared or attempts.ended_before_start(control, attempt_id)))
+    return ((runtime['runtime_id'] is None and runtime['cleanup'] == 'pending'
+             and runtime['execution_runtime'] in ('not-started', 'cancel-requested')
+             and (unprepared or attempts.ended_before_start(control, attempt_id)))
+            or (unprepared and attempts.ended_without_start(control, attempt_id)))
 
 
 def records_only(control, attempt_id):
@@ -424,10 +428,26 @@ def records_only(control, attempt_id):
                  or len(offers.claimed_offers_for(control, attempt_id)) == 1))
 
 
+# 0EB: what is said of an attempt with a runtime whose host preparation never completed: host state, and no supported
+# command settles it yet (the stopped settlement requires a completed preparation).
+NO_SETTLEMENT_YET = ("no supported command settles this attempt yet: it has a runtime but its host preparation never "
+                     "completed, and the stopped settlement requires a completed one (Job 0EA)")
+
+
+def runtime_unprepared(control, attempt_id):
+    """0EB: whether ATTEMPT_ID has a runtime attached while no host preparation of it completed (`NO_SETTLEMENT_YET`)."""
+    from ..worker_manager import attempts, workspaces
+    runtime = attempts.attempt_runtime_of(control, attempt_id)
+    return runtime is not None and runtime['runtime_id'] is not None and workspaces.preparation_completed(control, attempt_id) is None
+
+
 # 0E5: the reason an owner's settlement of a never-started attempt carries to the Authority's fence.
 NEVER_STARTED = 'owner settle-attempt: this attempt never started'
 # Review r5 C-d: the kind of the intent a never-started settlement commits before its first effect (`resuming`).
 NEVER_STARTED_INTENT = KIND + '.never-started-intent'
+# 0EB: its own key beside the request's identity, never the ordinary settlement's `:intent` -- a request an earlier
+# runtime refused there (its intent committed) is then settled here under the same request id.
+NEVER_STARTED_INTENT_KEY = ':never-started-intent'
 
 
 def resuming(store, operands):
@@ -435,8 +455,9 @@ def resuming(store, operands):
     and no receipt yet -- interrupted after some of its acts committed (its custody, its capacity) -- so the same
     request resumes it from what is committed (each act replays or is skipped as done), never refused because its
     attempt no longer looks never-started."""
-    record = store.operation_record(identity(operands) + ':intent')
-    return record is not None and record['state'] == 'committed' and record['kind'] == NEVER_STARTED_INTENT
+    # 0EB: under its own key, or the `:intent` key an interrupted one of an installed runtime from before this change used.
+    return any(record is not None and record['state'] == 'committed' and record['kind'] == NEVER_STARTED_INTENT
+               for record in (store.operation_record(identity(operands) + key) for key in (NEVER_STARTED_INTENT_KEY, ':intent')))
 
 
 def _settle_never_started(store, control, operations, stage, given, operation, signature):
@@ -450,12 +471,19 @@ def _settle_never_started(store, control, operations, stage, given, operation, s
     settle, fence = getattr(operations, 'settle_prelaunch_custody', None), getattr(operations, 'fence_unstarted_attempt', None)
     if settle is None or fence is None:
         refuse('this deployment composes no never-started settlement for this attempt')
-    store.transact(operation + ':intent', NEVER_STARTED_INTENT, job_signature(NEVER_STARTED_INTENT, given), lambda _: dict(given))
-    if not attempts.ended_before_start(control, stage['attempt_id']):
+    store.transact(operation + NEVER_STARTED_INTENT_KEY, NEVER_STARTED_INTENT, job_signature(NEVER_STARTED_INTENT, given), lambda _: dict(given))
+    if not attempts.ended_before_start(control, stage['attempt_id']) and not attempts.ended_without_start(control, stage['attempt_id']):
         # Nothing records why it never started (its launch died before preparing): the Authority fences its exact
         # assignment first, after which no start can commit -- the pre-attach fence is then its never-start proof.
         fence(stage, reason=NEVER_STARTED)
     ended = settle(stage, reason=NEVER_STARTED)
+    if scheduler.settlement_pending(store, stage['attempt_id']):
+        # 0EB (Drift 034): a settlement hold an earlier refused settle-attempt recorded (the hold commits before the
+        # settlement's first effect) is completed with its exact assignment's ending, as the ordinary settlement does.
+        assignment = attempts.attempt_runtime_of(control, stage['attempt_id'])['assignment']
+        worker = scheduler.allocation_of(store, stage['attempt_id'])['worker_id']
+        scheduler.confirm_settlement(store, stage['attempt_id'], assignment,
+                                     operations.release_settled_assignment(worker, assignment, operation + ':authority-release'))
     if scheduler.allocation_of(store, stage['attempt_id'])['allocation_state'] != 'released':
         scheduler.release_settled(store, stage['attempt_id'], admission_drain.FAILED_BEFORE_RUNTIME)
     # Its launch or dispatch call, if one was left in flight, can no longer act: ended now (`failed_before_runtime`).

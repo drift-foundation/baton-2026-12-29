@@ -4317,7 +4317,10 @@ def settle_fenced_unstarted(store, port, *, attempt_id):
     signature = manager_signature(attempts.UNSTARTED_SETTLE_KIND, {"attempt_id": attempt_id, "expect": expect})
     found, settled = store.replay(operation_id, signature, kind=attempts.UNSTARTED_SETTLE_KIND)
     if not found:
-        if not attempts._never_started_settled(store, attempt) or attempt["execution_runtime"] != "cancel-requested":
+        # 0EB: or it already ended with nothing started (`attempts._ended_without_start`, its axes as that ending left
+        # them): the same settlement, recorded once.
+        if not attempts._ended_without_start(store, attempt) and (
+                not attempts._never_started_settled(store, attempt) or attempt["execution_runtime"] != "cancel-requested"):
             raise ContractRefusal(
                 "refused", "precondition",
                 f"attempt {name_value(attempt_id)} has no positive never-started "
@@ -4326,7 +4329,8 @@ def settle_fenced_unstarted(store, port, *, attempt_id):
 
         def act(connection):
             row = _attempt_of(connection, attempt_id)
-            if (row["runtime_id"] is not None or row["execution_runtime"] != "cancel-requested"
+            if not attempts._ended_without_start(store, row) and (
+                    row["runtime_id"] is not None or row["execution_runtime"] != "cancel-requested"
                     or row["cleanup"] != "pending"
                     or store.operation_record(attempts._start_operation_id(row)) is not None):
                 raise ContractRefusal("refused", "precondition",
@@ -4355,7 +4359,7 @@ def settle_fenced_unstarted(store, port, *, attempt_id):
                                "WHERE runtime_attempt_id=? AND execution_runtime='cancel-requested' AND cleanup='pending'",
                                (attempt_id,))
             return {"attempt_id": attempt_id, "assignment": expect, "runtime_id": None,
-                    "ended_before_start": True, "cleanup": "complete", "lines": lines, "settled_at": now}
+                    "ended_before_start": True, "cleanup": _attempt_of(connection, attempt_id)["cleanup"], "lines": lines, "settled_at": now}
         settled = store.transact(operation_id, attempts.UNSTARTED_SETTLE_KIND, signature, act)
     return dict(settled, discharge=_discharge_unstarted(store, port, attempt, expect))
 
@@ -4387,6 +4391,15 @@ def _discharge_unstarted(store, port, attempt, expect):
     if found:
         return held
     _same_authority(port, expect, attempt_id)
+    work = expect["work_ref"]["work_id"]
+    projection = port.project_work(work)
+    if projection is not None and projection["gate"] is None and port.assignment_of(work, expect["work_ref"]["authority_uuid"]) is None:
+        # 0EB: THE AUTHORITY ALREADY HOLDS NO GATE AND NO ASSIGNMENT for this Work (an installed runtime from before
+        # this change discharged it, or its Job moved on): nothing is asked; the discharge is recorded satisfied.
+        return store.transact(operation_id, UNSTARTED_DISCHARGE_KIND, signature,
+                              lambda connection: {"attempt_id": attempt_id, "assignment": expect, "gate": gate,
+                                                  "evidence": evidence, "authority_receipt": None,
+                                                  "already_clear": {"phase": projection["phase"], "gate": None}})
     # The Authority's own token equality refuses a gate this generation does
     # not hold; that refusal is reported and asked again next pass.
     answered = port.satisfy_gate(expect["work_ref"]["work_id"], operation_id, gate, evidence)

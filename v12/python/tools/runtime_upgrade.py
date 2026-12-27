@@ -429,6 +429,11 @@ def settle_refusal(status, places, *, why, again=None, identity=None, after_iden
             continue
         settling.append(said)
         attempt = stage.get("attempt_id")
+        if type(attempt) is str and attempt and getattr(carried, "runtime_unprepared", lambda _: False)(stage):
+            # 0EB: no settle that would refuse "requires recorded completed host preparation" is offered.
+            from baton_v12.job_manager.owner_settlement import NO_SETTLEMENT_YET
+            order.append(exits.exit("2. Settle " + label, None, NO_SETTLEMENT_YET))
+            continue
         order.append(own("2. Settle " + label, owner_settlement.settle_words(
             job.get("job_id"), stage.get("kind") or job_observation.phase_name(stage, job)["name"], attempt,
             "<settle request-id>"), "settle " + label + "'s ended attempt through its original owners")
@@ -614,7 +619,10 @@ def carried_reader(document):
     open of the control store: whether a finding's attempt holds only records, so the move carries it. THIS code
     reads the stores (their schema is the same for an installed runtime from before this change), whatever runtime is installed."""
     from baton_v12.job_manager import owner_settlement
-    return _control_reader(document, owner_settlement.records_only)
+    reader = _control_reader(document, owner_settlement.records_only)
+    # 0EB: and, asked by `settle_refusal`, whether a finding's attempt has a runtime but no completed preparation.
+    reader.runtime_unprepared = _control_reader(document, owner_settlement.runtime_unprepared)
+    return reader
 
 
 def _quiet(document, reader, *, worker_id=None, again=None):

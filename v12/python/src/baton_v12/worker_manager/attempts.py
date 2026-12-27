@@ -495,10 +495,29 @@ def _never_started_settled(store, row):
             return json.loads(declaration["result"]).get("runtime_id", "attached") is None
         except (TypeError, ValueError, AttributeError):
             return False
-    if row["execution_runtime"] == "destroyed" and row["cleanup"] == "complete":
+    if (row["execution_runtime"] == "destroyed" and row["cleanup"] == "complete") or _ended_without_start(store, row):
         settled = store.operation_record(_unstarted_settle_operation_id(row))
         return settled is not None and settled["state"] == "committed" and settled["kind"] == UNSTARTED_SETTLE_KIND
     return False
+
+
+def _ended_without_start(store, row):
+    """0EB: THE runtime owner's record that an attempt ended with nothing started: no runtime attached, no committed
+    `runtime.start` (it is journalled before Docker is asked, so no container can exist), cleanup `complete` or
+    `retained`, and no workspace token left unreturned. Whatever ended it -- a fenced never-started settlement, a
+    cancellation cleanup of an installed runtime from before this change that journalled no never-start proof, an
+    integration retirement -- nothing of it can run or hold capacity."""
+    if (row["runtime_id"] is not None or row["cleanup"] not in ("complete", "retained")
+            or store.operation_record(_start_operation_id(row)) is not None):
+        return False
+    held = next((one["token"] for one in runtime_recovery_inventory(store) if one["attempt_id"] == row["runtime_attempt_id"]), None)
+    return not (held and not held["returned"])
+
+
+def ended_without_start(store, attempt_id):
+    """0EB: `_ended_without_start` of ATTEMPT_ID (absence answers False)."""
+    row = _attempt_row(store, attempt_id)
+    return row is not None and _ended_without_start(store, row)
 
 
 def ended_before_start(store, attempt_id):

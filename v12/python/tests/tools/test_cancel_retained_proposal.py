@@ -1061,7 +1061,8 @@ class ProviderSignalConclusion(unittest.TestCase):
         self.assertTrue(all(line.startswith(stack.FIRST_START) for line in said.splitlines()))
         self.assertEqual(attempts.attempt_runtime_of(case.control, retry)["cleanup"], "complete")
         self.assertIsNone(case.job.operation_record(owner_settlement.identity(operands)))
-        self.assertFalse(owner_settlement.records_only(case.control, retry), "custody committed: no longer looks unsettled")
+        # 0EB: its custody committed, the same request resumes it (`resuming`); the classifier still carries it.
+        self.assertTrue(owner_settlement.records_only(case.control, retry))
         self.assertTrue(owner_settlement.resuming(case.job, operands))
         # The next start, through `instance start` itself: it settles the attempt and lists it on its own output.
         settled = ("settled    carried attempt " + retry + " of Run job-a, phase implementation (never prepared on "

@@ -2232,6 +2232,7 @@ HANDOFF_OPERANDS = {
     "attempts.py:provider_home_cessation_of": ("attempt_id", "attempts.py:_require_attempt"),
     "attempts.py:execution_inert": ("attempt_id", "attempts.py:_require_attempt"),
     "attempts.py:ended_before_start": ("attempt_id", "attempts.py:_require_attempt"),
+    "attempts.py:ended_without_start": ("attempt_id", "attempts.py:_require_attempt"),  # 0EB
     "attempts.py:finalization_record_of": ("attempt_id", "attempts.py:_require_attempt"),  # 09V
     "attempts.py:execution_blockers": ("participant", "attempts.py:execution_blockers"),
     "credentials.py:CredentialHome.adopt": ("file_slots", "credentials.py:CredentialHome.materialize"),

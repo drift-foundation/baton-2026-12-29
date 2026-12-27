@@ -398,6 +398,16 @@ class JoinedDispatch(TestCase):
                 self.assertEqual(integrate(), integrated)
 
 
+def revised_and_replaced(test, case, held, first, objective):
+    """The installed `job revise` (revision 2, OBJECTIVE) then `job replace-run` succeed, and the replacement is the
+    Job's selected Run. Answers the replacement's answer."""
+    test.assertEqual(ReplaceRunCommand.revise(test, case, objective)['revision'], 2)
+    answer = ReplaceRunCommand.command(test, case, reason='Run the revised objective')
+    test.assertEqual(answer['predecessor'], case.job)
+    test.assertEqual(held['composed'].authority.job_runs(first['work_id'])['selected_job_id'], answer['run_id'])
+    return answer
+
+
 class PrelaunchCancellation(TestCase):
     """Work 030 (b): a Run whose acting attempt was refused in preparation,
     before its runtime started, is cancelled to a terminal settlement and a
@@ -2533,10 +2543,7 @@ class RejectedReviewCancellation(TestCase):
         return cancellation.report(held['jobs'], case.job, observed_of=lambda entry: cancellation.observed_from(held['control'], entry['attempt']['attempt_id']), now='2099-01-01T00:00:00.000Z')
 
     def revised_and_replaced(self, case, held, first):
-        self.assertEqual(ReplaceRunCommand.revise(self, case, 'Revised after the rejected Run')['revision'], 2)
-        answer = ReplaceRunCommand.command(self, case, reason='Run the revised objective')
-        self.assertEqual(answer['predecessor'], case.job)
-        self.assertEqual(held['composed'].authority.job_runs(first['work_id'])['selected_job_id'], answer['run_id'])
+        revised_and_replaced(self, case, held, first, 'Revised after the rejected Run')
 
     def test_0BF_cancel_discharges_the_held_review_gate_then_revise_and_replace_run_pass(self):
         from baton_v12.job_manager import cancellation
@@ -2646,4 +2653,195 @@ class RejectedReviewCancellation(TestCase):
         self.assertEqual(held['composed'].authority.project_work(first['work_id'])['gate'], None)
         self.assertIsNotNone(cancellation.cleaned_of(held['jobs'], reviewer))
         self.assertEqual(self.holds(held, first, case), [])
+        self.revised_and_replaced(case, held, first)
+
+
+class CancelledCorrectionRoundAfterAnOlderRuntime(TestCase):
+    """0EB (Drift 2026-12-27, 034): a cancelled Run whose correction round never prepared, as an installed runtime from
+    before this change leaves it -- its launch died before any preparation; the owner's `run settle-attempt` was
+    refused twice ("stopped settlement requires recorded completed host preparation"), each recording its settlement
+    hold first; the cancellation's cleanup then committed the worker's never-started settlement and the Authority's
+    fence and discharge, while the pending hold kept the allocation reserved. Carried by a deploy and settled at the
+    new runtime's first start -- or settled by `run settle-attempt` on the running instance -- after which the
+    installed `job revise` and `job replace-run` succeed. Real owners and commands; SIMULATED: the provider and engine
+    (the fixture's), the launch's death (a kill inside `StageExecution.launch`), and that runtime's settlement lacking
+    the never-started classifier (it answers no)."""
+
+    def drift_034(self):
+        from baton_v12.job_manager import owner_settlement, scheduler
+        from baton_v12.worker_manager import attempts, intake, review_cycles
+        from tests.tools.test_connected_startup import fixtures, reconcile, sweep
+        from tests.tools.test_parked_work_nomination import JoinedNomination
+        from tools import stage_execution
+        case = JoinedNomination('runTest')
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        held = case.deployment()
+        case.capture_pair()
+        first = case.start()
+        case.adopted(held)
+        old = case.driven(held, case.job)
+        self.assertEqual(case.turn(held, 'implementation', old['attempt_id'], case.job), 0)
+        review = case.driven(held, case.job, kind='review')
+        reviewer = case.worker_of(held['composed'], 'review')
+        attachment = review_cycles.review_for_attempt(held['control'], attempt_id=review['attempt_id'], generation=reviewer.stage.deployment.generation_of(review['attempt_id']))
+        case._judging = case.reviewing_agent(review_cycles.checkpoint_of(held['control'], attachment['checkpoint_id'])['evidence'], verdict='changes-requested')
+        self.assertEqual(case.turn(held, 'review', review['attempt_id'], case.job), 0)
+        case._judging = None
+
+        def died(_self, _stage, _job):
+            raise KeyboardInterrupt('SIMULATED: the manager is killed before preparing the correction round')
+        correction = None
+        with mock.patch.object(stage_execution.StageExecution, 'launch', died):
+            for _ in range(14):
+                for tick in (reconcile, sweep):
+                    try:
+                        tick(held['jobs'], held['composed'], now=fixtures.NOW)
+                    except KeyboardInterrupt:
+                        pass
+                live = episodes.live_of(held['jobs'], case.job + '/implementation')
+                if live['attempt_id'] != old['attempt_id'] and scheduler.allocation_of(held['jobs'], live['attempt_id']) is not None:
+                    correction = live['attempt_id']
+                    break
+        self.assertIsNotNone(correction)
+        self.assertIsNone(attempts.attempt_runtime_of(held['control'], correction))
+        display = held['composed'].authority.work_display_id(first['work_id'])
+        with mock.patch.object(owner_settlement, 'never_started', return_value=False):
+            for request in ('old-settle-1', 'old-settle-2'):
+                code, out, err = self.settle(case, correction, request)
+                self.assertNotEqual(code, 0)
+                self.assertIn('stopped settlement requires recorded completed host preparation', out + err)
+        self.assertTrue(scheduler.settlement_pending(held['jobs'], correction))
+        code, out, err = case.router(['job', 'cancel', display, '--run', case.job, '--reason', 'retire the round', '--instance', case.selector])
+        self.assertEqual(code, 0, err)
+        case.ticked(held, rounds=3)
+        # Drift's facts.
+        runtime = attempts.attempt_runtime_of(held['control'], correction)
+        self.assertEqual((runtime['runtime_id'], runtime['execution_runtime'], runtime['cleanup']), (None, 'destroyed', 'complete'))
+        self.assertIsNotNone(intake.unstarted_settlement_of(held['control'], attempt_id=correction))
+        work = held['composed'].authority.project_work(first['work_id'])
+        self.assertEqual((work['phase'], work['gate'], work['assignment']), ('queued', None, None))
+        # The correction round's generation is the last fenced one (Drift's generation 3, cause cancelled).
+        self.assertEqual((work['fenced_generations'][-1]['generation'], work['fenced_generations'][-1]['cause']), (runtime['assignment']['generation'], 'cancelled'))
+        self.fences = len(work['fenced_generations'])
+        self.assertTrue(scheduler.settlement_pending(held['jobs'], correction))
+        self.assertEqual(scheduler.allocation_of(held['jobs'], correction)['allocation_state'], 'reserved')
+        self.assertTrue(owner_settlement.records_only(held['control'], correction))
+        with mock.patch.object(owner_settlement, 'never_started', return_value=False):
+            self.assertFalse(owner_settlement.records_only(held['control'], correction), 'the earlier classifier refused it')
+        return case, held, first, correction
+
+    def composing(self, case):
+        """SIMULATED: the installed commands compose the instance's serving composition with the fixture's own seams --
+        its engine, credential provider, clock and checkpoint profile -- exactly as its serving composition holds them."""
+        from tests.tools.test_connected_startup import fixtures
+        from tools import stage_execution, stopped_settlement
+        return mock.patch.object(stopped_settlement, '_composed', lambda configuration, jobs, control: stage_execution.operations_from(
+            configuration, jobs, control, lifetime_policy=stage_execution.native_lifetime_policy(configuration),
+            engine_run=case.engine, credential_provider=lambda provider, reference: 'a-secret', clock=lambda: fixtures.NOW,
+            checkpoint_profile=case.profile_seam))
+
+    def settle(self, case, attempt, request):
+        with self.composing(case):
+            return case.router(['run', 'settle-attempt', case.job, '--phase', 'implementation', '--attempt', attempt,
+                                '--instance', case.selector, '--request-id', request])
+
+    def revised_and_replaced(self, case, held, first):
+        return revised_and_replaced(self, case, held, first, 'Revised after the cancelled correction round')
+
+    def test_a_deploy_carries_it_the_first_start_settles_it_then_revise_and_replace_run_succeed(self):
+        import json
+        from pathlib import Path
+        from baton_v12.job_manager import scheduler
+        from tests.tools.test_connected_startup import fixtures
+        from tools import instance, job_status, runtime_upgrade
+        case, held, first, correction = self.drift_034()
+        code, out, err = case.router(['instance', 'prepare-stop', '--request-id', 'stop', '--reason', 'deploy', '--instance', case.selector])
+        self.assertEqual(code, 0, err)
+        document = instance.read(case.selector)
+        found = job_status.read(instance.settings(document))
+        self.assertIn('unsettled allocation: ' + correction, found['admission_control']['safety']['blockers'])
+        del found['admission_control']['safety']['attempts']     # the installed runtime's read: blockers only
+        reader = runtime_upgrade.carried_reader(document)
+        self.assertTrue(runtime_upgrade.unresolved(found), 'without the rule this deploy refused')
+        self.assertEqual(runtime_upgrade.unresolved(found, carried=reader), [])
+        self.assertEqual([one['attempt_id'] for one in runtime_upgrade.carry(document, found, by='upgrade-runtime', reader=reader)], [correction])
+        configuration = json.loads(Path(document['deployment']).read_text())
+        out = io.StringIO()
+        with self.composing(case):
+            settled = runtime_upgrade.settle_carried(configuration, held['jobs'], held['control'], clock=lambda: fixtures.NOW, stream=out)
+        self.assertEqual(settled, [(correction, 'settled')], out.getvalue())
+        self.assertFalse(scheduler.settlement_pending(held['jobs'], correction))
+        self.assertEqual(scheduler.allocation_of(held['jobs'], correction)['allocation_state'], 'released')
+        work = held['composed'].authority.project_work(first['work_id'])
+        self.assertEqual((work['gate'], len(work['fenced_generations'])), (None, self.fences), 'the existing fence, never a second')
+        code, out, err = case.router(['instance', 'resume-execution', '--request-id', 'resume', '--epoch', '1', '--instance', case.selector])
+        self.assertEqual(code, 0, err)
+        self.revised_and_replaced(case, held, first)
+
+    def test_settle_attempt_with_no_manager_serving_settles_it_then_revise_and_replace_run_succeed(self):
+        """The same round with no manager serving (the command takes the instance itself): `run settle-attempt` --
+        under the request id the earlier runtime refused, so its committed ordinary intent is no collision -- settles
+        it, then revise and replace-run succeed."""
+        from baton_v12.job_manager import scheduler
+        case, held, first, correction = self.drift_034()
+        code, out, err = self.settle(case, correction, 'old-settle-1')
+        self.assertEqual(code, 0, out + err)
+        self.assertNotIn('requires recorded completed host preparation', out + err)
+        self.assertFalse(scheduler.settlement_pending(held['jobs'], correction))
+        self.assertEqual(scheduler.allocation_of(held['jobs'], correction)['allocation_state'], 'released')
+        self.revised_and_replaced(case, held, first)
+
+    def test_a_runtime_without_a_completed_preparation_is_refused_with_no_false_exit(self):
+        """0EB (9): an attempt with a runtime whose host preparation never completed stays host state, and the deploy
+        refusal offers no settle that would refuse on the missing preparation: it says no supported command settles it
+        yet. SIMULATED: the runtime owner's answer that the finding's attempt has a runtime (this round has none)."""
+        from baton_v12.job_manager import owner_settlement
+        from tools import instance, job_status, runtime_upgrade
+        case, held, first, correction = self.drift_034()
+        self.assertFalse(owner_settlement.runtime_unprepared(held['control'], correction))
+        code, out, err = case.router(['instance', 'prepare-stop', '--request-id', 'stop', '--reason', 'deploy', '--instance', case.selector])
+        self.assertEqual(code, 0, err)
+        document = instance.read(case.selector)
+        found = job_status.read(instance.settings(document))
+
+        def reader(_stage):
+            return False
+        reader.runtime_unprepared = lambda stage: stage.get('attempt_id') == correction
+        _said, order = runtime_upgrade.settle_refusal(found, instance.layout(document['destination']), why='Nothing was stopped.', carried=reader)
+        settles = [one for one in order if one['label'].startswith('2. Settle ')]
+        self.assertEqual(len(settles), 1, order)
+        [settle] = settles
+        self.assertTrue(settle['label'].endswith(' Implementation'), settle)  # its phase, whose current attempt it is
+        self.assertEqual((settle['command'], settle['text']), (None, owner_settlement.NO_SETTLEMENT_YET))
+        self.assertFalse(any(one['command'] and 'settle-attempt' in one['command'] for one in order), order)
+
+    def test_settle_attempt_through_the_serving_manager_settles_it_then_revise_and_replace_run_succeed(self):
+        """The same round on a running instance: `run settle-attempt` finds the manager serving, queues its request,
+        and the serving manager's pass (`owner_settlement.answer_requests`) settles it and acknowledges the request;
+        the command answers that receipt, then revise and replace-run succeed. SIMULATED: the serving manager's
+        ownership (the command's own attempt refuses `ManagerActive`, as a held instance refuses it) and its pass,
+        run where the command waits."""
+        from baton_v12.job_manager import scheduler
+        from baton_v12.worker_manager import workspaces
+        from tests.tools.test_connected_startup import fixtures
+        from tools import owner_settlement
+        case, held, first, correction = self.drift_034()
+        perform, served = owner_settlement._perform, []
+
+        def serving_owns(selector_path, operands, *, clock, expected_actor=None):
+            if expected_actor is None:
+                raise workspaces.ManagerActive('refused', 'precondition', 'a manager is serving this instance')
+            return perform(selector_path, operands, clock=clock, expected_actor=expected_actor)
+
+        def serving(_seconds):
+            served.append(True)
+            owner_settlement.answer_requests(held['jobs'], held['control'], clock=lambda: fixtures.NOW)
+        with mock.patch.object(owner_settlement, '_perform', serving_owns), mock.patch.object(owner_settlement.time, 'sleep', serving):
+            code, out, err = self.settle(case, correction, 'served-settle')
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(served, [True])
+        self.assertNotIn('pending', out)
+        self.assertFalse(scheduler.settlement_pending(held['jobs'], correction))
+        self.assertEqual(scheduler.allocation_of(held['jobs'], correction)['allocation_state'], 'released')
         self.revised_and_replaced(case, held, first)
