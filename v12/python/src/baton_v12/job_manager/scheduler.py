@@ -1135,7 +1135,7 @@ def _reassign_fix(kind, worker_id):
                                     request_id="<new-uuid>"))
 
 
-def temp_space_wait(store, stage, policy):
+def temp_space_wait(store, stage, policy, measured=None, assessed=None):
     """05J: why a ready stage with a free worker still waits for, or can never
     get, its disk temp space; None when it fits. Display-only: the scheduler
     decides under its reservation transaction.
@@ -1153,7 +1153,16 @@ def temp_space_wait(store, stage, policy):
     and the ended-but-unreclaimed attempts occupy come back when they end
     and are reclaimed, so a shortage they cover (or one that cannot be told
     because a root is unmeasurable) is a wait. Only a storage that could not
-    hold the setting even then needs the owner."""
+    hold the setting even then needs the owner.
+
+    0G2 (review r3 #8): FREE DISK IS READ AT EVERY PRINT. What this read
+    measured goes into the dict `measured` (when given) -- the assessment's
+    inputs and numbers, the ended attempts and the kept remainders -- and
+    `temp_space_now` decides the stage again from it on a statvfs taken when a
+    status prints, so the free bytes, the verdict and the `--bytes` remedy are
+    the disk's now. `assessed` (one dict per status read) measures stages
+    waiting on the same reservations once.
+    """
     from ..worker_manager import temp_space as sizing
     from . import temp_space_ledger
     if policy is None:
@@ -1164,9 +1173,12 @@ def temp_space_wait(store, stage, policy):
         projected.update(bytes=size, command=command)
         live = temp_space_ledger.live(store._connection, exclude=stage["attempt_id"])
         waiting = temp_space_ledger.ended(store._connection)
-        found = sizing.assessment(policy.storage, size, command, live, waiting)
-        projected.update({name: found[name] for name in ("free", "reserved", "room", "reclaimable")})
-        projected["reservations"] = found["holders"]
+        key = (policy.storage, size, command, tuple(live), tuple(waiting))
+        found = None if assessed is None else assessed.get(key)
+        if found is None:
+            found = sizing.assessment(policy.storage, size, command, live, waiting)
+            if assessed is not None:
+                assessed[key] = found
         # Round 7b: a settled attempt's scratch is emptied. Bytes an emptying
         # could NOT remove are not reclaimed and are not said to be: they are
         # still on the disk (the free reading above already counts them), and
@@ -1174,45 +1186,77 @@ def temp_space_wait(store, stage, policy):
         # Round 8: EVERY remainder of the Job store is named -- whichever
         # attempt left it -- with the directory it is in (absolute, as the
         # manager derives it) and the reason it is still there NOW.
-        kept = sorted(temp_space_ledger.remaining(store), key=lambda one: one["attempt_id"])
-        projected["retained"] = [{"attempt_id": one["attempt_id"], "bytes": one["retained"], "why": one["why"],
-                                  "scratch": one["scratch"]} for one in kept]
-        if found["fits"]:
-            return None
-        if kept:
-            def said(one):
-                return (f"{one['attempt_id']} keeps "
-                        + ("an amount the manager could not measure" if one["retained"] is None
-                           else f"{one['retained']} bytes")
-                        + (f" in {one['scratch']}" if one["scratch"] else " in its scratch")
-                        + (f" ({one['why']})" if one["why"] else ""))
-            found["cause"] += ("; settled attempts still keep temp space the manager could not remove yet (their "
-                               "reservations stay held and counted, and it empties those scratches again on "
-                               "every tick): " + "; ".join(said(one) for one in kept[:8])
-                               + (f"; and {len(kept) - 8} more" if len(kept) > 8 else ""))
-        blockers = sorted({one["attempt_id"] for one in found["holders"]} | set(waiting))
-        if blockers and found["recoverable"]:
-            # It fits once the named attempts end and are reclaimed.
-            return dict(state="WAITING", workers=[], blockers=blockers, temp_space=projected,
-                        remedies=[] if found["fix"] is None else [found["fix"]],
-                        no_fix=found["no_fix"],
-                        reason=found["cause"] + "; it is admitted when attempts "
-                        + ", ".join(blockers[:8]) + (f" and {len(blockers) - 8} more" if len(blockers) > 8 else "")
-                        + " end and their temp space is reclaimed"
-                        + ("; a smaller setting would admit it now" if found["fix"] else ""))
-        cause, fixes, absent = found["cause"], ([] if found["fix"] is None else [found["fix"]]), found["no_fix"]
+        kept = [{"attempt_id": one["attempt_id"], "bytes": one["retained"], "why": one["why"], "scratch": one["scratch"]}
+                for one in sorted(temp_space_ledger.remaining(store), key=lambda one: one["attempt_id"])]
     except ContractRefusal as refusal:
-        # The setting or the storage itself is unusable. Its fix, when one
-        # exists, is the refusal's own structured command.
-        fix = getattr(refusal, "temp_space_fix", None)
-        cause, fixes, absent = refusal.message, ([] if fix is None else [fix]), "no supported command fixes this"
-    advice = (f"free disk space on {policy.storage}, or cancel this Job"
+        return _temp_space_refused(stage["stage_id"], projected, refusal)
+    if measured is not None:
+        measured.update(stage_id=stage["stage_id"], ended=list(waiting), retained=kept,
+                        assessment={name: found[name] for name in ("storage", "limit", "command", "holders", "reclaimable", "settled")})
+    return _temp_space_answer(stage["stage_id"], found, waiting, kept)
+
+
+def temp_space_now(measured):
+    """0G2 (review r3 #8): the stage's temp-space answer (`temp_space_wait`: None, WAITING or DECISION) decided
+    again on the storage's free bytes now (`sizing.assessment_now`, one statvfs) from what a status read measured
+    (`measured`, as `temp_space_wait` records it). Nothing is walked; the reservations, credits and remainders are
+    the read's, which store marks cover."""
+    from ..worker_manager import temp_space as sizing
+    held = measured["assessment"]
+    try:
+        found = sizing.assessment_now(held)
+    except ContractRefusal as refusal:
+        return _temp_space_refused(measured["stage_id"], {"storage": held["storage"], "bytes": held["limit"],
+                                                          "command": held["command"]}, refusal)
+    return _temp_space_answer(measured["stage_id"], found, measured["ended"], measured["retained"])
+
+
+def _temp_space_answer(stage_id, found, waiting, kept):
+    """`temp_space_wait`'s answer from an assessment (`found`), the ended attempts and the kept remainders."""
+    projected = {"storage": found["storage"], "bytes": found["limit"], "command": found["command"],
+                 **{name: found[name] for name in ("free", "reserved", "room", "reclaimable")},
+                 "reservations": found["holders"], "retained": kept}
+    if found["fits"]:
+        return None
+    cause = found["cause"]
+    if kept:
+        def said(one):
+            return (f"{one['attempt_id']} keeps "
+                    + ("an amount the manager could not measure" if one["bytes"] is None
+                       else f"{one['bytes']} bytes")
+                    + (f" in {one['scratch']}" if one["scratch"] else " in its scratch")
+                    + (f" ({one['why']})" if one["why"] else ""))
+        cause += ("; settled attempts still keep temp space the manager could not remove yet (their "
+                  "reservations stay held and counted, and it empties those scratches again on "
+                  "every tick): " + "; ".join(said(one) for one in kept[:8])
+                  + (f"; and {len(kept) - 8} more" if len(kept) > 8 else ""))
+    blockers = sorted({one["attempt_id"] for one in found["holders"]} | set(waiting))
+    if blockers and found["recoverable"]:
+        # It fits once the named attempts end and are reclaimed.
+        return dict(state="WAITING", workers=[], blockers=blockers, temp_space=projected,
+                    remedies=[] if found["fix"] is None else [found["fix"]],
+                    no_fix=found["no_fix"],
+                    reason=cause + "; it is admitted when attempts "
+                    + ", ".join(blockers[:8]) + (f" and {len(blockers) - 8} more" if len(blockers) > 8 else "")
+                    + " end and their temp space is reclaimed"
+                    + ("; a smaller setting would admit it now" if found["fix"] else ""))
+    return _temp_space_decision(stage_id, projected, cause, [] if found["fix"] is None else [found["fix"]], found["no_fix"])
+
+
+def _temp_space_refused(stage_id, projected, refusal):
+    """The setting or the storage itself is unusable. Its fix, when one exists, is the refusal's own structured command."""
+    fix = getattr(refusal, "temp_space_fix", None)
+    return _temp_space_decision(stage_id, projected, refusal.message, [] if fix is None else [fix], "no supported command fixes this")
+
+
+def _temp_space_decision(stage_id, projected, cause, fixes, absent):
+    advice = (f"free disk space on {projected['storage']}, or cancel this Job"
               + ("" if fixes else f"; no command is printed: {absent}"))
-    decision = _decision("temp-space", stage["stage_id"], cause, fixes, advice)
+    decision = _decision("temp-space", stage_id, cause, fixes, advice)
     decision["alternatives"] = True
     decision["temp_space"] = projected
     decision["no_fix"] = None if fixes else absent
-    decision["message"] = (f"stage {name_value(stage['stage_id'])} cannot be admitted: {cause}. Owner decision "
+    decision["message"] = (f"stage {name_value(stage_id)} cannot be admitted: {cause}. Owner decision "
                            f"needed ({advice})" + (": run this:\n  1. " + fixes[0] if fixes else ""))
     return decision
 
@@ -3047,6 +3091,9 @@ def gate_discharge(gate):
     return 'its owner discharges it'
 
 
+ASSIGNMENT_HOLD = 'Authority assignment'
+
+
 def replacement_barrier(store, authority, control, binding, *, integration_account=None):
     """Read exact outstanding owners; absence or a stop request is not cessation."""
     from . import admission_drain, run_replacement, publication_recovery, publication_execution
@@ -3098,7 +3145,7 @@ def replacement_barrier(store, authority, control, binding, *, integration_accou
     if work['status'] != 'open':
         hold('closed Job (status ' + str(work['status']) + ')', work_id)
     elif authority.assignment_of(work_id) is not None:
-        hold('Authority assignment', work_id)
+        hold(ASSIGNMENT_HOLD, work_id)
     elif work['gate'] is not None:
         hold(GATE_HOLD, str(work['gate'].get('token')) if type(work['gate']) is dict else str(work['gate']))
         holds[-1]['gate_discharge'] = gate_discharge(work['gate'])

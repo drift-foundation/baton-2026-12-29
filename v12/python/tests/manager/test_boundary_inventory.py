@@ -2281,6 +2281,15 @@ HANDOFF_OPERANDS = {
     "review_cycles.py:end_retained_review": ("attempt_id", "review_cycles.py:end_retained_review"),
     "review_cycles.py:end_uncertain_review": ("attempt_id", "review_cycles.py:end_uncertain_review"),  # 09V
     "review_cycles.py:end_discarded_review": ("attempt_id", "review_cycles.py:end_discarded_review"),
+    # 0H7: the attempt ids and Work/line keys are the manager's or the owner Start's committed records, read through
+    # bound SQL and the runtime owner's own never-start proofs; an attachment ends only through `_end_review_without_verdict`.
+    "review_cycles.py:end_unstarted_review": ("attempt_id", "review_cycles.py:end_unstarted_review"),
+    "review_cycles.py:releasable_holder": ("attempt_id", "review_cycles.py:releasable_holder"),
+    "review_cycles.py:unstarted": ("attempt_id", "attempts.py:_require_attempt"),
+    "review_cycles.py:holders": ("authority_uuid line_id work_id", "review_cycles.py:active_attachments"),
+    "review_cycles.py:active_attachments": ("authority_uuid line_id work_id", "review_cycles.py:active_attachments"),
+    "review_cycles.py:end_released_reviews": ("authority_uuid line_id work_id", "review_cycles.py:end_released_reviews"),
+    "review_cycles.py:end_released_review": ("attempt_id", "review_cycles.py:end_released_review"),
     "review_cycles.py:freeze_checkpoint": ("generation", "review_cycles.py:_freeze_checkpoint"),
     "review_cycles.py:freeze_recovered_checkpoint": ("attempt_id generation profile", "review_cycles.py:_freeze_checkpoint"),
     "review_cycles.py:hold_design_continuation": ("receipt", "review_cycles.py:hold_owner_continuation"),
@@ -5030,6 +5039,12 @@ STAGE_C_STATED = {
         "`model_attribution.selection_of` validates the attempt id; `AttemptLogs` then validates the retained locator and id before reading storage",
     ("caller", "failure_cause.py:log_files_of", "attempt_id"):
         "`model_attribution.selection_of` validates the attempt id; `AttemptLogs` then validates the retained locator and id before reading storage",
+    # 0G2 (review r3 #8): each member `temp_space.assessment_now` reads, owned by its one validation (the whole
+    # `document` row and its refusing probe are with the temp-space settlement owners).
+    **{("caller", "temp_space.py:assessment_now", "document." + member):
+       "`_held` (assessment's own: _directory, _size, _command, _attempt and _size per holder) or the inline exact-int/bool check before any use"
+       for member in ("storage", "limit", "command", "holders", "holders.attempt_id", "holders.bytes", "holders.still",
+                      "reclaimable", "settled")},
     **{("caller", "failure_cause.py:absent_of", subject):
        "`_supported`: a dict whose schema is in READ_SCHEMAS (refuses otherwise); `absent_records` is read with `.get` and tupled"
        for subject in ("document", "document.absent_records", "document.schema")},
@@ -5383,6 +5398,10 @@ TEMP_SPACE_SETTLEMENT_OWNERS = {
         "each (attempt id, bytes): _attempt and _size, read from the Job store's journal",
     ("caller", "temp_space.py:assessment", "ended"):
         "each attempt id: _attempt; the reservations the Job store's journal states are over and not reclaimed yet",
+    # 0G2 (review r3 #8): an assessment decided again on the free bytes now, from what one measured.
+    ("caller", "temp_space.py:assessment_now", "document"):
+        "_held (assessment's own validation: storage, limit, command, each holder's attempt id and bytes), then each "
+        "holder's still bytes, reclaimable and settled as exact non-negative ints and a bool",
     ("caller", "temp_space.py:attempt_usage", "attempt_id"): "_attempt: one bounded path component, never `.`, `..`, a slash or a control",
     ("caller", "temp_space.py:attempt_usage", "storage"):
         "no refusing rule of its own, by design: a measurement answers uncertain (None) and never raises into a serving "
@@ -10022,6 +10041,9 @@ class EveryProbeProvesItArrived(BoundaryCase):
             # 047b: the inbox tick's runtime-axes read refuses the same way.
             (("caller", "attempts.py:runtime_axes_of", "attempt_id"), "a runtime attempt id"):
                 ("a runtime attempt id", lambda: attempts.runtime_axes_of(self.store, SURROGATE)),
+            # 0GW: the publisher's mark of a live attempt's files refuses the same way.
+            (("caller", "attempts.py:live_files_mark", "attempt_id"), "a runtime attempt id"):
+                ("a runtime attempt id", lambda: attempts.live_files_mark(self.store, SURROGATE)),
             (("caller", "lanes.py:lane_reference", "attempt"), "a runtime lane attempt"):
                 ("a runtime lane attempt", lambda: lanes.lane_reference([])),
         }
@@ -15994,6 +16016,8 @@ class StatedRules(BoundaryCase):
             site("assessment", "live"): lambda: temp_space.assessment(storage, good, None, [("a/b", good)]),
             site("assessment", "ended"): lambda: temp_space.assessment(storage, good, None, [], ["a/b"]),
             site("attempt_usage", "attempt_id"): lambda: temp_space.attempt_usage(storage, ".."),
+            site("assessment_now", "document"): lambda: temp_space.assessment_now(
+                {"storage": storage, "limit": good, "command": None, "reclaimable": -1, "settled": True, "holders": []}),
             site("empty", "storage"): lambda: temp_space.empty(link, "attempt-1"),
             site("empty", "attempt_id"): lambda: temp_space.empty(storage, "a/b"),
             site("scratch_of", "storage"): lambda: temp_space.scratch_of("storage", "attempt-1"),

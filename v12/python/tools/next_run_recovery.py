@@ -43,9 +43,9 @@ def inspect(packet_path):
     enforcement.verify_controller(packet)
     with open(packet['deployment']['config_path'], encoding='utf-8') as handle:
         configuration = json.load(handle)
-    engines = {worker['deployment']['engine'] for worker in configuration['workers']}
-    if len(engines) != 1:
+    engine = job_manager.configured_engine(configuration)
+    if engine is None:
         raise nr.Refusal('one exact engine required for recovery')
-    adapter = job_manager._Reclaiming(job_manager._ReclaimAdapter(engines.pop(), enforcement.bounded_engine))
+    adapter = job_manager._Reclaiming(job_manager._ReclaimAdapter(engine, enforcement.bounded_engine))
     with ControlStore.open(packet['deployment']['control_store'], incarnation=packet['run_id'] + '-recovery', clock=enforcement.utc) as control:
         return prove(control, packet, adapter)

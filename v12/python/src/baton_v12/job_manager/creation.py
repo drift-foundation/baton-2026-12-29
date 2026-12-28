@@ -2000,7 +2000,15 @@ def resolution_of(store, job_id):
     WHICH selected intent; this gives the document, which says what that
     intent was -- the statement, the acceptance contract and the selected
     work scope, none of which the submission has anywhere to carry.
+
+    0GW: one derivation per store change (`records.watermark_memo`): a status read asked it about a dozen times per
+    stage, each a whole canonical digest of the resolution.
     """
+    from ..records import watermark_memo
+    return watermark_memo(store, ("creation.resolution_of", job_id), lambda held: _resolution_of(held, job_id))
+
+
+def _resolution_of(store, job_id):
     from . import schema
 
     boundaries.identity(job_id, "a Job id")

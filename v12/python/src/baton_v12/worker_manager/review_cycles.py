@@ -5854,11 +5854,83 @@ def end_discarded_review(store, *, attempt_id):
     `review-ready` on the same checkpoint, exactly as `end_retained_review` leaves it, so the one fresh successor
     reviews that checkpoint. Authorized by the manager's abandonment record and the committed discharge of the gate
     its fence installed (`intake.abandoned_gate_discharge_of`)."""
-    from . import session_continuity
     return _end_review_without_verdict(store, attempt_id, "review-line.end-discarded-review", lambda: (
-        session_continuity.abandoned_of(store, attempt_id) is not None
-        and intake.abandoned_gate_discharge_of(store, attempt_id) is not None,
-        "a discarded review resume's attachment ends after its abandonment is discharged"))
+        _discarded(store, attempt_id), "a discarded review resume's attachment ends after its abandonment is discharged"))
+
+
+def end_unstarted_review(store, *, attempt_id):
+    """0H7 (Drift 2026-12-27): end the attachment of a review attempt its runtime owner proves NEVER STARTED (a
+    recorded failed preparation or a committed pre-attach fence, `ended_before_start`, or an ending with
+    nothing started, `attempts.ended_without_start`). Nothing read the checkpoint, so no verdict is authored and the
+    line returns to `review-ready` on the same checkpoint, exactly as `end_retained_review` leaves it."""
+    return _end_review_without_verdict(store, attempt_id, "review-line.end-unstarted-review", lambda: (
+        unstarted(store, attempt_id), "a review attachment ends without a verdict only when its attempt never started"))
+
+
+def _discarded(store, attempt_id):
+    from . import session_continuity
+    return (session_continuity.abandoned_of(store, attempt_id) is not None
+            and intake.abandoned_gate_discharge_of(store, attempt_id) is not None)
+
+
+def unstarted(store, attempt_id):
+    """0H7: the runtime owner's proof that ATTEMPT_ID never started -- a recorded failed preparation or a committed
+    pre-attach fence (`attempts.ended_before_start`), or an ending with nothing started
+    (`attempts.ended_without_start`). The one predicate the requeue, the attachment release and the status read share;
+    owner records only, so a detached status snapshot reads it too (review r2 9)."""
+    return attempts.ended_before_start(store, attempt_id) or attempts.ended_without_start(store, attempt_id)
+
+
+def active_attachments(store, *, authority_uuid, work_id, line_id=None):
+    """0H7: the ACTIVE review attachments on the development lines of WORK_ID (LINE_ID alone when given), each
+    `{attachment_id, line_id, checkpoint_id, attempt_id}`, in attachment order -- who holds a line's review. Owner
+    rows only (`read_rows`), so a detached status snapshot reads it too."""
+    lines = [row["line_id"] for row in read_rows(store._connection, "review_lines", columns=("line_id",),
+                                                 equal=(("authority_uuid", authority_uuid), ("work_id", work_id))).fetchall()
+             if line_id is None or row["line_id"] == line_id]
+    rows = read_rows(store._connection, "review_attachments", equal=(("state", "active"),), within=(("line_id", lines),),
+                     order=("attached_at", "attachment_id")).fetchall() if lines else []
+    return [{"attachment_id": row["attachment_id"], "line_id": row["line_id"], "checkpoint_id": row["checkpoint_id"],
+             "attempt_id": row["runtime_attempt_id"]} for row in rows]
+
+
+def releasable_holder(store, attempt_id):
+    """0H7: whether the active attachment ATTEMPT_ID holds ends without a verdict (`end_released_reviews`): its
+    attempt never started, or its failed resume was abandoned and discharged."""
+    return unstarted(store, attempt_id) or _discarded(store, attempt_id)
+
+
+def holders(store, *, authority_uuid, work_id, line_id=None):
+    """0H7 (review r1 9): the active attachments on WORK_ID's lines (`active_attachments`), each marked whether its
+    holder is proven never-started or abandoned (`releasable`: the next requeue or Start ends it)."""
+    return [dict(one, releasable=releasable_holder(store, one["attempt_id"]))
+            for one in active_attachments(store, authority_uuid=authority_uuid, work_id=work_id, line_id=line_id)]
+
+
+def end_released_reviews(store, *, authority_uuid, work_id, line_id=None):
+    """0H7 (Drift 2026-12-27): end every active attachment on WORK_ID's lines whose holder is proven never-started
+    or abandoned (`releasable_holder`), each by its own replaying owner (`end_unstarted_review`,
+    `end_discarded_review`); the line returns to `review-ready` on its frozen checkpoint. Answers the attachments
+    still active afterwards (a holder that may still run, or one whose ending refused), for the caller to name."""
+    for held in active_attachments(store, authority_uuid=authority_uuid, work_id=work_id, line_id=line_id):
+        try:
+            end_released_review(store, attempt_id=held["attempt_id"])
+        except ContractRefusal:
+            continue                    # still active: answered below, and named by the caller
+    return active_attachments(store, authority_uuid=authority_uuid, work_id=work_id, line_id=line_id)
+
+
+def end_released_review(store, *, attempt_id):
+    """0H7 (review r3 C-c): end ATTEMPT_ID's attachment when its holder is proven never-started or abandoned
+    (`releasable_holder`), by its own replaying owner (`end_unstarted_review`, `end_discarded_review`). Answers
+    whether it was such a holder; any other is left to its caller's owner (an owner Start's `end_retained_review`)."""
+    if unstarted(store, attempt_id):
+        end_unstarted_review(store, attempt_id=attempt_id)
+    elif _discarded(store, attempt_id):
+        end_discarded_review(store, attempt_id=attempt_id)
+    else:
+        return False
+    return True
 
 
 def _end_review_without_verdict(store, attempt_id, kind, authorized):

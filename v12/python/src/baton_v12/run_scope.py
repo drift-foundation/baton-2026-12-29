@@ -28,6 +28,25 @@ def owns(name):
     return isinstance(name, str) and name.endswith(OWNERSHIP)
 
 
+def owners(table, row):
+    """0GW: the Run identities a record of `table` (a row as a dict) belongs to, by the rule `where` filters by: its
+    ownership columns' strings; for a journalled act (`operations`), the ownership members of its signed operands
+    and of its result, top-level only. An empty set: the record names no Run."""
+    if table != "operations":
+        return {value for name, value in row.items() if owns(name) and isinstance(value, str)}
+    found = set()
+    for column, member in (("signature", "operands"), ("result", None)):
+        try:
+            held = json.loads(row.get(column) or "null")
+        except (TypeError, ValueError):
+            continue
+        if member is not None and isinstance(held, dict):
+            held = held.get(member)
+        if isinstance(held, dict):
+            found.update(value for name, value in held.items() if owns(name) and isinstance(value, str))
+    return found
+
+
 def where(connection, table, scope):
     """`(clause, operands)` that filters `table` by `scope`; `('', ())` for the whole table."""
     if scope is None:

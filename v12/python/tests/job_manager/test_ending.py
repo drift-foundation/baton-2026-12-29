@@ -1000,6 +1000,33 @@ class ATYPEDCheckpointRefusalDoesNotEndTheLOOPHereEither(EndingCase):
         self.assertEqual(held["code"], "capability")
         self.assertNotIn("ContractRefusal", held["message"])
 
+    def test_an_AUTHORITY_refusal_is_a_condition_with_the_owners_exits(self):
+        """0GC (Drift 2026-12-27): the Authority's own `Refusal`, not a
+        `ContractRefusal`, escaped a resumed ending and stopped the manager.
+        It is translated, named, durable and carries cancel/replace exits."""
+        from baton_v12.authority.errors import Refusal
+
+        self.stranded(raising=Refusal("'w' is the requesting assignment's own participant; a request is not "
+                                      "addressed to its own author"))
+        report = sweep(self.jobs, self.acts, now=SOON)
+        self.assertEqual(self.spoken(report), [(STAGE, 1, "conclude", "deferred")])
+        held = self.deferred()[0]
+        self.assertEqual((held["category"], held["code"]), ("refused", "precondition"))
+        self.assertIn("Refusal: 'w' is the requesting assignment's own participant", held["message"])
+        spoken = [one for one in report["spoken"] if one["act"] == "conclude"][0]
+        self.assertEqual([one["label"] for one in spoken["detail"]["exits"]], ["cancel", "replace"])
+
+    def test_a_PROFILE_refusal_keeps_its_own_exits(self):
+        """0GC: a translated refusal kept no exits; one that carries its own
+        keeps exactly those (the line exits), not the default pair."""
+        from baton_v12 import exits
+
+        own = [exits.exit("inspect", ["true"], "its own remedy")]
+        self.stranded(raising=exits.attach(self.refusal(), own))
+        report = sweep(self.jobs, self.acts, now=SOON)
+        spoken = [one for one in report["spoken"] if one["act"] == "conclude"][0]
+        self.assertEqual([one["label"] for one in spoken["detail"]["exits"]], ["inspect"])
+
     def test_a_PROGRAMMING_ERROR_still_escapes(self):
         """Not a catch-all. There is no record proving a programming error was
         contained, and burying one as a transient per-stage condition is how it

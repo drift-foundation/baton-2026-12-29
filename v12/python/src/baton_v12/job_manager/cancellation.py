@@ -696,7 +696,7 @@ def _end_exit(store, stage):
                  "its target keeps the block and its evidence")
 
 
-def leftovers(store, job_id, owed, *, facts_of=None, integration_of=None):
+def leftovers(store, job_id, owed, *, facts_of=None, integration_of=None, assigned_of=None):
     """06A (H2/H3): WHAT A CANCELLED RUN STILL HOLDS, from current facts, each with the commands that clear it.
 
     `owed` are `(stage, axes)` of the Run's attempts that asked Docker for a
@@ -710,7 +710,9 @@ def leftovers(store, job_id, owed, *, facts_of=None, integration_of=None):
     cleanup is done. Every item's exits are the supported commands: Docker's
     own for a container, `run settle-attempt` (which runs this cleanup again)
     for custody, token, capacity, membership, lease or entry, and `attempt
-    end-integration` for an apply held for inspection."""
+    end-integration` for an apply held for inspection. 0GC: and the attempt's Authority ASSIGNMENT while the Authority
+    still holds it (`assigned_of`, when the reader has the Authority), which `run settle-attempt` ends once custody is
+    retained."""
     from .integration_capacity import root_of_allocation, unfinished_of_job
     from .scheduler import allocation_of
     roots = {root["stage_id"]: (root, live) for root, live in unfinished_of_job(store, job_id)}
@@ -737,6 +739,8 @@ def leftovers(store, job_id, owed, *, facts_of=None, integration_of=None):
         allocation = allocation_of(store, attempt_id)
         if allocation is not None and allocation["allocation_state"] != "released":
             holds.append("capacity")
+        if assigned_of is not None and axes is not None and axes.get("assignment") and assigned_of(axes["assignment"]):
+            holds.append("assignment")
         owner = root_of_allocation(store, attempt_id) if stage.get("kind") == "integration" else None
         held = None if integration_of is None else integration_of(
             attempt_id, None if owner is None else owner["orchestration_id"])
@@ -783,7 +787,7 @@ def leftovers(store, job_id, owed, *, facts_of=None, integration_of=None):
     return found
 
 
-def reported(record, targets, entries, *, observed_of, now, store, facts_of=None, integration_of=None):
+def reported(record, targets, entries, *, observed_of, now, store, facts_of=None, integration_of=None, assigned_of=None):
     """The additive `cancellation` member of one Job's status, or None.
 
     THE TRIGGER IS THE COMMITTED REQUEST INSTANT. Elapsed time is measured
@@ -831,7 +835,8 @@ def reported(record, targets, entries, *, observed_of, now, store, facts_of=None
             orders=[{"effect": one["effect"],
                      "operation_id": one["operation_id"],
                      "recorded_at": one["recorded_at"]} for one in orders]))
-    left = leftovers(store, record["job_id"], owed, facts_of=facts_of, integration_of=integration_of)
+    left = leftovers(store, record["job_id"], owed, facts_of=facts_of, integration_of=integration_of,
+                     assigned_of=assigned_of)
     tried = tried_of(store, record["job_id"])
     # 06A (H2): THE FINAL CHECK, from current facts on every read: the cleanup
     # is done only when nothing is left; otherwise, once every target has

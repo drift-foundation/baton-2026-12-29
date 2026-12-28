@@ -584,6 +584,80 @@ class OneRequestCannotStopTheManager(ServingCase):
         self.assertEqual({job: row["state"] for job, row in held.requests.items()},
                          {fixture_job_id("job-fault-one"): "refused", fixture_job_id("job-fault-two"): "created"})
 
+    def test_0GC_a_sweep_that_faults_is_logged_and_the_manager_keeps_serving(self):
+        """0GC (Drift 2026-12-27): one exception out of a sweep ended the manager. Now it is logged with its
+        traceback, the loop rests one interval and serves on: a creation asked after it is answered."""
+        import contextlib
+
+        self.pool()
+        genuine, calls, seen = job_manager.serve, [], {}
+
+        def faulting(*operands, **named):
+            calls.append(True)
+            if len(calls) == 1:
+                raise RuntimeError("one sweep broke")
+            return genuine(*operands, **named)
+
+        def operator():
+            seen["next"] = self.command("after-fault", "The task after a faulted sweep.")
+
+        log = io.StringIO()
+        with mock.patch.object(job_manager, "serve", faulting), contextlib.redirect_stderr(log):
+            self.serve(operator)
+        self.assertEqual(seen["next"].code, 0, seen["next"].err)
+        self.assertIn("serving: a sweep faulted (RuntimeError); the manager keeps serving", log.getvalue())
+        self.assertIn("RuntimeError: one sweep broke", log.getvalue())
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertEqual(sorted(self.recorded().jobs), [fixture_job_id("job-after-fault")])
+
+    def test_0GC_a_sweep_that_always_faults_still_answers_the_instances_requests(self):
+        """0GC round 2: a REPEATING sweep fault never starves the instance's requests: each faulted pass answers them
+        before it rests, so a creation asked meanwhile is answered."""
+        import contextlib
+
+        self.pool()
+        seen = {}
+
+        def faulting(*_operands, **_named):
+            raise RuntimeError("every sweep breaks")
+
+        def operator():
+            seen["next"] = self.command("while-faulting", "The task asked while every sweep faults.")
+
+        log = io.StringIO()
+        with mock.patch.object(job_manager, "serve", faulting), contextlib.redirect_stderr(log):
+            self.serve(operator)
+        self.assertEqual(seen["next"].code, 0, seen["next"].err)
+        self.assertIn("serving: a sweep faulted (RuntimeError)", log.getvalue())
+        self.assertEqual(sorted(self.recorded().jobs), [fixture_job_id("job-while-faulting")])
+
+    def test_0GC_an_adoption_whose_composition_faults_is_composed_again(self):
+        """0GC round 2: the composition that adopts a created Job faulting is logged and composed again at the
+        loop's top, as a restart would compose; the manager keeps serving and the next creation is answered."""
+        import contextlib
+
+        self.pool()
+        genuine, calls, seen = job_manager._operations_from, [], {}
+
+        def faulting(*operands, **named):
+            calls.append(True)
+            if len(calls) == 2:
+                raise RuntimeError("one composition broke")
+            return genuine(*operands, **named)
+
+        def operator():
+            seen["first"] = self.command("adopted-one", "The task whose adoption faults.")
+            seen["next"] = self.command("adopted-two", "The task after it.")
+
+        log = io.StringIO()
+        with mock.patch.object(job_manager, "_operations_from", faulting), contextlib.redirect_stderr(log):
+            self.serve(operator)
+        self.assertEqual((seen["first"].code, seen["next"].code), (0, 0), seen["next"].err)
+        self.assertIn("serving: adopting a created Job faulted (RuntimeError)", log.getvalue())
+        self.assertGreaterEqual(len(calls), 4)
+        self.assertEqual(sorted(self.recorded().jobs),
+                         sorted([fixture_job_id("job-adopted-one"), fixture_job_id("job-adopted-two")]))
+
 
 class TheDelayedPath(ServingCase):
     """Contract cases 5, 6, 13 and 14: the manager has not answered yet."""
@@ -651,7 +725,9 @@ class TheDelayedPath(ServingCase):
         self.assertEqual(self.command("crash-one", "The interrupted task.", "--no-wait").code, 0)
         guard.release()
 
-        class Died(Exception):
+        # 0GC: A DEATH, NOT AN EXCEPTION: the serving loop outlives every
+        # exception, and a process that dies raises nothing it could catch.
+        class Died(BaseException):
             pass
 
         def dying(*arguments, **named):

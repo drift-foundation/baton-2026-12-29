@@ -46,7 +46,7 @@ __all__ = ["CORRECT_KIND", "CORRECTION_DISPOSITION", "EXCLUSION_ENDING",
            "OPEN_KIND", "END_KIND", "RESTART_KIND",
            "advance_correction", "attempting", "correction_operation_id", "discard_resumed",
            "end_episode", "episode_by_offer", "episode_of", "episodes_of",
-           "identities", "live_of", "open_next", "open_first", "ReleasePending",
+           "identities", "live_of", "open_next", "open_first", "ReleasePending", "advance", "requeue_unstarted",
            "restart_abandoned_correction", "restart_operation_id"]
 
 OPEN_KIND = "episode.open"
@@ -244,25 +244,8 @@ def open_next(store, stage_id, ended):
     signature = job_signature(OPEN_KIND, operands)
 
     def act(connection):
-        # W383215: NO REPLACEMENT FOR A CANCELLED JOB, decided under the
-        # write lock from the stage's own row.
-        from . import cancellation
-        owner = connection.execute(
-            "SELECT job_id FROM stages WHERE stage_id = ?",
-            (stage_id,)).fetchone()
         opened_at = store._now()
-        if owner is not None:
-            from . import manual
-            if manual.execution_gate(connection, owner["job_id"], opened_at) is not None:
-                raise ContractRefusal("refused", "precondition", "a MANUAL selection authorizes one episode")
-            # W383217: AND NO REPLACEMENT AFTER THE DEADLINE OR UNDER
-            # UNCERTAIN TIMING, by the same guard, under the same lock.
-            from . import job_control
-            job_control.refuse_closed(connection, owner["job_id"],
-                                      f"opening a replacement episode of "
-                                      f"stage {name_value(stage_id)}",
-                                      now=opened_at, stage_id=stage_id)
-        del cancellation
+        _may_open(connection, stage_id, opened_at)
         connection.execute(
             "INSERT INTO episodes (stage_id, episode, offer_id, attempt_id, "
             "opened_at, incarnation) VALUES (?, ?, ?, ?, ?, ?)",
@@ -276,6 +259,72 @@ def open_next(store, stage_id, ended):
 
     return store.transact(open_operation_id(stage_id, episode), OPEN_KIND,
                           signature, act)
+
+
+def _may_open(connection, stage_id, opened_at):
+    """Refuse, under the write lock, opening a successor episode of STAGE_ID at OPENED_AT: a MANUAL selection
+    authorizes one episode (W383215's cancellation fence is `refuse_closed`'s too), and W383217: no successor after
+    the deadline or under uncertain timing, by the same guard every write-side owner asks."""
+    owner = connection.execute("SELECT job_id FROM stages WHERE stage_id = ?", (stage_id,)).fetchone()
+    if owner is None:
+        return
+    from . import job_control, manual
+    if manual.execution_gate(connection, owner["job_id"], opened_at) is not None:
+        raise ContractRefusal("refused", "precondition", "a MANUAL selection authorizes one episode")
+    job_control.refuse_closed(connection, owner["job_id"], f"opening a replacement episode of stage {name_value(stage_id)}",
+                              now=opened_at, stage_id=stage_id)
+
+
+UNSTARTED_KIND = "episode.requeue-unstarted"
+UNSTARTED_ENDING = documents.UNSTARTED_ENDINGS[0]
+
+
+def requeue_unstarted(store, *, stage_id, attempt_id, evidence):
+    """0H7 (Drift 2026-12-27): end the live episode of STAGE_ID whose attempt NEVER STARTED and whose pre-launch
+    custody the owner settled, and open its successor in the SAME act, so the phase is queued again on the line's
+    frozen checkpoint with a new attempt id. Nothing ran: no round is advanced (the ending is not a correction) and
+    nothing is counted (`documents.UNSTARTED_ENDINGS`). EVIDENCE is the authorization its caller proved from the
+    owners' records (`owner_settlement.requeue_unstarted`) and is recorded in the act's signature. Guarded under the
+    write lock like `open_next` (`_may_open`) and by the episode's own liveness; idempotent by the attempt, so a
+    replay answers the committed result."""
+    boundaries.identity(attempt_id, "a runtime attempt id")
+    operation_id = UNSTARTED_KIND + ":" + attempt_id
+    operands = {"stage_id": stage_id, "attempt_id": attempt_id, "state": UNSTARTED_ENDING, "evidence": evidence}
+    signature = job_signature(UNSTARTED_KIND, operands)
+    found, recorded = store.replay(operation_id, signature, kind=UNSTARTED_KIND)
+    if found:
+        return recorded
+
+    def act(connection):
+        now = store._now()
+        live = live_of(store, stage_id)
+        if live is None or live["attempt_id"] != attempt_id:
+            raise ContractRefusal("refused", "precondition", f"stage {name_value(stage_id)} is not live on attempt "
+                                  f"{name_value(attempt_id)}; a never-started settlement requeues its own episode only")
+        _may_open(connection, stage_id, now)
+        opened = advance(connection, store, stage_id=stage_id, episode=live["episode"], ending=UNSTARTED_ENDING, now=now)
+        return {"stage_id": stage_id, "ended": {"episode": live["episode"], "attempt_id": attempt_id, "ended_state": UNSTARTED_ENDING},
+                "opened": opened, "evidence": evidence, "recorded_at": now}
+
+    return store.transact(operation_id, UNSTARTED_KIND, signature, act)
+
+
+def advance(connection, store, *, stage_id, episode, ending, now):
+    """THE one transition of a stage's live EPISODE to its successor inside its caller's transaction: the live
+    episode ends ENDING (its `ended_revision` the successor's number) and the successor opens with its derived
+    identities (`identities`). Refuses when that episode is not live inside this transaction. Answers the opened
+    `{episode, offer_id, attempt_id}`. Its callers decide whether the transition is authorized (owner Start,
+    design approval, 0H7's never-started requeue)."""
+    number = episode + 1
+    offer_id, attempt_id = identities(store.authority_uuid, stage_id, number)
+    if connection.execute("UPDATE episodes SET ended_state = ?, ended_revision = ?, ended_at = ? "
+                          "WHERE stage_id = ? AND episode = ? AND ended_state IS NULL",
+                          (ending, number, now, stage_id, episode)).rowcount != 1:
+        raise ContractRefusal("refused", "precondition", f"episode {episode} of stage {name_value(stage_id)} is not live; "
+                              f"only a live episode is advanced")
+    connection.execute("INSERT INTO episodes (stage_id, episode, offer_id, attempt_id, opened_at, incarnation) "
+                       "VALUES (?, ?, ?, ?, ?, ?)", (stage_id, number, offer_id, attempt_id, now, store.incarnation))
+    return {"episode": number, "offer_id": offer_id, "attempt_id": attempt_id}
 
 
 RESUME_DISCARD_KIND = "episode.resume-discarded"
@@ -322,6 +371,12 @@ def discard_resumed(store, custody, *, stage_id, attempt_id):
     found, recorded = store.replay(operation_id, signature, kind=RESUME_DISCARD_KIND)
     if found:
         return recorded
+    # 0H7 (review r4 C-c): an owner Start that ended this episode settled its ending in the same act
+    # (`ending.superseded_holds`): the discard is finished, and its replay answers that ended episode.
+    from . import ending
+    ended = next((one for one in episodes_of(store, stage_id) if one["attempt_id"] == attempt_id), None)
+    if ended is not None and ended["ended_state"] is not None and (stage_id, ended["episode"]) in ending.superseded_holds(store):
+        return ended
     generation = assignment_of(custody, attempt_id)["generation"]
     if review_cycles.abandoned_correction_of(custody, attempt_id=attempt_id, generation=generation) is None \
             and intake.unstarted_settlement_of(custody, attempt_id=attempt_id) is None \

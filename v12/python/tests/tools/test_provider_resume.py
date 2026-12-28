@@ -47,7 +47,6 @@ from tests.manager import provider_fixtures, codex_fixtures
 from tests.manager.disk_roots import disk_backed_root
 from tests.tools import test_provider_selection as selection
 from tests.tools import test_stage_execution as composed
-from tests.tools import test_owner_phase_start as owner
 from tests.tools import test_design_approval as design
 
 SESSION = "11111111-2222-4333-8444-555555555555"
@@ -2662,6 +2661,10 @@ class FrozenPreparationStaysFresh(ClaudeResumeCase):
         settled = session_continuity.settled_of(held.control, second)
         self.assertEqual((settled["outcome"], settled["reason"]),
                          ("fresh", "no resume decision (started before Job 05K or under a provider context)"))
+
+
+# 0H7 (review r3): imported here, after `ClaudeScript`, which `test_owner_phase_start` imports back.
+from tests.tools import test_owner_phase_start as owner
 
 
 class OwnerContinueRunsFresh(ClaudeScript, owner.OwnerPhaseStart, selection.SelectedHandoffCase):

@@ -10,6 +10,7 @@ from ..contracts import ContractRefusal, digest
 from ..worker_manager import boundaries
 from . import episodes, job_control, main_thread, submission
 from .store import job_signature
+from ..command_line import given_start_words  # 0H7 (review r3): the one spelling, shared with the status model
 
 KIND = 'owner.start-phase'
 INTENT = KIND + '.intent'
@@ -67,21 +68,6 @@ def start_words(stages, job_id, kind, selector, *, body, provider=None, fresh_se
                              candidate="<candidate.json>" if reviewing and takes["candidate"] else None,
                              verification="<verification.json>" if reviewing else None,
                              provider=provider, fresh_session=fresh_session)
-
-
-def given_start_words(job_id, kind, selector, *, request, body=None, candidate=None, verification=None, evidence=(),
-                      provider=None, fresh_session=False):
-    """THE ONE spelling of an owner Start's words from its operands (`start_words`' template, and 0CC: the operator's
-    own Start again with `--candidate <candidate.json>`, the FILE form, when it was given inline JSON). Each option
-    value is spelled by the one rule (`command_line.option`), so `--body=-check` stays a body."""
-    from ..command_line import option
-    given = [("--instance", selector), ("--phase", kind), ("--request-id", request), ("--candidate", candidate),
-             ("--verification", verification), *(("--evidence", one) for one in evidence), ("--body", body),
-             ("--provider", provider)]
-    words = ["run", "start-phase", job_id]
-    for flag, value in given:
-        words += option(flag, value) if value is not None else []
-    return words + (["--fresh-session"] if fresh_session else [])
 
 
 def selections(store, job_id):
@@ -352,6 +338,19 @@ def admit(store, custody, authority, selection):
         adoption = dict(custody=retained, checkpoint_id=checkpoint['checkpoint_id'],
             verification=manual_direction.verification(selection['candidate'], selection['evidence'], actor=selection['actor']))
 
+    # 0H7 (review r4 C-c): a selected episode whose resume the Worker Manager abandoned (its records committed,
+    # `session_continuity.abandoned_of`) with its registered ending interrupted before the discard: this Start's own
+    # receipt settles that ending, in the act that ends the episode `owner-started` (`ending.superseded_holds`), so
+    # it is no longer owed, its discard replays as settled and archive is not held by it.
+    from . import ending
+    from ..worker_manager import session_continuity
+    discarded = {stage_id: dict(episode=prior['episode'], attempt_id=prior['attempt_id'],
+                                intent=ending.intent_operation_id(stage_id, prior['episode']))
+                 for stage_id, prior in selection['prior'].items()
+                 if session_continuity.abandoned_of(custody, prior['attempt_id']) is not None
+                 and ending.intent_of(store, stage_id, prior['episode']) is not None
+                 and ending.settlement_of(store, stage_id, prior['episode']) is None}
+
     def advance(connection):
         from . import start_withdrawal
         start_withdrawal.require_active(store, selection)
@@ -385,14 +384,10 @@ def admit(store, custody, authority, selection):
             episodes._unheld(store, current, 'selected')
         opened = {}
         for stage_id, prior in selection['prior'].items():
-            number = prior['episode'] + 1
-            offer, attempt = episodes.identities(store.authority_uuid, stage_id, number)
-            connection.execute('UPDATE episodes SET ended_state=?,ended_revision=?,ended_at=? WHERE stage_id=? AND episode=? AND ended_state IS NULL',
-                               (ENDING, number, now, stage_id, prior['episode']))
-            connection.execute('INSERT INTO episodes(stage_id,episode,offer_id,attempt_id,opened_at,incarnation) VALUES(?,?,?,?,?,?)',
-                               (stage_id, number, offer, attempt, now, store.incarnation))
-            opened[stage_id] = dict(episode=number, attempt_id=attempt, offer_id=offer)
+            opened[stage_id] = episodes.advance(connection, store, stage_id=stage_id, episode=prior['episode'], ending=ENDING, now=now)
         result = dict(selection, opened=opened, admitted_at=now)
+        if discarded:
+            result['settled_endings'] = discarded
         if recovered is not None:
             result['recovery_input'] = recovered
         if adoption is not None:

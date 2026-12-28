@@ -522,8 +522,11 @@ class Routing(IntakeCase):
         gate = stack.PublisherGate()
         self.addCleanup(gate.close)
         self.assertEqual(gate.marks([], mail=marks[1]), (0, (("mail", None, marks[1]),)))
-        with mock.patch.object(gate, "marks", side_effect=lambda paths, mail=None: mail):
-            self.assertEqual(stack._gate_marks(gate, settings), marks[1], "every publisher cycle marks the mailbox")
+        # 0G2: the cycle's marks also carry the settings mark, so the mailbox is asserted where it is handed over.
+        handed = []
+        with mock.patch.object(gate, "marks", side_effect=lambda paths, mail=None: handed.append(mail)):
+            stack._gate_marks(gate, settings)
+        self.assertEqual(handed, [marks[1]], "every publisher cycle marks the mailbox")
 
     def test_an_unreadable_mailbox_or_job_snapshot_shows_no_count_anywhere(self):
         """Review r3 EDGEs: when the mailbox (a configuration refusal) or the Jobs (Authority unavailable) cannot be

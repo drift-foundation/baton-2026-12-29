@@ -3035,6 +3035,56 @@ class TheArithmeticIsConservative(LedgerCase):
         self.assertEqual(held["temp_space"]["reservations"][0]["attempt_id"], a["attempt_id"])
         self.assertEqual(scheduler.temp_space_wait(self.jobs, b, None), None)
 
+    def test_0G2_every_print_decides_temp_space_on_the_free_disk_then(self):
+        """0G2 (review r3 #8, owner 2026-12-27): free disk is host state no store records. A status document read
+        on one free reading and printed on another shows the printing instant's free bytes, verdict and `--bytes`
+        remedy (`projection.temp_space_now`), exactly what a full read on that reading shows: with a 20-unit
+        setting, 4 -> 24 units turns the DECISION into QUEUED, 24 -> 2 and 4 -> 2 into a DECISION naming 2 units
+        free and `--bytes` of 2 units. Nothing is walked again: the read's measurements are reused."""
+        from baton_v12.job_manager import projection, reading
+        from baton_v12.worker_manager import ControlStore
+        from tests.job_manager.fixtures import NOW, UUID
+        from tools import job_observation
+        unit = self.temp_space.MIN_BYTES
+        self.setting[0] = (20 * unit, worker_temp.COMMAND)
+        self.stage("a")
+        b = self.stage("b")
+        control = os.path.join(self.storage, "control.sqlite3")
+        ControlStore.open(control, incarnation="manager-1", clock=lambda: NOW).close()
+        observing = lambda jobs, held: types.SimpleNamespace(observe_exchange=lambda *a, **k: None, temp_space=self.policy)
+
+        def read(units):
+            with self.free(units * unit):
+                return reading.read_status(self.path, authority_uuid=UUID, incarnation="reader", clock=lambda: NOW,
+                                           control_store=control, observation_factory=observing)
+
+        def stage_of(document):
+            (stage,) = [one for one in document["jobs"] if one["job_id"] == b["job_id"]][0]["stages"]
+            return stage
+
+        def temp(stage):
+            return {name: stage.get(name) for name in ("capacity_wait", "admission_impossible")}
+
+        for was, now in ((4, 24), (24, 2), (4, 2)):
+            with self.subTest(was=was, now=now):
+                document = read(was)
+                with self.free(now * unit), mock.patch.object(self.temp_space, "attempt_usage",
+                                                              side_effect=AssertionError("walked again")):
+                    printed = stage_of(projection.temp_space_now(document))
+                self.assertEqual(temp(printed), temp(stage_of(read(now))), "exactly a full read on that reading")
+                if now >= 20:
+                    self.assertEqual(temp(printed), {"capacity_wait": None, "admission_impossible": None})
+                    continue
+                decision = printed["admission_impossible"]
+                self.assertEqual((decision["state"], decision["temp_space"]["free"]), ("DECISION", now * unit))
+                self.assertEqual(decision["fixes"], [f"{worker_temp.COMMAND} {now * unit}"])
+                facts = "\n".join(job_observation._stage_line(printed, NOW)["facts"])
+                self.assertIn(f"{now * unit} bytes are free", facts)
+                self.assertIn(f"{worker_temp.COMMAND} {now * unit}", facts)
+        # Near miss: a document with no measured stage is printed as it was read.
+        untouched = {"jobs": [{"stages": [{"capacity_wait": None}]}]}
+        self.assertEqual(projection.temp_space_now(untouched), {"jobs": [{"stages": [{"capacity_wait": None}]}]})
+
     def test_bytes_linked_from_outside_a_scratch_are_not_reclaimable(self):
         """05S (review r5 finding 6). An ended attempt's scratch holds its own
         bytes and a hard link to a file that also has a name OUTSIDE the

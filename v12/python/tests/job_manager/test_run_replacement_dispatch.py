@@ -2845,3 +2845,78 @@ class CancelledCorrectionRoundAfterAnOlderRuntime(TestCase):
         self.assertFalse(scheduler.settlement_pending(held['jobs'], correction))
         self.assertEqual(scheduler.allocation_of(held['jobs'], correction)['allocation_state'], 'released')
         self.revised_and_replaced(case, held, first)
+
+
+class CancelledRunWhoseEndingNeverEndedItsAssignment(TestCase):
+    """0GC / 0GE (Drift 2026-12-27, 03A): the implementation's ending was refused before it ended its Authority
+    assignment (the Authority refused its request as addressed to its own author), the owner cancelled the Run and
+    its cancellation completed -- and the live assignment held the Run for ever: `job revise` and `job replace-run`
+    refused, and `run settle-attempt` reported its cleanup done. Now the refusal names that attempt's settle-attempt,
+    whose cancelled-Run cleanup ends the exact assignment, after which the installed `job revise` and `job
+    replace-run` succeed. Real owners and commands; SIMULATED: the provider and engine (the fixture's) and the
+    Authority's refusal of the implementation's ending (raised where `review_driver.end_implementation` runs)."""
+
+    composing = CancelledCorrectionRoundAfterAnOlderRuntime.composing
+    settle = CancelledCorrectionRoundAfterAnOlderRuntime.settle
+
+    def test_settle_attempt_ends_the_assignment_then_revise_and_replace_run_succeed(self):
+        from baton_v12.authority import Refusal as AuthorityRefusal
+        from baton_v12.exits import exits_of
+        from baton_v12.job_manager import cancellation, review_driver, scheduler
+        from tests.tools.test_parked_work_nomination import JoinedNomination
+        from tools import replace_run
+        case = JoinedNomination('runTest')
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        held = case.deployment()
+        case.capture_pair()
+        first = case.start()
+        case.adopted(held)
+        old = case.driven(held, case.job)
+
+        def refused(*_operands, **_named):
+            raise AuthorityRefusal('SIMULATED: a request is not addressed to its own author')
+        with mock.patch.object(review_driver, 'end_implementation', refused):
+            self.assertEqual(case.turn(held, 'implementation', old['attempt_id'], case.job), 0)
+            case.ticked(held, rounds=3)
+            authority = held['composed'].authority
+            self.assertIsNotNone(authority.assignment_of(first['work_id']), 'the reproduction: its ending never ended it')
+        # Drift's order: the manager stopped on that refusal at every start, so the owner's cancel was never carried
+        # out by a serving pass; the container was removed (the engine's name filter now answers no container, as
+        # `test_owner_phase_start.stopped_field` honours it), then `run settle-attempt` ran the cancellation cleanup.
+        real_engine = type(case.engine).__call__
+
+        def filtered(engine, argv, **kwargs):
+            if argv[1] == 'ps' and any(str(word).startswith('name=') for word in argv):
+                return engine.answer(stdout='')
+            return real_engine(engine, argv, **kwargs)
+        self.enterContext(mock.patch.object(type(case.engine), '__call__', filtered))
+        cancellation.request(held['jobs'], job_id=case.job, reason='Owner cancels the stuck Run')
+        display = authority.work_display_id(first['work_id'])
+        # The installed status counts the live assignment among the cancellation's leftovers (its Authority snapshot
+        # is read before the status), so the cleanup is never shown complete while the Authority holds it.
+        from tools import instance, job_status
+        found = job_status.read(instance.settings(instance.read(case.selector)))
+        [run] = [one for one in found['jobs'] if one['job_id'] == case.job]
+        self.assertNotEqual(run['cancellation']['shutdown'], 'complete')
+        self.assertIn('assignment', [hold for one in run['cancellation']['cleanup']['leftovers'] for hold in one['holds']])
+        # The refusal both commands share names the attempt's settle-attempt (its working exit), as data.
+        with self.assertRaises(ContractRefusal) as caught:
+            replace_run.require_ended(held['jobs'], held['control'], authority, work_id=first['work_id'], run=case.job,
+                                      display=display, instance=case.selector)
+        settles = [one for one in exits_of(caught.exception) if one['command'] and 'settle-attempt' in one['command']]
+        self.assertTrue(settles, str(caught.exception))
+        [settle] = settles
+        self.assertEqual(settle['command'][1:8], ['run', 'settle-attempt', case.job, '--phase', 'implementation',
+                                                  '--attempt', old['attempt_id']])
+        code, out, err = self.settle(case, old['attempt_id'], settle['command'][settle['command'].index('--request-id') + 1])
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('"cancelled_cleanup": "done"', out)
+        # The fix: the cancelled-Run settlement ended the exact assignment (before it, Drift's stayed live for ever).
+        self.assertIsNone(authority.assignment_of(first['work_id']))
+        self.assertNotIn(scheduler.ASSIGNMENT_HOLD, [one['kind'] for one in scheduler.replacement_barrier(
+            held['jobs'], authority, held['control'], dict(work_id=first['work_id'], predecessor=case.job, job_id=case.job))['holds']])
+        # The manager serves again (Drift's restart), its ending still refused, and settles the rest of the cancel.
+        with mock.patch.object(review_driver, 'end_implementation', refused):
+            case.ticked(held, rounds=4)
+        revised_and_replaced(self, case, held, first, 'Revised after the stuck Run')

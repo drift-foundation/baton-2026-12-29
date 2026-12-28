@@ -182,7 +182,8 @@ def requested(root):
 
 
 def read_started(document):
-    """0C6: the wall instant (ns) the full read behind a published document started; re-renders keep it."""
+    """0C6: the wall instant (ns) as of which a published document is the stores' -- the start of the full read behind
+    it, or (0G2) the later instant before which a re-render found every mark unchanged (`PublisherGate.render`)."""
     found = document.get(READ_STARTED) if isinstance(document, dict) else None
     return found if type(found) is int else None
 
@@ -191,8 +192,9 @@ READ_STARTED = "read_started_ns"
 
 
 def answered(request, started):
-    """0C6: THE rule for a fresh-read request (wall ns): answered by a read that STARTED at or after it (`started`,
-    `read_started`); no request is answered, and a read with no known start answers none."""
+    """0C6: THE rule for a fresh-read request (wall ns): answered by a document current at or after it (`started`,
+    `read_started`): a full read that STARTED then, or (0G2) a re-render whose marks, read then, were all unchanged;
+    no request is answered, and a document with no known instant answers none."""
     return request is None or (started is not None and started >= request)
 
 
@@ -1498,9 +1500,10 @@ def _print_mail(member, stream):
 
 def fresh_publication(root, *, timeout=FRESH_READ_SECONDS, clock=time.monotonic, sleep=time.sleep, poll=0.1):
     """0C6 (owner 2026-12-25, ONE READER PER INSTANCE): leave a fresh-read request and wait until the publisher
-    publishes a document whose full read STARTED after it (`read_started`) -- every input and every clock-judged fact
+    publishes a document current after it (`read_started`, `answered`) -- every input and every clock-judged fact
     as of then -- answering True; False when none came within `timeout` or the publisher stopped. Requests that
-    arrive together are answered by one read (`Publisher.pending`). Reads nothing but the published file, and only
+    arrive together are answered by one publication (`Publisher.pending`); 0G2: on stores unchanged since the cached
+    read that publication is a re-render, a real change is a full read. Reads nothing but the published file, and only
     when it changed."""
     place = requests_path(root)
     instant = time.time_ns()
@@ -1535,7 +1538,8 @@ def fresh_publication(root, *, timeout=FRESH_READ_SECONDS, clock=time.monotonic,
 def status(root, *, stream=sys.stdout, environ=None, now=None, reader=None, as_json=False, project=None, archive="visible", retired=None,
            for_us=False, fresh_seconds=FRESH_READ_SECONDS):
     # 0C6 (owner 2026-12-25): while a publisher may run and has published, `status` and `--json` print the first
-    # publication whose read started after this call (`fresh_publication`) -- exact, and N callers cost one read; with
+    # publication current after this call (`fresh_publication`) -- exact, and N callers cost one read (0G2: none
+    # while every store mark is unchanged -- 0GW: a live runtime's files and rows among them: a re-render answers); with
     # no publisher, nothing published yet, or no answer in time (said on one line), this call reads the stores itself.
     if reader is not None and publisher_may_run(root) and snapshot_path(root).exists():
         if fresh_publication(root, timeout=fresh_seconds):
@@ -1552,6 +1556,13 @@ def status(root, *, stream=sys.stdout, environ=None, now=None, reader=None, as_j
                          "observed_age_seconds": 0.0, "published_age_seconds": 0.0}
         answer["jobs"] = _jobs(snapshot_read)
         answer["runtime"] = runtime_boundary(root, now=now, held=snapshot_read)
+    elif snapshot_read.get("document") is not None:
+        # 0G2 (review r3 #8, owner 2026-12-27): a published document's temp space is decided again on the free disk
+        # NOW (a statvfs per measured stage), so its free bytes, verdict, `--bytes` remedy and its Runs' Job rows
+        # are never the read's -- for the text and `--json` alike (`job_status.temp_space_now`, the one place).
+        from tools import job_status
+        job_status.temp_space_now(snapshot_read["document"], os.environ if environ is None else environ)
+        answer["jobs"] = _jobs(snapshot_read)
     if project is not None:
         from baton_v12.job_manager import project_views
         try:
@@ -1649,7 +1660,7 @@ def _until_change(root, taken, environ, stream):
 # finalized after quiescence, retained custody, provider-home evidence).
 FULL_READ_SECONDS = 300.0
 # The execution-runtime axis values no live process can advance: anything else
-# is a runtime whose exchange files move without a store write.
+# is a runtime whose exchange and log files move without a store write.
 QUIET_RUNTIMES = ("not-started", "quiescent", "destroyed")
 
 
@@ -1666,24 +1677,35 @@ class PublisherGate:
     control, Authority and, when configured, integration), each answering
     `PRAGMA data_version`, which moves whenever ANOTHER connection commits
     to that database -- and only then, so an idle store keeps it still; the
-    Job store answering its facts mark instead (0E3, `marks`). It
+    Job store and (0GW) the control store answering their facts mark instead
+    (`records.FACTS_KEY`, `marks`), which the trusted-clock advance and an
+    attempt's liveness heartbeat do not move. It
     compares only within one connection, so the connections are held for the
     gate's life; a store file REPLACED under the same path (a different
     device or inode) is reopened, and every (re)open bumps a generation in
     the mark so a fresh connection's counter can never equal a stale one.
     An unreadable store answers no mark: the full read runs.
 
+    0GW (owner 2026-12-27, supersedes 0G2's engine answer): A LIVE ATTEMPT IS
+    ONE MORE MARK, NEVER A READ. While an attempt's runtime axis is not quiet
+    (`QUIET_RUNTIMES`), what it can change without a store write is its files:
+    their mark (`attempts.live_files_mark`: its exchange, its log room's shape)
+    is one more `("files", None, mark)`; and its liveness heartbeat (activity
+    bytes and their instant, a control-store row the facts mark ignores) is
+    re-read at every re-render (`render`), its age computed by every view from
+    the document's instant like any other.
+
     WHEN THE FULL READ IS SKIPPED. Every mark equals the one read just before
-    the last full read, no attempt's runtime is live (`QUIET_RUNTIMES`), and
-    that full read is younger than `FULL_READ_SECONDS`.
+    the last full read, and that full read is younger than `FULL_READ_SECONDS`.
 
     WHAT THE SKIP STILL REFRESHES (`render`): every value the read derives
-    from the clock -- the document's observation instants, each live Job's
+    from the clock (`projection.at_instant`) -- the document's observation instants, each live Job's
     control evaluation (deadlines, elapsed time, timing) and each MANUAL
     Job's wall budget (0E3) re-read from the Job store's durable rows at the
     new instant, an unsettled cancellation's
     elapsed shutdown time, and every attempt token's `expired` (judged, or
-    the clock at or past `expires_at`). The archive is not touched.
+    the clock at or past `expires_at`) -- and (0GW) each live attempt's
+    activity. The archive is not touched.
     """
 
     def __init__(self, *, clock=_utc_now, monotonic=time.monotonic,
@@ -1692,7 +1714,7 @@ class PublisherGate:
         self._full_read_seconds = full_read_seconds
         self._held = {}
         self._generation = 0
-        self._jobs = None
+        self._jobs = self._control = None
         self._cached = None
         self._runtimes = None
         self.full_reads = 0
@@ -1702,9 +1724,10 @@ class PublisherGate:
         for _identity, connection in self._held.values():
             connection.close()
         self._held = {}
-        if self._jobs is not None:
-            self._jobs[1].close()
-            self._jobs = None
+        for one in (self._jobs, self._control):
+            if one is not None:
+                one[1].close()
+        self._jobs = self._control = None
 
     def _connection(self, path):
         import sqlite3
@@ -1725,21 +1748,22 @@ class PublisherGate:
     def marks(self, paths, mail=None):
         """Every store's `(name, path, mark)` plus the open generation, or None; 092 M4: with `mail`, the
         mailbox's mark (`mail_mark`) as one more `("mail", None, mark)`. A store's mark is its `data_version`;
-        0E3: the Job store's is its facts mark (`store.facts_in`, the one `projection_cache.store_watermark`
+        0E3: the Job store's is its facts mark (`records.facts_in`, the one `projection_cache.store_watermark`
         reads), which the idle scheduler's trusted-clock advance does not move -- `render` re-reads that
-        watermark through each control report."""
+        watermark through each control report; 0GW: and the control store's, which an attempt's liveness
+        heartbeat does not move -- `render` re-reads that row."""
         import sqlite3
-        from baton_v12.job_manager.store import facts_in
+        from baton_v12.records import facts_in
 
         def mark(name, path):
             connection = self._connection(path)
-            if name != "jobs":
+            if name not in ("jobs", "control", "authority"):
                 # `fetchall`, never `fetchone`: an unfinished statement would keep
                 # a read transaction (and its snapshot) open on the held connection.
                 return connection.execute("PRAGMA data_version").fetchall()[0][0]
             facts = facts_in(connection)
             if facts is None:
-                raise sqlite3.OperationalError("the Job store's facts mark is unreadable")
+                raise sqlite3.OperationalError("the %s store's facts mark is unreadable" % name)
             return facts
         try:
             found = tuple((name, path, mark(name, path)) for name, path in paths)
@@ -1749,8 +1773,9 @@ class PublisherGate:
         return (self._generation, found + ((("mail", None, mail),) if mail is not None else ()))
 
     def _live(self, control, marks):
-        """Whether any attempt's runtime is live, asked once per control-store version (0E3: the runtime axis
-        moves only by a control-store commit, so an unchanged store is not scanned again every cycle)."""
+        """The attempts whose runtime is live (not in `QUIET_RUNTIMES`), asked once per control-store mark (0E3: the
+        runtime axis moves only by a control-store commit, so an unchanged store is not scanned again every cycle);
+        None when the store cannot say."""
         import sqlite3
         version = next((one for name, _path, one in marks[1] if name == "control"), None)
         key = (marks[0], version)
@@ -1758,25 +1783,46 @@ class PublisherGate:
             return self._runtimes[1]
         quiet = ", ".join("?" for _ in QUIET_RUNTIMES)
         try:
-            live = self._connection(control).execute(
-                "SELECT 1 FROM attempts WHERE execution_runtime NOT IN (%s) LIMIT 1" % quiet,
-                QUIET_RUNTIMES).fetchall() != []
+            live = tuple(row[0] for row in self._connection(control).execute(
+                "SELECT runtime_attempt_id FROM attempts WHERE execution_runtime NOT IN (%s) ORDER BY runtime_attempt_id"
+                % quiet, QUIET_RUNTIMES).fetchall())
         except (OSError, sqlite3.Error):
-            return True
+            return None
         self._runtimes = (key, live)
         return live
 
+    def live_marked(self, marks, settings):
+        """0GW: `marks` plus, while an attempt's runtime is live, those attempts' files (`attempts.live_files_mark`)
+        as one more `("files", None, number)`; a store that cannot name its live attempts, or an attempt whose files
+        cannot be marked, answers a mark that never repeats, so every cycle reads."""
+        if marks is None:
+            return None
+        live = self._live(settings["BATON_V12_CONTROL_STORE"], marks)
+        if live == ():
+            return marks
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.worker_manager import attempts
+        found = None
+        if live is not None:
+            control = self._control_store(settings)
+            try:
+                found = [[one, attempts.live_files_mark(control, one)] for one in live]
+            except ContractRefusal:
+                found = None
+        if found is None or any(mark is None for _one, mark in found):
+            found = ["unmarked", time.monotonic_ns()]
+        return (marks[0], marks[1] + (("files", None, _mark_number(found)),))
+
     def current(self, marks, settings):
         """The cached document is still the stores' as far as a re-render can
-        tell: every mark equal and no live runtime (its exchange and activity
-        files move without a store write). 0E3: a MANUAL Job no longer forces a
+        tell: every mark equal. 0E3: a MANUAL Job no longer forces a
         read -- `render` recomputes its clock-derived wall budget, and a Run
         under manual takeover carries nothing clock-derived beyond its control.
+        0GW: nor does a live runtime: its files are a mark (`live_marked`) and its
+        heartbeat is re-read by `render`.
         No age bound: `reusable` and `Publisher` each add their own."""
         held = self._cached
-        if held is None or marks is None or marks != held["marks"]:
-            return False
-        return not self._live(settings["BATON_V12_CONTROL_STORE"], marks)
+        return held is not None and marks is not None and marks == held["marks"]
 
     def reusable(self, marks, settings):
         held = self._cached
@@ -1792,84 +1838,65 @@ class PublisherGate:
 
     def _job_store(self, settings):
         from baton_v12.job_manager import JobStore
-        path = settings["BATON_V12_JOB_STORE"]
-        held = os.stat(path)
-        identity = (held.st_dev, held.st_ino)
-        if self._jobs is None or self._jobs[0] != identity:
-            if self._jobs is not None:
-                self._jobs[1].close()
-            self._jobs = (identity, JobStore.open_readonly(
-                path, authority_uuid=settings["BATON_V12_AUTHORITY_UUID"],
-                incarnation="v12-stack-publisher", clock=self._clock))
+        self._jobs = self._opened(self._jobs, settings["BATON_V12_JOB_STORE"], lambda path: JobStore.open_readonly(
+            path, authority_uuid=settings["BATON_V12_AUTHORITY_UUID"], incarnation="v12-stack-publisher", clock=self._clock))
         return self._jobs[1]
 
-    def render(self, settings):
-        """The cached live document at THIS instant; the stores are not re-read."""
-        from baton_v12.job_manager import job_control, manual
+    def _control_store(self, settings):
+        """0GW: the publisher's read-only control store, held like its Job store (`_job_store`)."""
+        from baton_v12.worker_manager import ControlStore
+        self._control = self._opened(self._control, settings["BATON_V12_CONTROL_STORE"], lambda path: ControlStore.open_readonly(
+            path, incarnation="v12-stack-publisher", clock=self._clock))
+        return self._control[1]
+
+    @staticmethod
+    def _opened(held, path, opener):
+        """`(identity, store)` for `path`: `held` while its file is the same one, else reopened."""
+        found = os.stat(path)
+        identity = (found.st_dev, found.st_ino)
+        if held is None or held[0] != identity:
+            if held is not None:
+                held[1].close()
+            held = (identity, opener(path))
+        return held
+
+    def render(self, settings, current=None):
+        """The cached live document at THIS instant; the stores are not re-read. 0G2: `current` (wall ns, or None)
+        is the instant before which the caller read marks that `reusable` accepted: the document is then the stores'
+        as of it, so it is published as its `read_started` and answers every fresh-read request up to it."""
+        from baton_v12.job_manager import projection
+        from tools import job_status
         held = self._cached
         live, previous, now = held["live"], held["observed_at"], self._clock()
-        _restamp(live, previous, now)
+        if current is not None:
+            live[READ_STARTED] = max(current, read_started(live) or current)
         held["observed_at"] = now
-        store = self._job_store(settings)
-        for job in live.get("jobs") or ():
-            if isinstance(job, dict) and isinstance(job.get("job_id"), str):
-                if job.get("mode") == "MANUAL":
-                    # 0E3: a MANUAL Job's wall budget at this instant, as the read derives it (`manual.snapshot_in`).
-                    with store.read_snapshot():
-                        job["budget"] = manual.budget_in(store._connection, job["job_id"], now)
-                    for stage in job.get("stages") or ():      # each phase's execution cancellation (`manual_status`)
-                        if isinstance(stage, dict):
-                            _recount_cancellation(stage.get("execution_cancellation"), now)
-                    continue
-                job["control"] = job_control.report(store, job["job_id"], now=now)
-                _recount_cancellation(job.get("cancellation"), now)
-        _rejudge_tokens(live, now)
+        projection.at_instant(live, self._job_store(settings), previous, now)
+        self._reactivate(live, settings)
+        job_status.temp_space_now(live, settings)   # 0G2: free disk read now, never kept from the read
+        projection.resummarized(live)
         self.renders += 1
         return live
 
-
-def _restamp(value, previous, now):
-    """Every observation instant equal to the read's own becomes `now`."""
-    if isinstance(value, dict):
-        for key, one in value.items():
-            if key in ("observed_at", "jobs_observed_at") and previous is not None and one == previous:
-                value[key] = now
-            else:
-                _restamp(one, previous, now)
-    elif isinstance(value, list):
-        for one in value:
-            _restamp(one, previous, now)
-
-
-def _recount_cancellation(cancellation, now):
-    """`cancellation.reported`'s clock half: an unsettled shutdown's elapsed time."""
-    if not isinstance(cancellation, dict) or cancellation.get("shutdown") == "complete":
-        return
-    started, observed = _instant(cancellation.get("requested_at")), _instant(now)
-    if started is None or observed is None:
-        return
-    elapsed = int(observed - started)
-    if elapsed < 0:
-        cancellation.update(shutdown="unknown-time", elapsed_seconds=None)
-    else:
-        cancellation.update(elapsed_seconds=elapsed, shutdown="unresolved" if elapsed >= cancellation.get("shutdown_bound_seconds", 0) else "within-bound")
-
-
-def _rejudge_tokens(value, now):
-    """`tokens.token_of`'s clock half: expired when judged or when `now >= expires_at`."""
-    if isinstance(value, dict):
-        expired, expires, judged = value.get("expired"), value.get("expires_at"), value.get("expiry_judged_at")
-        if all(isinstance(one, dict) for one in (expired, expires, judged)) and expired.get("known") and expires.get("known"):
-            ends, observed = _instant(expires.get("value")), _instant(now)
-            if judged.get("value") is not None:
-                expired["value"] = True
-            elif ends is not None and observed is not None:
-                expired["value"] = observed >= ends
-        for one in value.values():
-            _rejudge_tokens(one, now)
-    elif isinstance(value, list):
-        for one in value:
-            _rejudge_tokens(one, now)
+    def _reactivate(self, live, settings):
+        """0GW: each live attempt's liveness heartbeat (`attempts.attempt_activity_of`: bytes observed and their
+        instant) read now, wherever the document carries that attempt's `activity` -- and the same two facts in its
+        diagnostic's `execution` (`failure_cause._activity_members`), one row for both; nothing else of it."""
+        from baton_v12.job_manager.projection import each_mapping
+        from baton_v12.worker_manager import attempts, failure_cause
+        if not self._runtimes or not self._runtimes[1]:
+            return
+        control = self._control_store(settings)
+        with control.snapshot():
+            found = {one: attempts.attempt_activity_of(control, one) for one in self._runtimes[1]}
+        for value in each_mapping(live):
+            held = value.get("activity")
+            if isinstance(held, dict) and found.get(held.get("attempt_id")) is not None:
+                value["activity"] = dict(found[held["attempt_id"]])
+            execution, named = value.get("execution"), value.get("attempt_id")
+            now = found.get(named) if isinstance(named, str) else None
+            if isinstance(execution, dict) and "activity_bytes" in execution and now is not None:
+                execution.update(failure_cause._activity_members(now["bytes_observed"], now["observed_at"]))
 
 
 def publish_once(root, settings, *, runner=subprocess.run, environ=None, gate=None):
@@ -1893,9 +1920,10 @@ def publish_once(root, settings, *, runner=subprocess.run, environ=None, gate=No
     if gate is not None:
         # 047c: READ BEFORE THE READ, so a commit landing during it moves the
         # live mark past this one and the next cycle reads again.
+        checked = time.time_ns()                # 0G2: BEFORE the marks, so the re-render answers requests up to it
         marks = _gate_marks(gate, settings)
-        if gate.reusable(marks, settings) and not _unanswered(root, gate):
-            job_archive.write_live(snapshot_path(root), gate.render(settings))
+        if gate.reusable(marks, settings):
+            job_archive.write_live(snapshot_path(root), gate.render(settings, current=checked))
             return True
     started = time.time_ns()                    # 0C6: BEFORE the read, so a request after it is not answered by it
     done = runner(command, cwd=str(DISTRIBUTION), env=child_environment(environ),
@@ -1924,11 +1952,6 @@ def _status_command(settings):
         "status",
         "--control", settings["BATON_V12_CONTROL_STORE"],
         "--observe", "tools.stage_execution:observing_factory"] + catalog_args)
-
-
-def _unanswered(root, gate):
-    """0C6: a fresh-read request newer than the read behind the cached document (`requested`, `read_started`)."""
-    return not answered(requested(root), read_started(gate._cached["live"]) if gate._cached is not None else None)
 
 
 def _land(root, done, gate, marks, started=None):
@@ -2176,8 +2199,8 @@ class Publisher:
       it starts, and its document lands carrying them.
     - WHILE IT RUNS the cached document is re-rendered (`PublisherGate.render`)
       ONLY when `PublisherGate.current` holds -- every store's mark still
-      equals the cached document's, no live runtime: the
-      backstop's case. A real change pending writes NOTHING, so the published
+      equals the cached document's (0GW: a live attempt's files among
+      them, `PublisherGate.live_marked`): the backstop's case. A real change pending writes NOTHING, so the published
       age honestly grows until the document that includes the change lands.
     - A CHANGE DURING A READ (marks now differ from those the read began at)
       starts another read as soon as it lands.
@@ -2191,6 +2214,14 @@ class Publisher:
       read is in flight or every document needs one (`eager`), the loop
       cycles at `PUBLISH_FLOOR_SECONDS`; a re-render is still written at
       most once per interval.
+    - 0G2 (supersedes 0C6's "a fresh-read request is never a re-render"): a
+      plain `status` request (`pending`) on stores whose every mark is
+      unchanged since the cached read and that read younger than the
+      backstop (`PublisherGate.reusable`), is answered at the next floor by a
+      re-render current as of the marks it just read -- no read, however many
+      callers poll. A real change or the backstop answers it with a full
+      read, as before. 0GW: a live runtime no longer forces a read: its files
+      are a mark and its heartbeat is re-read by every re-render.
     """
 
     def __init__(self, root, settings, *, environ=None, gate=None, start=None,
@@ -2215,32 +2246,41 @@ class Publisher:
                 or self.gate._monotonic() - self._read_at >= self.interval - 1e-9)
 
     def pending(self):
-        """0C6: a fresh-read request newer than the latest read's start: the next read starts now, never a re-render."""
+        """0C6: a fresh-read request newer than the instant the latest publication is current at (a read's start, or
+        0G2 a re-render's unchanged marks): taken up at the next cycle -- 0G2: by a re-render answering it at once
+        when every mark is unchanged (`PublisherGate.reusable`), else by a full read."""
         return not answered(requested(self.root), self._read_started)
 
     def pause(self):
         """How long the loop sleeps before the next cycle."""
         return self.floor if self.read is not None or self.eager or self.pending() else self.interval
 
-    def _rerender(self):
-        """Write the cached document re-rendered now, at most once per interval."""
+    def _rerender(self, marks, checked):
+        """Write the cached document re-rendered now, at most once per interval -- 0G2: or at once for a pending
+        fresh-read request. While `reusable` holds the document is the stores' as of `checked` (the wall instant
+        before `marks` were read), which it then carries as its `read_started` and so answers requests up to it."""
         from baton_v12.job_manager import job_archive
         now = self.gate._monotonic()
-        if self._written is not None and now - self._written < self.interval - self.floor / 2:
+        current = checked if self.gate.reusable(marks, self.settings) else None
+        if self._written is not None and now - self._written < self.interval - self.floor / 2 \
+                and (current is None or not self.pending()):
             return
-        job_archive.write_live(snapshot_path(self.root), self.gate.render(self.settings))
+        job_archive.write_live(snapshot_path(self.root), self.gate.render(self.settings, current=current))
         self._written = now
+        if current is not None:
+            self._read_started = max(current, self._read_started or current)
 
     def cycle(self):
         gate = self.gate
+        checked = time.time_ns()                # 0G2: BEFORE the marks (`_rerender`)
         marks = _gate_marks(gate, self.settings)
-        answer = self._cycle(gate, marks)
-        # Every document needs a read (a live runtime, a pending change):
+        answer = self._cycle(gate, marks, checked)
+        # Every document needs a read (a pending change or request):
         # cycle at the floor so the next read starts soon.
         self.eager = gate._cached is None or not gate.current(marks, self.settings) or self.pending()
         return answer
 
-    def _cycle(self, gate, marks):
+    def _cycle(self, gate, marks, checked):
         if self.read is not None and not self.read.done() \
                 and gate._monotonic() - self._read_at >= gate._full_read_seconds:
             # A read that never finishes must not be hidden behind re-renders.
@@ -2261,7 +2301,7 @@ class Publisher:
                 # The next read waits for the next cycle.
                 if self._restampable(marks):
                     self._written = None
-                    self._rerender()
+                    self._rerender(marks, checked)
                 return True
             # A change during the read, or a read that failed: read again --
             # a change when the next read is due, a failure once after the floor.
@@ -2269,12 +2309,14 @@ class Publisher:
             if retry:
                 self._retry_failed = not self._was_retry
                 if self._restampable(marks):
-                    self._rerender()
+                    self._rerender(marks, checked)
                 return True
         if self.read is None:
             fresh = self.pending()
-            if not fresh and not self._retry_failed and gate.reusable(marks, self.settings):
-                self._rerender()
+            if not self._retry_failed and gate.reusable(marks, self.settings):
+                # 0G2: a pending fresh-read request too: nothing changed since the cached read, so the re-render
+                # is the stores now and answers it (`_rerender`); a real change reads below.
+                self._rerender(marks, checked)
                 return True
             if not fresh and not self._due():
                 # 04B review: live stores commit constantly, so "read again
@@ -2282,7 +2324,7 @@ class Publisher:
                 # at the LATER of the previous read's start + `interval` and
                 # its landing; the published age stays about one interval.
                 if self._restampable(marks):
-                    self._rerender()
+                    self._rerender(marks, checked)
                 return True
             command = _status_command(self.settings)
             if command is None:
@@ -2292,7 +2334,7 @@ class Publisher:
             self._read_started = self._landing = time.time_ns()
             self.read = self._start(command, cwd=str(DISTRIBUTION), env=child_environment(self.environ))
         if self._restampable(marks):
-            self._rerender()
+            self._rerender(marks, checked)
         return True
 
     def _restampable(self, marks):
@@ -2321,7 +2363,24 @@ def _gate_marks(gate, settings):
     change (a new intake, an entry received or confirmed) is read again like a store write, never re-rendered stale.
     The deployment configuration is read ONCE per cycle (`_configuration`) and both marks take that one document."""
     configuration = _configuration(settings.get(CONFIG_ENV))
-    return gate.marks(_gated_stores(settings, configuration), mail=mail_mark(configuration))
+    marks = gate.marks(_gated_stores(settings, configuration), mail=mail_mark(configuration))
+    if marks is not None:
+        # 0G2 review r1 #8: the instance's own setting files the read also takes (its deployment configuration,
+        # `<instance>/config/`: temp space, mail, model catalog, templates) -- a `pool set-temp-space` is a change.
+        marks = (marks[0], marks[1] + (("settings", None, settings_mark(settings.get(CONFIG_ENV), configuration)),))
+    return gate.live_marked(marks, settings)
+
+
+def settings_mark(config_path, configuration):
+    """0G2 review r1 #8: one number for the files an instance's settings live in -- the deployment configuration at
+    `config_path` and every file under its instance's (`job_status.instance_of`) `config/` -- each by its
+    `durable.file_mark`; it moves with every write or replacement of any of them."""
+    from baton_v12 import durable
+    from tools import job_status
+    destination = job_status.instance_of(configuration) if isinstance(configuration.get("state_root"), str) else None
+    found = [durable.file_mark(config_path) if config_path else None,
+             durable.tree_mark(os.path.join(destination, "config")) if destination is not None else None]
+    return _mark_number(found)
 
 
 def _configuration(config_path):
@@ -2343,8 +2402,12 @@ def mail_mark(configuration):
     destination = job_status.instance_of(configuration)
     if destination is None:
         return None
-    state = json.dumps(mail_command.mailbox_state(destination), sort_keys=True)
-    return int(hashlib.sha256(state.encode("utf-8")).hexdigest()[:12], 16)
+    return _mark_number(mail_command.mailbox_state(destination))
+
+
+def _mark_number(value):
+    """A JSON value as the one number a publisher mark carries (`mail_mark`, `settings_mark`)."""
+    return int(hashlib.sha256(json.dumps(value, sort_keys=True).encode("utf-8")).hexdigest()[:12], 16)
 
 
 def _gated_stores(settings, configuration):
@@ -2367,7 +2430,8 @@ def _published_mark(marks):
     if marks is None:
         return None
     generation, found = marks
-    return dict({"generation": generation}, **{name: version for name, _path, version in found})
+    # 0G2: the settings files' mark and (0GW) the live attempts' files mark are this publisher's own, never published.
+    return dict({"generation": generation}, **{name: version for name, _path, version in found if name not in ("files", "settings")})
 
 
 def publish(root, *, environ=None, interval=PUBLISH_SECONDS, should_continue=None,

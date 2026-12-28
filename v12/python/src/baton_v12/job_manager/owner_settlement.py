@@ -31,11 +31,8 @@ def replay(store, operands, actor, binding):
 
 def cessation_proofs(store):
     """Summarize only committed settlement receipts within the status read snapshot."""
-    # The primary-key prefix bounds this status read even on a large journal.
-    rows = read_rows(store._connection, 'operations', columns=('result',), equal=(('kind', KIND), ('state', 'committed'),), glob=(('operation_id', KIND + ':*'),))
     proofs = {}
-    for row in rows:
-        result = json.loads(row['result'])
+    for result in _committed(store, KIND):
         if 'cleanup' not in result:
             # 02K: a settlement that finished a cleanup-only held ending
             # through its own conclude retained no custody of its own.
@@ -495,6 +492,98 @@ def _settle_never_started(store, control, operations, stage, given, operation, s
     return store.transact(operation, KIND, signature, lambda _: result)
 
 
+def unstarted_settlements(store):
+    """0H7: the owner's committed never-started settlement receipts (`_settle_never_started`), keyed by attempt id;
+    one journal decode per store change (047)."""
+    from .projection_cache import journal_memo
+    return journal_memo(store, "owner_settlement.unstarted_settlements", _unstarted_settlements)
+
+
+def _unstarted_settlements(store):
+    return {result['attempt_id']: result for result in _committed(store, KIND) if 'never_started' in result}
+
+
+def unstarted_settling(store):
+    """0H7 (review r1 8): the attempt ids whose never-started settlement the owner BEGAN -- its intent committed
+    before the settlement's first effect (`_settle_never_started`; an earlier runtime's `:intent` key too) -- whether or
+    not its receipt committed. Nothing prepares such an attempt: the same request completes it."""
+    from .projection_cache import journal_memo
+    return journal_memo(store, "owner_settlement.unstarted_settling", lambda one: frozenset(
+        result['operands']['attempt_id'] for result in _committed(one, NEVER_STARTED_INTENT)) | frozenset(unstarted_settlements(one)))
+
+
+def _committed(store, kind):
+    """The committed results of this module's KIND records (receipts or intents). The primary-key prefix bounds this
+    status read even on a large journal."""
+    rows = read_rows(store._connection, 'operations', columns=('result',), equal=(('kind', kind), ('state', 'committed'),),
+                     glob=(('operation_id', KIND + ':*'),))
+    return [json.loads(row['result']) for row in rows]
+
+
+# 0H7: what happens after a never-started attempt is settled (refusals; the status views say the same words).
+from ..episode_endings import UNSTARTED_REQUEUE as REQUEUED  # noqa: E402
+
+
+def requeue_unstarted(store, control):
+    """0H7 (Drift 2026-12-27): THE PHASE OF A SETTLED NEVER-STARTED ATTEMPT IS QUEUED AGAIN, at every manager pass,
+    level-triggered on durable records, so a Run settled before this change recovers too. For each live episode of
+    an open (not cancelled, not superseded) Run whose attempt holds the owner's never-started settlement
+    (`unstarted_settlements`) and whose runtime owner records it ended with nothing started
+    (`review_cycles.unstarted`), and with no owner Start pending (that Start opens the successor itself): every review
+    attachment on its Work's lines held by an attempt proven
+    never-started or abandoned is ended by its own owner (`review_cycles.end_released_reviews`) on the Run's own line
+    (`owner_phase_start.selected_line`), then the episode
+    ends `never-started-settled` and its successor opens in one act (`episodes.requeue_unstarted`). An attachment
+    still held by an attempt that may run keeps the phase where it is; it is answered `held`, naming its holder.
+    Answers one dict per attempt acted on: {stage_id, episode, attempt_id, outcome ('requeued'|'held'), ...}."""
+    from ..worker_manager import review_cycles
+    from . import cancellation, owner_phase_start
+    from .run_replacement import fence_in
+    if control is None:
+        return []
+    answers = []
+    for attempt_id, receipt in sorted(unstarted_settlements(store).items()):
+        live = episodes.live_of(store, receipt['stage_id'])
+        if live is None or live['attempt_id'] != attempt_id:
+            continue
+        if cancellation.fence_of(store, receipt['job_id']) is not None or fence_in(store._connection, receipt['job_id']) is not None:
+            continue
+        if owner_phase_start.pending(store, receipt['job_id']):
+            continue    # review r1: the owner's own pending Start opens the successor from the same episode (it replays)
+        try:
+            if not review_cycles.unstarted(control, attempt_id):
+                continue
+            held = review_cycles.end_released_reviews(control, authority_uuid=store.authority_uuid, work_id=receipt['work_id'],
+                                                      line_id=owner_phase_start.selected_line(store, receipt['job_id'], receipt['work_id']))
+            member = dict(stage_id=receipt['stage_id'], episode=live['episode'], attempt_id=attempt_id, job_id=receipt['job_id'])
+            if held:
+                answers.append(dict(member, outcome='held', holders=held))
+                continue
+            opened = episodes.requeue_unstarted(store, stage_id=receipt['stage_id'], attempt_id=attempt_id,
+                                                evidence={'settlement': receipt['operation_id']})
+        except ContractRefusal as refusal:
+            # Contained to its attempt: a closed Job (deadline, MANUAL, owner closure) keeps its phase where it is.
+            answers.append(dict(stage_id=receipt['stage_id'], episode=live['episode'], attempt_id=attempt_id,
+                                job_id=receipt['job_id'], outcome='refused', refusal=str(refusal)))
+            continue
+        answers.append(dict(member, outcome='requeued', opened=opened['opened']))
+    return answers
+
+
+def holder_said(store, holders):
+    """0H7: the sentence and exits of a requeue HELD by review attachments (`requeue_unstarted`): each holder by its
+    attempt, Run and phase, with the exit that settles it (`admission_drain.attempt_exits`)."""
+    from . import admission_drain
+    named, found = [], []
+    for one in holders:
+        stage = admission_drain.attempt_stage(store, one['attempt_id'])
+        named.append(admission_drain.attempt_named(one['attempt_id'], stage))
+        found += admission_drain.attempt_exits(store, one['attempt_id'], stage)
+    return ("this attempt never started and is settled; its phase is queued again once the review attachment on "
+            "checkpoint " + holders[0]['checkpoint_id'] + " ends: it is held by " + "; ".join(named)
+            + ". Settle that attempt (the command below); then " + REQUEUED), found
+
+
 def _cancelled(store, stage):
     from . import cancellation
     return cancellation.fence_of(store, stage['job_id']) is not None
@@ -548,11 +637,13 @@ def _cancelled_cleanup(store, control, operations, stage, given, operation, sign
         # held-unable review whose custody is settled still owes.
         return None
     axes = attempts_of(control, stage['attempt_id'])
+    _end_cancelled_assignment(store, operations, stage, axes, operation)
     if axes is not None and axes['execution_runtime'] == 'not-started':
         axes = None
     left = [one for one in cancellation.leftovers(
         store, stage['job_id'], [(stage, axes)], facts_of=projection.facts_reader(control),
-        integration_of=projection.integration_reader(operations)) if one['stage_id'] == stage['stage_id']]
+        integration_of=projection.integration_reader(operations),
+        assigned_of=projection.assignment_reader(operations)) if one['stage_id'] == stage['stage_id']]
     if left:
         holds = sorted({hold for one in left for hold in one['holds']})
         raise _refusal('refused', 'precondition',
@@ -567,6 +658,24 @@ def _cancelled_cleanup(store, control, operations, stage, given, operation, sign
                   cancelled_cleanup='done', allocation=scheduler.allocation_of(store, stage['attempt_id']),
                   recorded_at=store._now())
     return store.transact(operation, KIND, signature, lambda _: result)
+
+
+def _end_cancelled_assignment(store, operations, stage, axes, operation):
+    """0GC/0GE (Drift 03A): A CANCELLED RUN'S ATTEMPT WHOSE CUSTODY IS RETAINED ENDS ITS EXACT AUTHORITY ASSIGNMENT.
+    The assignment is otherwise ended only by the attempt's own ending (its checkpoint freeze or writer release), and
+    an ending that died before that step -- then had its container removed -- can never run again; the live assignment
+    then held the Run for ever (`scheduler.replacement_barrier`) while its cancellation reported complete. Only when
+    the Authority still holds exactly this attempt's assignment, through the ordinary settlement's own release
+    (`release_settled_assignment`, journalled under this settlement's operation); anything else is left as it is."""
+    authority = getattr(operations, 'authority', None)
+    release = getattr(operations, 'release_settled_assignment', None)
+    if (authority is None or release is None or axes is None or axes.get('cleanup') not in ('complete', 'retained')
+            or not axes.get('assignment') or authority.assignment_of(stage['work_id']) != axes['assignment']):
+        return None
+    allocation = scheduler.allocation_of(store, stage['attempt_id'])
+    if allocation is None:
+        return None
+    return release(allocation['worker_id'], axes['assignment'], operation + ':authority-release')
 
 
 def attempts_of(control, attempt_id):

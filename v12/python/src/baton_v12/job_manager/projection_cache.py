@@ -275,6 +275,12 @@ class ObservationCache:
         # runtime, an integration stage): `manager.SweepGate` sweeps the next
         # tick whenever a sweep moved it, since no store mark covers them.
         self.uncached = 0
+        # 0G2: those of them a container's state cannot answer for -- an
+        # integration stage, an unreadable observation. The rest are uncached
+        # only because a runtime may still write files, which no process does
+        # while the engine shows every container of this instance stopped
+        # (`tools.job_manager._sweep_gate`, `none_running`).
+        self.uncached_beyond_engine = 0
 
     def _current(self):
         mark = connection_watermark(getattr(self._control, "_connection",
@@ -307,6 +313,8 @@ class ObservationCache:
             self._observed[key] = observed
         elif not _settled_integration(observed):
             self.uncached += 1
+            if stage.get("kind") == "integration" or type(observed) is not dict or observed.get("integration") is not None:
+                self.uncached_beyond_engine += 1
         return observed
 
     # -- the attach bookkeeping ----------------------------------------------

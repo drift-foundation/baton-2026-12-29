@@ -11449,9 +11449,12 @@ class OneRefusedClaimLeavesEveryOtherJobAlone(ComposedOneJobCase):
                 refused.append(claim)
         self.assertEqual([one["outcome"] for one in refused], ["refused"])
 
-    def test_without_the_containment_the_other_job_is_never_reached(self):
-        """The counterfactual, driven rather than described."""
-        from baton_v12.authority import Refusal
+    def test_without_the_session_translation_the_manager_still_contains_it(self):
+        """The counterfactual, driven rather than described. It used to end
+        the tick with the Authority's raw `Refusal`; 0GC (owner, Drift
+        2026-12-27) contains any refusal of one Run in the manager too, so the
+        other Job is still reached in the same tick and the refusal is
+        recorded on the claim."""
         from baton_v12.job_manager import sweep as tick
         from tests.job_manager import fixtures
 
@@ -11459,12 +11462,10 @@ class OneRefusedClaimLeavesEveryOtherJobAlone(ComposedOneJobCase):
         direct = single_worker._AuthoritySession.claim
         with mock.patch.object(single_worker._ManagerClaimSession, "claim",
                                direct):
-            with self.assertRaises(Refusal) as caught:
-                tick(held.job, held.composed, now=fixtures.NOW)
-        self.assertIn("does not resolve to", str(caught.exception))
-        report = tick(held.job, held.composed, now=fixtures.NOW)
-        self.assertIn("job-b/implementation",
-                      {one["stage_id"] for one in report["acts"]})
+            report = tick(held.job, held.composed, now=fixtures.NOW)
+        spoken = {one["stage_id"]: one for one in report["acts"]}
+        self.assertIn("job-b/implementation", spoken)
+        self.assertIn("does not resolve to", json.dumps(spoken.get("job-a/review")))
 
     def test_correcting_the_route_cannot_revive_the_retired_claim(self):
         """A terminally retired operation stays retired after route repair."""
@@ -11831,15 +11832,15 @@ class TwoIndependentlyBoundWorkersShareOneSweep(SingleWorkerCase):
         self.assertEqual(performed, [])
         self.assertEqual(self.offers(held, stage_id), before)
 
-    def test_without_the_containment_the_other_job_is_never_reached(self):
+    def test_without_the_session_translation_the_manager_still_contains_it(self):
         """The counterfactual, driven rather than described.
 
-        Forwarding the claim directly is what this deployment did before. The
-        refusing Job sorts first, so the concrete `Refusal` leaves the sweep
-        before the other Job's claim is reached at all -- and the contained
-        run reaches it in the very next tick.
+        Forwarding the claim directly is what this deployment did before, and
+        the concrete `Refusal` then left the sweep before the other Job's claim
+        was reached. 0GC (owner, Drift 2026-12-27) contains every refusal of
+        one Run in the manager too, so the other Job is reached in the same
+        tick and the refusal is recorded on the claim.
         """
-        from baton_v12.authority import Refusal
         from baton_v12.job_manager import sweep as tick
         from tests.job_manager import fixtures
 
@@ -11847,12 +11848,10 @@ class TwoIndependentlyBoundWorkersShareOneSweep(SingleWorkerCase):
         direct = single_worker._AuthoritySession.claim
         with mock.patch.object(single_worker._ManagerClaimSession, "claim",
                                direct):
-            with self.assertRaises(Refusal) as caught:
-                tick(held.job, held.pooled, now=fixtures.NOW)
-        self.assertIn("does not resolve to", str(caught.exception))
-        report = tick(held.job, held.pooled, now=fixtures.NOW)
+            report = tick(held.job, held.pooled, now=fixtures.NOW)
         self.assertIn(self.PROGRESSING_JOB + "/implementation",
                       {one["stage_id"] for one in report["acts"]})
+        self.assertIn("does not resolve to", json.dumps(report["acts"]))
 
     @staticmethod
     def offers(held, stage_id):

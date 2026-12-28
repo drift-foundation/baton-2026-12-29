@@ -27,14 +27,20 @@ than provenance.
 
 import json
 
+from ..authority.errors import Refusal as AuthorityRefusal
 from ..contracts import ContractRefusal
 from ..source_profiles.checkout import ProfileRefusal
 
 # THE REFUSAL TYPES THIS LOOP TREATS AS CONDITIONS, named once. `ProfileRefusal`
 # is the checkpoint profile's own and is an `Exception`, not a
-# `ContractRefusal`; W197661 measured it escaping `serve` entirely. Everything
-# NOT in this tuple still escapes, which is the point of writing it down.
-_CHECKPOINT_REFUSAL = (ContractRefusal, ProfileRefusal)
+# `ContractRefusal`; W197661 measured it escaping `serve` entirely. 0GC: so is
+# the Authority's own `Refusal` -- a worker's request addressed to its own
+# participant escaped an ending and stopped Drift's manager (2026-12-27) -- and
+# EVERY act this loop performs for one Run treats all three as that Run's
+# condition (`_contained`). Everything NOT in this tuple still escapes the
+# sweep, which is the point of writing it down; the serving tool logs it and
+# serves on (`tools/job_manager.py`).
+_CONDITION_REFUSALS = (ContractRefusal, ProfileRefusal, AuthorityRefusal)
 from ..contracts.errors import name_value
 from .. import exits as carried_exits
 from ..worker_manager import boundaries
@@ -151,6 +157,9 @@ def _sweep(store, operations, *, now, recovered, attach):
     resume_replacements = getattr(operations, "resume_replacements", None)
     if resume_replacements is not None:
         resume_replacements()
+    # 0H7: a phase whose never-started attempt the owner settled is queued again on its checkpoint, before the
+    # launch pass could prepare the settled attempt.
+    _requeue_unstarted(store, getattr(getattr(operations, "deployment", None), "control", None))
     replaced = _replace(store, operations)
     # W85500: AND THE ENGINE IS ASKED BEFORE ANYTHING IS PROJECTED.
     #
@@ -185,12 +194,14 @@ def _sweep(store, operations, *, now, recovered, attach):
             delegation.check_binding(operations, attempt, job)
             try:
                 settled = settle(attempt, now=now) is not None or settled
-            except ContractRefusal as refusal:
-                _defer(store, dict(stage_id=attempt["stage_id"],
-                                   episode=attempt["episode"], act="claim",
-                                   attempt_id=attempt["attempt_id"]),
-                       _deferred_reason(refusal),
-                       operation_id=operations.canonical_operation("claim", attempt["offer_id"]))
+            except _CONDITION_REFUSALS as fault:
+                refusal = _contained(fault, f"the offer settlement of stage {attempt['stage_id']}")
+                owed = dict(stage_id=attempt["stage_id"], episode=attempt["episode"], act="claim",
+                            attempt_id=attempt["attempt_id"])
+                # 0GC: its exits journalled as every refused owed act's, so status reads them (`_deferral_exits`).
+                _defer(store, owed, _deferred_reason(refusal),
+                       operation_id=_journal_exits(store, owed, refusal)
+                       or operations.canonical_operation("claim", attempt["offer_id"]))
     observed += _observe(store, operations, attach=settled)
     refreshed = _refresh(store, operations)
     held = projection.stage_states(store, operations)
@@ -416,7 +427,8 @@ def _analyse(store, operations, now):
         return []
     try:
         return failure_analysis.advance_recovery(store, seam, now=now)
-    except ContractRefusal as refusal:
+    except _CONDITION_REFUSALS as fault:
+        refusal = _contained(fault, "the retained-failure analysis pass", exits=[])
         return [documents.recovery_analysis(
             failure_key=None, stage_id=None, act="observe", outcome="refused",
             detail={"category": refusal.category, "code": refusal.code})]
@@ -450,7 +462,8 @@ def _verify(store, operations, now):
     try:
         return retained_verification.advance_verification(store, seam,
                                                           now=now)
-    except ContractRefusal as refusal:
+    except _CONDITION_REFUSALS as fault:
+        refusal = _contained(fault, "the retained-verification pass", exits=[])
         return [documents.recovery_verification(
             failure_key=None, job_id=None, act="materialize",
             outcome="refused", detail={"category": refusal.category,
@@ -498,7 +511,8 @@ def _publish(store, operations, now):
                 exclusion=seam.exclusion, now=now)
         acts += publication_execution.advance_publication(
             store, seam, now=now)["acts"]
-    except ContractRefusal as refusal:
+    except _CONDITION_REFUSALS as fault:
+        refusal = _contained(fault, "the publication recovery pass", exits=[])
         acts.append({"decision_id": None, "job_id": None, "act": "stage",
                      "outcome": "refused",
                      "detail": {"category": refusal.category,
@@ -546,7 +560,7 @@ def _converse(store, operations, held):
                     performed = operations.dispatch(attempt, job)
             else:
                 performed = operations.conclude(attempt, job)
-        except _CHECKPOINT_REFUSAL as refusal:
+        except _CONDITION_REFUSALS as fault:
             # A CHECKPOINT PROFILE'S OWN REFUSAL IS A CONDITION TOO, and it
             # reaches here as its own type. W197661 c200000 measured this:
             # `checkpoint_profiles.freeze` refused a dirty private line, and
@@ -560,8 +574,9 @@ def _converse(store, operations, held):
             # `ContractRefusal` here. A programming error still escapes, for
             # the reason the docstring above gives: there is no record proving
             # it was contained, and burying one as a transient per-stage
-            # condition is how it never gets fixed.
-            refusal = _as_condition(refusal)
+            # condition is how it never gets fixed. 0GC: the Authority's own
+            # `Refusal` joins them, with the owner's exits (`_contained`).
+            refusal = _contained(fault, f"the {act} of stage {stage_id}")
             # EVERY REFUSAL HERE IS A CONDITION AND NOT AN ENDING, DURABLE OR
             # NOT, and the difference from `_launch` is a fact about who owns
             # the record. A durable launch refusal that nobody journalled would
@@ -634,10 +649,24 @@ def _held(store, owed, performed):
         detail=dict(reason, **_noted(_defer(store, owed, reason))))
 
 
+def _contained(refusal, what, exits=None):
+    """0GC: ONE RUN'S REFUSAL, whichever declared type raised it, as the `ContractRefusal` its pass records on that
+    Run -- so no refusal of one Run ends the sweep or `serve` (Drift 2026-12-27: an Authority `Refusal` from one ending
+    stopped the manager while nine attempts ran). A `ContractRefusal` is returned untouched (an ordinary deferral names
+    no remedy); a foreign one is translated (`_as_condition`) and, carrying no exits of its own, gets EXITS (default:
+    cancel this Run, then replace it), never a dead end."""
+    held = _as_condition(refusal)
+    if held is not refusal and not carried_exits.carried(held):
+        from .job_archive import cancel_and_replace_exits
+        carried_exits.attach(held, cancel_and_replace_exits("cancel the Run (" + what + " cannot go on)")
+                             if exits is None else exits)
+    return held
+
+
 def _as_condition(refusal):
     """One declared refusal, as the `ContractRefusal` a deferral is written from.
 
-    NAMED, NOT SWALLOWED, and named in ONE place. `_CHECKPOINT_REFUSAL` is the
+    NAMED, NOT SWALLOWED, and named in ONE place. `_CONDITION_REFUSALS` is the
     closed pair this loop treats as conditions; a `ProfileRefusal` carries no
     category or code of its own, so it is translated into the vocabulary the
     deferral axis is written in, with its own type name kept in the message
@@ -652,8 +681,12 @@ def _as_condition(refusal):
     """
     if isinstance(refusal, ContractRefusal):
         return refusal
-    return ContractRefusal("refused", "precondition",
-                           f"{type(refusal).__name__}: {refusal}")
+    # 0GC: bounded and encodable (the message is foreign text), and its exits
+    # and durability travel with it (they were dropped here).
+    text = f"{type(refusal).__name__}: {refusal}".encode("utf-8", "replace").decode("utf-8")[:1000]
+    held = ContractRefusal("refused", "precondition", text, durable=getattr(refusal, "durable", False) is True)
+    found = carried_exits.exits_of(refusal)
+    return carried_exits.attach(held, found) if found else held
 
 
 def _owed_of(attempt, act):
@@ -763,7 +796,7 @@ def _recover_endings(store, operations, spoken):
         job = submission.job_of(store, intent["job_id"])
         try:
             performed = operations.conclude(attempt, job)
-        except _CHECKPOINT_REFUSAL as refusal:
+        except _CONDITION_REFUSALS as fault:
             # THE SAME TWO TYPES, because this is the same act. W197661 review
             # 2026-09-18T05-14-53Z [R2]: the live path learned that a
             # checkpoint profile refuses in its OWN type and this one did not,
@@ -772,7 +805,7 @@ def _recover_endings(store, operations, spoken):
             # for, still reachable by the restart path it is most likely to be
             # met on. A containment boundary that holds for one caller of an
             # act and not the other is not a boundary.
-            refusal = _as_condition(refusal)
+            refusal = _contained(fault, f"the conclude of stage {intent['stage_id']}")
             # AND HERE, which is the path the review names explicitly: this
             # services an ending registered by a PRIOR episode, so its reason
             # has to be attributable to that episode rather than to the live
@@ -841,6 +874,13 @@ def _launch(store, operations, held):
         if entry["state"] != "claimed":
             continue
         attempt = entry["attempt"]
+        runtime = entry["observed"].get("runtime")
+        if attempt["attempt_id"] in _unstarted_settling(store) and (type(runtime) is not dict or runtime.get("runtime_id") is None):
+            # 0H7 (Drift 2026-12-27; review r1 8): an attempt whose never-started settlement the owner began is never
+            # prepared, its receipt committed or not, its runtime record written or not (review r2 8: an interruption
+            # before the runtime row) -- the same request completes an interrupted settlement: no start can commit. Its phase is queued again as a new attempt (`_requeue_unstarted`). A decided
+            # resume's interrupted ending, which has no such settlement, still re-enters through the launch.
+            continue
         # W383215: THE FENCE IS RE-READ IMMEDIATELY BEFORE THE START. A
         # launch is the Worker Manager's act and cannot run under this
         # store's lock; a cancelled Job's claimed stage is reported deferred
@@ -864,7 +904,8 @@ def _launch(store, operations, held):
             from . import admission_drain
             with admission_drain.effect(store, attempt, "launch"):
                 answer = operations.launch(attempt, job)
-        except ContractRefusal as refusal:
+        except _CONDITION_REFUSALS as fault:
+            refusal = _contained(fault, f"the launch of stage {stage_id}")
             detail = _reason(refusal)
             observed = _recorded_failure(store, operations, attempt, job)
             if observed:
@@ -1047,7 +1088,8 @@ def _refresh(store, operations):
                    "attempt_id": live["attempt_id"]}
         try:
             answer = operations.refresh_runtime(attempt)
-        except ContractRefusal as refusal:
+        except _CONDITION_REFUSALS as fault:
+            refusal = _contained(fault, f"the runtime refresh of stage {stage['stage_id']}")
             # THE CATEGORY AND THE CODE AND NOTHING ELSE. A refusal's prose is
             # composed from values this deployment read, and some of those come
             # from a worker; a sweep report is read by whoever watches the
@@ -1184,6 +1226,36 @@ def _live_episodes(store):
             if live is not None]
 
 
+def _unstarted_settling(store):
+    from . import owner_settlement
+    return owner_settlement.unstarted_settling(store)
+
+
+# 0H7: the deferral act under which a requeue held by a review attachment names its holder.
+REQUEUE_ACT = "requeue"
+
+
+def _requeue_unstarted(store, control):
+    """0H7: `owner_settlement.requeue_unstarted`, each outcome kept current on the deferral axis: a requeue held by
+    another attempt's review attachment (or refused) is this attempt's outstanding reason, its holder's settle as
+    exits (`owner_settlement.holder_said`); a requeued attempt's reason is cleared. Each attempt's refusal is contained
+    to it (`requeue_unstarted`)."""
+    from . import owner_settlement
+    answers = owner_settlement.requeue_unstarted(store, control)
+    for one in answers:
+        members = dict(stage_id=one["stage_id"], episode=one["episode"], act=REQUEUE_ACT, attempt_id=one["attempt_id"])
+        if one["outcome"] == "requeued":
+            _resolve(store, members)
+            continue
+        if one["outcome"] == "held":
+            message, exits = owner_settlement.holder_said(store, one["holders"])
+        else:
+            message, exits = one["refusal"], []
+        refusal = carried_exits.refusal("refused", "precondition", message[:_MAX_REASON], exits)
+        _defer(store, members, _deferred_reason(refusal), operation_id=_journal_exits(store, members, refusal))
+    return answers
+
+
 def _replace(store, operations):
     """Open a fresh episode for every stage whose last one ended recoverably.
 
@@ -1284,7 +1356,8 @@ def _control(store, operations, now):
                 store, job_id=job_id, trigger=first["trigger"],
                 stage_id=first["stage_id"], deadline_at=first["deadline_at"],
                 observed_at=now)
-        except ContractRefusal as refusal:
+        except _CONDITION_REFUSALS as fault:
+            refusal = _contained(fault, f"the deadline fence of Job {job_id}")
             acted.append(documents.job_control_notice(
                 job_id=job_id, outcome="refused", trigger=first["trigger"],
                 stage_id=first["stage_id"], deadline_at=first["deadline_at"],
@@ -1357,7 +1430,8 @@ def _cancel(store, operations, held):
                             admission_drain.end_effect(store, intent)
                         if inflight:
                             effects = admission_drain.pending_effects(store)
-                except ContractRefusal as refusal:
+                except _CONDITION_REFUSALS as fault:
+                    refusal = _contained(fault, f"the unstarted settlement of stage {stage_id}", exits=[])
                     outcome = "refused" if refusal.durable else "deferred"
                     detail = _reason(refusal)
             acted.append(documents.stage_cancellation(
@@ -1388,7 +1462,8 @@ def _cancel(store, operations, held):
                 else:
                     answer = act(attempt_id=attempt["attempt_id"],
                                  reason=reasons[job_id])
-            except ContractRefusal as refusal:
+            except _CONDITION_REFUSALS as fault:
+                refusal = _contained(fault, f"the cancellation of stage {stage_id}", exits=[])
                 outcome = "refused" if refusal.durable else "deferred"
                 detail = _reason(refusal)
             else:
@@ -1461,7 +1536,8 @@ def _clean_up_cancelled(store, operations, held, reasons):
         detail = None
         try:
             answer = clean(attempt, entry.get("job"), reason=reasons[job_id])
-        except ContractRefusal as refusal:
+        except _CONDITION_REFUSALS as fault:
+            refusal = _contained(fault, f"the cleanup of stage {stage_id}", exits=[])
             outcome, detail = ("refused" if refusal.durable else "pending"), _reason(refusal)
         else:
             if answer is None:
@@ -1800,6 +1876,16 @@ class SweepGate:
             self._full = self._began
 
 
+def require_interval(interval):
+    """A serving loop's tick: a positive whole number of seconds (checked once, before anything serves; 0GC: the
+    serving tool asks it before its loop, so a bad interval ends the command instead of faulting every pass)."""
+    if type(interval) is not int or interval <= 0:
+        raise ContractRefusal(
+            "integrity", "schema",
+            f"a serving loop ticks a positive whole number of seconds apart; "
+            f"this is {name_value(interval)}")
+
+
 def serve(store, operations, *, clock, sleep, should_continue,
           interval=TICK_SECONDS, reclaim=None, reconcile_first=True, gate=None):
     """The long-lived process, with its waiting and its stopping INJECTED.
@@ -1817,11 +1903,7 @@ def serve(store, operations, *, clock, sleep, should_continue,
     boundaries.capability(clock, "the Job manager's instant source")
     boundaries.capability(sleep, "the loop's wait")
     boundaries.capability(should_continue, "the loop's stop condition")
-    if type(interval) is not int or interval <= 0:
-        raise ContractRefusal(
-            "integrity", "schema",
-            f"a serving loop ticks a positive whole number of seconds apart; "
-            f"this is {name_value(interval)}")
+    require_interval(interval)
     # W275774 review 17:17:15Z: TYPED BEFORE THE FIRST EFFECTFUL ACT.
     #
     # The check ran after `reconcile`, which recovers and can adopt runtimes -- so a
@@ -1862,11 +1944,12 @@ def serve(store, operations, *, clock, sleep, should_continue,
         # only WHEN the sweep happens -- once per tick, after the ordinary sweep, so
         # a reclaim never races the launch pass in the same tick.
         #
-        # ITS REFUSALS ARE NOT SWALLOWED. A reclaim that cannot proceed says so and
-        # ends the run, because a long-lived loop that silently skipped expiry would
-        # leave resources held forever with nothing in the record to say why. A
+        # ITS REFUSALS ARE NOT SWALLOWED HERE. A reclaim that cannot proceed says so
+        # and ends this call, because a long-lived loop that silently skipped expiry
+        # would leave resources held forever with nothing in the record to say why. A
         # deployment that wants a tick to survive one bad attempt wraps that policy
-        # into the pass it supplies, where the choice is visible.
+        # into the pass it supplies, where the choice is visible. 0GC: the serving
+        # tool logs what ends this call, with its traceback, and serves on.
         if reclaim is not None:
             # W275774 review 17:27:42Z: THE PASS'S OWN ANSWER IS KEPT, not discarded.
             # A held-or-refused outcome is the actionable part of an expiry tick --
@@ -1926,7 +2009,8 @@ def _delegate(store, operations, owed, stage, job):
             from . import admission_drain
             with admission_drain.effect(store, stage, owed["act"]):
                 _perform(operations, owed["act"], stage, job)
-        except ContractRefusal as refusal:
+        except _CONDITION_REFUSALS as fault:
+            refusal = _contained(fault, f"the {owed['act']} of stage {owed['stage_id']}")
             # AN ORDINARY REFUSAL IS AN ANSWER, NOT A FAILURE. `submit_claim`
             # refuses an offer the worker has not accepted yet, and that is
             # the honest state of the world rather than something to record.

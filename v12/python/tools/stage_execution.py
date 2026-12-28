@@ -9359,11 +9359,27 @@ def _job_eligibility(composed):
                     or ("work_selection" in _binding and selected["selection"] != _binding["work_selection"])):
                 _refuse("nominated Work admission incomplete or unrelated Job", category="refused", code="precondition")
         keeping = {one["worker_id"] for one in compatible}
-        return {"worker_ids": sorted(
+        return dict({"worker_ids": sorted(
             one["worker_id"] for one in deployment.given["workers"]
-            if one["worker_id"] not in keeping)}
+            if one["worker_id"] not in keeping)}, **_handoff_reviewer(composed, stage))
 
     return eligibility
+
+
+def _handoff_reviewer(composed, stage):
+    """0GC (Drift 2026-12-27): A PRODUCER OF A HANDOFF-CAPABLE JOB IS NEVER THE NATIVE ROUTING'S REVIEWER. Its question
+    is addressed to that reviewer, and the Authority refuses a request addressed to its own author -- so a role-less
+    reviewer the pool bound to an implementation slot spent its turn and left the Run's ending unable to finish. The
+    reviewer's participant is excluded here, before any allocation, offer or setup (`{"participants": [...]}`, which
+    the scheduler names as an exclusion); every other stage and every other Job is unaffected."""
+    from baton_v12.job_manager import native_handoffs, scheduler, stage_roles
+    store = composed.pooled.store
+    if not stage.get("job_id") or not native_handoffs.handoff_capable(store, stage["job_id"]):
+        return {}
+    if not stage_roles.is_producer(scheduler.stage_record(store, stage)):
+        return {}
+    routing = composed.authority.native_routing()
+    return {} if routing is None else {"participants": [routing["reviewer"]]}
 
 
 class _PerJobIntegration:

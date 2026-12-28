@@ -1814,15 +1814,8 @@ def _mib(amount):
 def _line_exits(why):
     """The two exits of a line whose turn cannot be taken as it is (09A item 4;
     07B): cancel the Run (`why` names its line's fault), then replace it."""
-    from .. import command_line, exits
-    from ..job_manager.job_archive import STEPS
-    words = {name: command_line.argv(command_line.filled(STEPS[name], job="<job>", run="<run>", reason="<reason>",
-                                                       request_id="<request-id>"))
-             for name in ("cancel", "replace")}
-    return [exits.exit("cancel", words["cancel"], "cancel the Run whose line " + why,
-                       command_line.fill_of(words["cancel"])),
-            exits.exit("replace", words["replace"], "then start the Job again on a fresh Run",
-                       command_line.fill_of(words["replace"]))]
+    from ..job_manager.job_archive import cancel_and_replace_exits
+    return cancel_and_replace_exits("cancel the Run whose line " + why)
 
 
 def _line_ceiling(ceiling, named):

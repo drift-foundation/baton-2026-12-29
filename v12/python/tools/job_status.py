@@ -38,12 +38,17 @@ def read(settings, *, clock=None, job_ids=None, warm=None, observe=None, incarna
     """
     instant = (clock or _utc_now)()
     configured = settings.get('BATON_V12_STAGE_EXECUTION_CONFIG')
-    document = json.loads(Path(configured).read_text()) if configured else {}
+    document = _deployment(settings)
     control = settings.get('BATON_V12_CONTROL_STORE')
     factory = observe
     if factory is None and configured and control:
         factory = lambda jobs, held: stage_execution.observation_from(document, jobs, held)  # noqa: E731
     instance_id = instance_of(document)
+    if warm is not None:
+        # 0GW: what a warm reader's reused Runs were also derived from beside the stores (`reading.WarmReads`): the
+        # deployment configuration and the instance's setting files (`<instance>/config/`); either changed, the read is whole.
+        from baton_v12 import durable
+        warm.context = [document, durable.tree_mark(os.path.join(instance_id, "config")) if instance_id is not None else None]
     # 092 M4: the instance's mailbox, beside which the shared read composes the one `mail` member.
     from tools import mail_command
     mailbox = (lambda: mail_command.mailbox_state(instance_id)) if instance_id is not None else None
@@ -52,7 +57,37 @@ def read(settings, *, clock=None, job_ids=None, warm=None, observe=None, incarna
         clock=lambda: instant,
         authority_store=document.get("authority_store", authority_store), instance_id=instance_id,
         control_store=control, observation_factory=factory, job_ids=job_ids, warm=warm, mailbox=mailbox),
-        installed=installed_for(document), managed_integration=document.get("integration_preparation") is True)
+        **_row_options(document))
+
+
+def _deployment(settings):
+    """The deployment configuration `settings` names, or {} when they name none."""
+    configured = settings.get('BATON_V12_STAGE_EXECUTION_CONFIG')
+    return json.loads(Path(configured).read_text()) if configured else {}
+
+
+def _row_options(deployment):
+    """How a Job row's owner commands are rendered for this deployment (`job_observation.project_jobs`)."""
+    return dict(installed=installed_for(deployment), managed_integration=deployment.get("integration_preparation") is True)
+
+
+def temp_space_now(document, settings):
+    """0G2 (owner 2026-12-27): THE ONE PLACE a status call takes its temp space from. Free disk is host state no
+    store records, so a status document is printed (plain or `--json`) and re-published with each measured stage
+    decided again on the free bytes now (`projection.temp_space_now`: its WAIT, DECISION or none and its
+    `--bytes` remedy), and the Job rows of those Runs derived again from those stages (`shared_job_view`: run
+    word, reason and next actions), so no field of either is the read's. Changed in place and returned."""
+    from baton_v12.job_manager import projection
+    projection.temp_space_now(document)
+    measured = {job.get('job_id') for job in document.get('jobs') or () if isinstance(job, dict)
+                and any(isinstance(stage, dict) and 'temp_space_measured' in stage for stage in job.get('stages') or ())}
+    if measured and isinstance(document.get('job_rows'), list):
+        options = _row_options(_deployment(settings))
+        document['job_rows'] = [dict(row, **job_observation.shared_job_view(document, row, **options))
+                                if isinstance(row, dict) and isinstance(row.get('acting_run'), dict)
+                                and row['acting_run'].get('job_id') in measured else row
+                                for row in document['job_rows']]
+    return document
 
 
 def instance_of(document):

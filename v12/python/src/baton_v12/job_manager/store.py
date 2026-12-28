@@ -96,37 +96,17 @@ _META_AUTHORITY_UUID = "authority_uuid"
 # trusted-clock watermark advance never does. `PRAGMA data_version` moves for
 # both, so the projection cache, the serving gate, its request poll and the
 # publisher all mark this store by this row and a clock-only commit is quiet.
-FACTS_KEY = "store.facts"
+# 0GW: the one definition is `records.FACTS_KEY`, which the control store's mark shares.
+from ..records import FACTS_KEY, facts_in
 
 _SIGNATURE_MEMBERS = ("kind", "operands")
 
 
-def facts_in(connection):
-    """0E3: the facts mark of the Job store open on `connection` (0 before its
-    first write in a store written before the facts mark existed), or `None` when it cannot be read: a detached
-    `Records` snapshot, a closed or contended handle -- never a cache key."""
-    try:
-        row = connection.execute("SELECT value FROM meta WHERE key = ?", (FACTS_KEY,)).fetchall()
-    except (sqlite3.Error, RuntimeError, AttributeError):
-        return None
-    return int(row[0][0]) if row else 0
-
-
 def _mark_facts(connection):
-    """0E3: TEMP triggers (this connection only, nothing in the store's schema)
-    moving `FACTS_KEY` on every row written to any table, except the
-    trusted-clock watermark row and the mark itself."""
+    """0E3: `records.mark_facts`, quiet for the trusted-clock watermark row."""
+    from ..records import mark_facts
     from .job_control import WATERMARK_KEY
-    bump = ("INSERT INTO meta (key, value) VALUES ('%s', '1') ON CONFLICT(key) DO "
-            "UPDATE SET value = CAST(value AS INTEGER) + 1;" % FACTS_KEY)
-    quiet = "'%s', '%s'" % (WATERMARK_KEY, FACTS_KEY)
-    tables = [row[0] for row in connection.execute(
-        "SELECT name FROM main.sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").fetchall()]
-    for table in tables:
-        for event, row in (("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")):
-            when = " WHEN %s.key NOT IN (%s)" % (row, quiet) if table == "meta" else ""
-            connection.execute('CREATE TEMP TRIGGER IF NOT EXISTS "facts_%s_%s" AFTER %s ON main."%s"%s BEGIN %s END'
-                               % (table, event.lower(), event, table, when, bump))
+    mark_facts(connection, quiet_keys=(WATERMARK_KEY,))
 
 
 def _is_contention(failure):

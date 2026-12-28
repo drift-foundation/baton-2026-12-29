@@ -667,30 +667,24 @@ def _read_exact(place, name, *, what):
     descriptor check runs, REGULAR proved on the DESCRIPTOR rather than on the
     path, and BOUNDED at one byte past the ceiling.
     """
+    from ..durable import NotRegularFile, read_regular_at
     try:
         opened = os.open(place, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
     except OSError:
         return None
     try:
-        try:
-            handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                             dir_fd=opened)
-        except FileNotFoundError:
-            return None
-        except OSError as failure:
-            _untrusted(f"{what} at {name_value(name)} could not be opened as "
-                       f"an ordinary file ({type(failure).__name__}); a link "
-                       f"or a device at a name this contract fixes is not a "
-                       f"document")
+        raw = read_regular_at(opened, name, MAX_EXCHANGE_BYTES)
+    except FileNotFoundError:
+        return None
+    except NotRegularFile:
+        _untrusted(f"{what} at {name_value(name)} is not a regular file")
+    except OSError as failure:
+        _untrusted(f"{what} at {name_value(name)} could not be opened as "
+                   f"an ordinary file ({type(failure).__name__}); a link "
+                   f"or a device at a name this contract fixes is not a "
+                   f"document")
     finally:
         os.close(opened)
-    try:
-        found = os.fstat(handle)
-        if not stat.S_ISREG(found.st_mode):
-            _untrusted(f"{what} at {name_value(name)} is not a regular file")
-        raw = os.read(handle, MAX_EXCHANGE_BYTES + 1)
-    finally:
-        os.close(handle)
     if len(raw) > MAX_EXCHANGE_BYTES:
         _untrusted(f"{what} at {name_value(name)} is wider than "
                    f"{MAX_EXCHANGE_BYTES} bytes; a reader with no bound is "

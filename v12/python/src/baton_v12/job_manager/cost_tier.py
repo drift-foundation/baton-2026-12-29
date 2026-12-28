@@ -511,6 +511,8 @@ def streak(store, stage, since_episode):
         # nor resets the streak, and its successor never grows it (a
         # successor that produced a candidate is progress and resets it,
         # like any other attempt).
+        if one["ended_state"] in documents.UNSTARTED_ENDINGS:
+            continue    # 0H7: an attempt that never started is no attempt at the work, and transparent to the streak
         successor, replacing = replacing, one["ended_state"] in documents.RESUME_ENDINGS
         # 06K: a live attempt whose review repeated counts too -- the Run is
         # held on its allowance at exactly that verdict, so it never ends.

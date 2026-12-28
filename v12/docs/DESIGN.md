@@ -3422,6 +3422,26 @@ outcomes, reopen/start a phase, cancel a Run or discard evidence. A later delibe
 already-absent settlement paths; token expiry and manager shutdown are not
 prerequisites for this action.
 
+Job 0H7 (Drift 2026-12-27), for an attempt that NEVER STARTED only: nothing ran,
+so settling it decides nothing about the phase. The settlement itself still starts
+nothing; at its next pass the manager ends that attempt's episode
+`never-started-settled` and opens the phase's successor episode in the same act,
+on the same checkpoint (an open Run only: never a cancelled, superseded, closed or
+MANUAL one, and never while an owner Start of the Run is pending, which opens the
+successor itself and status says to retry). That successor is queued and admitted like any phase, and it spends no
+round or allowance, is not counted as an admitted attempt and does not move a
+no-progress streak. Before that, every review attachment on the Work's lines held by
+an attempt proven never-started or abandoned ends without a verdict, and the line
+returns to `review-ready` on its frozen checkpoint. An attachment held by an attempt
+that may still run holds the phase; status and `job status` name that attempt and
+its settle-attempt. A Run settled this way before this rule recovers on the next
+pass, or through `start-phase`, which status names, never through cancel and
+replace. No preparation is ever made for an attempt whose never-started settlement
+the owner began, its receipt committed or not, its runtime record written or not;
+the same request completes an interrupted one, and until its receipt exists status
+names that settle rather than the requeue. Status names only the holders on the
+Run's own line, the line the requeue acts on.
+
 Owner ruling 2026-12-07 — owner attempt control (supersedes the narrow 00K
 capture title): for any selected Baton attempt in any declared phase and on any
 provider, the owner can take MANUAL control and stop or kill the runtime, even

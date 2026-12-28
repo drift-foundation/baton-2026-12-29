@@ -804,7 +804,7 @@ class AdmissionGate:
     """
 
     __slots__ = ("_operations", "_caps", "_job_id", "admissions", "launched",
-                 "stage_kinds", "stage_jobs", "refusals", "foreign", "stopped")
+                 "stage_kinds", "stage_jobs", "refusals", "foreign", "stopped", "failure")
 
     def __init__(self, operations, *, caps, job_id=None):
         self._operations = operations
@@ -817,6 +817,7 @@ class AdmissionGate:
         self.refusals = []
         self.foreign = []
         self.stopped = False
+        self.failure = None
 
     # -- the three admitting acts -------------------------------------------
 
@@ -859,7 +860,17 @@ class AdmissionGate:
             if attempt.get("attempt_id") is not None:
                 self.launched[attempt["attempt_id"]] = kind
         self._allowed("launch", kind)
-        return self._operations.launch(attempt, job)
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.job_manager import manager
+        try:
+            return self._operations.launch(attempt, job)
+        except manager._CONDITION_REFUSALS as refused:
+            # J14: a launch refusal of another declared type (a pre-runtime source refusal: `ProfileRefusal`) is
+            # contained by the manager as this Run's condition (0GC) and no longer escapes `serve`; this one-Run
+            # supervisor still ends on it with its cause as the serving failure, as when it escaped.
+            if not isinstance(refused, ContractRefusal):
+                self.failure = self.failure or f"{type(refused).__name__}: {refused}"
+            raise
 
     # -- everything else is the composed deployment's, untouched ------------
 
@@ -1168,6 +1179,9 @@ def _supervise(job, control, operations, packet, *, clock, sleep, monotonic,
     held = {"stop": None, "states": {}, "kinds": {}}
 
     def should_continue():
+        if gate.failure is not None:
+            held["stop"] = "serving-failed"
+            return False
         seen, states, _limits = _attempts_of(job, gate, job_id)
         held["kinds"].update(seen)
         held["states"] = states
@@ -1257,6 +1271,7 @@ def _supervise(job, control, operations, packet, *, clock, sleep, monotonic,
     except BaseException as failure:                         # noqa: BLE001
         interrupted = f"{type(failure).__name__}: {failure}"
         held["stop"] = held["stop"] or "interrupted"
+    serving_failure = serving_failure or gate.failure
 
     # -- 4. ADMISSION IS CLOSED, AND THE CANONICAL HISTORY IS RE-READ ------
     # Closing the gate FIRST is what makes the cleanup window unable to start

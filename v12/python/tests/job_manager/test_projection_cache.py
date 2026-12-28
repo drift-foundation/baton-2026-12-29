@@ -1070,6 +1070,83 @@ class IdleServingSweepsNothing(_IdleServing):
         swept = self.serve(6)
         self.assertNotIn(6, swept)
 
+    def held(self, word="uncertain"):
+        """A claimed attempt whose runtime axis is not quiet (a held `uncertain` one) at the provider boundary."""
+        submit(self.jobs, submission(jobs=[job("job-h")]))
+        sweep(self.jobs, self.acts, now=NOW)
+        offer_id, attempt_id = identities(self.jobs.authority_uuid, "job-h/implementation", 1)
+        self.acts.committed("claim", offer_id, {"offer_id": offer_id, "state": "claimed"})
+        self.acts.observed("job-h/implementation", claimed_by=True,
+                           runtime={"attempt_id": attempt_id, "runtime_id": "runtime-h",
+                                    "execution_runtime": word, "cleanup": None, "assignment": None})
+
+    def test_0G2_a_held_attempt_whose_container_stopped_sweeps_only_at_the_fallback(self):
+        """0G2: PushCoin's idle scheduler swept every tick. A held attempt's `uncertain` runtime is uncached (a
+        runtime may write files), but with the engine showing every container of this instance stopped no process
+        can write them: the ticks sweep only at the fallback. A container running again sweeps the next tick and
+        every tick while it runs; an unreadable engine answer fails toward sweeping."""
+        self.held()
+        self.engine.listing = "c1 exited\nc2 dead\nc3 created\n"
+        ceiling = self.IDLE // self.INTERVAL
+        swept = self.serve(3 * ceiling + 1)
+        self.assertEqual(swept, [1, ceiling + 1, 2 * ceiling + 1, 3 * ceiling + 1],
+                         "review r2 finding 5: the fallback alone, never a tick after it")
+
+        def during(tick):
+            if tick == 3:
+                self.engine.listing = "c1 running\n"
+        swept = self.serve(6, during=during)
+        self.assertEqual([one for one in swept if one >= 3], [3, 4, 5, 6], "running: every tick")
+        self.engine.listing = "c1 exited\n"
+        self.serve(2)
+        self.engine.status = None
+        self.assertEqual(self.serve(3), [1, 2, 3], "an unreadable engine: every tick")
+
+    def test_0G2_a_slow_engine_never_carries_the_reclaim_past_the_ceiling(self):
+        """Review r1 C-d: the live count's own engine probe (a held attempt, every container stopped) is skipped
+        when it could carry the next full tick past the ceiling (`SweepGate.fallback_due(entry=True)`), as `swept` skips its own
+        (0DS r2): with every engine answer taking a whole second, the reclaim still runs within the ceiling."""
+        import types
+        from baton_v12.job_manager import manager
+        self.held()
+        self.engine.listing = "c1 exited\n"
+
+        def slow(argv, *, seconds=None):
+            self.seconds[0] += 1
+            return self.engine(argv, seconds=seconds)
+        self.acts.deployment = types.SimpleNamespace(_engine_run=slow)
+        gate = self.gate()
+        reclaimed, ticks = [], [0]
+
+        def wait(seconds):
+            ticks[0] += 1
+            self.seconds[0] += seconds
+        manager.serve(self.jobs, self.acts, clock=lambda: NOW, sleep=wait, reconcile_first=False, gate=gate,
+                      should_continue=lambda: self.seconds[0] < 5 * self.IDLE,
+                      reclaim=lambda now: reclaimed.append(self.seconds[0]))
+        self.assertGreaterEqual(len(reclaimed), 4, reclaimed)
+        self.assertTrue(all(later - earlier <= self.IDLE for earlier, later in zip(reclaimed, reclaimed[1:])), reclaimed)
+        self.assertLess(len(reclaimed), ticks[0] // 2, "and the ticks between are quiet: %s of %s" % (len(reclaimed), ticks[0]))
+
+    def test_0G2_the_engine_never_quiets_an_integration_or_a_paused_container(self):
+        """Near misses: an integration's observation is no container's (`uncached_beyond_engine`), and a state word
+        other than created, exited or dead (here paused) may still hold a process: both keep every tick sweeping."""
+        from tools.job_manager import none_running
+        self.held()
+        self.engine.listing = "c1 paused\n"
+        self.assertEqual(self.serve(3), [1, 2, 3])
+        self.assertFalse(none_running(("c1 paused",)))
+        self.assertFalse(none_running(None))
+        self.assertFalse(none_running(("c1 exited extra",)))
+        self.assertTrue(none_running(("", "c1 exited", "c2 dead", "c3 created")))
+        cache = projection_cache.ObservationCache(self.marked)
+        stage_doc = {"stage_id": "job-a/integration", "episode": 1, "attempt_id": "a-1", "offer_id": "o-1", "kind": "integration"}
+        cache.observed(stage_doc, lambda: {"runtime": {"execution_runtime": "uncertain"}, "exchange": None, "integration": {"state": "answered"}})
+        self.assertEqual((cache.uncached, cache.uncached_beyond_engine), (1, 1))
+        cache.observed({"stage_id": "job-b/implementation", "episode": 1, "attempt_id": "b-1", "offer_id": "o-2", "kind": "implementation"},
+                       lambda: {"claimed_by": "o-2", "runtime": {"execution_runtime": "uncertain"}, "exchange": None})
+        self.assertEqual((cache.uncached, cache.uncached_beyond_engine), (2, 1), "a runtime's: the engine answers for it")
+
     def test_zero_sweeps_every_tick_and_the_default_is_a_minute(self):
         import types
         from unittest import mock
@@ -1188,10 +1265,13 @@ class AnIdleInstanceOnALargeStoreCostsNearlyNothing(_IdleServing):
                 return
         self.fail("the store never settled")
 
-    def idle(self, minutes, read=None, io=None):
+    def idle(self, minutes, read=None, io=None, poll=None, beat=None):
         """Serve `minutes` idle minutes beside a publisher cycling each tick; answers (swept, reads, gate, CPU shares)
         plus, with `io` (a `(bytes, read calls)` counter of this process), each side's `(bytes, read calls)`.
-        `read(status_read)`, when given, wraps the publisher's in-process status read."""
+        `read(status_read)`, when given, wraps the publisher's in-process status read. 0G2: with `poll` (a list),
+        a plain `status` leaves a fresh-read request (`stack.requests_path`) before every cycle and `poll` collects
+        whether that cycle's publication answered it (`stack.answered`). 0GW: `beat(tick)`, when given, runs before
+        every cycle as another process would (a live attempt's heartbeat)."""
         import json
         import subprocess
         from baton_v12.job_manager import reading
@@ -1220,12 +1300,24 @@ class AnIdleInstanceOnALargeStoreCostsNearlyNothing(_IdleServing):
         publisher = stack.Publisher(state, settings, gate=gate, start=start)
         self.addCleanup(publisher.close)
 
-        def cycle(_tick):
+        def cycle(tick):
             self.instants.append(at(self.seconds[0]))
+            if beat is not None:
+                beat(tick)
             before = io() if io is not None else (0, 0)
+            if poll is not None:
+                stack.requests_path(state).mkdir(exist_ok=True)
+                request = time.time_ns()
+                place = stack.requests_path(state) / ("%d-%d" % (request, len(poll)))
+                place.touch()
             started = time.process_time()
             publisher.cycle()
             spent["publisher"] += time.process_time() - started
+            if poll is not None:
+                place_of = stack.snapshot_path(state)
+                published = json.loads(place_of.read_bytes()) if place_of.exists() else None
+                poll.append(stack.answered(request, stack.read_started(published)))
+                place.unlink()
             after = io() if io is not None else (0, 0)
             spent["io"] = [spent["io"][n] + after[n] - before[n] for n in range(2)]
         ticks = minutes * 60 // self.INTERVAL
@@ -1254,6 +1346,241 @@ class AnIdleInstanceOnALargeStoreCostsNearlyNothing(_IdleServing):
         self.assertGreaterEqual(gate.renders, ticks - 4, "every other cycle re-rendered")
         self.assertLess(scheduler, self.SHARE, "scheduler %.2f%% of a core" % (100 * scheduler))
         self.assertLess(publishing, self.SHARE, "publisher %.2f%% of a core" % (100 * publishing))
+
+    def test_0G2_a_plain_status_every_cycle_and_a_held_attempt_cost_no_read_and_no_sweep(self):
+        """0G2 acceptance, MEASURED: copilots polling plain `status` made one full read each, and a held attempt
+        (an `uncertain` runtime whose container exited) made every publisher cycle a full read and every scheduler
+        tick a sweep, so team instances idled at a core each. With a plain `status` before EVERY cycle and such an
+        attempt held, over three idle minutes: each request is answered by that cycle's publication with no read
+        after the first (nothing changed), the scheduler sweeps only at its fallback, and each process costs under
+        a few percent of a core. SIMULATION LABEL as the class's; the held attempt is observed at the fake provider
+        boundary, its control-store row committed as production's runtime change commits it, and the engine (the
+        scheduler's `_Engine`) lists this instance's one container exited. 0GW: the publisher asks no engine; the
+        held attempt's files are its mark (it names no log room here)."""
+        from tests.tools.test_stack import runtime_row
+        submit(self.jobs, submission(submission_id="held", jobs=[job("job-held")]))
+        sweep(self.jobs, self.acts, now=NOW)
+        offer_id, attempt_id = identities(self.jobs.authority_uuid, "job-held/implementation", 1)
+        self.acts.committed("claim", offer_id, {"offer_id": offer_id, "state": "claimed"})
+        self.acts.observed("job-held/implementation", claimed_by=True,
+                           runtime={"attempt_id": attempt_id, "runtime_id": "runtime-held",
+                                    "execution_runtime": "uncertain", "cleanup": None, "assignment": None})
+        runtime_row(self.control_path, "uncertain", attempt_id="attempt-held")
+        self.engine.listing = "c1 exited\n"
+        for _ in range(5):                  # what else moves settles first; the held stage never does
+            sweep(self.jobs, self.acts, now=NOW)
+        polled, minutes = [], 3
+        swept, reads, gate, scheduler, publishing = self.idle(minutes, poll=polled)
+        ticks = minutes * 60 // self.INTERVAL
+        self.assertEqual(polled, [False] + [True] * (ticks - 1),
+                         "every plain status answered by the cycle after it, once the first read has landed")
+        self.assertEqual(len(reads), 1, "one read, then re-renders: %s" % reads)
+        self.assertLessEqual(len(swept), ticks // (self.IDLE // self.INTERVAL) + 1, swept)
+        # 0G2's acceptance is under 2% of a core each (review r1), tighter than the class's few percent.
+        self.assertLess(scheduler, 0.02, "scheduler %.2f%% of a core" % (100 * scheduler))
+        self.assertLess(publishing, 0.02, "publisher %.2f%% of a core" % (100 * publishing))
+
+
+    def test_0GW_a_running_attempt_heartbeating_every_cycle_costs_no_read(self):
+        """0GW acceptance, MEASURED: with an attempt running the publisher re-read every store back to back (a core
+        on a team's stores). Its liveness heartbeat (`attempts.observe_activity`, every cycle here: the manager's is
+        about every 12 s) and a plain `status` before every cycle, over three idle minutes: one read, every request
+        answered by the cycle after it, every publication carrying the latest heartbeat, the publisher under 2% of
+        a core. SIMULATION LABEL as the class's; the running attempt is a control-store row and its heartbeat the
+        real writer, committed through the control store as the manager commits it."""
+        import json
+        from baton_v12.worker_manager import attempts
+        from tests.tools.test_stack import runtime_row
+        from tools import stack
+        runtime_row(self.control_path, "running", attempt_id="attempt-run")
+        self.settle()
+        polled, minutes, beats = [], 3, []
+
+        def beat(tick):
+            beats.append(attempts.observe_activity(self.control, attempt_id="attempt-run", bytes_observed=4096 * tick))
+        swept, reads, gate, _scheduler, publishing = self.idle(minutes, poll=polled, beat=beat)
+        ticks = minutes * 60 // self.INTERVAL
+        self.assertEqual(polled, [False] + [True] * (ticks - 1))
+        self.assertEqual(len(reads), 1, "one read, then re-renders: %s" % reads)
+        self.assertLess(publishing, 0.02, "publisher %.2f%% of a core" % (100 * publishing))
+        live = json.loads(stack.snapshot_path(os.path.join(self.root, "state")).read_bytes())
+        self.assertEqual(gate._cached["live"]["observed_at"], live["observed_at"])
+        self.assertEqual(beats[-1]["bytes_observed"], 4096 * ticks)
+
+
+class AWholeWarmReadReadsAgainOnlyTheRunsThatChanged(CacheCase):
+    """0GW: a whole warm read (the publisher's) compares the store rows with the previous whole read's and reads
+    again, through the scoped read, only the Runs whose rows changed or that have not ended; an archived or ended
+    Run nothing touched -- nor any Run related to it (`read_snapshot._scope`) -- is the previous entry re-derived at
+    the new instant. The document equals a cold whole read's at the same instant. SIMULATION LABEL: the real Job and
+    control stores, the real status read (`reading.read_status`) and its warm memos; the provider side is the
+    fixture's fake, whose completed stages a detached read sees claimed with no runtime."""
+
+    ARCHIVED = 8
+
+    def setUp(self):
+        super().setUp()
+        from baton_v12.job_manager import manual
+        from baton_v12.worker_manager import ControlStore
+        from tests.job_manager.fixtures import admitted_manual, archive_receipt
+        from tests.job_manager.test_job_control import controlled
+        documents = acceptance_fixture(self, jobs_count=12)
+        for document in documents[:self.ARCHIVED]:
+            for one in document["stages"]:
+                archive_receipt(self.jobs, one["work_id"])
+        submit(self.jobs, controlled("job-live", submission_id="live"))
+        admitted_manual(self.jobs, "host-closed", {"scope": ["docs"], "wall_seconds": 100})
+        manual.close_job(self.jobs, "host-closed")
+        sweep(self.jobs, self.acts, now=NOW)
+        self.control = ControlStore.open(self.control_path, incarnation="control", clock=self.clock)
+        self.addCleanup(self.control.close)
+        self.archived = {document["job_id"] for document in documents[:self.ARCHIVED]}
+
+    def read(self, warm, now):
+        from baton_v12.job_manager import reading
+        return reading.read_status(self.job_path, authority_uuid=self.jobs.authority_uuid, incarnation="publisher",
+                                   clock=lambda: now, control_store=self.control_path, warm=warm)
+
+    def warmed(self):
+        from baton_v12.job_manager.reading import WarmReads
+        warm = WarmReads()
+        self.addCleanup(warm.close)
+        self.read(warm, NOW)
+        self.assertEqual(warm.reused, 0, "the first whole read reads every Run")
+        return warm
+
+    def cold(self, now):
+        from baton_v12.job_manager.reading import WarmReads
+        warm = WarmReads()
+        self.addCleanup(warm.close)
+        return self.read(warm, now)
+
+    def reused(self, warm, now):
+        """The read at `now` and the Runs it reused (what `_incremental` was handed, or none)."""
+        from unittest import mock
+        from baton_v12.job_manager import reading
+        with mock.patch.object(reading, "_incremental", wraps=reading._incremental) as spied:
+            document = self.read(warm, now)
+        return document, set(spied.call_args[0][0]) if spied.called else set()
+
+    def defer(self, job_id):
+        """A real committed act naming one Run's stage: a deferral of its owed act, as the scheduler writes it."""
+        from baton_v12.job_manager import manager
+        manager._defer(self.jobs, dict(stage_id=job_id + "/implementation", episode=1, act="conclude", attempt_id="attempt-x"),
+                       dict(category="busy", code="quiescing", message="the runtime is still quiescing"))
+
+    def test_a_change_to_one_live_run_reuses_the_archived_runs_and_equals_a_cold_read(self):
+        warm = self.warmed()
+        self.defer("job-live")
+        document, reused = self.reused(warm, SOON)
+        self.assertTrue(self.archived <= reused, reused)
+        self.assertNotIn("job-live", reused, "the changed Run is read again")
+        self.assertNotIn("host-closed", reused, "a MANUAL Run is always read again")
+        self.assertEqual((warm.reused, warm.reread), (len(reused), len(document["jobs"]) - len(reused)))
+        self.assertEqual(document, self.cold(SOON))
+
+    def test_nothing_changed_reuses_and_still_equals_a_cold_read_at_the_new_instant(self):
+        from tests.job_manager.test_job_control import at
+        warm = self.warmed()
+        document, reused = self.reused(warm, at(4000))
+        self.assertTrue(self.archived <= reused)
+        self.assertEqual(document, self.cold(at(4000)), "clock-derived members re-derived at the new instant")
+
+    def test_a_change_to_an_archived_run_reads_it_again(self):
+        warm = self.warmed()
+        one = sorted(self.archived)[0]
+        self.defer(one)
+        document, reused = self.reused(warm, SOON)
+        self.assertNotIn(one, reused)
+        self.assertTrue(self.archived - {one} <= reused)
+        self.assertEqual(document, self.cold(SOON))
+
+    def test_a_run_related_to_a_changed_one_is_read_again(self):
+        from unittest import mock
+        from baton_v12.job_manager import read_snapshot
+        related = sorted(self.archived)[1]
+        real = read_snapshot._scope
+
+        def scope(connection, job_ids, *args, **kwargs):
+            found = real(connection, job_ids, *args, **kwargs)
+            if set(job_ids) == {related}:
+                return (found[0] | {"job-live"},) + tuple(found[1:])
+            return found
+        with mock.patch.object(read_snapshot, "_scope", side_effect=scope):
+            warm = self.warmed()
+            self.defer("job-live")
+            _document, reused = self.reused(warm, SOON)
+        self.assertNotIn(related, reused, "its relation closure names the changed Run")
+        self.assertTrue(self.archived - {related} <= reused)
+
+    def test_near_miss_a_change_no_run_owns_makes_the_read_whole(self):
+        warm = self.warmed()
+        self.jobs._connection.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('test.unowned', '1')")
+        document, reused = self.reused(warm, SOON)
+        self.assertEqual((reused, warm.reused), (set(), 0))
+        self.assertEqual(document, self.cold(SOON))
+
+    def test_a_new_submission_is_read(self):
+        """Its journalled act names its Runs only inside the submitted document (no top-level ownership member), so
+        the read is whole -- a submission is rare; exactness first."""
+        warm = self.warmed()
+        submit(self.jobs, submission(submission_id="new", jobs=[job("job-new")]))
+        document, _reused = self.reused(warm, SOON)
+        self.assertIn("job-new", [one["job_id"] for one in document["jobs"]])
+        self.assertEqual(document, self.cold(SOON))
+
+    def test_r2_a_reused_runs_attempt_files_moving_reads_it_again(self):
+        """Review r1 EDGE: reuse keeps the file checks an ended attempt's memo makes (`attempts._ended_memo`): a log
+        room or custody identity that moved with no store write reads that Run again; the others stay reused."""
+        from unittest import mock
+        from baton_v12.worker_manager import attempts
+        from tests.tools.test_stack import runtime_row
+        one = sorted(self.archived)[0]
+        _offer, target = identities(self.jobs.authority_uuid, one + "/implementation", 1)
+        runtime_row(self.control_path, "destroyed", attempt_id=target)    # an ended runtime: its files are checked
+        warm = self.warmed()
+        real = attempts._log_room_identity
+        with mock.patch.object(attempts, "_log_room_identity",
+                               side_effect=lambda store, attempt: ("moved",) if attempt == target else real(store, attempt)):
+            _document, reused = self.reused(warm, SOON)
+        self.assertNotIn(one, reused)
+        self.assertTrue(self.archived - {one} <= reused, reused)
+        _document, reused = self.reused(warm, SOON)
+        self.assertNotIn(one, reused, "moved back: read again once more")
+        _document, reused = self.reused(warm, SOON)
+        self.assertIn(one, reused, "then reused")
+
+    def test_r3_an_ended_run_whose_attempt_may_still_run_is_never_reused_nor_its_files_listed(self):
+        """Review r2 C-f / K: a Run can end (exceptional) with its worker still running; its exchange still moves, so
+        a Run naming an attempt whose runtime has not ended is read again on every read, and that attempt's log room
+        is never enumerated by the reuse check (`attempts._ended_identity`)."""
+        from unittest import mock
+        from baton_v12.worker_manager import attempts
+        from tests.tools.test_stack import runtime_row
+        warm = self.warmed()
+        one = sorted(self.archived)[0]
+        _offer, target = identities(self.jobs.authority_uuid, one + "/implementation", 1)
+        runtime_row(self.control_path, "running", attempt_id=target)
+        listed = []
+        real = attempts._log_room_identity
+        with mock.patch.object(attempts, "_log_room_identity",
+                               side_effect=lambda store, attempt: listed.append(attempt) or real(store, attempt)):
+            for _ in range(2):
+                document, reused = self.reused(warm, SOON)
+                self.assertNotIn(one, reused)
+                self.assertTrue(self.archived - {one} <= reused, reused)
+        self.assertNotIn(target, listed, "a live attempt's room is never listed")
+        self.assertEqual(document, self.cold(SOON))
+        runtime_row(self.control_path, "destroyed", every=True)
+        self.reused(warm, SOON)
+        _document, reused = self.reused(warm, SOON)
+        self.assertIn(one, reused, "the near miss: once its runtime ended, reused again")
+
+
+        warm = self.warmed()
+        warm.context = ["another configuration"]
+        _document, reused = self.reused(warm, SOON)
+        self.assertEqual(reused, set())
 
 
 class TheStackSamplerIsOptIn(unittest.TestCase):

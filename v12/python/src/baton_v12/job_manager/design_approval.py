@@ -447,13 +447,9 @@ def _open(store, custody, job_id):
                 opened[one['key']] = dict(stage_id=row['stage_id'], episode=value['episode'], attempt_id=value['attempt_id'])
         for kind, value in (() if following is not None else live.items()):
             # design-code/1: the approved pair itself continues, on fresh episodes.
-            number = value['episode'] + 1
-            offer, attempt = episodes.identities(store.authority_uuid, value['stage_id'], number)
-            connection.execute('UPDATE episodes SET ended_state = ?, ended_revision = ?, ended_at = ? WHERE stage_id = ? AND episode = ?',
-                (episodes.CORRECTION_ENDING, number, store._now(), value['stage_id'], value['episode']))
-            connection.execute('INSERT INTO episodes (stage_id, episode, offer_id, attempt_id, opened_at, incarnation) VALUES (?, ?, ?, ?, ?, ?)',
-                (value['stage_id'], number, offer, attempt, store._now(), store.incarnation))
-            opened[kind] = dict(stage_id=value['stage_id'], episode=number, attempt_id=attempt)
+            advanced = episodes.advance(connection, store, stage_id=value['stage_id'], episode=value['episode'],
+                                        ending=episodes.CORRECTION_ENDING, now=store._now())
+            opened[kind] = dict(stage_id=value['stage_id'], episode=advanced['episode'], attempt_id=advanced['attempt_id'])
         connection.execute('UPDATE design_continuations SET opened = ? WHERE job_id = ?', (canonical_text(opened), job_id))
         return dict(job_id=job_id, opened=opened)
     return store.transact(operation, OPEN, job_signature(OPEN, dict(job_id=job_id)), act)

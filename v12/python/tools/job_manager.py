@@ -1566,6 +1566,37 @@ def _engine_states(engine, run, *, authority_uuid, seconds):
     return None if answered["status"] != 0 else tuple(sorted(answered["stdout"].split("\n")))
 
 
+def configured_engine(configuration):
+    """0G2 review K: THE one engine an instance's deployment configuration names -- the engine every worker's
+    deployment shares -- or None when there are no workers, they disagree, or the document is malformed. Callers
+    that cannot act without one refuse on None in their own words."""
+    workers = configuration.get("workers") if isinstance(configuration, dict) else None
+    engines = {(one.get("deployment") or {}).get("engine") if isinstance(one, dict) and isinstance(one.get("deployment") or {}, dict)
+               else None for one in workers} if isinstance(workers, list) else set()
+    if len(engines) != 1:
+        return None
+    engine = engines.pop()
+    return engine if isinstance(engine, str) and engine else None
+
+
+# 0G2: the `oci.state_vector` state words of a container no process runs in. Nothing in it can write a file until it
+# is started again, and a start shows in that listing as another word.
+STOPPED_STATES = ("created", "exited", "dead")
+
+
+def none_running(digest):
+    """0G2: whether an `_engine_states` digest (`oci.state_vector`'s lines) shows no container of this instance that a
+    process runs in -- every line `ID STATE` with a `STOPPED_STATES` word, none at all included. An unknown answer
+    (None) or a line of any other shape is not: it fails toward "something may be running"."""
+    if digest is None:
+        return False
+    for line in digest:
+        words = line.split()
+        if words and (len(words) != 2 or words[1] not in STOPPED_STATES):
+            return False
+    return True
+
+
 def _sweep_gate(taken, store, control, operations, monotonic=None):
     """0DR: the serving loop's gate. With `--idle-sweep-seconds 0` every tick
     sweeps, as before, through a gate that reads nothing (no marks, no engine)
@@ -1574,21 +1605,53 @@ def _sweep_gate(taken, store, control, operations, monotonic=None):
     recomposed deployment's observation cache and engine runner are the ones
     asked. The engine is asked through the runner the composition runs its
     containers with; a composition without one has no containers to ask about.
-    The fallback never exceeds the configured seconds, early wakes included."""
+    The fallback never exceeds the configured seconds, early wakes included.
+
+    0G2: AN ATTEMPT WHOSE RUNTIME IS NOT QUIET ONLY KEEPS THE TICKS SWEEPING
+    WHILE A PROCESS MAY RUN IN ONE OF THIS INSTANCE'S CONTAINERS. Such an
+    observation is uncached because a runtime may write files no mark covers;
+    with the engine's last answer showing every container stopped
+    (`none_running`: a held `uncertain` attempt whose container exited),
+    nothing writes them, and a start, a restart or a new container changes that
+    answer, which sweeps. Then only the observations no container state
+    answers for (`uncached_beyond_engine`: integrations) count as live. The
+    count asks the engine itself when no answer of this tick is at hand (a
+    live count moved, so the next tick sweeps without the gate's own probe),
+    at most once per tick, only while such an observation exists, and never
+    when that probe could carry the next full tick past the ceiling
+    (`SweepGate.fallback_due(entry=True)`): then the last answer stands, so
+    the count does not move and the fallback sweep comes when it is due, not
+    earlier (review r2 finding 5)."""
+    import time
     from baton_v12.job_manager import manager
     tick = max(1, taken.interval)                            # serve refuses a bad interval
     if taken.idle_sweep_seconds <= 0:
         return manager.SweepGate(lambda: None, ceiling=0, interval=tick, monotonic=monotonic)
+    clock = time.monotonic if monotonic is None else monotonic
+    probe = {"at": None, "stopped": False}                   # the engine's last answer: nothing running?
 
     def engine():
         run = getattr(getattr(operations(), "deployment", None), "_engine_run", None)
         if run is None:
+            probe.update(at=None, stopped=False)
             return ()
-        return _engine_states(taken.engine, run, authority_uuid=store.authority_uuid, seconds=tick)
-    return manager.SweepGate(
-        lambda: _serving_marks(store, control), engine=engine,
-        live=lambda: getattr(getattr(operations(), "observation_cache", None), "uncached", None),
-        ceiling=taken.idle_sweep_seconds, interval=tick, monotonic=monotonic)
+        digest = _engine_states(taken.engine, run, authority_uuid=store.authority_uuid, seconds=tick)
+        probe.update(at=clock(), stopped=none_running(digest))
+        return digest
+
+    def live():
+        cache = getattr(operations(), "observation_cache", None)
+        total = getattr(cache, "uncached", None)
+        beyond = getattr(cache, "uncached_beyond_engine", total)
+        if total is None or beyond is None or total == beyond:
+            return total
+        if (probe["at"] is None or clock() - probe["at"] >= tick) and not gate[0].fallback_due(entry=True):
+            engine()
+        return beyond if probe["stopped"] else total
+    gate = [manager.SweepGate(
+        lambda: _serving_marks(store, control), engine=engine, live=live,
+        ceiling=taken.idle_sweep_seconds, interval=tick, monotonic=monotonic)]
+    return gate[0]
 
 
 class _QuietPoll:
@@ -1815,7 +1878,22 @@ def _serve(taken, clock, stream):
                 left = [None]  # 047b: both stores' marks when the loop last left
                 reconcile_first = True
                 gate = _sweep_gate(taken, store, control, lambda: operations)  # 0DR
+                from baton_v12.job_manager.manager import require_interval
+                require_interval(taken.interval)  # 0GC: refused once here, never a fault on every pass
                 while True:
+                    # 0GC: a pass that faulted rests one interval (an arriving request ends it early) before the next,
+                    # AFTER this instance's requests were answered, so a repeating fault neither spins nor starves them.
+                    faulted = False
+                    if operations is None:
+                        # 0GC: an adoption's composition that faulted is retried here, as a restart would compose.
+                        try:
+                            operations = _operations_from(taken.operations, store, control)
+                        except Exception as fault:           # noqa: BLE001 -- 0GC: the loop never ends on one
+                            _survived(fault, "composing the operations")
+                            _rest(wait, taken.interval)
+                            if not running[0]:
+                                return _emit(report, stream)
+                            continue
                     try:
                         report = serve(
                             store, operations, clock=clock, sleep=wait, reconcile_first=reconcile_first,
@@ -1826,31 +1904,43 @@ def _serve(taken, clock, stream):
                                            taken.custodian_image), gate=gate)
                     except Asked:
                         left[0] = _serving_marks(store, control)
+                    except Exception as fault:                   # noqa: BLE001 -- 0GC: the loop never ends on one
+                        _survived(fault, "a sweep")
+                        faulted = True
                     if not running[0]:
                         return _emit(report, stream)
                     # W386365: THE SOLE MANAGER PERFORMS WHAT WAS ASKED OF
                     # ITS INSTANCE, between two runs of the loop and never
                     # inside a sweep.
-                    from tools import admission_control
-                    admission_control.answer_stop_requests(store, control)
-                    admission_control.answer_lossless_requests(store, control, resume=True)
-                    if admission_control.answer_lossless_requests(store, control):
-                        return _emit(report, stream)
-                    from tools import manual_takeover as takeover_command
-                    takeover_command.answer_requests(store, control, clock=clock)
-                    from tools import start_withdrawal as withdrawal_command
-                    withdrawal_command.answer_requests(store, control, clock=clock)
-                    from tools import owner_phase_start as start_command
-                    start_command.answer_requests(store, control, clock=clock)
-                    from tools import owner_settlement as settlement_command
-                    settlement_command.answer_requests(store, control, clock=clock)
-                    # Job 04C: and after the owner's endings just answered.
-                    credential_sweep.serving_sweep(control, getattr(operations, "configuration", {}))
-                    configuration = getattr(operations, "configuration", {})
-                    root = str(Path(configuration["state_root"]).parent) if configuration.get("state_root") else None
-                    ownership = _answer_requests(taken, store, control, instance_id=root)
-                    # 092 M2: each waiting message recorded on its conversation Job (one transaction each).
-                    mail_intake.serving_intake(clock=clock)
+                    ownership = None
+                    try:
+                        from tools import admission_control
+                        admission_control.answer_stop_requests(store, control)
+                        admission_control.answer_lossless_requests(store, control, resume=True)
+                        if admission_control.answer_lossless_requests(store, control):
+                            return _emit(report, stream)
+                        from tools import manual_takeover as takeover_command
+                        takeover_command.answer_requests(store, control, clock=clock)
+                        from tools import start_withdrawal as withdrawal_command
+                        withdrawal_command.answer_requests(store, control, clock=clock)
+                        from tools import owner_phase_start as start_command
+                        start_command.answer_requests(store, control, clock=clock)
+                        from tools import owner_settlement as settlement_command
+                        settlement_command.answer_requests(store, control, clock=clock)
+                        # Job 04C: and after the owner's endings just answered.
+                        credential_sweep.serving_sweep(control, getattr(operations, "configuration", {}))
+                        configuration = getattr(operations, "configuration", {})
+                        root = str(Path(configuration["state_root"]).parent) if configuration.get("state_root") else None
+                        ownership = _answer_requests(taken, store, control, instance_id=root)
+                        # 092 M2: each waiting message recorded on its conversation Job (one transaction each).
+                        mail_intake.serving_intake(clock=clock)
+                    except Exception as fault:                   # noqa: BLE001 -- 0GC: the loop never ends on one
+                        _survived(fault, "answering the instance's requests")
+                        faulted = True                       # a Job already created is still adopted below
+                    if faulted:
+                        _rest(wait, taken.interval)
+                        if not running[0]:
+                            return _emit(report, stream)
                     admission_seen[0] = admission_signal()
                     asked.forget()  # 047: the remembered quiet answer compared the previous signal
                     interval_asked.forget()
@@ -1859,7 +1949,7 @@ def _serve(taken, clock, stream):
                     # pending, unanswerable yet) re-entered with a full
                     # recovery pass on every tick.
                     marks = _serving_marks(store, control)
-                    reconcile_first = ownership is not None or marks is None or marks != left[0]
+                    reconcile_first = faulted or ownership is not None or marks is None or marks != left[0]
                     if ownership is None:
                         continue
                     # A CREATED JOB IS ADOPTED WITHOUT THE PROCESS ENDING. A
@@ -1871,11 +1961,15 @@ def _serve(taken, clock, stream):
                     # the guard is never free in between. `operations` is
                     # cleared first: a composition that refuses leaves nothing
                     # for the release below to close twice.
-                    with ownership.held():
-                        held, operations = operations, None
-                        _release(held, stream)
-                        operations = _operations_from(taken.operations,
-                                                      store, control)
+                    try:
+                        with ownership.held():
+                            held, operations = operations, None
+                            _release(held, stream)
+                            operations = _operations_from(taken.operations,
+                                                          store, control)
+                    except Exception as fault:               # noqa: BLE001 -- 0GC: retried at the loop's top
+                        _survived(fault, "adopting a created Job")
+                        continue
                     print(f"serving initialization complete: "
                           f"incarnation={taken.incarnation!r} "
                           f"operations={taken.operations!r} (adopted a "
@@ -1883,6 +1977,25 @@ def _serve(taken, clock, stream):
             finally:
                 if operations is not None:
                     _release(operations, stream)
+
+
+def _survived(fault, what):
+    """0GC: ONE FAULT THE SERVING LOOP OUTLIVES, in the manager's log with its traceback. The loop's acts are
+    level-triggered and each replays by its own owner's identity, so the next pass asks again; no single request,
+    refusal or exception ends the manager (Drift 2026-12-27: one Authority refusal stopped it for hours while its
+    publisher kept status looking alive)."""
+    import traceback
+    print(f"serving: {what} faulted ({type(fault).__name__}); the manager keeps serving and asks again:",
+          file=sys.stderr, flush=True)
+    traceback.print_exception(fault, file=sys.stderr)
+
+
+def _rest(wait, seconds):
+    """One interval's wait after a fault, so a repeating one cannot spin; an arriving request ends it early."""
+    try:
+        wait(seconds)
+    except Exception:                                        # noqa: BLE001 -- `Asked`, or a wait that failed
+        pass
 
 
 def _admission_signal(store, configuration):

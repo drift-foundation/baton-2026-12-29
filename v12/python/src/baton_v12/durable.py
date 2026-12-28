@@ -208,6 +208,105 @@ def move(source, target, *, source_directory=None, target_directory=None):
     return target
 
 
+def tree_mark(root, *, content=(), skip=()):
+    """0G2: `file_mark` of every file under directory `root`, as `[relative path, mark]` pairs in path order (equal to
+    itself after a JSON round trip); None when there is no directory. Symbolic links are marked as files, never
+    followed, so a file added, removed, replaced or written anywhere under `root` moves it.
+
+    0GW: WALKED THROUGH DESCRIPTORS, NEVER BY PATH below `root`: each directory is opened `O_NOFOLLOW` relative to
+    its parent's descriptor and listed through it, so a directory replaced by a link mid-walk (a running worker
+    owns some of these trees) is marked, never entered. A file whose name is in `content` is marked by its bytes
+    (`["content", digest]`, read `O_NOFOLLOW`, at most `CONTENT_BYTES`), so a rewrite of the same document does not
+    move the mark; a name in `skip` is not marked at all (what no reader of the tree shows)."""
+    import stat
+    try:
+        held = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return None
+    found = []
+
+    def walk(directory, prefix):
+        try:
+            with os.scandir(directory) as listing:
+                entries = sorted(listing, key=lambda one: one.name)
+        except OSError:
+            return
+        below = []
+        for entry in entries:
+            if entry.name in skip:
+                continue
+            try:
+                one = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            place = prefix + entry.name
+            if stat.S_ISDIR(one.st_mode):
+                below.append((entry.name, place))
+            elif entry.name in content and stat.S_ISREG(one.st_mode):
+                found.append([place, _content_mark(directory, entry.name, one)])
+            else:
+                found.append([place, _marked(one)])
+        for name, place in below:
+            try:
+                opened = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+            except OSError:
+                try:
+                    found.append([place, _marked(os.stat(name, dir_fd=directory, follow_symlinks=False))])
+                except OSError:
+                    pass
+                continue
+            try:
+                walk(opened, place + os.sep)
+            finally:
+                os.close(opened)
+    try:
+        walk(held, "")
+    finally:
+        os.close(held)
+    return found
+
+
+# 0GW: the most of one file `tree_mark` reads to mark it by content (an exchange document is far smaller).
+CONTENT_BYTES = 1 << 20
+
+
+class NotRegularFile(ValueError):
+    """`read_regular_at`: the name is not an ordinary file (a FIFO, a device, a directory), proved on the descriptor."""
+
+
+def read_regular_at(directory, name, limit):
+    """THE ONE BOUNDED NO-FOLLOW READ of an ordinary file another process may control: `name` in the open
+    `directory` descriptor, opened NO-FOLLOW (a link is refused, never resolved) and NON-BLOCKING (a FIFO swapped in
+    cannot stop the reader inside `open`), REGULAR proved on the DESCRIPTOR (`NotRegularFile`), at most `limit` + 1
+    bytes (the caller compares with `limit`). `FileNotFoundError` and any other `OSError` of the open pass through."""
+    import stat
+    handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    try:
+        if not stat.S_ISREG(os.fstat(handle).st_mode):
+            raise NotRegularFile(name)
+        return os.read(handle, limit + 1)
+    finally:
+        os.close(handle)
+
+
+def _content_mark(directory, name, held):
+    """`["content", digest]` of the file `name` in the open `directory` (`read_regular_at`); its `_marked` stat when
+    it cannot be read or is larger than `CONTENT_BYTES` (then any rewrite moves it, as before)."""
+    from .contracts import digest_of_bytes
+    if held.st_size > CONTENT_BYTES:
+        return _marked(held)
+    try:
+        payload = read_regular_at(directory, name, CONTENT_BYTES)
+    except (OSError, NotRegularFile):
+        return _marked(held)
+    return _marked(held) if len(payload) > CONTENT_BYTES else ["content", digest_of_bytes(payload)]
+
+
+def _marked(held):
+    """One `stat` result as the mark `file_mark` and `tree_mark` compare."""
+    return [held.st_dev, held.st_ino, held.st_size, held.st_mtime_ns, held.st_ctime_ns]
+
+
 def file_mark(place):
     """0C6: THE cheap change mark of the file at `place` -- its identity, size and change times, as a list (equal to
     itself after a JSON round trip); None when there is no file. Every `replace` moves it (a new inode), and so does
@@ -217,4 +316,4 @@ def file_mark(place):
         held = os.stat(place)
     except OSError:
         return None
-    return [held.st_dev, held.st_ino, held.st_size, held.st_mtime_ns, held.st_ctime_ns]
+    return _marked(held)

@@ -1029,6 +1029,33 @@ class AWarmReaderKeepsEndedDerivationsAcrossReads(AnalysisCase):
             self.read(attempt)
             self.assertEqual(len(derived), 4)
 
+    def test_0GW_another_attempts_heartbeat_keeps_it_its_own_activity_or_a_row_beside_does_not(self):
+        """0GW: a running attempt's liveness heartbeat (every 12 s) moved the control store's version, so every read
+        re-derived every ended attempt (about 4 s of each on a team's stores). Keyed on the facts mark and the
+        attempt's own activity (`watermark_memo(quiet=True)`), another attempt's heartbeat keeps the entry; its own
+        activity moving, or a row written beside a heartbeat (the near miss), derives again."""
+        from baton_v12.worker_manager import attempts
+        from tests.tools.test_stack import runtime_row
+        attempt = self.failed_attempt()["attempt_id"]
+        runtime_row(self.control.database, "running", attempt_id="attempt-beating")
+        derived, stack, patches = self.counted()
+        with stack:
+            for one in patches:
+                stack.enter_context(one)
+            self.read(attempt)
+            self.assertEqual(len(derived), 2)
+            for total in (4096, 8192):
+                attempts.observe_activity(self.control, attempt_id="attempt-beating", bytes_observed=total)
+                self.assertTrue(self.read(attempt)["known"])
+            self.assertEqual(len(derived), 2, "another attempt's heartbeat keeps it")
+            attempts.observe_activity(self.control, attempt_id=attempt, bytes_observed=4096)
+            self.read(attempt)
+            self.assertEqual(len(derived), 4, "its own activity derives again")
+            self.control._connection.execute("UPDATE attempts SET activity_bytes = 12288, adapter_name = adapter_name "
+                                             "WHERE runtime_attempt_id = 'attempt-beating'")
+            self.read(attempt)
+            self.assertEqual(len(derived), 6, "a row beside the heartbeat derives again")
+
     def test_a_live_runtime_is_derived_on_every_read(self):
         from unittest import mock
         from baton_v12.worker_manager import attempts

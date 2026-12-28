@@ -201,6 +201,21 @@ def option(flag, value, *, attached=False):
     return [flag + "=" + value] if attached or value.startswith("-") else [flag, value]
 
 
+def given_start_words(job_id, kind, selector, *, request, body=None, candidate=None, verification=None, evidence=(),
+                      provider=None, fresh_session=False):
+    """THE ONE spelling of an owner Start's words from its operands (`start_words`' template, and 0CC: the operator's
+    own Start again with `--candidate <candidate.json>`, the FILE form, when it was given inline JSON). Each option
+    value is spelled by the one rule (`option`), so `--body=-check` stays a body. Here (0H7 review r3) so the status
+    model's pending-Start retry names the same words (`baton_v12.job_manager.owner_phase_start` re-exports it)."""
+    given = [("--instance", selector), ("--phase", kind), ("--request-id", request), ("--candidate", candidate),
+             ("--verification", verification), *(("--evidence", one) for one in evidence), ("--body", body),
+             ("--provider", provider)]
+    words = ["run", "start-phase", job_id]
+    for flag, value in given:
+        words += option(flag, value) if value is not None else []
+    return words + (["--fresh-session"] if fresh_session else [])
+
+
 def operand(flag, value):
     """082: prose naming one option with its value (`--from 'a b.json'`), quoted by the one rule."""
     return shlex.join([str(flag), str(value)])

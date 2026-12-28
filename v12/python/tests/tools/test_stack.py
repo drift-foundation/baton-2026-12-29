@@ -2965,23 +2965,19 @@ class TheIdlePublisherReRendersAnUnchangedStore(_PublisherStores):
         self.cycle(seconds=6)
         self.assertEqual(len(self.reads), 2)
 
-    def test_a_live_runtime_disables_the_skip(self):
-        import sqlite3
+    def test_a_live_runtime_alone_is_re_rendered_and_its_rows_moving_are_read(self):
+        """0GW (owner 2026-12-27, supersedes "a live runtime disables the skip"): a live runtime is no read by
+        itself -- its files are a mark (here it names no log room, so there are none) -- while its row moving is."""
         self.cycle()
-        held = sqlite3.connect(self.control_path)
-        held.execute("INSERT INTO attempts (runtime_attempt_id, adapter_name, adapter_digest, profile_digest, created_at, "
-                     "execution_runtime) VALUES ('attempt-live', 'a', 'sha256:' || hex(zeroblob(32)), "
-                     "'sha256:' || hex(zeroblob(32)), '2026-12-14T18:00:00.000Z', 'running')")
-        held.commit()
+        runtime_row(self.control_path)
         self.cycle()
         self.cycle()
-        self.assertEqual(len(self.reads), 3, "a live runtime's exchange files move without a store write")
-        held.execute("UPDATE attempts SET execution_runtime = 'destroyed'")
-        held.commit()
-        held.close()
+        self.cycle()
+        self.assertEqual(len(self.reads), 2, "the new row is read once, then re-rendered")
+        runtime_row(self.control_path, "destroyed", every=True)
         self.cycle()
         self.cycle()
-        self.assertEqual(len(self.reads), 4)
+        self.assertEqual(len(self.reads), 3)
 
     def test_a_replaced_store_file_is_reopened_and_read(self):
         import shutil
@@ -3026,11 +3022,10 @@ class TheIdleSchedulersClockAdvanceIsReRendered(_PublisherStores):
         self.assertEqual(len(self.reads), 2, "the near miss: an act that also advances the clock")
         self.cycle()
         self.assertEqual(len(self.reads), 2)
-        import sqlite3
-        held = sqlite3.connect(self.control_path)
-        self.addCleanup(held.close)
-        held.execute("INSERT INTO meta (key, value) VALUES ('test.control-moved', '1')")
-        held.commit()
+        from baton_v12.worker_manager import ControlStore
+        held = ControlStore.open(self.control_path, incarnation="other", clock=lambda: "2026-12-14T18:02:00.000Z")
+        held._connection.execute("INSERT INTO meta (key, value) VALUES ('test.control-moved', '1')")
+        held.close()
         self.clock_advance_from_another_process("2026-12-14T18:02:00.000Z")
         self.cycle()
         self.assertEqual(len(self.reads), 3, "the clock advance beside a control-store commit")
@@ -3116,12 +3111,31 @@ class TheReRenderEqualsAFullReadAtTheSameInstant(_PublisherStores):
         expected, _archived = job_archive.split(json.loads(self.full_read("2026-12-14T18:04:00.000Z")))
         expected = json.loads(job_archive.compact(expected))
         for document in (rendered, expected):
-            # The publisher's own mark of the stores, set beside the read; 0C6: and the instant its read started,
-            # which a re-render keeps (it is not a new read, so it answers no later fresh-read request).
+            # The publisher's own mark of the stores, set beside the read; 0C6: and the instant the document is current at,
+            # which 0G2 a re-render on unchanged marks advances to the instant before its marks were read.
             document.pop("data_version", None)
             document.pop("read_started_ns", None)
         self.assertIsNotNone(rendered["jobs"][0]["control"], "the fixture Job is controlled")
         self.assertEqual(rendered, expected)
+
+
+def runtime_row(control_path, runtime="running", attempt_id="attempt-live", every=False):
+    """SIMULATED: one committed control-store attempt row with execution runtime `runtime` (with `every`, every
+    existing row moved to it instead) -- what the publisher's live-runtime check (`PublisherGate._live`) reads,
+    written by another connection as the manager's would be: through a `ControlStore`, whose writes move the
+    store's facts mark (0GW)."""
+    from baton_v12.worker_manager import ControlStore
+    store = ControlStore.open(control_path, incarnation="runtime-row", clock=lambda: "2026-12-14T18:00:00.000Z")
+    try:
+        if every:
+            store._connection.execute("UPDATE attempts SET execution_runtime = ?", (runtime,))
+        else:
+            store._connection.execute(
+                "INSERT INTO attempts (runtime_attempt_id, adapter_name, adapter_digest, profile_digest, created_at, "
+                "execution_runtime) VALUES (?, 'a', 'sha256:' || hex(zeroblob(32)), 'sha256:' || hex(zeroblob(32)), "
+                "'2026-12-14T18:00:00.000Z', ?)", (attempt_id, runtime))
+    finally:
+        store.close()
 
 
 class _FakeRead:
@@ -3138,6 +3152,384 @@ class _FakeRead:
 
     def stop(self):
         self.stopped = True
+
+
+class ALiveAttemptsHeartbeatIsReRenderedAndItsFilesAreAMark(_PublisherStores):
+    """0GW (owner 2026-12-27, supersedes 0G2's engine answer): with an attempt running, the publisher re-read every
+    store back to back (20-31 s a read on a team's stores: a core, with no viewer). Now its liveness heartbeat (a
+    control-store row the facts mark ignores) is re-read by every re-render, and its files are one more mark
+    (`attempts.live_files_mark`): a growing log is no read; what a view shows moving -- a log's first bytes, a
+    stream declaration, an exchange file, a row beside the heartbeat -- is read at the next cycle.
+    SIMULATION LABEL: real stores, gate, re-render, provider selection and heartbeat writer
+    (`attempts.observe_activity`); the read is the counted fake child, the attempt's files written by the test."""
+
+    ATTEMPT = "attempt-live"
+
+    def setUp(self):
+        super().setUp()
+        from baton_v12.worker_manager import ControlStore, attempt_logs, model_attribution
+        base = Path(self.temp.name)
+        self.logs_root = str(base / "launch" / "logs")
+        runtime_row(self.control_path, "not-started", attempt_id=self.ATTEMPT)
+        store = ControlStore.open(self.control_path, incarnation="worker", clock=lambda: "2026-12-14T18:00:00.000Z")
+        try:
+            model_attribution.select(store, {"attempt_id": self.ATTEMPT}, phase="implementation", logs_root=self.logs_root)
+        finally:
+            store.close()
+        runtime_row(self.control_path, "running", every=True)
+        self.room = Path(attempt_logs.AttemptLogs(root=self.logs_root, attempt_id=self.ATTEMPT).log_root)
+        self.room.mkdir(parents=True)
+        (self.room / "provider.stream.log").write_bytes(b"")
+        self.events = base / "launch" / self.ATTEMPT / "events"
+        self.events.mkdir(parents=True)
+
+    def child(self, *_args, **_kwargs):
+        done = super().child()
+        document = json.loads(done.stdout)
+        document["jobs"][0]["stages"][0]["runtime"] = {"activity": {"attempt_id": self.ATTEMPT, "bytes_observed": None,
+                                                                    "observed_at": None}}
+        from baton_v12.worker_manager import failure_cause
+        document["jobs"][0]["stages"][0]["attempt_diagnostics"] = {"attempt_id": self.ATTEMPT,
+                                                                   "execution": failure_cause._activity_members(None, None)}
+        return subprocess.CompletedProcess([], 0, stdout=json.dumps(document), stderr="")
+
+    def heartbeat(self, total, also=None):
+        """The manager's liveness heartbeat, committed by another connection; `also`: a column beside it, one statement."""
+        from baton_v12.worker_manager import ControlStore, attempts
+        store = ControlStore.open(self.control_path, incarnation="manager", clock=lambda: "2026-12-14T18:00:%02d.000Z" % (total // 4096))
+        try:
+            if also is None:
+                attempts.observe_activity(store, attempt_id=self.ATTEMPT, bytes_observed=total)
+            else:
+                store._connection.execute("UPDATE attempts SET activity_bytes = ?, activity_at = ?, adapter_name = ? "
+                                          "WHERE runtime_attempt_id = ?", (total, "2026-12-14T18:00:01.000Z", also, self.ATTEMPT))
+        finally:
+            store.close()
+
+    @staticmethod
+    def activity(document):
+        return document["jobs"][0]["stages"][0]["runtime"]["activity"]
+
+    def test_heartbeats_and_a_growing_log_are_re_rendered_with_the_new_activity(self):
+        (self.room / "provider.stream.log").write_bytes(b"started")       # live before the first read
+        first = self.first_cycles()
+        for total in (4096, 8192, 12288):
+            self.heartbeat(total)
+            with open(self.room / "provider.stream.log", "ab") as log:
+                log.write(b"x" * 4096)
+            later = self.cycle()
+            self.assertEqual(self.activity(later), {"attempt_id": self.ATTEMPT, "bytes_observed": total,
+                                                    "observed_at": "2026-12-14T18:00:%02d.000Z" % (total // 4096)})
+        self.assertEqual(len(self.reads), 1, "a heartbeat and a growing log are re-rendered, never read")
+        self.assertEqual(later["data_version"], first["data_version"])
+
+    def first_cycles(self):
+        first = self.cycle()
+        self.assertEqual(self.activity(first)["bytes_observed"], None)
+        self.cycle()
+        self.assertEqual(len(self.reads), 1)
+        return first
+
+    def test_what_a_view_shows_moving_is_read_at_the_next_cycle(self):
+        self.first_cycles()
+        reads = 1
+        for move in (lambda: (self.room / "provider.stream.log").write_bytes(b"first"),       # empty -> live
+                     lambda: (self.room / "provider.stream.log.status.json").write_text("{}"),  # a stream declaration
+                     lambda: (self.events / "0001.json").write_text("{}"),                     # a worker event
+                     lambda: (self.room / "native").mkdir(),                                    # the native corner
+                     lambda: (self.room / "native" / "session.jsonl").write_text("")):
+            move()
+            self.cycle()
+            reads += 1
+            self.assertEqual(len(self.reads), reads)
+            self.cycle()
+            self.assertEqual(len(self.reads), reads, "and quiet again")
+
+    def test_near_miss_a_row_beside_the_heartbeat_is_read(self):
+        self.first_cycles()
+        self.heartbeat(4096, also="b")
+        self.cycle()
+        self.assertEqual(len(self.reads), 2, "one statement moving the heartbeat and another column")
+
+    def test_an_attempt_whose_files_cannot_be_marked_reads_every_cycle(self):
+        """A log room the launch root cannot be named beside (not under `launch.LOG_DIRECTORY`) answers no mark."""
+        from baton_v12.worker_manager import attempts
+        with mock.patch.object(attempts, "live_files_mark", return_value=None):
+            self.cycle()
+            self.cycle()
+            self.cycle()
+        self.assertEqual(len(self.reads), 3)
+        self.cycle()
+        self.cycle()
+        self.assertEqual(len(self.reads), 4, "markable again: read once, then re-rendered")
+
+    def test_the_files_mark_is_never_published(self):
+        first = self.cycle()
+        self.assertNotIn("files", first["data_version"])
+
+    def test_r2_the_diagnostic_activity_is_refreshed_with_the_runtime_activity(self):
+        """Review r1 #5: one row for both -- the diagnostic's `execution` activity members re-render with it."""
+        from baton_v12.worker_manager import failure_cause
+        self.first_cycles()
+        self.heartbeat(8192)
+        later = self.cycle()
+        self.assertEqual(later["jobs"][0]["stages"][0]["attempt_diagnostics"]["execution"],
+                         failure_cause._activity_members(8192, "2026-12-14T18:00:02.000Z"))
+        self.assertEqual(self.activity(later)["bytes_observed"], 8192)
+        self.assertEqual(len(self.reads), 1)
+
+    def replaced(self, name, payload):
+        """As the worker publishes: staged, then renamed over the published file (a new inode every time)."""
+        staged = self.events / ("." + name + ".tmp")
+        staged.write_bytes(payload)
+        os.replace(staged, self.events / name)
+
+    def test_r2_an_invocation_rewritten_unchanged_and_a_new_activity_count_are_no_read(self):
+        """Review r1 #1: the worker replaces `invocation.json` every second while the provider runs, and
+        `activity.json` with every new count (the heartbeat the manager journals): neither moves the mark unless the
+        invocation's content changes (the near miss: its `ended_at` lands)."""
+        self.replaced("invocation.json", b'{"ended_at": null}')
+        self.first_cycles()
+        for count in range(3):
+            self.replaced("invocation.json", b'{"ended_at": null}')
+            self.replaced("activity.json", b'{"bytes_observed": %d}' % (4096 * (count + 1)))
+            self.cycle()
+        self.assertEqual(len(self.reads), 1, "same invocation bytes, a new count: re-rendered")
+        self.replaced("invocation.json", b'{"ended_at": "2026-12-14T18:00:09.000Z"}')
+        self.cycle()
+        self.assertEqual(len(self.reads), 2, "the invocation's content changed: read")
+
+    def test_r2_no_link_out_of_the_room_or_the_exchange_is_followed(self):
+        """Review r1 EDGE: a running worker replacing a directory with a link cannot redirect the host's walk."""
+        outside = Path(self.temp.name) / "outside"
+        outside.mkdir()
+        (self.room / "native").symlink_to(outside)
+        (self.events / "sub").symlink_to(outside)
+        self.first_cycles()
+        for n in range(3):
+            (outside / ("planted-%d" % n)).write_text("x")
+            self.cycle()
+        self.assertEqual(len(self.reads), 1, "nothing behind a link is listed")
+
+    def test_r2_the_native_corner_is_listed_by_the_one_reader_without_its_retention_record(self):
+        """Review r1 K: `attempt_logs._native` lists the corner (its retention record is not a session file)."""
+        from baton_v12 import attempt_log_format
+        (self.room / "native").mkdir()
+        self.first_cycles()
+        (self.room / "native" / attempt_log_format.RETENTION).write_text("{}")
+        self.cycle()
+        self.assertEqual(len(self.reads), 1, "the retention record is not a session file")
+        (self.room / "native" / "session.jsonl").write_text("")
+        self.cycle()
+        self.assertEqual(len(self.reads), 2)
+
+
+class TheAuthorityStoreMovesTheMarkOnlyWithItsRows(unittest.TestCase):
+    """Review r1 #2: every `Store.open` commits its schema check (no row changes) and an idempotent act commits
+    nothing new, yet both move `PRAGMA data_version`; the publisher's Authority mark is its facts mark, moved by a
+    row written and by nothing else. Real Authority store and gate."""
+
+    def test_opens_are_no_change_and_a_row_is(self):
+        from tests.job_manager import fixtures
+        from baton_v12.authority.store import Store
+        temp = tempfile.TemporaryDirectory(prefix="v12-0gw-authority-")
+        self.addCleanup(temp.cleanup)
+        path = os.path.join(temp.name, "authority.sqlite3")
+        Store.create(path, authority_uuid=fixtures.UUID).close()
+        gate = stack.PublisherGate()
+        self.addCleanup(gate.close)
+        paths = [("authority", path)]
+        first = gate.marks(paths)
+        version = gate._connection(path).execute("PRAGMA data_version").fetchall()[0][0]
+        for _ in range(3):
+            Store.open(path, expected_authority_uuid=fixtures.UUID).close()
+        self.assertNotEqual(gate._connection(path).execute("PRAGMA data_version").fetchall()[0][0], version,
+                            "each open commits")
+        self.assertEqual(gate.marks(paths), first, "and changes no row")
+        store = Store.open(path, expected_authority_uuid=fixtures.UUID)
+        store.run("INSERT INTO meta (key, value) VALUES ('schema_version', 'x') ON CONFLICT(key) DO NOTHING")
+        store.close()
+        self.assertEqual(gate.marks(paths), first, "an idempotent act that changes no row is no change")
+        store = Store.open(path, expected_authority_uuid=fixtures.UUID)
+        store.run("INSERT INTO meta (key, value) VALUES ('test.row', '1')")
+        store.close()
+        self.assertNotEqual(gate.marks(paths), first, "the near miss: a row written")
+
+    def test_r3_a_row_the_open_itself_writes_moves_the_mark(self):
+        """Review r2 EDGE: the display backfill runs inside `open`; the mark is installed before it, so a newly
+        assigned display id is a change."""
+        from tests.job_manager import fixtures
+        from baton_v12.authority import display
+        from baton_v12.authority.store import Store
+        temp = tempfile.TemporaryDirectory(prefix="v12-0gw-authority-")
+        self.addCleanup(temp.cleanup)
+        path = os.path.join(temp.name, "authority.sqlite3")
+        Store.create(path, authority_uuid=fixtures.UUID).close()
+        gate = stack.PublisherGate()
+        self.addCleanup(gate.close)
+        first = gate.marks([("authority", path)])
+        real = display.backfill
+
+        def backfill(connection):
+            real(connection)
+            connection.execute("INSERT INTO meta (key, value) VALUES ('test.backfilled', '1') ON CONFLICT(key) DO NOTHING")
+        with mock.patch.object(display, "backfill", side_effect=backfill):
+            Store.open(path, expected_authority_uuid=fixtures.UUID).close()
+        self.assertNotEqual(gate.marks([("authority", path)]), first)
+
+
+class TheTreeMarkNeverBlocksOrFollows(unittest.TestCase):
+    """Review r2 EDGE: a worker can swap a FIFO in for a document it publishes; the one bounded reader
+    (`durable.read_regular_at`, which the exchange reader also uses) opens non-blocking and proves the descriptor
+    regular, so the publisher's content mark never waits in `open`."""
+
+    def test_a_fifo_at_a_content_name_is_marked_by_its_stamp_without_blocking(self):
+        from baton_v12 import durable
+        temp = tempfile.TemporaryDirectory(prefix="v12-0gw-tree-")
+        self.addCleanup(temp.cleanup)
+        os.mkfifo(os.path.join(temp.name, "invocation.json"))
+        marked = durable.tree_mark(temp.name, content=("invocation.json",))
+        self.assertEqual([one[0] for one in marked], ["invocation.json"])
+        self.assertNotEqual(marked[0][1][0], "content")
+        opened = os.open(temp.name, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, opened)
+        with self.assertRaises(durable.NotRegularFile):
+            durable.read_regular_at(opened, "invocation.json", 10)
+        with open(os.path.join(temp.name, "doc.json"), "w") as held:
+            held.write("{}")
+        self.assertEqual(durable.read_regular_at(opened, "doc.json", 10), b"{}")
+
+
+class TheInstanceSettingsFilesAreAMark(_PublisherStores):
+    """Review r1 #8: the status read also takes the instance's setting files -- its deployment configuration and
+    `<instance>/config/` (temp space, mail, model catalog, templates) -- so a `pool set-temp-space` (QUEUED instead of
+    a temp-space DECISION) is a change: the next cycle, and any plain `status` after it, reads. SIMULATION LABEL: the
+    counted fake child; the setting is written by the real writer `pool set-temp-space` runs (`write_setting`)."""
+
+    def setUp(self):
+        super().setUp()
+        self.destination = Path(self.temp.name) / "instance"
+        self.destination.mkdir()
+        self.config = self.destination / "deployment.json"
+        self.config.write_text(json.dumps({"state_root": str(self.destination / "state")}))
+        self.settings[stack.CONFIG_ENV] = str(self.config)
+
+    def test_a_setting_written_or_the_configuration_replaced_is_read_on_the_next_cycle(self):
+        from baton_v12.worker_manager import temp_space
+        first = self.cycle()
+        self.cycle()
+        self.assertEqual(len(self.reads), 1)
+        self.assertNotIn("settings", first["data_version"], "the settings mark is the publisher's own")
+        temp_space.write_setting(str(self.destination), 2 * temp_space.DEFAULT_BYTES)
+        self.cycle()
+        self.assertEqual(len(self.reads), 2, "a temp-space setting moved: read")
+        self.cycle()
+        self.assertEqual(len(self.reads), 2, "then re-rendered")
+        replaced = self.destination / "deployment.json.new"
+        replaced.write_text(json.dumps({"state_root": str(self.destination / "state"), "workers": []}))
+        os.replace(replaced, self.config)
+        self.cycle()
+        self.assertEqual(len(self.reads), 3, "a replaced deployment configuration: read")
+
+
+class PlainStatusReadsFreeDiskNow(Fixture):
+    """0G2 (review r3 #8, owner 2026-12-27): free disk is host state no store records, so a plain `status` printing a
+    published read decides each measured stage's temp space again on a statvfs taken as it prints: the very next
+    status after 4 -> 24, 24 -> 2 or 4 -> 2 GiB (a 20 GiB setting) shows the new free bytes, verdict and `--bytes`
+    remedy. SIMULATION LABEL: the published document is written by the test with the measurement a read records
+    (`scheduler.temp_space_wait`); the free bytes are the patched statvfs `temp_space._free` reads."""
+
+    GIB = 1024 ** 3
+    COMMAND = "/srv/acme/distro/baton-v12-stack pool set-temp-space --instance /srv/acme/instance.json --bytes"
+
+    def measured_job(self, storage):
+        measured = {"stage_id": "job-t/implementation", "ended": [], "retained": [],
+                    "assessment": {"storage": storage, "limit": 20 * self.GIB, "command": self.COMMAND,
+                                   "holders": [], "reclaimable": 0, "settled": True}}
+        stage = {"stage_id": "job-t/implementation", "kind": "implementation", "state": "queued",
+                 "capacity_wait": None, "temp_space_measured": measured}
+        return {"job_id": "job-t", "stages": [stage]}
+
+    def publish(self, storage, free):
+        """A publication read at `free` GiB: its stage and Job row as the read derived them then."""
+        from baton_v12.worker_manager import temp_space
+        from tools import job_status
+        row = {"job_id": "job-t", "job_word": "ACTIVE", "observation_state": "observed",
+               "acting_run": {"reference": "jobs", "job_id": "job-t"}}
+        document = self.status_document([self.measured_job(storage)], job_rows=[row])
+        with mock.patch.object(temp_space, "_free", lambda _storage: free * self.GIB):
+            job_status.temp_space_now(document, {})
+        self.publish_snapshot(document=document)
+
+    def as_json(self, free):
+        from baton_v12.worker_manager import temp_space
+        with mock.patch.object(temp_space, "_free", lambda _storage: free * self.GIB):
+            code, text = self.output(lambda stream: stack.status(self.root, stream=stream, environ=self.environ, as_json=True))
+        self.assertEqual(code, 0)
+        return json.loads(text)
+
+    def test_the_next_status_json_job_row_is_the_free_disk_then(self):
+        """Owner 2026-12-27 (round 5): `--json` takes its Job row -- run word, reason and next actions -- from the
+        same one live assessment the text prints (`job_status.temp_space_now`), never the read's."""
+        for was, now in ((4, 24), (24, 2), (4, 2)):
+            with self.subTest(was=was, now=now):
+                self.publish(os.path.realpath(self.temp.name), was)
+                for free in (now,):
+                    document = self.as_json(free)
+                    (row,) = document["job_rows"]
+                    stage = document["jobs"][0]["stages"][0]
+                    if free >= 20:
+                        self.assertEqual(row["run_word"], "QUEUED", row)
+                        self.assertNotIn("admission_impossible", stage)
+                        self.assertNotIn("bytes are free", json.dumps(row))
+                    else:
+                        self.assertEqual(row["run_word"], "DECISION", row)
+                        self.assertIn("%d bytes are free" % (free * self.GIB), row["run_reason"])
+                        self.assertIn("%s %d" % (self.COMMAND, free * self.GIB), json.dumps(row["next_actions"]))
+                        self.assertEqual(stage["admission_impossible"]["fixes"], ["%s %d" % (self.COMMAND, free * self.GIB)])
+
+    def test_the_next_plain_status_shows_the_free_disk_then(self):
+        from baton_v12.worker_manager import temp_space
+        storage = os.path.realpath(self.temp.name)
+        self.publish_snapshot([self.measured_job(storage)])
+        for was, now in ((4, 24), (24, 2), (4, 2)):
+            with self.subTest(was=was, now=now):
+                for free in (was, now):
+                    with mock.patch.object(temp_space, "_free", lambda _storage, free=free: free * self.GIB):
+                        code, text = self.output(lambda stream: stack.status(self.root, stream=stream, environ=self.environ))
+                    self.assertEqual(code, 0)
+                    if free >= 20:
+                        self.assertIn("QUEUED", text)
+                        self.assertNotIn("bytes are free", text)
+                    else:
+                        self.assertIn("DECISION", text)
+                        self.assertIn("%d bytes are free" % (free * self.GIB), text)
+                        self.assertIn("%s %d" % (self.COMMAND, free * self.GIB), text)
+        # The published file is never rewritten by a print.
+        self.assertNotIn("admission_impossible", json.loads(stack.snapshot_path(self.root).read_text())["jobs"][0]["stages"][0])
+
+
+class AReRenderKeepsEveryRunSummaryInStep(_PublisherStores):
+    """Review r1 C-c: a Work's Run summaries (`work_views.run_summary`) repeat the Run's cancellation shutdown; the
+    re-render that recounts the Run's cancellation derives them again, so none still says `within-bound`."""
+
+    def child(self, *_args, **_kwargs):
+        from baton_v12.job_manager import work_views
+        done = _PublisherStores.child(self)
+        document = json.loads(done.stdout)
+        summary = work_views.run_summary(document["jobs"][0])
+        document["work_read"]["works"] = [{"runs": [{"observation": summary}], "acting_run": dict(summary)}]
+        return subprocess.CompletedProcess([], 0, stdout=json.dumps(document), stderr="")
+
+    def test_a_recounted_cancellation_reaches_every_summary(self):
+        first = self.cycle()
+        self.assertEqual(first["work_read"]["works"][0]["acting_run"]["cancellation_shutdown"], "within-bound")
+        later = self.cycle(at="2026-12-14T18:01:10.000Z")
+        self.assertEqual(len(self.reads), 1)
+        work = later["work_read"]["works"][0]
+        self.assertEqual(later["jobs"][0]["cancellation"]["shutdown"], "unresolved")
+        self.assertEqual((work["runs"][0]["observation"]["cancellation_shutdown"], work["acting_run"]["cancellation_shutdown"]),
+                         ("unresolved", "unresolved"))
 
 
 class AManualBudgetExpiresWithNoStoreWrite(_PublisherStores):
@@ -3264,48 +3656,99 @@ class TheFullReadRunsBesideTheCycle(_PublisherStores):
         self.assertEqual(self.age(document), 0.0, "unchanged while it ran: stamped now")
         return document
 
-    def probing(self, probe):
-        """SIMULATION: the fake read answers `probe(instant)` as the status its read judged -- a fact no store write
-        moves (an exchange file the observation reads, or a deadline the read compares with its instant)."""
-        def child():
-            done = _PublisherStores.child(self)
-            document = dict(json.loads(done.stdout), probe=probe(self.instants[-1]))
-            return subprocess.CompletedProcess([], 0, stdout=json.dumps(document), stderr="")
-        self.child = child
-
-    def test_0C6_concurrent_status_requests_are_answered_by_one_full_read_never_a_rerender(self):
-        """0C6 (owner 2026-12-25): an idle store is re-rendered, so an exchange-file-only change (ADMITTED -> IN
-        PROGRESS) would stay hidden; two plain `status` calls each leave a request (`fresh_publication`), the next cycle
-        starts ONE full read for both, and each is answered by the first publication whose read started after it."""
-        world = ["ADMITTED"]
-        self.probing(lambda _instant: world[0])
-        first = self.first_document()
-        self.assertEqual((self.step()["probe"], len(self.started)), ("ADMITTED", 1), "idle: re-rendered, not read")
-        world[0] = "IN PROGRESS"
-        self.assertEqual(self.step()["probe"], "ADMITTED", "no store write: a re-render cannot see it")
+    def requests(self, count):
+        """`count` plain `status` callers (`fresh_publication`) started together; answers (threads, answers) once
+        every request file is down."""
         answers = []
+        callers = [threading.Thread(target=lambda: answers.append(stack.fresh_publication(self.root, timeout=30, poll=0.01)))
+                   for _ in range(count)]
+        for one in callers:
+            one.start()
+        while len(os.listdir(stack.requests_path(self.root))) < count:
+            time.sleep(0.01)
+        return callers, answers
+
+    def answered_by(self, callers, answers, count):
+        for one in callers:
+            one.join(10)
+        self.assertEqual(answers, [True] * count)
+        self.assertEqual(os.listdir(stack.requests_path(self.root)), [], "each caller removes its own request")
+
+    def test_0G2_requests_on_unchanged_stores_are_answered_by_a_rerender_never_a_read(self):
+        """0G2 (owner 2026-12-27, supersedes 0C6's "never a re-render"): copilots polling plain `status` kept a team's
+        publisher at a core, one full read per call. Every store mark unchanged since the cached read and no runtime
+        live, the cached document IS the stores: two concurrent requests are answered at the next cycle by ONE
+        re-render current as of the marks that cycle read (`read_started`), and no read starts."""
+        first = self.first_document()
         with mock.patch.object(stack, "publisher_may_run", return_value=True):
-            callers = [threading.Thread(target=lambda: answers.append(stack.fresh_publication(self.root, timeout=30, poll=0.01)))
-                       for _ in range(2)]
-            for one in callers:
-                one.start()
-            while len(os.listdir(stack.requests_path(self.root))) < 2:
-                time.sleep(0.01)
+            callers, answers = self.requests(2)
             self.assertTrue(self.publisher.pending())
             self.assertEqual(self.publisher.pause(), stack.PUBLISH_FLOOR_SECONDS, "a request is taken up at the floor")
+            renders = self.gate.renders
+            document = self.step()
+            self.assertEqual(len(self.started), 1, "no read: the stores are unchanged")
+            self.assertEqual(self.gate.renders, renders + 1, "one re-render for both requests")
+            self.assertFalse(self.publisher.pending(), "the re-render answers both")
+            self.answered_by(callers, answers, 2)
+        self.assertGreater(stack.read_started(document), stack.read_started(first))
+        self.assertEqual(document["data_version"], first["data_version"])
+        self.assertEqual(self.age(document), 0.0, "rendered at the answering cycle's instant")
+        for _ in range(3):
+            with mock.patch.object(stack, "publisher_may_run", return_value=True):
+                callers, answers = self.requests(1)
+                self.step()
+                self.answered_by(callers, answers, 1)
+        self.assertEqual(len(self.started), 1, "a poller every cycle still costs no read")
+
+    def test_0G2_a_real_change_before_a_request_is_in_its_answer(self):
+        """0G2 EXACTNESS: a commit before the request moves a mark, so the request is answered only by a full read
+        that started after it -- nothing is written while that read runs, and its document carries the change."""
+        first = self.first_document()
+        self.commit_from_another_process()
+        with mock.patch.object(stack, "publisher_may_run", return_value=True):
+            callers, answers = self.requests(1)
+            place = stack.snapshot_path(self.root)
+            written = place.read_bytes()
             self.step()
-            self.assertEqual(len(self.started), 2, "one read for both requests")
-            self.assertFalse(self.publisher.pending(), "a read started after both answers both")
+            self.assertEqual(len(self.started), 2, "the change starts a full read")
+            self.assertEqual(place.read_bytes(), written, "a pending change writes nothing")
+            self.assertEqual(answers, [], "and answers nothing")
             self.started[-1].finished = True
             document = self.step()
-            for one in callers:
-                one.join(10)
-        self.assertEqual(answers, [True, True])
-        self.assertEqual(document["probe"], "IN PROGRESS")
+            self.answered_by(callers, answers, 1)
+        self.assertGreater(document["data_version"]["jobs"], first["data_version"]["jobs"], "the change is in the answer")
         self.assertGreater(stack.read_started(document), stack.read_started(first))
-        self.assertEqual(os.listdir(stack.requests_path(self.root)), [], "each caller removes its own request")
+
+    def test_0GW_a_live_runtime_answers_a_request_with_a_re_render(self):
+        """0GW (owner 2026-12-27, supersedes 0G2's "a live runtime answers with a full read"): a live runtime's files
+        are a mark (`PublisherGate.live_marked`) and its heartbeat is re-read by the re-render, so with nothing moved
+        a request is answered by one re-render and no read starts."""
+        self.first_document()
+        runtime_row(self.control_path)
         self.step()
-        self.assertEqual(len(self.started), 2, "answered: the cycle goes back to re-rendering")
+        self.started[-1].finished = True
+        self.step()
+        reads = len(self.started)
+        with mock.patch.object(stack, "publisher_may_run", return_value=True):
+            callers, answers = self.requests(2)
+            renders = self.gate.renders
+            self.step()
+            self.assertEqual(len(self.started), reads, "no read")
+            self.assertEqual(self.gate.renders, renders + 1, "one re-render for both requests")
+            self.answered_by(callers, answers, 2)
+
+    def test_0G2_a_request_after_the_cycle_read_its_marks_is_not_answered_by_that_cycle(self):
+        """Near miss: a re-render is current only as of the instant before its marks were read, so a request made
+        after it (here one stamped later than any cycle so far) stays pending and its caller keeps waiting."""
+        self.first_document()
+        later = time.time_ns() + 3600 * 10**9
+        stack.requests_path(self.root).mkdir(exist_ok=True)
+        (stack.requests_path(self.root) / ("%d-1" % later)).touch()
+        document = self.step()
+        self.assertEqual(len(self.started), 1)
+        self.assertLess(stack.read_started(document), later)
+        self.assertFalse(stack.answered(later, stack.read_started(document)))
+        self.assertTrue(self.publisher.pending(), "still pending: the next cycles keep answering until one is current after it")
 
     def test_a_slow_read_on_unchanged_marks_never_ages_the_document_past_one_cycle(self):
         first = self.first_document()
@@ -3372,27 +3815,17 @@ class TheFullReadRunsBesideTheCycle(_PublisherStores):
         place = stack.snapshot_path(self.root)
         return place.read_bytes(), place.stat().st_mtime_ns
 
-    def test_a_live_runtime_blocks_the_restamp_at_landing_and_during_a_read(self):
-        import sqlite3
+    def test_0GW_a_live_runtime_is_restamped_at_landing_and_during_a_read(self):
+        """0GW (supersedes "a live runtime blocks the restamp"): its read lands stamped now when nothing moved."""
         self.first_document()
-        held = sqlite3.connect(self.control_path)
-        self.addCleanup(held.close)
-        held.execute("INSERT INTO attempts (runtime_attempt_id, adapter_name, adapter_digest, profile_digest, created_at, "
-                     "execution_runtime) VALUES ('attempt-live', 'a', 'sha256:' || hex(zeroblob(32)), "
-                     "'sha256:' || hex(zeroblob(32)), '2026-12-14T18:00:00.000Z', 'running')")
-        held.commit()
+        runtime_row(self.control_path)
         self.step()                                   # the change starts a read
         self.started[-1].finished = True
-        renders = self.gate.renders
         landed = self.step()
-        self.assertEqual(self.age(landed), stack.PUBLISH_SECONDS, "landed at its own start, not now")
-        self.assertEqual(self.gate.renders, renders)
-        written = self.written()
+        self.assertEqual(self.age(landed), 0.0, "nothing moved while it ran: stamped now")
         for _ in range(3):
-            self.step()
-            self.assertEqual(self.written(), written, "no restamp while the next read runs")
-        self.assertEqual(len(self.started), 3)
-        self.assertEqual(self.gate.renders, renders)
+            self.assertEqual(self.age(self.step()), 0.0)
+        self.assertEqual(len(self.started), 2)
 
     def test_0E3_a_run_under_manual_takeover_is_restamped_like_any_other(self):
         # A takeover carries nothing clock-derived beyond its control report, which `render` recomputes.
@@ -3558,7 +3991,8 @@ class TheWarmReaderIsOneProcessForManyReads(_PublisherStores):
 
 
 class WhileRunsAreLiveTheCycleRunsAtTheFloor(_PublisherStores):
-    """04B: with a live runtime every document needs a read, so the loop
+    """04B: while every document needs a read (0GW: a change on every
+    cycle; a live runtime alone no longer is one), the loop
     does not sleep a whole interval after one lands: it cycles at
     `PUBLISH_FLOOR_SECONDS`, the next read starts a floor later, and the
     published age stays about one read time (here a fake read taking
@@ -3606,16 +4040,25 @@ class WhileRunsAreLiveTheCycleRunsAtTheFloor(_PublisherStores):
         return seen
 
     def go_live(self):
-        import sqlite3
-        held = sqlite3.connect(self.control_path)
-        self.addCleanup(held.close)
-        held.execute("INSERT INTO attempts (runtime_attempt_id, adapter_name, adapter_digest, profile_digest, created_at, "
-                     "execution_runtime) VALUES ('attempt-live', 'a', 'sha256:' || hex(zeroblob(32)), "
-                     "'sha256:' || hex(zeroblob(32)), '2026-12-14T18:00:00.000Z', 'running')")
-        held.commit()
+        runtime_row(self.control_path)
 
-    def test_live_runs_keep_the_published_age_about_one_interval(self):
+    def committing(self):
+        """A REAL control-store act by another connection before every cycle (a `ControlStore`, so the facts mark
+        moves; the value alternates, so every commit changes a page) -- a live team's stores."""
+        from baton_v12.worker_manager import ControlStore
+        store = ControlStore.open(self.control_path, incarnation="committer", clock=lambda: "2026-12-14T18:00:00.000Z")
+        self.addCleanup(store.close)
+        real, commits = self.publisher.cycle, []
+
+        def committed():
+            commits.append(1)
+            store._connection.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('test.moved', ?)", (str(len(commits) % 2),))
+            return real()
+        self.publisher.cycle = committed
+
+    def test_a_change_every_cycle_keeps_the_published_age_about_one_interval(self):
         self.go_live()
+        self.committing()
         seen = self.run_for(120)
         read = self.READ_FLOORS * stack.PUBLISH_FLOOR_SECONDS
         ages = [age for _pause, age in seen[len(seen) // 4:] if age is not None]
@@ -3626,30 +4069,22 @@ class WhileRunsAreLiveTheCycleRunsAtTheFloor(_PublisherStores):
         self.assertLess(max(ages), job_observation_stale(), "well inside the stale rule")
         self.assertEqual({pause for pause, _age in seen}, {stack.PUBLISH_FLOOR_SECONDS})
         self.assertTrue(all(b - a >= stack.PUBLISH_SECONDS - 1e-6 for a, b in zip(self.read_ticks, self.read_ticks[1:])))
-        self.assertEqual(self.gate.renders, 0, "never restamped while a runtime is live")
+        self.assertEqual(self.gate.renders, 0, "never restamped while every cycle has a change")
+
+    def test_0GW_a_live_run_with_nothing_moving_cycles_at_the_interval_and_re_renders(self):
+        self.go_live()
+        seen = self.run_for(120)
+        self.assertEqual(len(self.started), 1, "a live runtime alone is no read")
+        self.assertEqual(seen[-1][0], stack.PUBLISH_SECONDS)
+        self.assertGreater(self.gate.renders, 0)
 
     def test_constant_commits_do_not_read_back_to_back(self):
         """04B review: live stores commit constantly. A 2 s read with the
         marks moving on EVERY cycle: reads start at least an interval apart
         (the later of the previous start + interval and its landing), never
         "again now", and the published age stays under 8 s."""
-        import sqlite3
         self.go_live()
-        held = sqlite3.connect(self.jobs_path)
-        self.addCleanup(held.close)
-        real = self.publisher.cycle
-        was = held.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchall()[0][0]
-        commits = []
-
-        def committed():
-            # A REAL commit by another connection before every cycle (the
-            # value alternates, so every commit changes a page).
-            commits.append(1)
-            held.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'",
-                         ("moved" if len(commits) % 2 else was,))
-            held.commit()
-            return real()
-        self.publisher.cycle = committed
+        self.committing()
         seen = self.run_for(120)
         self.assertEqual(self.READ_FLOORS * stack.PUBLISH_FLOOR_SECONDS, 2.0)
         gaps = [b - a for a, b in zip(self.read_ticks, self.read_ticks[1:])]

@@ -908,7 +908,119 @@ class AnUnconfiguredDeploymentRefusesBeforeATurnIsSpent(HandoffJobCase):
         self.assertEqual(self.prompts, [])
 
 
-class AMalformedRequestIsRefusedNotPublished(HandoffJobCase):
+class ARequestToItsOwnAuthorIsRefusedAndServingGoesOn(HandoffJobCase):
+    """0GC (Drift 2026-12-27): the configured reviewer was the implementer's
+    own participant (a role-less worker the pool also ran the implementation
+    on), so the Authority refused the yielded request as addressed to its own
+    author -- and its `Refusal`, not a `ContractRefusal`, escaped the ending,
+    the sweep and `serve`: the manager stopped with nine attempts running.
+
+    THE ROUTING IS SET THROUGH THE AUTHORITY'S OWN POLICY WRITER after the
+    bootstrap: the bootstrap refuses this routing for a pinned producer, and the
+    field reached it through a pool placement the bootstrap cannot see."""
+
+    def route_to_the_implementer(self):
+        self.authority().set_policy("native_handoff_routing", dict(
+            schema=bootstrap.ROUTING_SCHEMA, reviewer=self.config["participant"],
+            decision_recipient=OWNER))
+
+    def bound_then_routed(self):
+        """SIMULATED: a binding an earlier release made (Drift 03A's routing reviewer, bound off-lane to the
+        implementation slot), with this release's producer exclusion (`stage_execution._handoff_reviewer`) lifted
+        for the binding alone; a producer slot is never bound to the routing reviewer now."""
+        self.route_to_the_implementer()
+        with mock.patch.object(stage_execution, "_handoff_reviewer", lambda _composed, _stage: {}):
+            return self.started()
+
+    def test_the_routing_reviewer_is_never_bound_to_a_producer_slot(self):
+        """0GC round 2 (KISS + safe): THE NATIVE ROUTING'S REVIEWER IS EXCLUDED FROM A HANDOFF-CAPABLE JOB'S PRODUCER
+        SLOTS, so its request could never be addressed to its own author; the implementation waits for another."""
+        from baton_v12.job_manager import sweep as tick
+        from tests.job_manager.fixtures import admitted_submit as submit_jobs
+
+        self.route_to_the_implementer()
+        job, _control, serving = self.serving()
+        submit_jobs(job, self.submission)
+        self.template_job(job)
+        for _ in range(6):
+            tick(job, serving, now=fixtures.NOW)
+        self.assertEqual(sorted(self.worker_of(serving, "implementation").stage._prepared), [])
+        self.assertNotEqual(self.states(job, serving).get("implementation"), "waiting")
+
+    def test_the_request_is_refused_on_its_attempt_and_the_manager_keeps_serving(self):
+        from baton_v12.job_manager import serve
+        from baton_v12.job_manager.projection import deferral_of
+
+        held = self.bound_then_routed()
+        self.assertEqual(self.turn(held.control, "implementation", held.attempt_id, held.roots,
+                                   edits={"harness.py": "print('the partial harness')\n",
+                                          "handoff/request.json": json.dumps(REQUEST)}), 0)
+        ticks = []
+
+        def sleep(_seconds):
+            ticks.append(True)
+
+        report = serve(held.job, held.composed, clock=lambda: fixtures.NOW, sleep=sleep,
+                       should_continue=lambda: len(ticks) < 4, interval=1)
+        self.assertEqual(len(ticks), 4)
+        self.assertEqual(self.messages(), [])
+        [deferred] = [one for one in deferral_of(held.job, "job-a/implementation") or []
+                      if one["act"] == "conclude"]
+        self.assertEqual(deferred["attempt_id"], held.attempt_id)
+        self.assertIn("a request is not addressed to its own author", deferred["message"])
+        # THE OWNER'S EXIT, as data in status: cancel the Run, then replace it.
+        from baton_v12.job_manager import status as projected_status
+        status = projected_status(held.job, held.composed, observed_at=fixtures.NOW)
+        [stage] = [one for one in status["jobs"][0]["stages"] if one["kind"] == "implementation"]
+        [shown] = [one for one in stage["deferral"] if one["act"] == "conclude"]
+        self.assertEqual([one["command"][1:3] for one in shown["exits"]], [["job", "cancel"], ["job", "replace-run"]])
+        self.assertIsInstance(report, dict)
+
+    def test_03A_a_cancelled_run_settled_ends_its_assignment_so_revise_and_replace_run_pass(self):
+        """0GE (Drift 03A): the implementation's ending died before it ended its assignment, the Run was cancelled
+        and its cancellation completed -- yet the live Authority assignment held the Run for ever. Its liveness (the
+        check `job revise` and `job replace-run` share, `replace_run.require_ended`) now names the attempt's
+        settle-attempt, whose cancelled-Run cleanup ends the exact assignment; then no assignment holds the Run. (This
+        fixture's Work has no captured Run selection, so the shared liveness is read rather than the whole check.)"""
+        from baton_v12.job_manager import cancellation, owner_settlement, scheduler
+        from baton_v12.job_manager import sweep as tick
+        from tools import replace_run
+
+        held = self.bound_then_routed()
+        self.turn(held.control, "implementation", held.attempt_id, held.roots,
+                  edits={"harness.py": "print('the partial harness')\n", "handoff/request.json": json.dumps(REQUEST)})
+        for _ in range(3):
+            tick(held.job, held.composed, now=fixtures.NOW)
+        real_engine = type(self.engine).__call__
+
+        def filtered(engine, argv, **kwargs):
+            if argv[1] == "ps" and any(str(word).startswith("name=") for word in argv):
+                return engine.answer(stdout="")
+            return real_engine(engine, argv, **kwargs)
+        self.enterContext(mock.patch.object(type(self.engine), "__call__", filtered))
+        cancellation.request(held.job, job_id="job-a", reason="the request is addressed to its own author")
+        for _ in range(6):
+            tick(held.job, held.composed, now=fixtures.NOW)
+        authority = self.authority()
+        self.assertIsNotNone(authority.assignment_of(self.work))
+
+        def liveness():
+            return replace_run._liveness(held.job, held.control, authority, work_id=self.work, run="job-a",
+                                         instance="/instance")
+        reason, holds = liveness()
+        self.assertIn("still holds the Job's Authority assignment", reason)
+        [settle] = [one["exit"] for one in holds if one.get("exit")]
+        self.assertEqual(settle["command"][1:8], ["run", "settle-attempt", "job-a", "--phase", "implementation",
+                                                  "--attempt", held.attempt_id])
+        operands = {"job_id": "job-a", "phase": "implementation", "attempt_id": held.attempt_id,
+                    "operation_id": "settle-03A"}
+        settled = owner_settlement.settle(held.job, held.control, held.composed, operands,
+                                          {"participant": OWNER}, {"runtime_digest": "sha256:" + "0" * 64})
+        self.assertEqual(settled["cancelled_cleanup"], "done")
+        self.assertIsNone(authority.assignment_of(self.work))
+        _reason, holds = liveness()
+        self.assertNotIn(scheduler.ASSIGNMENT_HOLD, [one["kind"] for one in holds or ()])
+
 
     def test_a_request_the_adapter_cannot_bind_ends_the_turn_unable(self):
         """"Undeclared, mixed, missing or foreign output holds." A provider

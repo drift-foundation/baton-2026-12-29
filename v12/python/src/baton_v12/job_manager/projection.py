@@ -1732,7 +1732,22 @@ def cleanup_readers(operations):
     (`cancellation.reported`'s `facts_of`, `integration_of`), from the reader's `deployment`
     (its control store and coordinator), so status and `admission_drain.run_states` read the same facts."""
     return {"facts_of": facts_reader(getattr(getattr(operations, "deployment", None), "control", None)),
-            "integration_of": integration_reader(operations)}
+            "integration_of": integration_reader(operations), "assigned_of": assignment_reader(operations)}
+
+
+def assignment_reader(operations):
+    """0GC: whether the Authority still holds one attempt's exact ASSIGNMENT, when this reader has the Authority (None
+    otherwise, and an unreadable Authority answers False: it is never counted on a guess)."""
+    authority = getattr(operations, "authority", None)
+    if authority is None or not hasattr(authority, "assignment_of"):
+        return None
+
+    def assigned(assignment):
+        try:
+            return authority.assignment_of(assignment["work_ref"]["work_id"]) == assignment
+        except Exception:                                    # noqa: BLE001 -- unreadable is not a hold
+            return False
+    return assigned
 
 
 def integration_reader(operations):
@@ -1851,6 +1866,124 @@ def read_with_holders(read, job_ids):
     return read(holders)[0] if holders else document
 
 
+def temp_space_now(document):
+    """0G2 (review r3 #8, owner 2026-12-27): FREE DISK IS HOST STATE NO STORE RECORDS, so every print of a status
+    document decides each ready stage's temp space again on a statvfs taken now (`scheduler.temp_space_now`, from
+    the read's `temp_space_measured`): its free bytes, its WAIT, DECISION or none, and its `--bytes` remedy. The
+    document is changed in place and returned; a document without measurements is returned as it is."""
+    from . import scheduler
+    for job in document.get("jobs") or ():
+        for stage in (job.get("stages") or ()) if isinstance(job, dict) else ():
+            measured = stage.get("temp_space_measured") if isinstance(stage, dict) else None
+            if not isinstance(measured, dict):
+                continue
+            try:
+                temp = scheduler.temp_space_now(measured)
+            except (KeyError, TypeError, ValueError, OSError):
+                continue        # a malformed measurement or an unreadable disk: the read's own answer stands
+            stage["capacity_wait"] = temp if temp is not None and temp["state"] == "WAITING" else None
+            stage.pop("admission_impossible", None)
+            if temp is not None and temp["state"] != "WAITING":
+                stage["admission_impossible"] = temp
+    return document
+
+
+def at_instant(document, store, previous, now):
+    """0GW: THE one re-derivation at instant NOW of every member of a status document (or of a `{"jobs": [...]}`
+    holding some of its Runs) that its read derived from the clock -- moved from the publisher's re-render
+    (`tools/stack.PublisherGate.render`, 047c/0E3), which the warm reader's reused Runs now share
+    (`reading.WarmReads`): every observation instant equal to the read's own (`previous`) becomes NOW; each Run's
+    control evaluation (deadlines, elapsed time, timing) and each MANUAL Run's wall budget re-read from the Job
+    store's durable rows (`store`, a live read-only `JobStore`) at NOW; an unsettled cancellation's elapsed shutdown
+    time; and every attempt token's `expired` (judged, or the clock at or past `expires_at`). Changed in place;
+    the Run summaries derived from these Runs are re-derived by `resummarized`."""
+    from . import job_control, manual
+    _restamp(document, previous, now)
+    for job in document.get("jobs") or ():
+        if isinstance(job, dict) and isinstance(job.get("job_id"), str):
+            if job.get("mode") == "MANUAL":
+                # 0E3: a MANUAL Job's wall budget at this instant, as the read derives it (`manual.snapshot_in`).
+                with store.read_snapshot():
+                    job["budget"] = manual.budget_in(store._connection, job["job_id"], now)
+                for stage in job.get("stages") or ():      # each phase's execution cancellation (`manual_status`)
+                    if isinstance(stage, dict):
+                        _recount_cancellation(stage.get("execution_cancellation"), now)
+                continue
+            job["control"] = job_control.report(store, job["job_id"], now=now)
+            _recount_cancellation(job.get("cancellation"), now)
+    _rejudge_tokens(document, now)
+    return document
+
+
+def _restamp(value, previous, now):
+    """Every observation instant equal to the read's own becomes `now`."""
+    if isinstance(value, dict):
+        for key, one in value.items():
+            if key in ("observed_at", "jobs_observed_at") and previous is not None and one == previous:
+                value[key] = now
+            else:
+                _restamp(one, previous, now)
+    elif isinstance(value, list):
+        for one in value:
+            _restamp(one, previous, now)
+
+
+def _seconds_at(value):
+    held = cancellation._instant(value)
+    return None if held is None else held.timestamp()
+
+
+def _recount_cancellation(held, now):
+    """`cancellation.reported`'s clock half: an unsettled shutdown's elapsed time."""
+    if not isinstance(held, dict) or held.get("shutdown") == "complete":
+        return
+    started, observed = _seconds_at(held.get("requested_at")), _seconds_at(now)
+    if started is None or observed is None:
+        return
+    elapsed = int(observed - started)
+    if elapsed < 0:
+        held.update(shutdown="unknown-time", elapsed_seconds=None)
+    else:
+        held.update(elapsed_seconds=elapsed, shutdown="unresolved" if elapsed >= held.get("shutdown_bound_seconds", 0) else "within-bound")
+
+
+def each_mapping(value):
+    """0GW: every mapping in a status document (`value` and everything under it), parents before their members, so a
+    caller may replace a member before it is visited. One explicit stack, no generator per level (a team's document
+    holds about a million values, walked at every re-render)."""
+    pending = [value]
+    while pending:
+        one = pending.pop()
+        if isinstance(one, dict):
+            yield one
+            pending.extend(one.values())
+        elif isinstance(one, list):
+            pending.extend(one)
+
+
+def resummarized(live):
+    """0G2 review r1 C-c: every Run summary the document carries (`work_views.run_summary`: a Work's runs, its acting
+    and unbound Runs) derived again from its re-rendered Run, so a recounted cancellation reads the same everywhere."""
+    from . import work_views
+    runs = {job["job_id"]: job for job in live.get("jobs") or () if isinstance(job, dict) and isinstance(job.get("job_id"), str)}
+    for value in each_mapping(live):
+        if value.get("reference") == "jobs" and value.get("job_id") in runs:
+            value.update(work_views.run_summary(runs[value["job_id"]]))
+    return live
+
+
+def _rejudge_tokens(value, now):
+    """`tokens.token_of`'s clock half: expired when judged or when `now >= expires_at`."""
+    for held in each_mapping(value):
+        expired, expires, judged = held.get("expired"), held.get("expires_at"), held.get("expiry_judged_at")
+        if all(isinstance(one, dict) for one in (expired, expires, judged)) and expired.get("known") and expires.get("known"):
+            ends, observed = _seconds_at(expires.get("value")), _seconds_at(now)
+            if judged.get("value") is not None:
+                expired["value"] = True
+            elif ends is not None and observed is not None:
+                expired["value"] = observed >= ends
+
+
 def _status(store, operations, *, observed_at, job_ids=None, holders=()):
     """The read-only status document, versioned and whole.
 
@@ -1896,13 +2029,14 @@ def _status(store, operations, *, observed_at, job_ids=None, holders=()):
     for one in account_pause.held_attempts(store):
         attempt_waits.setdefault(one["job_id"], []).append(one)
     delivered = {}
+    assessed = {}  # 0G2: each temp-space assessment measured once per read (`scheduler.temp_space_wait`)
     for job in snapshot["jobs"]:
         stages = []
         # 084B2c (review r2 3/K): which stage is a review, and which delivers, is the one reader's (`review_roles`).
         delivered[job["job_id"]] = None
         for row in snapshot["stages_by_job"][job["job_id"]]:
             entry = held[row["stage_id"]]
-            stage = _with_review_verdict(_stage_status(entry, held), operations, entry.get("review_stage"))
+            stage = _with_review_hold(store, _with_review_verdict(_stage_status(entry, held), operations, entry.get("review_stage")), operations)
             # ADDITIVE: the stage's frozen kind, which a reader decides a stage's behaviour by (never its key).
             stage["stage_kind"] = entry.get("stage_kind")
             if entry.get("delivery_review"):
@@ -1925,7 +2059,12 @@ def _status(store, operations, *, observed_at, job_ids=None, holders=()):
                         # reserved waits (naming the attempts that hold it) or
                         # needs the owner (the disk is short on its own).
                         policy = getattr(operations, "temp_space", None)
-                        temp = scheduler.temp_space_wait(store, entry["attempt"], policy)
+                        measured = {}
+                        temp = scheduler.temp_space_wait(store, entry["attempt"], policy, measured=measured, assessed=assessed)
+                        if measured:
+                            # 0G2 (review r3 #8): ADDITIVE: what was measured, so every print decides it again on
+                            # the free bytes then (`temp_space_now`).
+                            stage["temp_space_measured"] = measured
                         if policy is None and getattr(operations, "temp_space_unassessed", False):
                             # A reader that holds no installed policy SAYS SO
                             # rather than show a queue it did not assess.
@@ -2191,18 +2330,33 @@ def _status(store, operations, *, observed_at, job_ids=None, holders=()):
     selected = getattr(store, '_status_selected_jobs', None)
     if selected is not None:
         jobs = [job for job in jobs if job['job_id'] in selected]
+    # WHETHER THE CANONICAL STORE WAS READ AT ALL. A status assembled
+    # without the manager can still report what was submitted and what
+    # this store received receipts for, and saying so is the difference
+    # between "nothing is running" and "nobody looked".
+    return _document(store, jobs, work_archives, schema=version, observed_at=observed_at,
+                     canonical=operations.canonical), store
+
+
+def _document(store, jobs, work_archives, **members):
+    """The status document of Runs `jobs` (`members`: its schema, instant and canonical word), with what is derived
+    from the whole store `store` and every Run beside them: the Works' archive decisions and the temp-space
+    remainders no Run holds and reservations no attempt started (`_status`, `merged_status`)."""
     unattached = _temp_space_remainders(store, jobs)
     unstarted = _temp_space_unstarted(store)
     return documents.status(
-        schema=version, observed_at=observed_at,
-        incarnation=store.incarnation,
-        # WHETHER THE CANONICAL STORE WAS READ AT ALL. A status assembled
-        # without the manager can still report what was submitted and what
-        # this store received receipts for, and saying so is the difference
-        # between "nothing is running" and "nobody looked".
-        canonical=operations.canonical, jobs=jobs, **({"work_archives": work_archives} if work_archives else {}),
+        incarnation=store.incarnation, jobs=jobs, **members, **({"work_archives": work_archives} if work_archives else {}),
         **({"temp_space_remainders": unattached} if unattached else {}),
-        **({"temp_space_unstarted": unstarted} if unstarted else {})), store
+        **({"temp_space_unstarted": unstarted} if unstarted else {}))
+
+
+def merged_status(scoped, store, jobs):
+    """0GW: the whole status document an incremental read composes (`reading.WarmReads`): the Runs `jobs` -- those
+    the scoped read `scoped` read again at this read's instant, and those reused -- with what `_document` derives
+    from the whole store derived over `store`, this read's whole snapshot."""
+    from . import job_archive
+    return _document(store, jobs, job_archive.states(store), schema=scoped["schema"], observed_at=scoped["observed_at"],
+                     canonical=scoped["canonical"])
 
 
 # 06L: the owner-item outcomes whose reason a FAILED Run shows. A given-up
@@ -2315,6 +2469,35 @@ def _mail_facts(store, operations, job):
         facts["replacement"] = dict(run_id=fenced["job_id"], state=state, admitted=fenced["admitted"],
                                     exits=mail_delivery.replacement_exits(fenced, work, mail_delivery.selector(store)))
     return facts
+
+
+def _with_review_hold(store, stage, operations):
+    """0H7 (review r1 9): on a phase whose attempt never started and is settled (no runtime id, nothing left to clean
+    up), whether the owner's never-started settlement receipt is committed (`unstarted_settlement`, its operation id:
+    only then is the phase queued again, review r2), and the active review attachments on the Run's own line
+    (`owner_phase_start.selected_line`, the line the requeue ends them on; `review_cycles.holders`), so status names
+    who holds it before any requeue deferral is recorded: `{holders: [{attempt_id, checkpoint_id, releasable}],
+    message, exits}` -- the message and exits those of the holders that may still run (`owner_settlement.holder_said`),
+    None and [] when every holder is releasable (the next pass or a Start ends them). Only a surface holding a control
+    store reads the holders (`review_holders`), as `_with_review_verdict`."""
+    from . import owner_phase_start, owner_settlement
+    runtime = stage.get("runtime") or {}
+    if (not stage.get("attempt_id") or runtime.get("runtime_id", "") is not None
+            or runtime.get("execution_runtime") not in ("destroyed", "not-started") or runtime.get("cleanup") not in ("complete", "retained")):
+        return stage
+    receipt = owner_settlement.unstarted_settlements(store).get(stage["attempt_id"])
+    if receipt is not None:
+        stage["unstarted_settlement"] = receipt["operation_id"]
+    read = getattr(operations, "review_holders", None)
+    found = None if read is None else read(authority_uuid=store.authority_uuid, work_id=stage["work_id"],
+                                           line_id=owner_phase_start.selected_line(store, stage["job_id"], stage["work_id"]))
+    if not found:
+        return stage
+    running = [one for one in found if not one["releasable"]]
+    message, exits = owner_settlement.holder_said(store, running) if running else (None, [])
+    stage["review_hold"] = dict(holders=[{key: one[key] for key in ("attempt_id", "checkpoint_id", "releasable")} for one in found],
+                                message=message, exits=exits)
+    return stage
 
 
 def _with_review_verdict(stage, operations, review):

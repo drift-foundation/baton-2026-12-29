@@ -40,11 +40,15 @@ def inspect(store, *, authority_uuid, work_id, attempt_ids, failed_review=None, 
         refuse('Start found ambiguous development lines')
     line = None if not rows else review_cycles.line_of(store, rows[0]['line_id'])
     if line is not None:
-        active = store._connection.execute("SELECT runtime_attempt_id, checkpoint_id FROM review_attachments WHERE line_id=? AND state='active'", (line['line_id'],)).fetchall()
-        if active and not (failed_review is not None and active[0]["runtime_attempt_id"] == failed_review
+        # 0H7: an attachment whose holder never started (or whose resume was discarded) is ended by this Start's
+        # custody preparation (`review_cycles.end_released_reviews`), so it is no reason to refuse.
+        active = [one for one in review_cycles.holders(store, authority_uuid=authority_uuid, work_id=work_id, line_id=line['line_id'])
+                  if not one["releasable"]]
+        if active and not (failed_review is not None and active[0]["attempt_id"] == failed_review
                 and active[0]["checkpoint_id"] == line["current_checkpoint_id"] and line["state"] == "reviewing"
                 and (attempts.provider_home_cessation_of(store, failed_review) or {}).get("ended_before_start")):
-            refuse('Start cannot replace an active review attachment; no Start resolves it: end the Run with '
+            refuse('Start cannot replace an active review attachment, held by attempt ' + active[0]["attempt_id"] + '; '
+                   'no Start resolves it: end the Run with '
                    '`job cancel <job> --instance <instance> --reason <why>` and, once its shutdown is complete, '
                    '`job replace-run <job> --instance <instance> --expect-run <run> --request-id <fresh-uuid> --reason <why>`')
         if line['state'] in ('integrated', 'integrating'):
@@ -184,6 +188,10 @@ def prepare(store, *, selection, profile, retention_policy_digest, recovery=None
         return result
     # 084E1 (review r1 C-b): an approval review's retry is the one Start whose selection pins the design input.
     failed_review = selection['prior'][selection['stage_id']]['attempt_id'] if selection.get('design_input') else None
+    # 0H7: an attachment held by an attempt that never started (or whose resume was discarded) ends first, each by
+    # its own replaying owner; the line returns to `review-ready` on its frozen checkpoint.
+    review_cycles.end_released_reviews(store, authority_uuid=selection['actor']['authority_uuid'], work_id=selection['work_id'],
+                                       line_id=selection.get('line_id'))
     line = inspect(store, line_id=selection.get('line_id'), failed_review=failed_review, authority_uuid=selection['actor']['authority_uuid'], work_id=selection['work_id'],
                    attempt_ids=[one['attempt_id'] for one in selection['prior'].values()])
     phase = selection['stage_kind']

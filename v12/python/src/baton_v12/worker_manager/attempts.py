@@ -239,15 +239,8 @@ def _log_room_identity(store, attempt_id):
     the store watermark alone).
     """
     import os
-    from ..records import watermark_memo
-    from . import attempt_logs, model_attribution
-
-    def rooted(one):
-        selected = model_attribution.selection_of(one, attempt_id)
-        root = selected.get("logs_root") if isinstance(selected, dict) else None
-        return attempt_logs.AttemptLogs(root=root, attempt_id=attempt_id).log_root if isinstance(root, str) else None
     try:
-        room = watermark_memo(store, ("attempts.log_room", attempt_id), rooted, copy=False)
+        room = _log_room(store, attempt_id)
     except (ContractRefusal, ValueError, TypeError):
         return None
     if room is None:
@@ -306,9 +299,12 @@ def _ended_memo(store, attempt_id, key, compute):
     and assessment, cessation intent/outcome, token journal, start and
     preparation failure, removal terminal, frozen output, artifacts,
     retained manifest), covered by the store watermark.
+
+    0GW: in a warm status reader, by the store's facts mark (`watermark_memo(quiet=True)`) and this attempt's own
+    activity (the only activity it reads, `failure_cause` `execution`): another attempt's liveness heartbeat, every
+    12 s while one runs, no longer re-derives every ended attempt (about 4 s of each read on a team's stores).
     """
     from ..records import Records, watermark_memo
-    from .failure_cause import _custody_identity
     connection = getattr(store, "_connection", None)
     if isinstance(connection, Records) and connection.warm is None:
         # 047c: a DETACHED snapshot never memoizes a file-keyed answer
@@ -317,14 +313,106 @@ def _ended_memo(store, attempt_id, key, compute):
         # 04B: unless a WARM reader proved its version (`Records.warm`): then
         # the answer is kept across reads, keyed exactly as on a live store.
         return compute(store)
+    identity = _ended_identity(store, attempt_id)
+    if identity is None:
+        return compute(store)
+    return watermark_memo(store, (key, attempt_id), compute, also=identity, quiet=True)
+
+
+def _ended_identity(store, attempt_id):
+    """0GW r3: THE ONE GATE before an ended attempt's derivation may be kept: its runtime ENDED (`ENDED_RUNTIMES`;
+    a live, uncertain or absent one is derived fresh and its files are never listed here, so a running worker cannot
+    redirect this enumeration) and every file identity the derivation reads -- its log room (`_log_room_identity`),
+    its sealed custody (`failure_cause._custody_identity`) -- and its own activity row. `(logs, custody, activity)`,
+    or None: derive fresh. `_ended_memo` keys on it; the warm reader's reused Runs compare it
+    (`job_manager.reading._files_of`)."""
+    from .failure_cause import _custody_identity
     axes = runtime_axes_of(store, attempt_id)
     if axes is None or axes["execution_runtime"] not in ENDED_RUNTIMES:
-        return compute(store)
+        return None
     logs = _log_room_identity(store, attempt_id)
     custody = _custody_identity(store, attempt_id) if logs is not None else None
     if logs is None or custody is None:
-        return compute(store)
-    return watermark_memo(store, (key, attempt_id), compute, also=(logs, custody))
+        return None
+    row = _attempt_row(store, attempt_id)
+    return logs, custody, None if row is None else (row["activity_bytes"], row["activity_at"])
+
+
+def _log_room(store, attempt_id):
+    """The attempt's log room (`attempt_logs.AttemptLogs.log_root`) as its persisted provider selection names it, or
+    None when none is named (`_log_delivery`)."""
+    delivery = _log_delivery(store, attempt_id)
+    return None if delivery is None else delivery.log_root
+
+
+def _log_delivery(store, attempt_id):
+    """0GW: the attempt's `attempt_logs.AttemptLogs` as its persisted provider selection names it (a store row,
+    memoized on the store's facts mark, `quiet`), or None when none is named."""
+    from ..records import watermark_memo
+    from . import attempt_logs, model_attribution
+
+    def rooted(one):
+        selected = model_attribution.selection_of(one, attempt_id)
+        root = selected.get("logs_root") if isinstance(selected, dict) else None
+        return attempt_logs.AttemptLogs(root=root, attempt_id=attempt_id) if isinstance(root, str) else None
+    return watermark_memo(store, ("attempts.log_delivery", attempt_id), rooted, copy=False, quiet=True)
+
+
+def live_files_mark(store, attempt_id):
+    """0GW: THE MARK OF WHAT A LIVE ATTEMPT CHANGES WITHOUT A STORE WRITE, as far as a status view shows it.
+
+    ITS EXCHANGE (the launch root `launch.adopt` reads: the launch document, the command and every worker event),
+    each file by `durable.tree_mark` -- the provider invocation timing (`exchange.INVOCATION_DOCUMENT`, rewritten
+    every second while the provider runs) by its CONTENT, and the activity count (`exchange.ACTIVITY_DOCUMENT`, the
+    liveness heartbeat the manager journals and `render` re-reads from that row) and the invocation's staging name
+    not at all. ITS LOG ROOM's SHAPE, through the room's own no-follow descriptor (`attempt_logs._room`): each log's
+    name and whether it is empty, each stream declaration (`*.status.json`) and any other entry by its stamp, never
+    a growing log's size, which no view shows (its capture state does: absent, empty, live, captured); the
+    `native/` corner as the one reader every view uses lists it (`attempt_logs._native`: no link followed, the
+    retention record not a session file). The launch root is the one beside the log room's parent, as the serving
+    worker composes both from its `launch_home` (`launch.LOG_DIRECTORY`). A JSON value (equal to itself after a
+    round trip); None when the room cannot be named or read, which the publisher reads as a mark that always moves.
+    A malformed id refuses."""
+    import os
+    import stat
+    from .. import durable
+    from . import attempt_logs, exchange, launch
+    boundaries.identity(attempt_id, "a runtime attempt id")
+    try:
+        delivery = _log_delivery(store, attempt_id)
+    except (ContractRefusal, ValueError, TypeError):
+        return None
+    if delivery is None:
+        return ["no-room"]
+    logs = os.path.dirname(delivery.log_root)
+    if os.path.basename(logs) != launch.LOG_DIRECTORY:
+        return None
+    shape = []
+    try:
+        room = attempt_logs._room(delivery)
+    except attempt_logs.RoomAbsent:
+        shape = ["absent"]
+    except ContractRefusal:
+        return None
+    else:
+        try:
+            with os.scandir(room) as listing:
+                for entry in sorted(listing, key=lambda one: one.name):
+                    held = entry.stat(follow_symlinks=False)
+                    if entry.name == "native" and stat.S_ISDIR(held.st_mode):
+                        native = attempt_logs._native(delivery)
+                        shape.append([entry.name, [native["state"], native["entries"]]])
+                    elif stat.S_ISREG(held.st_mode) and not entry.name.endswith(".status.json"):
+                        shape.append([entry.name, held.st_size == 0])
+                    else:
+                        shape.append([entry.name, [held.st_mode, held.st_ino, held.st_size, held.st_mtime_ns]])
+        except OSError:
+            return None
+        finally:
+            os.close(room)
+    exchanged = durable.tree_mark(os.path.join(os.path.dirname(logs), attempt_id), content=(exchange.INVOCATION_DOCUMENT,),
+                                  skip=(exchange.ACTIVITY_DOCUMENT, "." + exchange.INVOCATION_DOCUMENT + ".tmp"))
+    return [exchanged, shape]
 
 
 def attempt_runtime_of(store, attempt_id):

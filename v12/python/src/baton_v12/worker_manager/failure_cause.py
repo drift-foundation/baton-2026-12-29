@@ -1605,7 +1605,8 @@ def _custody_identity(store, attempt_id):
                 found.append(binding[0])
         return tuple(found)
     try:
-        held = watermark_memo(store, ("failure_cause.custody_places", attempt_id), places, copy=False)
+        # 0GW: rows only, no attempt's activity: a liveness heartbeat keeps it (`watermark_memo(quiet=True)`).
+        held = watermark_memo(store, ("failure_cause.custody_places", attempt_id), places, copy=False, quiet=True)
     except (ContractRefusal, ValueError, TypeError, KeyError):
         return None
     stamps = []
@@ -1981,6 +1982,19 @@ def attempt_failure_cause_of(store, attempt_id):
                                 lambda one: _attempt_failure_cause_of(one, attempt_id))
 
 
+def _activity_members(observed_bytes, observed_at):
+    """The diagnostic's `execution` activity members from the attempt's liveness row (`attempts.attempt_activity_of`:
+    bytes observed and their instant). 0GW: the one composition, so the publisher's re-render (`tools.stack`) refreshes
+    them with the runtime activity it re-reads, never one without the other.
+
+    AN OBSERVED ZERO IS A KNOWN ZERO. `activity_bytes` is `None` when nobody has observed the stream and `0` when
+    somebody observed it empty, and the two are not interchangeable."""
+    return {"activity_bytes": (_known(observed_bytes, "attempts") if observed_bytes is not None else
+                               _unknown("no session stream has been observed")),
+            "activity_at": (_known(observed_at, "attempts") if observed_at is not None else
+                            _unknown("no session stream has been observed"))}
+
+
 def _attempt_failure_cause_of(store, attempt_id):
     found = _attempts._attempt_row(store, attempt_id)
     if found is None:
@@ -2227,15 +2241,7 @@ def _attempt_failure_cause_of(store, attempt_id):
                 _known(bound, "tokens.token_of") if bound is not None else
                 _unknown("this attempt's governed generation binds no "
                          "container")),
-            # AN OBSERVED ZERO IS A KNOWN ZERO. `activity_bytes` is `None`
-            # when nobody has observed the stream and `0` when somebody
-            # observed it empty, and the two are not interchangeable.
-            "activity_bytes": (_known(found["activity_bytes"], "attempts")
-                               if found["activity_bytes"] is not None else
-                               _unknown("no session stream has been observed")),
-            "activity_at": (_known(found["activity_at"], "attempts")
-                            if found["activity_at"] is not None else
-                            _unknown("no session stream has been observed")),
+            **_activity_members(found["activity_bytes"], found["activity_at"]),
         },
         # SAFE LOCATORS ONLY. Device and inode identify a workspace OBJECT and
         # are not a path and not a retained-output locator by themselves; the

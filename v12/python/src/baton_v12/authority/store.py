@@ -667,6 +667,14 @@ class Store:
                 self._db.execute("ROLLBACK")
 
 
+def _mark_facts(connection):
+    """0GW: this writable connection's facts mark (`records.mark_facts`): every row it writes moves it, and nothing
+    else -- not the schema check every `open` commits, nor an idempotent act that changes no row -- so the publisher
+    (`tools.stack.PublisherGate.marks`) reads this store again only when a row a view can show has changed."""
+    from ..records import mark_facts
+    mark_facts(connection)
+
+
 def _connect(path, *, persist_journal_mode=True):
     """One connection, owned by ONE process.
 
@@ -780,6 +788,9 @@ def _apply_schema(connection):
     # was constructed with.
     if statement.strip():
         raise Refusal("the authority schema ends with an incomplete statement")
+    # 0GW r3: the facts mark is installed with the schema, BEFORE any row this open writes (the display backfill
+    # below), so every row write of this connection moves it (`_mark_facts`).
+    _mark_facts(connection)
     from .display import backfill
     backfill(connection)
 

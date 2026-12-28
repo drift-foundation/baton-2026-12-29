@@ -659,6 +659,20 @@ def _free(storage):
     return found.f_bavail * found.f_frsize
 
 
+def _held(storage, limit, command, live, ended=()):
+    """THE ONE VALIDATION of an assessment's inputs (`assessment` measuring them, `assessment_now` deciding again
+    on what one measured): the storage, the setting and its command, each live reservation (attempt id, bytes)
+    and each ended attempt id. Answers `live` and `ended` as lists."""
+    _directory(storage, "the manager's workspace storage")
+    _size(limit, f"the configured {SETTING}", command)
+    _command(command)
+    live = list(live)
+    for attempt_id, held in live:
+        _attempt(attempt_id)
+        _size(held, "a live temp-space reservation's bytes")
+    return live, [_attempt(one) for one in ended]
+
+
 def assessment(storage, limit, command, live, ended=()):
     """The disk arithmetic of one reservation of `limit` bytes on `storage`
     beside `live`, as a document status can project and a refusal can say.
@@ -699,14 +713,7 @@ def assessment(storage, limit, command, live, ended=()):
     the command as its argv (`fix`), or `none` with the reason no command
     exists -- beside the waiting and the freeing of disk, which are not
     commands of this product and are said in the exit's text."""
-    _directory(storage, "the manager's workspace storage")
-    _size(limit, f"the configured {SETTING}", command)
-    _command(command)
-    live = list(live)
-    for attempt_id, held in live:
-        _attempt(attempt_id)
-        _size(held, "a live temp-space reservation's bytes")
-    ended = [_attempt(one) for one in ended]
+    live, ended = _held(storage, limit, command, live, ended)
     for last in (False, True):
         before = _free(storage)
         usages = {attempt_id: attempt_usage(storage, attempt_id)
@@ -728,6 +735,31 @@ def assessment(storage, limit, command, live, ended=()):
         reserved += still
     reclaimable = (None if any(one is None for one in usages.values())
                    else sum(one.credited for one in usages.values()))
+    return _decided(storage, limit, command, free, holders, reclaimable, settled)
+
+
+def assessment_now(document):
+    """0G2 (review r3 #8): an `assessment` decided again on the storage's free bytes NOW -- the verdict, the
+    numbers, the remedy (its `--bytes`) and the sentences -- from what that assessment measured (`document`: its
+    storage, limit, command, holders, reclaimable and settled), validated as `assessment` validates. A status
+    prints the temp-space part of a published read this way, so free disk, which no store records, is read on
+    every print (a statvfs) and nothing a scratch holds is walked again."""
+    holders = document["holders"]
+    if not isinstance(holders, list) or not all(isinstance(one, dict) for one in holders):
+        _refuse("an assessment's holders are a list of reservations", code="schema")
+    live, _ended = _held(document["storage"], document["limit"], document["command"],
+                         [(one["attempt_id"], one["bytes"]) for one in holders])
+    reclaimable, settled = document["reclaimable"], document["settled"]
+    if not (reclaimable is None or type(reclaimable) is int and reclaimable >= 0) or type(settled) is not bool \
+            or not all(type(one["still"]) is int and 0 <= one["still"] <= one["bytes"] for one in holders):
+        _refuse("an assessment's measured numbers are exact non-negative ints", code="schema")
+    return _decided(document["storage"], document["limit"], document["command"], _free(document["storage"]),
+                    holders, reclaimable, settled)
+
+
+def _decided(storage, limit, command, free, holders, reclaimable, settled):
+    """The verdict, remedy and sentences of an assessment on the `free` reading, from what it measured."""
+    reserved = sum(one["still"] for one in holders)
     room = free - reserved
     recoverable = reclaimable is None or free + reclaimable >= limit
     fix = no_fix = None

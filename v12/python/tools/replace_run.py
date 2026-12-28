@@ -86,6 +86,15 @@ def _liveness(jobs, control, authority, *, work_id, run, instance=None):
             # 0BF: a Job held by an Authority gate is said as that gate and what discharges it; its working exits are
             # the caller's, as data (`require_ended`: cancel the Run, or follow its cancellation, then rerun).
             reason = "Run " + run + " is live: " + hold["kind"] + " " + hold["identity"] + " (" + hold["gate_discharge"] + ")"
+        elif hold["kind"] == scheduler.ASSIGNMENT_HOLD and job.get("cancellation") is not None:
+            # 0GC/0GE (Drift 03A): a CANCELLED Run whose attempt's ending died before it ended its assignment: that
+            # attempt's cancellation cleanup (`run settle-attempt`) ends it once custody is retained.
+            held = _assignment_holder(jobs, control, authority, work_id, job)
+            if held is not None:
+                hold["attempt_id"] = held["attempt_id"]
+                hold["exit"] = cancellation._settle_exit(jobs, dict(held, job_id=run), ["assignment"])
+                reason = ("Run " + run + " is live: its cancelled attempt " + held["attempt_id"] + " (" + held["kind"]
+                          + ") still holds the Job's Authority assignment; its cancellation cleanup ends it")
         elif hold["kind"] == "dispatch intent requires reconciliation":
             # 03P: an in-flight launch whose runtime may still act; no owner
             # command settles it, the serving manager does from positive evidence.
@@ -103,6 +112,18 @@ def _liveness(jobs, control, authority, *, work_id, run, instance=None):
                        "and `attempt diagnostics`, then rerun this replace-run with the same --request-id")
         return reason, barrier["holds"]
     return None, None
+
+
+def _assignment_holder(jobs, control, authority, work_id, job):
+    """The Run's phase whose latest attempt is fixed to the Job's live Authority assignment ({kind, attempt_id}), or None."""
+    from baton_v12.worker_manager import attempts
+    live = authority.assignment_of(work_id)
+    for stage in job["stages"]:
+        attempt_id = stage.get("attempt_id")
+        runtime = None if attempt_id is None else attempts.attempt_runtime_of(control, attempt_id)
+        if runtime is not None and runtime["assignment"] == live:
+            return {"kind": stage["kind"], "attempt_id": attempt_id}
+    return None
 
 
 def require_ended(jobs, control, authority, *, work_id, run, display=None, instance=None, live=None, refused=None, tier=None):
@@ -125,6 +146,11 @@ def require_ended(jobs, control, authority, *, work_id, run, display=None, insta
     reason, holds = _liveness(jobs, control, authority, work_id=work_id, run=run, instance=instance)
     if reason is not None:
         cancelled = cancellation.fence_of(jobs, run) is not None
+        settle = next((hold["exit"] for hold in holds or () if hold.get("exit")), None)
+        if settle is not None:
+            from baton_v12.exits import refusal
+            raise refusal("refused", "precondition", reason + "; run the printed settle-attempt, then rerun this command",
+                          [settle])
         if live is not None:
             raise live(reason, cancelled)
         said = reason + "; replace-run needs an ended Run"

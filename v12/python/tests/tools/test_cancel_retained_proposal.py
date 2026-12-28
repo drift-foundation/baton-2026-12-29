@@ -646,19 +646,24 @@ def _installed(case, *words):
 
 
 def _printed(case, out, *needles):
-    """0E5 (review r2 C-d): the one command OUT prints holding every NEEDLE, run as printed (`_as_printed`)."""
+    """0E5 (review r2 C-d): the one command OUT prints holding every NEEDLE, run as printed (`_as_printed`). 0H7: its
+    executable is the instance's installed command, or (a view run from source) the installed command's name."""
     import shlex
+    from baton_v12 import command_line
     [line] = [line for line in out.splitlines() if all(needle in line for needle in needles)]
-    return _as_printed(case, shlex.split(line[line.index(case.places["command"]):]))
+    start = line.find(case.places["command"])
+    return _as_printed(case, shlex.split(line[start if start >= 0 else line.index(command_line.COMMAND + " "):]))
 
 
 def _as_printed(case, argv):
-    """0E5 (review r2 C-c, C-d): one printed command ARGV run on CASE's instance: its own executable and instance
-    checked, each <placeholder> replaced by a fresh id. (exit status, output)."""
+    """0E5 (review r2 C-c, C-d): one printed command ARGV run on CASE's instance: its own executable (`_printed`) and
+    instance checked, each <placeholder> replaced by a fresh id. (exit status, output)."""
     import uuid
+    from baton_v12 import command_line
     words = list(argv)
     test = unittest.TestCase()
-    test.assertEqual((words[0], words[words.index("--instance") + 1]), (case.places["command"], case.places["instance"]))
+    test.assertIn(words[0], (case.places["command"], command_line.COMMAND))
+    test.assertEqual(words[words.index("--instance") + 1], case.places["instance"])
     del words[words.index("--instance"):words.index("--instance") + 2]
     return _installed(case, *[str(uuid.uuid4()) if word.startswith("<") and word.endswith(">") else word for word in words[1:]])
 

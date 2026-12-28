@@ -457,6 +457,11 @@ def _phrase(permitted, verb):
     return f"may {verb}" if permitted else f"may not {verb}"
 
 
+# 0GW: the two columns `attempts.observe_activity` writes, and nothing else does: the liveness heartbeat a running
+# attempt's manager records every few seconds, which moves no facts mark (`ControlStore.open`).
+ACTIVITY_COLUMNS = ("activity_bytes", "activity_at")
+
+
 class ControlStore:
     """One manager's handle on one control store."""
 
@@ -516,6 +521,10 @@ class ControlStore:
             else:
                 cls._initialize(connection)
             cls._request_wal(connection)
+            # 0GW: the facts mark (`records.FACTS_KEY`), the publisher's mark of this store: every write moves it
+            # but an attempt's liveness heartbeat (`attempts.observe_activity`), which re-renders instead.
+            from ..records import mark_facts
+            mark_facts(connection, quiet_columns={"attempts": ACTIVITY_COLUMNS})
             store = cls(connection, incarnation=incarnation, clock=clock,
                         database=os.path.abspath(path))
             # Proved AFTER the store exists, because the clock is the store's

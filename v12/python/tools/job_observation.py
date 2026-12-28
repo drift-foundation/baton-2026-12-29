@@ -9,7 +9,7 @@ import shlex
 import baton_v12.command_line as command_line
 import baton_v12.exits as _exits
 
-from baton_v12.episode_endings import CORRECTION_ENDINGS  # 08V: one definition, no manager-package import
+from baton_v12.episode_endings import CORRECTION_ENDINGS, UNSTARTED_ENDINGS, UNSTARTED_REQUEUE  # 08V: one definition, no manager-package import
 from baton_v12.worker_caps import admitted as _admitted_caps, text as _caps_text  # 09H: 099's caps, dependency-free
 # 0C5 r2: the worker fault sentence (pure text, no I/O) is every view's default, so no reader -- `job status`, the
 # JSON summary, `job decisions` -- drops a recorded fault for want of an injected renderer.
@@ -420,7 +420,8 @@ def decision_actions(job, phases):
         # 03P: a failed review keeps its review attachment, which no Start replaces.
         # With nothing else owed, the supported exit is ending and replacing the Run.
         failed_review, review_stage = next(((phase, stage) for stage, phase in zip(_rows(job.get("stages")), phases)
-                                            if frozen_kind_is(stage, "review") and phase["state"] == "exceptional"), (None, None))
+                                            if frozen_kind_is(stage, "review") and phase["state"] == "exceptional"
+                                            and not settled_unstarted(stage)), (None, None))
         if failed_review is not None and not actions and not job.get("replacement"):
             # 0C5 r2: the decision says why the review failed, in the phase's own recorded reason.
             why = (": " + failed_review["reason"]) if isinstance(failed_review.get("reason"), str) and failed_review["reason"] else ""
@@ -619,6 +620,32 @@ def decision_actions(job, phases):
                                ids=[(key, _status_text(value)) for key, value in {**target, **detail}.items()
                                     if key in ("canonical_target_id", "entry_id", "lease_id", "publication_id", "attempt_id")]),
                 "baton-v12-stack status --instance <instance>")
+        if settled_unstarted(stage) and type(job.get("cancellation")) is not dict:
+            # 0H7: nothing ran; the manager queues the phase again (no cancel, no replace). A review attachment held by
+            # an attempt that may still run holds it: named, with that attempt's settle, from the line's current holders
+            # (`review_hold`, review r1 9), or on a surface that reads none, from the requeue's recorded reason.
+            hold = stage.get("review_hold")
+            deferred = [row for row in current_deferrals(stage) if row["act"] == REQUEUE_ACT] if hold is None else []
+            if not stage.get("unstarted_settlement"):
+                # Review r2: no owner receipt yet (an interrupted or no settlement), so nothing is queued again until
+                # the settlement completes: its settle, which the same request completes.
+                exited(identity, UNSETTLED_UNSTARTED, owner_act_exits(dict(exits=[settle_exit(stage, job, SETTLE_TO_REQUEUE)])), own=True)
+            elif _mapping(hold).get("message"):
+                exited(identity, _one_line(hold["message"]), _exits.shaped(hold.get("exits")), own=True)
+            elif deferred:
+                exited(identity, _one_line(deferral_message(stage, deferred[0])), _exits.shaped(deferred[0].get("exits")), own=True)
+            else:
+                released = [one["attempt_id"] for one in _rows(_mapping(hold).get("holders")) if one.get("releasable")]
+                reason = SETTLED_UNSTARTED + "".join("; first it ends the review attachment attempt " + one
+                                                     + " holds (it never started, or its resume was abandoned)" for one in released)
+                # Review r1/r2: a pending owner Start opens the successor itself, so it is retried with its own
+                # operands (`start_exit`), never a second Start.
+                pending = next(iter(_rows(stage.get("owner_start_pending"))), None)
+                text = PENDING_START if pending is not None else START_UNSTARTED
+                exited(identity, reason + "; " + text, owner_act_exits(dict(exits=[start_exit(
+                    stage, job, text, request="<pending-start-request-id>" if pending is not None else "<stable-operation-id>",
+                    pending=pending)])), own=True)
+            continue
         refused = preparation_refusal(stage) if phase["state"] == "exceptional" else None
         unproved = resume_hold_exits(stage, "writer-unproved") if refused is not None and phase["live_attempt"] else []
         unjudged = resume_hold_exits(stage, "judgement-refused") if phase["live_attempt"] and type(job.get("cancellation")) is not dict else []
@@ -999,7 +1026,7 @@ def _job_said(job, phases, display=None, owed=None, recovery=(), exits=None, obs
     cancelled = type(job.get("cancellation")) is dict and job["cancellation"].get("shutdown") == "complete"
 
     def failed(stage, phase):
-        if _retired_cancelled_hold(stage, job):
+        if _retired_cancelled_hold(stage, job) or settled_unstarted(stage):
             return False
         if phase["state"] != "exceptional":
             return False
@@ -2428,8 +2455,7 @@ def act_exits(stage, job, steps, *, instance="<instance>"):
                                                           instance=instance, request_id="<stable-operation-id>"),
                               "move this phase to another eligible worker, then start it"))
         elif not cancelling:
-            found.append(("Start", ["run", "start-phase", *common, "--request-id", "<stable-operation-id>"],
-                          "start the phase again (a stopped runtime is settled first)"))
+            found.append(start_exit(stage, job, "start the phase again (a stopped runtime is settled first)", instance=instance))
     if not cancelling:
         found.append(("Cancel", cancel_run(job_id, run, instance, reason="<reason>"), "cancel this Run"))
     return found
@@ -2440,6 +2466,23 @@ def _caps_memory(stage):
     from baton_v12.worker_caps import memory_text
     size = _mapping(_mapping(stage.get("runtime")).get("provider_failure_detail")).get("memory_limit")
     return memory_text(size) if type(size) is int and size > 0 else "the current limit"
+
+
+def start_exit(stage, job, text, *, instance="<instance>", request="<stable-operation-id>", pending=None):
+    """THE `Start` owner exit of STAGE's phase, `(label, words, text)` (`act_exits`' shape):
+    `run start-phase R --instance I --phase P --request-id REQUEST`. With PENDING (0H7 review r2: a pending owner
+    Start's journalled intent) it is that Start's retry under its own request id, repeating the operands a retry must
+    repeat exactly, as `run start-phase` takes them (review r3): body, provider, fresh session, each evidence as its
+    `{path, digest}` reference (never its retained text), and a candidate as the file holding it -- spelled by the one
+    rule (`command_line.given_start_words`), so a body beginning with "-" stays a body."""
+    phase = _phase_operand(stage, job)
+    given = {}
+    if type(pending) is dict:
+        phase = _operand(pending.get("phase") or phase)
+        given = dict(body=pending.get("body"), provider=pending.get("provider"), fresh_session=bool(pending.get("fresh_session")),
+                     candidate=None if pending.get("candidate") is None else "<candidate.json>",
+                     evidence=[json.dumps({key: one.get(key) for key in ("path", "digest")}, sort_keys=True) for one in _rows(pending.get("evidence"))])
+    return ("Start", command_line.given_start_words(_operand(job.get("job_id", "unknown")), phase, instance, request=request, **given), text)
 
 
 def settle_exit(stage, job, text, *flags, instance="<instance>"):
@@ -2457,6 +2500,29 @@ def unstarted_custody(stage):
     runtime = _mapping(stage.get("runtime"))
     return (bool(stage.get("attempt_id")) and runtime.get("runtime_id") is None and runtime.get("cleanup") == "pending"
             and runtime.get("execution_runtime") in ("not-started", "cancel-requested"))
+
+
+def settled_unstarted(stage):
+    """0H7 (Drift 2026-12-27): whether STAGE (a produce or review phase) is on an attempt that never started and is
+    settled: no runtime id, the runtime `destroyed` (or, review r1 10, left `not-started` by an unfenced settlement)
+    with its cleanup done and its reservation released -- nothing ran and nothing is held. Its phase
+    is queued again (`UNSTARTED_REQUEUE`), so it is never FAILED and never told to cancel and replace."""
+    runtime = _mapping(_mapping(stage).get("runtime"))
+    return (bool(_mapping(stage).get("attempt_id")) and (frozen_kind_is(stage, "produce") or frozen_kind_is(stage, "review"))
+            and "runtime_id" in runtime and runtime.get("runtime_id") is None
+            and runtime.get("execution_runtime") in ("destroyed", "not-started") and runtime.get("cleanup") in ("complete", "retained")
+            and _mapping(_mapping(stage).get("allocation")).get("allocation_state") == "released")
+
+
+# 0H7: the deferral act of a requeue held by a review attachment (`job_manager.manager.REQUEUE_ACT`).
+REQUEUE_ACT = "requeue"
+# 0H7: what a phase on a settled never-started attempt says, and its exit's text.
+SETTLED_UNSTARTED = "never started and settled; nothing ran: " + UNSTARTED_REQUEUE
+START_UNSTARTED = "or start it now, from the same checkpoint"
+PENDING_START = "an owner Start of it is pending: retry that Start with its own request id, which opens it instead"
+# 0H7 (review r2): a never-started attempt whose owner settlement has no receipt yet.
+UNSETTLED_UNSTARTED = "never started; nothing ran; its settlement is not complete, so its phase is not yet queued again"
+SETTLE_TO_REQUEUE = "settle it (the same request completes an interrupted settlement); then " + UNSTARTED_REQUEUE
 
 
 # 0E5: what a never-started attempt's settle exit says.
@@ -3829,6 +3895,8 @@ def _reason(stage, state, fault_sentence=WORKER_FAULT_SENTENCE):
 def _ordinary_reason(stage, state, fault_sentence=WORKER_FAULT_SENTENCE, *, observed=True):
     if state == "correcting":
         return "Recorded correction ending; awaiting successor attempt."
+    if settled_unstarted(stage) and state not in ("completed", "cancelled"):
+        return SETTLED_UNSTARTED if stage.get("unstarted_settlement") else UNSETTLED_UNSTARTED
     if state == UNKNOWN and exit_phase(stage):
         # 0BY: the 08W window while the replaced round's worker is released is a hand-over (`exit_hold`); a
         # recorded refusal beside it is what the headline names, so it is said here too.
@@ -4683,8 +4751,10 @@ def _last_ended(stage):
 
 
 def open_admitted(phase):
-    """08V: a phase's admitted attempts a correction (or an owner start) has not superseded."""
-    return sum(one["admission"] == "admitted" and one["ending"] not in SUPERSEDED_ENDINGS for one in phase["attempts"])
+    """08V: a phase's admitted attempts a correction (or an owner start) has not superseded; 0H7: nor one that never
+    started and was settled (its phase was queued again)."""
+    return sum(one["admission"] == "admitted" and one["ending"] not in SUPERSEDED_ENDINGS + UNSTARTED_ENDINGS
+               for one in phase["attempts"])
 
 
 def correction_pending(job):
@@ -5398,6 +5468,7 @@ _ENDING_WORDS = {
     "superseded-by-correction": "replaced by a correction round",
     "owner-started": "replaced when the owner started the phase again",
     "resume-discarded": "its resumed turn was discarded; a fresh attempt followed",
+    "never-started-settled": "never started (settled by the owner); its phase was queued again",
     "abandoned-after-restart": "abandoned after a restart",
     "abandoned-after-exclusion": "abandoned by the owner",
     "claim-refused": "never started (its claim was refused)",

@@ -22,6 +22,80 @@ from baton_v12.job_manager.manager import sweep as manager_sweep
 from tests.tools.test_command_refusals import installed  # 01L S6b: old argv -> job VERB J
 
 
+def settlement_composition(case):
+    """The installed settlement's composition over CASE's fixture engine (`stopped_settlement._composed`), and the
+    engine's `ps` answering no containers: what `run settle-attempt` and the stop/resume commands run against here.
+    Shared by every case that runs them (0H7 review r3 D)."""
+    from tools import stopped_settlement
+    case.enterContext(mock.patch.object(stopped_settlement, '_composed', side_effect=lambda config, jobs, control:
+        stage_execution.operations_from(config, jobs, control, engine_run=case.engine,
+            credential_provider=lambda *_: case.secret, clock=lambda: fixtures.NOW, checkout=case.checkout)))
+    original_engine = type(case.engine).__call__
+    def engine_run(engine, argv, **kwargs):
+        if argv[1] == 'ps' and argv[-1] == '{{.ID}}':
+            return engine.answer(stdout='')
+        return original_engine(engine, argv, **kwargs)
+    case.enterContext(mock.patch.object(type(case.engine), '__call__', engine_run))
+
+
+def launches_withheld(withheld, spared=()):
+    """0H7: the launch of every stage in WITHHELD (a set the caller may change) is not accepted (SIMULATED: the
+    ordinary refusal the manager answers `deferred`, keeping the claim and preparing nothing), except an attempt in
+    SPARED: its phase stays admitted, claimed and reserved, never started. Shared (review r3 D)."""
+    original = stage_execution.StageExecution.launch
+
+    def launch(composition, stage, job):
+        if stage['stage_id'] in withheld and stage['attempt_id'] not in spared:
+            raise ContractRefusal('refused', 'precondition', 'SIMULATED: the worker has not accepted the start of ' + stage['stage_id'])
+        return original(composition, stage, job)
+    return mock.patch.object(stage_execution.StageExecution, 'launch', launch)
+
+
+def stopped_and_settled(case, attempts, *, running=()):
+    """0H7: `instance prepare-stop` (ONE epoch); `instance resume-execution` refuses, saying the settle queues the
+    phase again, naming no RUNNING attempt's settle; each of ATTEMPTS' printed settles is run as printed
+    (`_printed`). Answers the refusal's output. Shared (review r3 D)."""
+    from tests.tools.test_cancel_retained_proposal import _installed, _printed
+    case.assertEqual(_installed(case, 'instance', 'prepare-stop', '--request-id', 'stop', '--reason', 'deploy')[0], 0)
+    code, out = _installed(case, 'instance', 'resume-execution', '--request-id', 'resume', '--epoch', '1')
+    case.assertEqual(code, 2, out)
+    case.assertIn('queues its phase again on the same checkpoint as a new attempt', ' '.join(out.split()))
+    for attempt in running:
+        case.assertFalse(any(attempt in line for line in out.splitlines() if 'settle-attempt' in line), out)
+    for attempt in attempts:
+        code, settled = _printed(case, out, ' run settle-attempt ', attempt)
+        case.assertEqual(code, 0, settled)
+    return out
+
+
+def resumed(case):
+    from tests.tools.test_cancel_retained_proposal import _installed
+    code, out = _installed(case, 'instance', 'resume-execution', '--request-id', 'resume-again', '--epoch', '1')
+    case.assertEqual(code, 0, out)
+
+
+def installed_view(case, *words):
+    """The installed command WORDS' output (`status`, `job status W`); `stack.main` binds the process's stdout at
+    import, so it prints to the current one here. Shared (review r3 D)."""
+    import sys
+    from tests.tools.test_cancel_retained_proposal import _installed
+    from tools import stack
+    real = stack.main
+    with mock.patch.object(stack, 'main', lambda argv=None, **given: real(argv, **dict(given, stream=sys.stdout))):
+        code, shown = _installed(case, *words)
+    case.assertEqual(code, 0, shown)
+    return shown
+
+
+def review_report(verdict, findings='Checked.'):
+    """THE review turn's edits in this module: its `baton.review-report/1` document with VERDICT and FINDINGS
+    (0H7 review r4 D)."""
+    return {'review-report.json': json.dumps(dict(schema='baton.review-report/1', verdict=verdict, findings=findings))}
+
+
+DEAD_ADVICE = ('FAILED', 'cancel the Run, then replace it', 'cancel then replace', 'Original ending unknown', 'no Start resolves it')
+
+
 class OwnerPhaseStart(native.HandoffJobCase):
     def setUp(self):
         super().setUp()
@@ -44,16 +118,7 @@ class OwnerPhaseStart(native.HandoffJobCase):
         submit(self.job, self.submission)
         self.template_job(self.job)
         self.ops.close()
-        from tools import stopped_settlement
-        self.enterContext(mock.patch.object(stopped_settlement, '_composed', side_effect=lambda config, jobs, control:
-            stage_execution.operations_from(config, jobs, control, engine_run=self.engine,
-                credential_provider=lambda *_: self.secret, clock=lambda: fixtures.NOW, checkout=self.checkout)))
-        original_engine = type(self.engine).__call__
-        def engine_run(engine, argv, **kwargs):
-            if argv[1] == 'ps' and argv[-1] == '{{.ID}}':
-                return engine.answer(stdout='')
-            return original_engine(engine, argv, **kwargs)
-        self.enterContext(mock.patch.object(type(self.engine), '__call__', engine_run))
+        settlement_composition(self)
 
     def select(self, phase='implementation', operation='first', body=None, evidence=(), extra=()):
         args = ['start-phase', '--instance', self.places['instance'], '--job', self.JOB_ID, '--phase', phase, '--request-id', operation]
@@ -3159,7 +3224,520 @@ class DependentOnUncertainReview(OwnerPhaseStart):
         self.ops.close()
 
 
+class NeverStartedSettlementRequeues(OwnerPhaseStart):
+    """0H7 (Drift 2026-12-27): an attempt reserved but never started when the instance was stopped is settled by the
+    exit `instance resume-execution`'s refusal prints, and its phase is queued again on the same checkpoint as a new
+    attempt at the next manager pass: never FAILED, never "cancel then replace", and nothing prepares the settled
+    attempt. Real installed commands, stores and manager; the provider and engine are this suite's simulations, and
+    a launch the worker has not accepted is SIMULATED (`launches_withheld`). Only this class's own tests run here."""
+    for _name in [one for one in dir(OwnerPhaseStart) if one.startswith('test_')]:
+        locals()[_name] = None
+    del _name
+
+    def unlaunched(self, phase, sweeps=8):
+        """Sweep with PHASE's launch withheld (`launches_withheld`, SIMULATED), so its attempt is admitted, claimed
+        and reserved and never prepared. Answers that attempt."""
+        from baton_v12.job_manager import scheduler, sweep
+        with launches_withheld({self.JOB_ID + '/' + phase}):
+            for _ in range(sweeps):
+                sweep(self.job, self.ops, now=fixtures.NOW)
+        attempt = episodes.live_of(self.job, self.JOB_ID + '/' + phase)['attempt_id']
+        self.assertEqual(scheduler.allocation_of(self.job, attempt)['allocation_state'], 'reserved')
+        self.assertNotIn(attempt, self.worker_of(self.ops, phase).stage._prepared)
+        return attempt
+
+    def handed_in(self):
+        self.reconnect()
+        self.drive(self.job, self.ops, 'implementation', 'waiting')
+        producer = self.only_attempt(self.ops, 'implementation')
+        self.assertEqual(self.turn(self.control, 'implementation', producer, self.mounted(self.ops, 'implementation', producer),
+                                   edits={'harness.py': "print('retained candidate')\n"}), 0)
+        return producer
+
+    def stopped_and_settled(self, *attempts):
+        self.ops.close()
+        return stopped_and_settled(self, attempts)
+
+    def resumed(self):
+        resumed(self)
+
+    def view(self, job_id=None):
+        """The Run as the status reader derives it, and as the owner reads it (review r1 C-e): the installed `status`,
+        and `job status`'s Run line (`job_status.run_words` over the same `job_status.read` document; this fixture's
+        Run is not bound to its Work, so the installed `job status` lists no Runs). The document is the installed
+        read's (`job_status.read`). Answers (job, view, actions, printed)."""
+        from tools import instance as instances, job_observation, job_status
+        job_id = job_id or self.JOB_ID
+        read = job_status.read(instances.settings(instances.read(self.places['instance'])), clock=lambda: fixtures.NOW, job_ids=[job_id])
+        job = next(one for one in read['jobs'] if one['job_id'] == job_id)
+        view = job_observation.job_view(read, job)
+        printed = {'status': installed_view(self, 'status'), 'job status': ': '.join(job_status.run_words(read, [job_id])[job_id])}
+        return job, view, job_observation.decision_actions(job, view['phases']), printed
+
+    def assert_no_dead_advice(self, view, actions, printed):
+        said = json.dumps([view['headline'], view['headline_reason'], actions, printed])
+        self.assertNotEqual(view['headline'], 'FAILED', said)
+        for dead in DEAD_ADVICE:
+            self.assertNotIn(dead, said)
+
+    def assert_printed_start(self, printed, phase, reason):
+        """Both installed views print the structured Start exit of PHASE under REASON (review r1 K, C-e)."""
+        for name, out in printed.items():
+            self.assertIn('run start-phase ' + self.JOB_ID, out, name)
+            self.assertIn('--phase ' + phase, out, name)
+            self.assertIn(reason, ' '.join(out.split()), name)
+
+    def requeued(self, phase, settled, *, prepared_before=False):
+        """The next manager pass ends the settled episode `never-started-settled` and opens its successor; nothing
+        prepares the settled attempt (PREPARED_BEFORE: an earlier release did); the successor is admitted and runs
+        like any queued phase."""
+        from baton_v12.job_manager import sweep
+        sweep(self.job, self.ops, now=fixtures.NOW)
+        history = episodes.episodes_of(self.job, self.JOB_ID + '/' + phase)
+        ended = next(one for one in history if one['attempt_id'] == settled)
+        self.assertEqual(ended['ended_state'], 'never-started-settled')
+        successor = history[-1]['attempt_id']
+        self.assertEqual(history[-1]['episode'], ended['episode'] + 1)
+        self.assertIsNone(history[-1]['ended_state'])
+        self.drive(self.job, self.ops, phase, 'waiting')
+        self.assertIn(successor, self.worker_of(self.ops, phase).stage._prepared)
+        if not prepared_before:
+            self.assertNotIn(settled, self.worker_of(self.ops, phase).stage._prepared)
+        return successor
+
+    def attached(self, attempt):
+        """SIMULATED field shape: ATTEMPT (a review that never started) holds an active attachment on the line's
+        checkpoint, attached by the real owner as its killed preparation would have; nothing ended it."""
+        from baton_v12.job_manager import scheduler
+        from baton_v12.worker_manager import attempts, review_cycles
+        [line] = self.control._connection.execute('SELECT current_checkpoint_id FROM review_lines').fetchall()
+        review_cycles.attach_review(self.control, checkpoint_id=line['current_checkpoint_id'], attempt_id=attempt,
+                                    generation=attempts.assignment_of(self.control, attempt)['generation'],
+                                    reviewer_worker_id=scheduler.allocation_of(self.job, attempt)['worker_id'],
+                                    profile=self.worker_of(self.ops, 'review').stage.deployment.profile)
+        [held] = review_cycles.active_attachments(self.control, authority_uuid=self.job.authority_uuid, work_id=self.work)
+        self.assertEqual(held['attempt_id'], attempt)
+
+    def test_a_review_never_started_under_a_stop_is_queued_again_after_its_printed_settle(self):
+        from baton_v12.worker_manager import review_cycles
+        from tools import job_observation
+        self.handed_in()
+        review = self.unlaunched('review')
+        self.stopped_and_settled(review)
+        self.reconnect()
+        _job, view, actions, printed = self.view()
+        self.assert_no_dead_advice(view, actions, printed)
+        [start] = [one for one in actions if 'run start-phase' in (one.get('command') or '')]
+        self.assertIn('--phase review', start['command'])
+        self.assertEqual(start['exit']['command'][1:3], ['run', 'start-phase'])   # a structured exit (review r1 K)
+        self.assertIn('queues its phase again', start['reason'])
+        self.assert_printed_start(printed, 'review', 'queues its phase again')
+        self.resumed()
+        successor = self.requeued('review', review)
+        self.assertNotEqual(successor, review)
+        # The review keeps its line: the successor attached to the same checkpoint the settled one was offered.
+        [line] = self.control._connection.execute('SELECT line_id, current_checkpoint_id FROM review_lines').fetchall()
+        [attached] = review_cycles.active_attachments(self.control, authority_uuid=self.job.authority_uuid, work_id=self.work)
+        self.assertEqual((attached['attempt_id'], attached['checkpoint_id']), (successor, line['current_checkpoint_id']))
+        self.finish_review(successor, 'accepted')
+        _job, view, actions, printed = self.view()
+        review_phase = next(one for one in view['phases'] if one['stage_id'] == self.JOB_ID + '/review')
+        self.assertEqual([one['ending'] for one in review_phase['attempts']][:1], ['never-started-settled'])
+        # The never-started attempt is not counted as an admitted attempt of the phase.
+        admitted = sum(one['admission'] == 'admitted' for one in review_phase['attempts'])
+        self.assertEqual(job_observation.open_admitted(review_phase), admitted - 1, review_phase['attempts'])
+
+    def test_an_implementation_correction_never_started_is_queued_again_keeping_its_checkpoint(self):
+        from baton_v12.worker_manager import review_cycles
+        self.completed_review('changes-requested')
+        self.select('implementation', 'continue', 'Address the findings.')
+        self.reconnect()
+        correction = self.unlaunched('implementation')
+        [line] = self.control._connection.execute('SELECT line_id, current_checkpoint_id FROM review_lines').fetchall()
+        self.stopped_and_settled(correction)
+        self.reconnect()
+        _job, view, actions, printed = self.view()
+        self.assert_no_dead_advice(view, actions, printed)
+        self.assert_printed_start(printed, 'implementation', 'queues its phase again')
+        self.resumed()
+        rounds = job_control.rounds_used_in(self.job._connection, self.JOB_ID)
+        successor = self.requeued('implementation', correction)
+        self.assertEqual(review_cycles.line_of(self.control, line['line_id'])['current_checkpoint_id'], line['current_checkpoint_id'])
+        self.assertEqual(job_control.rounds_used_in(self.job._connection, self.JOB_ID), rounds)
+        self.assertNotEqual(successor, correction)
+
+    def legacy(self):
+        """SIMULATED previous release: this change's requeue pass and launch guard are absent."""
+        from baton_v12.job_manager import manager
+        return contextlib.ExitStack(), [mock.patch.object(manager, '_requeue_unstarted', return_value=[]),
+                                        mock.patch.object(manager, '_unstarted_settling', return_value=frozenset())]
+
+    def under_legacy(self, sweeps=3):
+        from baton_v12.job_manager import sweep
+        stack, patches = self.legacy()
+        with stack:
+            for one in patches:
+                stack.enter_context(one)
+            for _ in range(sweeps):
+                sweep(self.job, self.ops, now=fixtures.NOW)
+
+    def test_a_run_settled_before_this_change_recovers_by_the_next_pass(self):
+        """Upgrade path: the settle and the passes after it ran the previous release's code (`legacy`), so the resumed manager
+        prepared the settled attempt and its preparation was refused; this release's next pass queues the phase
+        again all the same."""
+        from baton_v12.worker_manager import attempts
+        self.handed_in()
+        review = self.unlaunched('review')
+        self.stopped_and_settled(review)
+        self.resumed()
+        self.reconnect()
+        self.under_legacy()
+        self.assertEqual(episodes.live_of(self.job, self.JOB_ID + '/review')['attempt_id'], review)
+        self.assertEqual(attempts.attempt_runtime_of(self.control, review)['execution_runtime'], 'destroyed')
+        _job, view, actions, printed = self.view()
+        self.assert_no_dead_advice(view, actions, printed)
+        self.assert_printed_start(printed, 'review', 'queues its phase again')
+        self.requeued('review', review, prepared_before=True)
+
+    def test_a_run_settled_before_this_change_recovers_by_the_start_status_names(self):
+        """Upgrade path, the owner's way, over shape (b) (`attached`: the settled attempt still holds its attachment,
+        as a settle whose cleanup was not pending at the worker left it): `run start-phase --phase review`, which
+        status names, ends that attachment and starts the review again -- never "cannot replace an active review
+        attachment"."""
+        from baton_v12.job_manager import manager
+        self.handed_in()
+        review = self.unlaunched('review')
+        self.stopped_and_settled(review)
+        self.resumed()
+        self.reconnect()
+        self.attached(review)
+        with mock.patch.object(manager, '_requeue_unstarted', return_value=[]):
+            _job, view, actions, printed = self.view()
+            self.assert_no_dead_advice(view, actions, printed)
+            # Status names the holder, which the Start ends first (it never started).
+            self.assert_printed_start(printed, 'review', 'first it ends the review attachment attempt ' + review + ' holds')
+            started = self.select('review', 'restart', 'Review again after the stop.')
+            [ended] = self.control._connection.execute("SELECT state FROM review_attachments WHERE runtime_attempt_id=?", (review,)).fetchall()
+            self.assertEqual(ended['state'], 'ended')
+            self.drive(self.job, self.ops, 'review', 'waiting')
+        live = episodes.live_of(self.job, self.JOB_ID + '/review')['attempt_id']
+        self.assertNotEqual(live, review)
+        self.assertIn(live, self.worker_of(self.ops, 'review').stage._prepared)
+        self.assertTrue(started)
+
+    def test_an_attachment_the_settled_attempt_still_holds_is_ended_by_the_next_pass(self):
+        """Shape (b) (`attached`): the requeue ends the settled attempt's own attachment, the line back to
+        `review-ready` on its checkpoint, then queues the review again."""
+        from baton_v12.worker_manager import review_cycles
+        self.handed_in()
+        review = self.unlaunched('review')
+        self.stopped_and_settled(review)
+        self.resumed()
+        self.reconnect()
+        self.attached(review)
+        successor = self.requeued('review', review)
+        [attached] = review_cycles.active_attachments(self.control, authority_uuid=self.job.authority_uuid, work_id=self.work)
+        self.assertEqual(attached['attempt_id'], successor)
+
+    def test_an_attachment_an_earlier_never_started_attempt_holds_is_ended_by_the_next_pass(self):
+        """Shape (a): the attachment is held by a DIFFERENT, earlier review attempt that never started (`attached`),
+        not by the one being settled; the requeue ends it and queues the review again."""
+        from baton_v12.worker_manager import review_cycles
+        self.handed_in()
+        earlier = self.unlaunched('review')
+        self.stopped_and_settled(earlier)
+        self.resumed()
+        self.reconnect()
+        current = self.unlaunched('review')
+        self.assertNotEqual(current, earlier)
+        self.attached(earlier)
+        self.settle_exact(current, operation='settle-current')
+        successor = self.requeued('review', current)
+        [attached] = review_cycles.active_attachments(self.control, authority_uuid=self.job.authority_uuid, work_id=self.work)
+        self.assertEqual(attached['attempt_id'], successor)
+
+    def test_an_interrupted_never_started_settlement_is_never_prepared_and_its_request_completes_it(self):
+        """Edge (review r1 8): the owner's never-started settlement is killed after its effects and before its
+        receipt (SIMULATED: `_clear_settled_hold`, its last act before the receipt, raises). No pass prepares the
+        attempt, receipt or not; the same request then completes the settlement and the phase is queued again."""
+        from baton_v12.job_manager import owner_settlement, sweep
+        self.handed_in()
+        review = self.unlaunched('review')
+        self.ops.close()
+        with mock.patch.object(owner_settlement, '_clear_settled_hold', side_effect=KeyboardInterrupt('SIMULATED: killed before the receipt')), \
+                self.assertRaises(KeyboardInterrupt):
+            self.settle_exact(review, operation='interrupted')
+        self.assertNotIn(review, owner_settlement.unstarted_settlements(self.job))
+        self.reconnect()
+        for _ in range(3):
+            sweep(self.job, self.ops, now=fixtures.NOW)
+        self.assertEqual(episodes.live_of(self.job, self.JOB_ID + '/review')['attempt_id'], review)
+        self.assertNotIn(review, self.worker_of(self.ops, 'review').stage._prepared)
+        self.ops.close()
+        self.settle_exact(review, operation='interrupted')
+        self.reconnect()
+        self.requeued('review', review)
+
+    def test_a_pending_owner_start_is_retried_never_doubled(self):
+        """Edge (review r1): an owner Start of the settled phase was reserved and interrupted before its admission
+        (SIMULATED: `admit` raises). The requeue leaves the phase to it, status says to retry that Start rather than
+        start another, and retrying it opens the successor once."""
+        from baton_v12.job_manager import owner_phase_start, sweep
+        self.handed_in()
+        review = self.unlaunched('review')
+        self.stopped_and_settled(review)
+        self.resumed()
+        self.reconnect()
+        from tests.tools.test_cancel_retained_proposal import _installed
+        from tools import job_observation
+        body = ['--body=-Review again after the stop.']   # a body beginning with "-" (review r3 EDGE)
+        with mock.patch.object(owner_phase_start, 'admit', side_effect=RuntimeError('SIMULATED: interrupted before admission')), \
+                self.assertRaisesRegex(RuntimeError, 'interrupted before admission'):
+            self.select('review', 'pending', extra=body)
+        sweep(self.job, self.ops, now=fixtures.NOW)
+        self.assertEqual(episodes.live_of(self.job, self.JOB_ID + '/review')['attempt_id'], review)
+        _job, view, actions, printed = self.view()
+        self.assert_no_dead_advice(view, actions, printed)
+        self.assert_printed_start(printed, 'review', 'retry that Start with its own request id')
+        # The retry exit repeats the operands as `run start-phase` takes them, spelled by the one rule.
+        [start] = [one for one in actions if 'run start-phase' in (one.get('command') or '')]
+        words = list(start['exit']['command'][1:])
+        self.assertIn(body[0], words)
+        # Evidence travels as its {path, digest} reference, never its retained text.
+        _label, given, _text = job_observation.start_exit({'kind': 'review'}, {'job_id': self.JOB_ID}, 'retry', pending=dict(
+            phase='review', body='-b', evidence=[dict(path='/e.json', digest='sha256:' + 'a' * 64, text='retained bytes')]))
+        self.assertEqual(given[given.index('--evidence') + 1], json.dumps(dict(digest='sha256:' + 'a' * 64, path='/e.json'), sort_keys=True))
+        self.assertIn('--body=-b', given)
+        # Run as printed, under its own request id: it opens the successor once.
+        del words[words.index('--instance'):words.index('--instance') + 2]
+        words[words.index('<pending-start-request-id>')] = 'pending'
+        with mock.patch.object(job_manager, '_utc_clock', return_value=lambda: fixtures.NOW):
+            code, out = _installed(self, *words)
+        self.assertEqual(code, 0, out)
+        receipt = json.loads(out)
+        history = episodes.episodes_of(self.job, self.JOB_ID + '/review')
+        self.assertEqual([one['ended_state'] for one in history][-2:], ['owner-started', None])
+        self.assertEqual(receipt['opened'][self.JOB_ID + '/review']['attempt_id'], history[-1]['attempt_id'])
+
+
 from tests.tools import test_design_approval as design_fixture
+
+
+# The scripted resume provider. `test_provider_resume` imports this module back only after defining it.
+from tests.tools.test_provider_resume import ClaudeScript as _ClaudeScript
+
+
+class AbandonedReviewResumeHolder(_ClaudeScript, design_fixture.NineWorkerCase):
+    """0H7 C-a / C-c (copilot ruling round 4): the review line's attachment held by an interrupted, ABANDONED resume
+    attempt, with genuine records. A Work-bound Run on the nine-worker pool: its review requests changes, the
+    correction runs, the second review resumes the review's own session and its provider fails the turn (the scripted
+    fake provider's `refuse`), so the manager abandons that resume -- the abandonment and its discharged gate are
+    the Worker Manager's own records -- and is killed immediately before it ends the attachment
+    (`stage_execution.py`, before `review_cycles.end_discarded_review`; SIMULATED: that call raises). No proof reader
+    is patched. The holder is read as releasable from those records, on the Run's own line, and both installed views
+    give no dead advice; the next pass (this release) and the owner's Start (the upgrade path's exit) each recover the
+    phase with one fresh review of the same checkpoint. A later attempt never coexists with this holder
+    (`episodes.discard_resumed` requires the ended attachment), so the combined test below does not contain it."""
+    design_role = 'implementation'
+
+    def interrupted_abandonment(self):
+        """Answers (held, later, checkpoint): LATER the abandoned resumed review still holding its attachment."""
+        from baton_v12.job_manager import owner_phase_start, sweep
+        from baton_v12.worker_manager import intake, review_cycles, session_continuity
+        self.selection_args = ['--implementation-profile', 'implementation-codex-default', '--review-profile', 'review-claude']
+        held = self.started_design(ordinary=True)
+        settlement_composition(self)
+        self.assertEqual(self.turn(held.control, 'implementation', held.attempt_id, held.roots, edits={'harness.py': "print('one')\n"}), 0)
+        first = self.finish_turn(held, 'review', review_report('changes-requested'))
+        self.finish_turn(held, 'implementation', {'harness.py': "print('round two')\n"})
+        self.drive(held.job, held.composed, 'review', 'waiting', ticks=16)
+        [later] = [one for one in self.worker_of(held.composed, 'review').stage._prepared if one != first]
+        self.assertEqual(session_continuity.decision_of(held.control, later)['mode'], 'resume')
+        self.behaviour = 'refuse'
+        self.assertEqual(self.turn(held.control, 'review', later, self.mounted(held.composed, 'review', later), edits=review_report('accepted')), 0)
+        self.behaviour = 'accept'
+        with mock.patch.object(review_cycles, 'end_discarded_review', side_effect=KeyboardInterrupt('SIMULATED: killed before ending the attachment')):
+            for _ in range(16):
+                try:
+                    sweep(held.job, held.composed, now=fixtures.NOW)
+                except KeyboardInterrupt:
+                    break
+            else:
+                self.fail('the abandonment never reached the attachment ending')
+        # Genuine records: the abandonment and its discharged gate; the attachment still active, the episode live.
+        self.assertIsNotNone(session_continuity.abandoned_of(held.control, later))
+        self.assertIsNotNone(intake.abandoned_gate_discharge_of(held.control, later))
+        self.assertEqual(episodes.live_of(held.job, self.job_id + '/review')['attempt_id'], later)
+        line_id = owner_phase_start.selected_line(held.job, self.job_id, self.work)
+        [holder] = review_cycles.holders(held.control, authority_uuid=held.job.authority_uuid, work_id=self.work, line_id=line_id)
+        self.assertEqual((holder['attempt_id'], holder['releasable']), (later, True))
+        held.composed.close()
+        said = json.dumps([installed_view(self, 'status'), installed_view(self, 'job', 'status', self.work)])
+        for dead in DEAD_ADVICE:
+            self.assertNotIn(dead, said)
+        return held, later, holder['checkpoint_id']
+
+    def assert_one_fresh_review(self, held, later, checkpoint):
+        from baton_v12.worker_manager import review_cycles
+        self.drive(held.job, held.composed, 'review', 'waiting', ticks=16)
+        history = episodes.episodes_of(held.job, self.job_id + '/review')
+        successor = history[-1]['attempt_id']
+        self.assertNotEqual(successor, later)
+        self.assertIsNone(history[-1]['ended_state'])
+        [attached] = review_cycles.active_attachments(held.control, authority_uuid=held.job.authority_uuid, work_id=self.work)
+        self.assertEqual((attached['attempt_id'], attached['checkpoint_id']), (successor, checkpoint))
+        self.assertIn(successor, self.worker_of(held.composed, 'review').stage._prepared)
+        return history
+
+    def test_the_next_pass_ends_the_abandoned_holder_and_one_fresh_review_follows(self):
+        held, later, checkpoint = self.interrupted_abandonment()
+        self.reconnected(held)
+        history = self.assert_one_fresh_review(held, later, checkpoint)
+        self.assertEqual([(one['attempt_id'], one['ended_state']) for one in history][-2:], [(later, 'resume-discarded'), (history[-1]['attempt_id'], None)])
+
+    def test_upgrade_the_owner_start_ends_the_abandoned_holder_and_starts_the_review_again(self):
+        """C-c: the interrupted abandonment (records an older runtime leaves alike), recovered the owner's way: `run
+        start-phase --phase review` ends the releasable holder by its own owner (the previous release's Start refused it: "review
+        retirement requires committed Start custody") and opens one fresh review of the same checkpoint; a body
+        beginning with "-" is spelled `--body=-...`. Review r4 C-c: the Start's own receipt settles the old episode's
+        registered ending in the act that ends it `owner-started` -- no longer pending, its discard replays as that
+        ended episode (never a refusal) -- and once the fresh review completes the Job's archive is not held."""
+        from baton_v12.job_manager import ending, job_archive, owner_phase_start
+        from tests.tools.test_cancel_retained_proposal import _installed
+        held, later, checkpoint = self.interrupted_abandonment()
+        stage = self.job_id + '/review'
+        old = next(one for one in episodes.episodes_of(held.job, stage) if one['attempt_id'] == later)
+        self.assertIsNotNone(ending.intent_of(held.job, stage, old['episode']))
+        self.assertIn(later, [one['attempt_id'] for one in ending.pending_endings(held.job)])
+        self.a = self.authority()
+        self.a.grant_capability(native.OWNER, 'start-phase', scope=self.a.project_work(self.work)['scope'])
+        code, out = _installed(self, 'run', 'start-phase', self.job_id, '--phase', 'review', '--request-id', 'restart', '--body=-review the same checkpoint again')
+        self.assertEqual(code, 0, out)
+        old = episodes.episode_of(held.job, stage, old['episode'])
+        self.assertEqual(old['ended_state'], 'owner-started')
+        [receipt] = owner_phase_start.selections(held.job, self.job_id)
+        self.assertEqual(receipt['settled_endings'][stage], dict(episode=old['episode'], attempt_id=later, intent=ending.intent_operation_id(stage, old['episode'])))
+        self.assertEqual(ending.superseded_holds(held.job)[(stage, old['episode'])], receipt['operation_id'])
+        self.assertNotIn(later, [one['attempt_id'] for one in ending.pending_endings(held.job)])
+        for _ in range(2):
+            self.assertEqual(episodes.discard_resumed(held.job, held.control, stage_id=stage, attempt_id=later), old)
+        self.reconnected(held)
+        history = self.assert_one_fresh_review(held, later, checkpoint)
+        self.assertEqual(history[-2]['attempt_id'], later)
+        successor = history[-1]['attempt_id']
+        self.assertEqual(self.turn(held.control, 'review', successor, self.mounted(held.composed, 'review', successor), edits=review_report('accepted')), 0)
+        self.drive(held.job, held.composed, 'review', 'completed', ticks=16)
+        self.assertEqual(ending.pending_endings(held.job), [])
+        job_archive._archive_safety(held.job, held.control, self.work, [dict(job_id=self.job_id)], None)
+
+
+class OneStopOverFourUnstartedPhases(design_fixture.NineWorkerCase):
+    """0H7 (Drift 2026-12-27; copilot round 3), end to end: five Work-bound Runs created by the installed create, on
+    the nine-worker pool. Under ONE prepare-stop epoch, Run E's implementation is RUNNING and four other phases are
+    reserved and never started -- three reviews (Runs B, C, D) and one implementation correction (Run A) -- because
+    each one's worker has not accepted its start before the stop (SIMULATED at the launch: the ordinary refusal the
+    manager answers `deferred`, leaving the claim and preparing nothing; nothing else is simulated but the provider
+    and engine, and no proof reader is patched). resume-execution refuses naming the four;
+    each printed settle is run verbatim; the resume succeeds; every one of the four phases is queued and admitted
+    again with a new attempt id; the installed `status` and `job status` show no FAILED and no cancel/replace advice;
+    the running attempt is untouched and finishes."""
+    design_role = 'implementation'
+
+    # Run -> (implementation profile, review profile): five distinct workers hold the five live attempts at the stop.
+    RUNS = {'A': ('6b0f1f0e-0a5e-4c9e-9d1a-0000000000a1', 'implementation-codex-default', 'review-claude'),
+            'B': ('6b0f1f0e-0a5e-4c9e-9d1a-0000000000b2', 'implementation-claude', 'review-codex-default'),
+            'C': ('6b0f1f0e-0a5e-4c9e-9d1a-0000000000c3', 'producer-codex-default', 'review-claude'),
+            'D': ('6b0f1f0e-0a5e-4c9e-9d1a-0000000000d4', 'producer-claude', 'review-codex-pushcoin'),
+            'E': ('6b0f1f0e-0a5e-4c9e-9d1a-0000000000e5', 'implementation-codex-pushcoin', 'review-claude')}
+
+    def select_run(self, held, name):
+        """Select Run NAME (its Job id and Work) for the fixture's per-Run helpers."""
+        from baton_v12.job_manager import creation
+        self.job_id = self.RUNS[name][0]
+        self.work = creation.created_job_of(held.job, self.job_id)['work_id']
+
+    def profiles(self, name):
+        return ['--implementation-profile', self.RUNS[name][1], '--review-profile', self.RUNS[name][2]]
+
+    def test_one_stop_over_a_running_attempt_and_four_never_started_phases(self):
+        from baton_v12.job_manager import role_contract, scheduler
+        from baton_v12.worker_manager import attempts
+        from tools import job_observation
+        spared, killed = set(), set()
+        self.enterContext(launches_withheld(killed, spared))
+        self.job_id = self.RUNS['A'][0]
+        self.selection_args = self.profiles('A')
+        held = self.started_design(ordinary=True)
+        settlement_composition(self)
+        # Run A: implemented, reviewed changes-requested; its correction's launch is withheld.
+        self.assertEqual(self.turn(held.control, 'implementation', held.attempt_id, held.roots, edits={'harness.py': "print('A')\n"}), 0)
+        self.finish_turn(held, 'review', review_report('changes-requested'))
+        spared.add(held.attempt_id)
+        killed.add(self.job_id + '/implementation')
+        # Runs B, C, D: implemented; each review's launch is withheld.
+        for name in 'BCD':
+            self.create_second(held, job_id=self.RUNS[name][0], template=role_contract.HANDOFF_TEMPLATE, selection_args=self.profiles(name))
+            killed.add(self.job_id + '/review')
+            self.finish_turn(held, 'implementation', {'harness.py': "print('" + name + "')\n"})
+        # Run E: its implementation is launched and RUNNING (its provider mid-turn).
+        self.create_second(held, job_id=self.RUNS['E'][0], template=role_contract.HANDOFF_TEMPLATE, selection_args=self.profiles('E'))
+        self.drive(held.job, held.composed, 'implementation', 'waiting', ticks=16)
+        running = episodes.live_of(held.job, self.job_id + '/implementation')['attempt_id']
+        roots = self.mounted(held.composed, 'implementation', running)
+        for _ in range(4):
+            self.drive(held.job, held.composed, 'implementation', 'waiting', ticks=1)
+        unstarted = {name: episodes.live_of(held.job, self.RUNS[name][0] + ('/implementation' if name == 'A' else '/review'))['attempt_id']
+                     for name in 'ABCD'}
+        prepared = {one for worker in held.composed.workers if worker['operations']._worker.stage is not None
+                    for one in worker['operations']._worker.stage._prepared}
+        workers = []
+        for name, attempt in unstarted.items():
+            allocation = scheduler.allocation_of(held.job, attempt)
+            self.assertEqual(allocation['allocation_state'], 'reserved', (name, allocation))
+            self.assertNotIn(attempt, prepared, name)
+            workers.append(allocation['worker_id'])
+        self.assertEqual(attempts.attempt_runtime_of(held.control, running)['execution_runtime'], 'running')
+        workers.append(scheduler.allocation_of(held.job, running)['worker_id'])
+        self.assertEqual(len(set(workers)), 5, workers)
+        # ONE stop epoch; resume-execution refuses naming the four never-started attempts, never the running one.
+        held.composed.close()
+        stopped_and_settled(self, unstarted.values(), running=[running])
+        resumed(self)
+        killed.clear()
+        self.reconnected(held)
+        # Both installed views, for every Run: no FAILED, no cancel/replace; each settled phase names the requeue.
+        views = {'status': installed_view(self, 'status')}
+        shown = views['status']
+        for name in self.RUNS:
+            self.select_run(held, name)
+            views[name] = installed_view(self, 'job', 'status', self.work)
+        said = json.dumps(views)
+        for dead in DEAD_ADVICE:
+            self.assertNotIn(dead, said)
+        for name in 'ABCD':
+            pending = self.RUNS[name][0] + ('/implementation' if name == 'A' else '/review') + ': ' + job_observation.SETTLED_UNSTARTED
+            self.assertIn('Pending action: ' + pending, ' '.join(shown.split()), name)
+            self.assertTrue(any(one['reason'].startswith(pending) for one in json.loads(views[name])['runs']), (name, views[name]))
+        self.assertNotIn('Pending action: ' + self.RUNS['E'][0], ' '.join(shown.split()))
+        # The next passes queue all four again, each admitted and prepared as a new attempt.
+        for name, attempt in unstarted.items():
+            self.select_run(held, name)
+            kind = 'implementation' if name == 'A' else 'review'
+            self.drive(held.job, held.composed, kind, 'waiting', ticks=16)
+            stage = self.job_id + '/' + kind
+            history = episodes.episodes_of(held.job, stage)
+            ended = next(one for one in history if one['attempt_id'] == attempt)
+            self.assertEqual(ended['ended_state'], 'never-started-settled', name)
+            successor = history[-1]['attempt_id']
+            self.assertNotEqual(successor, attempt)
+            self.assertEqual(scheduler.allocation_of(held.job, successor)['allocation_state'], 'reserved')
+            self.assertIn(successor, {one for worker in held.composed.workers if worker['operations']._worker.stage is not None
+                                      for one in worker['operations']._worker.stage._prepared}, name)
+        # The running attempt was never touched: its turn completes.
+        self.select_run(held, 'E')
+        self.assertEqual(attempts.attempt_runtime_of(held.control, running)['execution_runtime'], 'running')
+        self.assertEqual(self.turn(held.control, 'implementation', running, roots, edits={'harness.py': "print('E')\n"}), 0)
+
 
 
 class DesignReviewRecovery(design_fixture.DedicatedDesignCase):
@@ -3250,7 +3828,8 @@ class DesignReviewRecovery(design_fixture.DedicatedDesignCase):
                 self.assertEqual(stack_command.main(installed(['manager', 'start-phase', '--instance', self.places['instance'],
                     '--job', self.job_id, '--phase', 'design-review', '--request-id', 'retry-layout'])), 0)
             return json.loads(stream.getvalue())
-        with mock.patch.object(attempts, 'provider_home_cessation_of', return_value=None):
+        with mock.patch.object(attempts, 'provider_home_cessation_of', return_value=None), \
+                mock.patch.object(attempts, 'ended_before_start', return_value=False):
             with self.assertRaises(ContractRefusal):
                 retry()
         self.assertEqual(episodes.live_of(held.job, stage)['attempt_id'], failed)
@@ -3267,7 +3846,7 @@ class DesignReviewRecovery(design_fixture.DedicatedDesignCase):
         self.drive(held.job, held.composed, 'design-review', 'waiting')
         attempt = receipt['attempt_id']
         self.assertEqual(scheduler.allocation_of(held.job, attempt)['worker_id'], binding['worker_id'])
-        report = {'review-report.json': json.dumps(dict(schema='baton.review-report/1', verdict='accepted', findings='Checked the design.'))}
+        report = review_report('accepted', 'Checked the design.')
         self.assertEqual(self.turn(held.control, 'review', attempt, self.mounted(held.composed, 'review', attempt), edits=report), 0)
         self.drive(held.job, held.composed, 'design-review', 'completed')
         for kind, before in others.items():
@@ -3528,7 +4107,7 @@ class FailedCodeRecovery(design_fixture.DesignApprovalCase):
         reviewer = attempts.assignment_of(held.control, reviewed)
         self.assertNotEqual(reviewer['principal'], fixed['principal'])
         self.assertEqual(self.turn(held.control, 'review', reviewed, self.mounted(held.composed, 'review', reviewed),
-            edits={'review-report.json': json.dumps({'schema': 'baton.review-report/1', 'verdict': 'accepted', 'findings': 'corrected code independently checked'})}), 0)
+            edits=review_report('accepted', 'corrected code independently checked')), 0)
         self.drive(held.job, held.composed, 'review', 'completed')
         accepted = review_cycles.integration_checkpoint(held.control, receipt['design']['line_id'])
         self.assertNotEqual(accepted['verdict_id'], verdict['verdict_id'])
@@ -4472,7 +5051,7 @@ class PrelaunchDone(design_fixture.DedicatedDesignCase):
         self.drive(held.job, held.composed, 'review', 'waiting')
         held.review = self.only_attempt(held.composed, 'review')
         self.assertEqual(self.turn(held.control, 'review', held.review, self.mounted(held.composed, 'review', held.review),
-            edits={'review-report.json': json.dumps({'schema': 'baton.review-report/1', 'verdict': 'changes-requested', 'findings': 'Correct the code.'})}), 0)
+            edits=review_report('changes-requested', 'Correct the code.')), 0)
         stage = next(s for s in submission.stages_of(held.job, self.job_id) if s['kind'] == 'implementation')
         # The real correction round ends episode 1 and opens episode 2. Stop
         # sweeping there so episode 2's offer is never claimed.
@@ -4529,7 +5108,7 @@ class PrelaunchDone(design_fixture.DedicatedDesignCase):
         self.drive(held.job, held.composed, 'review', 'waiting', ticks=14)
         final = self.only_attempt_of(held.composed, 'review', exclude=held.review)
         self.assertEqual(self.turn(held.control, 'review', final, self.mounted(held.composed, 'review', final),
-            edits={'review-report.json': json.dumps({'schema': 'baton.review-report/1', 'verdict': 'accepted', 'findings': 'Code independently checked.'})}), 0)
+            edits=review_report('accepted', 'Code independently checked.')), 0)
         self.drive(held.job, held.composed, 'review', 'completed', ticks=14)
         for _ in range(8):
             sweep(held.job, held.composed, now=fixtures.NOW)
@@ -4858,14 +5437,15 @@ class RefusalExits(unittest.TestCase):
     def test_failed_review_attachment_refusal_names_cancel_then_replace(self):
         from baton_v12.worker_manager import attempts, owner_phase_start as custody, review_cycles
         lines = mock.Mock(fetchall=mock.Mock(return_value=[{'line_id': 'line-1'}]))
-        active = mock.Mock(fetchall=mock.Mock(return_value=[{'runtime_attempt_id': 'attempt-r', 'checkpoint_id': 'cp-1'}]))
+        active = [{'attachment_id': 'review-1', 'line_id': 'line-1', 'attempt_id': 'attempt-r', 'checkpoint_id': 'cp-1', 'releasable': False}]
         store = mock.Mock()
-        store._connection.execute.side_effect = [lines, active]
+        store._connection.execute.side_effect = [lines]
         with mock.patch.object(attempts, 'runtime_recovery_inventory', return_value=[]), \
+                mock.patch.object(review_cycles, 'holders', return_value=active), \
                 mock.patch.object(review_cycles, 'line_of', return_value=dict(line_id='line-1', current_checkpoint_id='cp-1', state='reviewing')):
             with self.assertRaises(ContractRefusal) as refused:
                 custody.inspect(store, authority_uuid='a', work_id='w', attempt_ids=[])
-        self.assertIn('active review attachment', refused.exception.message)
+        self.assertIn('active review attachment, held by attempt attempt-r', refused.exception.message)
         self.assertIn('job cancel', refused.exception.message)
         self.assertIn('job replace-run', refused.exception.message)
 

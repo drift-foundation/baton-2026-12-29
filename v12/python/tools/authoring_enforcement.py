@@ -83,10 +83,9 @@ class Lane:
         self.deadline = monotonic() + max(0, (instant(self.held['stop_at']) - instant(clock())).total_seconds())
         self.previous_clock = instant(clock())
         self.governance = tokens.workspace_governance()
-        engines = {worker['deployment']['engine'] for worker in operations.configuration['workers']}
-        if len(engines) != 1:
+        engine = job_manager.configured_engine(operations.configuration)
+        if engine is None:
             raise RuntimeError('authoring enforcement requires one configured engine; cannot guess an attempt runtime owner')
-        engine = engines.pop()
         self.adapter = job_manager._Reclaiming(job_manager._ReclaimAdapter(engine, engine_run))
         self.report = {'state': 'watching', 'attempts': {}, 'faults': []}
         self.recovery = recovery or previous

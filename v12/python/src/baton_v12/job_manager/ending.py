@@ -643,6 +643,10 @@ def superseded_holds(store):
     held reason and any verdict stay exactly as they were, as history; the
     obligation simply is no longer owed, so it is never concluded again and
     cannot revive beside the new attempt.
+
+    0H7 (review r4 C-c): AND an abandoned resume's ending the owner Start SETTLED in its own act (its receipt's
+    `settled_endings`, each naming that episode's registered obligation): a discard interrupted before it ended the
+    episode is finished by the Start that ended it `owner-started`.
     """
     import json
     from . import owner_phase_start
@@ -654,19 +658,24 @@ def superseded_holds(store):
         unfrozen = {(row["stage_id"], row["episode"], row["attempt_id"]) for row in rows if row["code"] == CANCELLED_UNFROZEN}
     except Exception:                                        # noqa: BLE001
         # The deferral axis is evidence and must not take the ending register
-        # down (W197661); unreadable, nothing is treated as superseded.
-        return {}
-    if not held:
-        return {}
+        # down (W197661); unreadable, no held ending is treated as superseded.
+        held, unfrozen = set(), set()
     superseded = {}
     for row in read_rows(store._connection, "operations", columns=("operation_id", "result"),
                          equal=(("kind", owner_phase_start.KIND), ("state", "committed"))):
         result = json.loads(row["result"])
+        for stage_id, settled in (result.get("settled_endings") or {}).items():
+            if type(settled) is dict and type(settled.get("episode")) is int \
+                    and settled.get("intent") == intent_operation_id(stage_id, settled["episode"]):
+                superseded[(stage_id, settled["episode"])] = row["operation_id"]
+        if not held:
+            continue
         for stage_id, prior in (result.get("prior") or {}).items():
             if type(prior) is dict and (stage_id, prior.get("episode"), prior.get("attempt_id")) in held \
                     and (result.get("opened") or {}).get(stage_id) is not None:
                 superseded[(stage_id, prior["episode"])] = row["operation_id"]
-    superseded.update(_cancelled_holds(store, held, unfrozen))
+    if held:
+        superseded.update(_cancelled_holds(store, held, unfrozen))
     return superseded
 
 

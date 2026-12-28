@@ -63,6 +63,19 @@ def step(name, **operands):
     return command_line.inline(command_line.filled(STEPS[name], **dict(dict(reason="<reason>"), **operands)))
 
 
+def cancel_and_replace_exits(cancel_text):
+    """THE ONE pair of exits of a Run whose attempt cannot go on as it is (09A item 4; 07B; 0GC): cancel the Run
+    (`cancel_text` says why), then start the Job again on a fresh Run. Templates: the owner fills the Job, Run and
+    reason."""
+    from .. import command_line, exits
+    words = {name: command_line.argv(command_line.filled(STEPS[name], job="<job>", run="<run>", reason="<reason>",
+                                                       request_id="<request-id>"))
+             for name in ("cancel", "replace")}
+    return [exits.exit("cancel", words["cancel"], cancel_text, command_line.fill_of(words["cancel"])),
+            exits.exit("replace", words["replace"], "then start the Job again on a fresh Run",
+                       command_line.fill_of(words["replace"]))]
+
+
 def _latest(store, kind, key):
     result = {}
     for row in read_rows(store._connection, 'operations', columns=('result',), equal=(('kind', kind), ('state', 'committed'),), order=('rowid',)):

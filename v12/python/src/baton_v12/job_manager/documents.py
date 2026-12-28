@@ -72,7 +72,7 @@ from ..contracts.errors import name_value, sample_of
 from ..worker_manager import boundaries
 
 __all__ = ["ACTS", "CONTRACTS", "CORRECTION_ENDINGS", "DEPENDENCY_MEMBERS",
-           "EPISODE_ENDINGS", "EXCLUSION_ENDINGS", "RESUME_ENDINGS",
+           "EPISODE_ENDINGS", "EXCLUSION_ENDINGS", "RESUME_ENDINGS", "UNSTARTED_ENDINGS",
            "ABANDONED_RESTART_SCHEMA", "abandoned_restart",
            "EXCHANGE_ACTS", "stage_exchange",
            "JOB_MEMBERS",
@@ -355,11 +355,14 @@ assert not (frozenset(RESUME_ENDINGS) & (frozenset(EPISODE_ENDINGS) | frozenset(
 # looks there is nothing owed. A correction ending that was also replaceable
 # would be a second opener racing the first.
 # 08V: defined once in `baton_v12.episode_endings`, which the dependency-free status reader imports too.
-from ..episode_endings import CORRECTION_ENDINGS  # noqa: E402
+from ..episode_endings import CORRECTION_ENDINGS, UNSTARTED_ENDINGS  # noqa: E402
 
 assert not (frozenset(CORRECTION_ENDINGS) & frozenset(EPISODE_ENDINGS))
 assert not (frozenset(CORRECTION_ENDINGS) & frozenset(REPLACEABLE_ENDINGS))
 assert not (frozenset(CORRECTION_ENDINGS) & frozenset(EXCLUSION_ENDINGS))
+# 0H7: like a correction, its successor opens in the same act, so it is deliberately not replaceable.
+assert not (frozenset(UNSTARTED_ENDINGS) & (frozenset(EPISODE_ENDINGS) | frozenset(REPLACEABLE_ENDINGS)
+                                            | frozenset(CORRECTION_ENDINGS) | frozenset(EXCLUSION_ENDINGS)))
 
 # The two acts this leaf derives and delegates. Both are control-plane acts on
 # the admission half of a stage; starting a runtime, freezing an output,
@@ -900,10 +903,15 @@ CONTRACTS = {
                       "attempt_id", "episodes", "corrections", "allocation",
                       "allocations", "gates", "receipts", "deferral",
                       "runtime", "exchange", "artifacts"),
-                     ("capacity_wait", "admission_impossible", "temp_space_failure", "temp_space_exits", "recorded_exits", "temp_space_assessment", "temp_space_enforcement", "worker_identity", "served_by", "attempt_tier", "attempt_tiers", "owner_start_required", "integration_hold", "judgment_failed", "settlement", "owner_start_history", "owner_starts", "owner_start_pending", "inbox_delivery", "attempt_diagnostics", "diagnostic_degradation", "selected_at", "settled_at", "result", "execution_job_id", "execution_cancellation", "review_verdict", "removal", "verifier_diagnostics", "attempt_cause_history", "provider_sessions", "phase", "claim",
+                     ("capacity_wait", "admission_impossible", "temp_space_failure", "temp_space_exits", "recorded_exits", "temp_space_assessment", "temp_space_measured", "temp_space_enforcement", "worker_identity", "served_by", "attempt_tier", "attempt_tiers", "owner_start_required", "integration_hold", "judgment_failed", "settlement", "owner_start_history", "owner_starts", "owner_start_pending", "inbox_delivery", "attempt_diagnostics", "diagnostic_degradation", "selected_at", "settled_at", "result", "execution_job_id", "execution_cancellation", "review_verdict", "removal", "verifier_diagnostics", "attempt_cause_history", "provider_sessions", "phase", "claim",
                       # 084B2c: the stage's frozen kind (`produce`, `review`; None for an operation), which a
                       # reader decides its behaviour by, never its key.
-                      "stage_kind")),
+                      "stage_kind",
+                      # 0H7 (review r1 9): who holds a review attachment that keeps a settled never-started attempt's
+                      # phase from being queued again (`projection._with_review_hold`).
+                      "review_hold",
+                      # 0H7 (review r2): the owner's never-started settlement receipt of this attempt, its operation id.
+                      "unstarted_settlement")),
     # Job 007 added the OPTIONAL `claim` member: `{"episode", "attempt_id",
     # "offer_id"}` of the live episode, present only when the canonical
     # observation found the Worker Manager's claim held by that episode's own

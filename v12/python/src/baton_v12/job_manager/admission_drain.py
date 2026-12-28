@@ -976,10 +976,12 @@ def pending_effects_refusal(store, pending, again=None):
         found += attempt_exits(store, intent["attempt_id"], stage)
     more = len(named) - NAMED_EFFECTS
     listed = "; ".join(named[:NAMED_EFFECTS]) + (" and " + str(more) + " more (each in the commands below)" if more > 0 else "")
+    from .owner_settlement import REQUEUED
     found += [] if again is None else [again]
     return refusal("refused", "precondition", PENDING_EFFECTS + "; each has no recorded end: " + listed + ". Settle "
                    "each attempt (the commands below), then run resume-execution again: it reconciles each effect "
-                   "whose runtime its owners record settled.", found)
+                   "whose runtime its owners record settled. Nothing is lost by settling an attempt that never "
+                   "started: " + REQUEUED + ".", found)
 
 
 def pending_effects(store):
@@ -1121,7 +1123,11 @@ def worker_pool_facts(store, worker_id):
                 **({"provider": named["provider"]} if "provider" in named else {}))
 
 
-def worker_safety(store, control, worker_id, *, entries=None, locks=None, selector=None):
+def worker_safety(store, control, worker_id, *, entries=None, locks=None, selector=None, settled=None, instance=None):
+    """`settled` (`terminal_runs` of `bound_runs`), when given, is the one answer a caller asking about every
+    worker read once (0G2 r3: `report` asked `run_states` once per worker, each a whole observation of the bound Runs).
+    0GW: `instance` (`safety(store, control)`), when given, likewise: `report` read it once per worker and again for
+    the switch check, fourteen whole-store reads of one snapshot on a twelve-worker pool."""
     from . import scheduler, worker_lock
     state = worker_state(store, worker_id)
     rows = scheduler.allocation_rows(store)
@@ -1137,8 +1143,8 @@ def worker_safety(store, control, worker_id, *, entries=None, locks=None, select
     last_released = max((item["released_at"] for item in rows
                          if item["worker_id"] == worker_id and item["allocation_state"] == "released"
                          and item["released_at"]), default=None)
-    bindings = outstanding_bindings(store, worker_id, operations=observer(control))
-    instance = safety(store, control)
+    bindings = outstanding_bindings(store, worker_id, settled=settled, operations=observer(control))
+    instance = safety(store, control) if instance is None else instance
     # Until all attributed runtime/context evidence is settled, the broader
     # instance hold is conservative; another worker's activity cannot supply
     # a positive cessation fact for this one.
@@ -1178,7 +1184,7 @@ def retire_worker(store, control, owner, *, operation_id, worker_id, ownership):
         return store.transact(operation_id, WORKER_KIND, signature, perform)
 
 
-def switch_readiness(store, control, authority, instance_id, *, target=None, authority_store=None):
+def switch_readiness(store, control, authority, instance_id, *, target=None, authority_store=None, settled=None, observed=None):
     """Evaluate an explicit same-instance target against retained owner facts.
 
     The target is a host-selected format/pool contract, not a transfer receipt.
@@ -1186,7 +1192,7 @@ def switch_readiness(store, control, authority, instance_id, *, target=None, aut
     """
     from . import schema, scheduler
     from ..authority import schema as authority_schema
-    observed = safety(store, control)
+    observed = safety(store, control) if observed is None else observed     # 0GW: `report` hands in its one read
     blockers = list(observed["blockers"])
     if target is None:
         blockers.append("no validated target selected")
@@ -1199,7 +1205,8 @@ def switch_readiness(store, control, authority, instance_id, *, target=None, aut
         if authority_store is None or target.get("stores") != expected:
             blockers.append("target does not retain the original authoritative stores")
         try:
-            validate_pool(store, target["pool"], target["principals"], terminal_runs(store, bound_runs(store), observer(control)))
+            validate_pool(store, target["pool"], target["principals"],
+                          terminal_runs(store, bound_runs(store), observer(control)) if settled is None else settled)
         except (KeyError, ContractRefusal, TypeError, ValueError):
             blockers.append("target pool is missing or incompatible with retained bindings")
         from ..worker_manager import provider_context
@@ -1245,18 +1252,23 @@ def report(store, control, authority, instance_id, *, target=None, authority_sto
     from . import account_pause
     pauses = account_pause.report(store, selector)
     logins = account_pause.login_report(store)  # owner ruling 2026-12-24: the workers that share one broker login
+    # 0G2 r3: the bound Runs' terminality, read ONCE (`run_states` observes every bound Run) for every worker and
+    # the switch check -- not once per worker. Outside any transaction, as `run_states` requires.
+    settled = terminal_runs(store, bound_runs(store), observer(control))
+    held = safety(store, control)       # 0GW: likewise read ONCE for the report, every worker and the switch check
     return dict(locks=dict(workers=locks["workers"], accounts=shown), paused_accounts=pauses["accounts"], instance_id=instance_id, observed_at=store._now(), drain=drain,
-                stop=execution_state(store), pending_stops=pending_stops(store), safety=safety(store, control),
+                stop=execution_state(store), pending_stops=pending_stops(store), safety=held,
                 lossless_stop_history=_records(store._connection, LOSSLESS_KIND),
                 pending_execution_resumes=pending_execution_resumes(store),
                 execution_resume_answers=_records(store._connection, "instance.execution-resume-answer"),
                 pending_lossless_stops=pending_lossless_stops(store), lossless_stop_answers=_records(store._connection, LOSSLESS_ANSWER),
-                switch=switch_readiness(store, control, authority, instance_id, target=target, authority_store=authority_store),
+                switch=switch_readiness(store, control, authority, instance_id, target=target, authority_store=authority_store,
+                                        settled=settled, observed=held),
                 requests=pending, creation_requests=creation_requests.pending(store), recovery_requests=recovery,
                 permits=permits,
                 **({} if jobs is not None else {"jobs": result["jobs"]}),
                 workers=[dict(worker_safety(store, control, worker_id, entries=entries, locks=locks,
-                                            selector=selector), paused=pauses["workers"].get(worker_id, []),
+                                            selector=selector, settled=settled, instance=held), paused=pauses["workers"].get(worker_id, []),
                                  shared_login=logins.get(worker_id, []))
                          for worker_id in workers])
 

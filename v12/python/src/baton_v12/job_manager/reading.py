@@ -25,12 +25,36 @@ class WarmReads:
     ended-runtime derivations keyed on the version AND every file identity
     they read, and whole-journal derivations of the store's own rows. Live
     runtimes are derived fresh on every read; refusals are never kept.
+
+    0GW (owner 2026-12-27): A WHOLE READ IS INCREMENTAL. It also keeps the
+    previous whole read's Runs and the store rows it was derived from. The
+    next whole read compares its rows with those, row by row, and each changed
+    row belongs to the Runs its ownership names (`run_scope.owners`, the one
+    rule a scoped read filters by). A Run that ENDED or is ARCHIVED
+    (`job_archive.run_ended`), rendered on its own (no MANUAL or host Run), no
+    row of which changed and none of whose related Runs (`read_snapshot._scope`:
+    dependencies, recovery ancestry, replacement lineage, MANUAL phases) did,
+    is not read again: its previous entry is reused, re-derived at the new
+    instant (`projection.at_instant`). Every other Run is read through the
+    scoped read (`job status J`'s, which renders a Run exactly as the whole
+    read does) and everything instance-wide (catalog, admission, mail) is read
+    whole, as before. A changed row that names no Run, or none this store
+    knows, a different deployment configuration or `<instance>/config/`
+    (`context`), or no previous read, makes the read whole. 0GW r2: nor is a
+    reused Run spared the file checks its ended attempts' derivations make
+    (`attempts._ended_memo`): each attempt's log room and custody identity
+    (`_files_of`) must equal the previous read's, else the Run is read again.
     """
 
     def __init__(self):
         self._held = {}
         self._generation = 0
         self.scopes = {}
+        self.context = None             # 0GW: the deployment's own inputs a read depends on (`job_status.read`)
+        self._previous = None           # 0GW: the previous whole read (`keep`)
+        self._related = {}              # 0GW: each Run's related Runs (`read_snapshot._scope`), until its rows change
+        self._files = {}                # 0GW r2: this read's `_files_of` per Run, computed once (`reusable`, `keep`)
+        self.reused = self.reread = 0   # 0GW: what the latest whole read reused and read again
 
     def mark(self, path):
         import os
@@ -48,8 +72,10 @@ class WarmReads:
                                              isolation_level=None, check_same_thread=False)
                 self._generation += 1
                 found = self._held[path] = (identity, connection, self._generation)
-            # `fetchall`: never leave a read transaction open on the held connection.
-            return (found[0], found[2], found[1].execute("PRAGMA data_version").fetchall()[0][0])
+            # `fetchall`: never leave a read transaction open on the held connection. 0GW: and the facts mark
+            # (`records.facts_in`; None: unreadable), the version `Records.warm_quiet` names.
+            from ..records import facts_in
+            return (found[0], found[2], found[1].execute("PRAGMA data_version").fetchall()[0][0], facts_in(found[1]))
         except (OSError, sqlite3.Error):
             self._drop(path)
             return None
@@ -70,6 +96,7 @@ class WarmReads:
             return
         records.warm = self.scopes.setdefault(path, WarmScope())
         records.warm_mark = before
+        records.warm_quiet = (before[0], before[1], "facts", before[3]) if before[3] is not None else None
 
     def sweep(self):
         for scope in self.scopes.values():
@@ -78,6 +105,173 @@ class WarmReads:
     def close(self):
         for path in list(self._held):
             self._drop(path)
+
+    def reusable(self, live_jobs, rows, runs, control=None, attempts_of=None):
+        """0GW: `{Run: its previous entry}` for the Runs this whole read need not read again (see the class): `rows`
+        are this read's (`_owned_rows`), `runs` its Run identities (`_run_identities`); {} when every Run is read."""
+        from .. import run_scope
+        from . import job_archive
+        from .read_snapshot import _scope
+        previous, self._previous = self._previous, None
+        self._files = {}
+        if previous is None or previous["context"] != self.context:
+            self._related = {}
+            return {}
+        known = {one: previous["runs"].get(one, set()) | runs.get(one, set()) for one in set(previous["runs"]) | set(runs)}
+        touched = set()
+        for table, row in _changed(previous["rows"], rows):
+            named = [known[one] for one in run_scope.owners(table, row) if one in known]
+            if not named:
+                self._related = {}
+                return {}       # a change no Run owns, or one no Run this store knows: the read is whole
+            touched.update(*named)
+        found = {}
+        for job_id, job in previous["jobs"].items():
+            if job_id in touched or job.get("mode") == "MANUAL" or job.get("host") is not None \
+                    or not (job.get("archived") or job_archive.run_ended(job)):
+                self._related.pop(job_id, None)
+                continue
+            if job_id not in self._related:
+                with live_jobs.read_snapshot():
+                    self._related[job_id] = _scope(live_jobs._connection, {job_id})[0]
+            if self._related[job_id] & touched:
+                continue
+            if control is not None:
+                held = self._files[job_id] = _files_of(control, (attempts_of or {}).get(job_id, ()))
+                if held is None or held != previous["files"].get(job_id):
+                    continue
+            found[job_id] = job
+        return found
+
+    def keep(self, document, rows, runs, control=None, attempts_of=None):
+        """0GW: this whole read's Runs as it derived them (a copy, before any later step annotates them), and the
+        rows and Run identities they were derived from, for the next whole read (`reusable`); r2: and each Run's
+        attempts' file identities (`_files_of`) as of this read, for a Run the next read may reuse."""
+        import json
+        from . import job_archive
+        jobs = json.loads(json.dumps(document.get("jobs") or []))
+        files = {}
+        if control is not None:
+            for job in jobs:
+                if isinstance(job, dict) and (job.get("archived") or job_archive.run_ended(job)) and job.get("mode") != "MANUAL":
+                    files[job["job_id"]] = self._files.get(job["job_id"]) or _files_of(control, (attempts_of or {}).get(job["job_id"], ()))
+        self._previous = {"jobs": {job["job_id"]: job for job in jobs if isinstance(job, dict) and isinstance(job.get("job_id"), str)},
+                          "order": [job.get("job_id") for job in jobs if isinstance(job, dict)],
+                          "observed_at": document.get("observed_at"), "rows": rows, "runs": runs, "context": self.context,
+                          "files": files}
+        self._files = {}
+
+
+def _owned_rows(jobs, control):
+    """0GW: every row of a whole read's two snapshots by `(store, table)` and row id (the whole row when it has
+    none), but each store's facts mark and the trusted-clock watermark (`records.FACTS_KEY`), which no view shows."""
+    import json
+    from ..records import FACTS_KEY
+    from .job_control import WATERMARK_KEY
+    found = {}
+    for name, store in (("jobs", jobs), ("control", control)):
+        for table, held in store._connection.tables.items():
+            place = found[(name, table)] = {}
+            for row in held:
+                if table == "meta" and row.get("key") in (FACTS_KEY, WATERMARK_KEY):
+                    continue
+                key = row.get("rowid")
+                place[key if key is not None else json.dumps(row, sort_keys=True, default=str)] = row
+    return found
+
+
+def _changed(before, after):
+    """0GW: `(table, row)` of each row added, removed or changed between two `_owned_rows` (both forms of a changed
+    one, so the Runs it belonged to and belongs to are both named)."""
+    found = []
+    for place in set(before) | set(after):
+        old, new = before.get(place, {}), after.get(place, {})
+        if old == new:
+            continue
+        found.extend((place[1], row) for key, row in new.items() if old.get(key) != row)
+        found.extend((place[1], row) for key, row in old.items() if new.get(key) != row)
+    return found
+
+
+def _attempts_of(jobs):
+    """0GW r2: `{Run: [attempt id, ...]}` from a whole read's Job store snapshot (its episodes, by stage)."""
+    tables = jobs._connection.tables
+    stage_runs = {row["stage_id"]: row["job_id"] for row in tables.get("stages", ())}
+    found = {}
+    for row in tables.get("episodes", ()):
+        if row.get("stage_id") in stage_runs and isinstance(row.get("attempt_id"), str):
+            found.setdefault(stage_runs[row["stage_id"]], []).append(row["attempt_id"])
+    return found
+
+
+def _files_of(control, attempt_ids):
+    """0GW r2: the identities an ended attempt's derivations are keyed on (`attempts._ended_identity`, the gate
+    `attempts._ended_memo` keys on), per attempt, as of now; a reused Run whose identities moved is read again,
+    exactly as a memo would derive again. None when one cannot be taken -- r3: an attempt whose runtime has not
+    ended (a Run can end, exceptional, with its worker still running: its exchange still moves) or whose files
+    cannot be marked (the memo's "derive fresh"): that Run is never reused."""
+    from ..contracts import ContractRefusal
+    from ..worker_manager import attempts
+    found = []
+    for attempt_id in sorted(set(attempt_ids)):
+        try:
+            # No attempt row: no runtime ever existed, so no file of it moves.
+            held = ("no-attempt",) if attempts.runtime_axes_of(control, attempt_id) is None \
+                else attempts._ended_identity(control, attempt_id)
+        except (ContractRefusal, OSError, ValueError, TypeError, KeyError):
+            return None
+        if held is None:
+            return None
+        found.append((attempt_id, held))
+    return found
+
+
+def _run_identities(jobs, control):
+    """0GW: `{identity: Runs}` for every Run identity the two snapshots know (`run_scope.OWNERSHIP`): a Run itself,
+    its stages, attempts and offers, its Work (every Run of it) and that Work's review lines."""
+    runs = {}
+
+    def add(identity, job):
+        if isinstance(identity, str):
+            runs.setdefault(identity, set()).add(job)
+    tables = jobs._connection.tables
+    for table in ("jobs", "manual_jobs"):
+        for row in tables.get(table, ()):
+            add(row["job_id"], row["job_id"])
+    stage_runs = {}
+    for row in tables.get("stages", ()):
+        stage_runs[row["stage_id"]] = row["job_id"]
+        add(row["stage_id"], row["job_id"])
+        add(row["work_id"], row["job_id"])
+    for row in tables.get("episodes", ()):
+        if row.get("stage_id") in stage_runs:
+            add(row.get("attempt_id"), stage_runs[row["stage_id"]])
+            add(row.get("offer_id"), stage_runs[row["stage_id"]])
+    for row in control._connection.tables.get("review_lines", ()):
+        for job in list(runs.get(row.get("work_id"), ())):
+            add(row.get("line_id"), job)
+    return runs
+
+
+def _incremental(reuse, previous, live_jobs, live_control, jobs, reader, instant):
+    """0GW: the whole status document with the Runs `reuse` names taken from the previous whole read (`previous`,
+    re-derived at `instant`: `projection.at_instant`) and every other Run read through the scoped read, beside the
+    members derived from the whole snapshot `jobs` (`projection.merged_status`)."""
+    from .read_snapshot import load as load_jobs
+    from ..worker_manager.read_snapshot import load as load_control
+    from .projection import at_instant, merged_status, read_with_holders
+    known = [row["job_id"] for table in ("jobs", "manual_jobs") for row in jobs._connection.tables.get(table, ())]
+    again = [one for one in dict.fromkeys(previous["order"] + known) if one not in reuse]
+
+    def read(holders):
+        held = load_jobs(live_jobs, again, holders)
+        return status(held, reader(held, load_control(live_control, held)), observed_at=instant), held
+    scoped = read_with_holders(read, again)
+    kept = at_instant({"jobs": list(reuse.values())}, live_jobs, previous["observed_at"], instant)["jobs"]
+    found = dict({job["job_id"]: job for job in kept}, **{job["job_id"]: job for job in scoped["jobs"]})
+    order = [one for one in previous["order"] if one in found]
+    order += [job["job_id"] for job in scoped["jobs"] if job["job_id"] not in set(order)]
+    return merged_status(scoped, jobs, [found[one] for one in order])
 
 
 def read_status(job_store, *, authority_uuid, incarnation, clock, control_store=None, observation_factory=None, authority_store=None, instance_id=None, job_ids=None, warm=None,
@@ -126,11 +320,24 @@ def _read(job_store, *, authority_uuid, incarnation, clock, control_store, obser
             control = load_control(control, jobs, all_records=job_ids is None)
             if before is not None:
                 warm.bind(control, control_store, before)
+        # 0GC: this read's Authority snapshot is loaded BEFORE the status read, so a cancelled Run's cleanup is judged
+        # with the attempt's live assignment counted (`projection.assignment_reader`), never shown complete while the
+        # Authority still holds it.
+        authority = None
+        if authority_store is not None:
+            try:
+                authority = stack.enter_context(Authority.open_readonly(authority_store, expected_authority_uuid=authority_uuid, clock=jobs._now))
+                authority = load_authority(authority)
+            except (OSError, Refusal, ContractRefusal):
+                authority = None  # The catalog reports the unavailable owner's evidence.
+
         def reader(jobs, control):
             observed = observation_factory(jobs, control) if observation_factory is not None else None
             if observed is not None and getattr(observed, 'close', None) is not None:
                 stack.callback(observed.close)
-            return _Observing(control, observed) if observed is not None else _ReadOnly(control) if control is not None else Unobserved()
+            if control is None:
+                return Unobserved()
+            return _Observing(control, observed, authority=authority) if observed is not None else _ReadOnly(control, authority=authority)
         instant = clock()
 
         def read(holders):
@@ -142,15 +349,21 @@ def _read(job_store, *, authority_uuid, incarnation, clock, control_store, obser
                 control = load_control(live_control, jobs) if live_control is not None else None
             return status(jobs, reader(jobs, control), observed_at=instant), jobs
         from .projection import read_with_holders
-        document = read_with_holders(read, job_ids)
+        rows = reuse = None
+        if warm is not None and job_ids is None and live_control is not None:
+            # 0GW: a whole warm read reads again only the Runs whose rows changed or that have not ended.
+            rows, runs, attempts_of = _owned_rows(jobs, control), _run_identities(jobs, control), _attempts_of(jobs)
+            previous = warm._previous
+            reuse = warm.reusable(live_jobs, rows, runs, control, attempts_of)
+        if reuse:
+            document = _incremental(reuse, previous, live_jobs, live_control, jobs, reader, instant)
+        else:
+            document = read_with_holders(read, job_ids)
+        if rows is not None:
+            warm.reused, warm.reread = len(reuse), len(document.get("jobs") or ()) - len(reuse)
+            warm.keep(document, rows, runs, control, attempts_of)
         if authority_store is None:
             return document
-        authority = None
-        try:
-            authority = stack.enter_context(Authority.open_readonly(authority_store, expected_authority_uuid=authority_uuid, clock=jobs._now))
-            authority = load_authority(authority)
-        except (OSError, Refusal, ContractRefusal):
-            pass  # The catalog reports the unavailable owner's evidence.
         # 05S round 4 (T1): the cancel and re-run pair of a verifier-directory
         # refusal is printed only where `job replace-run` would accept the Run,
         # asked NOW, of the store itself and this read's Authority; never kept.
@@ -227,9 +440,10 @@ class _Observing:
 
     canonical = True
 
-    def __init__(self, control, observed):
+    def __init__(self, control, observed, *, authority=None):
         self._control = control
         self._observed = observed
+        self.authority = authority  # 0GC: a READ-ONLY Authority snapshot, or None (`projection.assignment_reader`)
         self._operations = ManagerOperations(
             control, None, mint_bearer=_refuses, deliver_bearer=_refuses,
             observe_exchange=_exchange_read(observed),
@@ -322,6 +536,11 @@ class _Observing:
         """W385263: the verdict bound to this review attempt and its candidate."""
         return review_verdicts.matching(self._control, attempt_id=attempt_id, generation=generation)
 
+    def review_holders(self, *, authority_uuid, work_id, line_id):
+        """0H7 (review r1 9, r2): who holds an active review attachment on the Run's own LINE_ID (`review_cycles.holders`)."""
+        from ..worker_manager.review_cycles import holders
+        return holders(self._control, authority_uuid=authority_uuid, work_id=work_id, line_id=line_id)
+
     def mail_unhandled(self, store, job_id):
         """092 M3: the cross-team messages this Run never handled (`mail_delivery.unhandled`)."""
         from .mail_delivery import unhandled
@@ -394,8 +613,10 @@ class _ReadOnly:
     temp_space = None
     temp_space_unassessed = True
 
-    def __init__(self, control):
+    def __init__(self, control, *, authority=None):
         self._control = control
+        # 0GC: a READ-ONLY Authority snapshot, or None: only its reads are used (`projection.assignment_reader`).
+        self.authority = authority
         # NO PORT, because none of the three members below reaches one: the
         # authority is spoken to by acts, and this object has none. Handing it
         # a real session would put a capability inside a read-only surface for
@@ -453,6 +674,11 @@ class _ReadOnly:
     def review_verdict(self, *, attempt_id, generation):
         """W385263: the verdict bound to this review attempt and its candidate."""
         return review_verdicts.matching(self._control, attempt_id=attempt_id, generation=generation)
+
+    def review_holders(self, *, authority_uuid, work_id, line_id):
+        """0H7 (review r1 9, r2): who holds an active review attachment on the Run's own LINE_ID (`review_cycles.holders`)."""
+        from ..worker_manager.review_cycles import holders
+        return holders(self._control, authority_uuid=authority_uuid, work_id=work_id, line_id=line_id)
 
     def mail_unhandled(self, store, job_id):
         """092 M3: the cross-team messages this Run never handled (`mail_delivery.unhandled`)."""

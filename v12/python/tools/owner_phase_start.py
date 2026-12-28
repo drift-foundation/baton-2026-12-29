@@ -637,7 +637,10 @@ def _settle_prior(configuration, jobs, control, rows, selected):
                         owner.refuse('Start settlement of a provider failure requires the exact runtime destroyed')
                 else:
                     operations.settle_ended_attempt(stage={key: value for key, value in stage.items() if key != 'non_work'})
-            review_cycles.end_retained_review(control, attempt_id=attempt)
+            # 0H7 (review r3 C-c): a never-started or abandoned holder (an interrupted discarded resume) ends by its
+            # own owner; any other by the Start's retained-review custody.
+            if not review_cycles.end_released_review(control, attempt_id=attempt):
+                review_cycles.end_retained_review(control, attempt_id=attempt)
             from baton_v12.worker_manager import tokens
             inventory = next(one for one in attempts.runtime_recovery_inventory(control) if one['attempt_id'] == attempt)
             if not inventory['token'] or not inventory['token']['returned']:

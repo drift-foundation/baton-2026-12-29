@@ -40,6 +40,9 @@ class Records:
     # (`reading.WarmReads.bind`). None: memos live on this snapshot only.
     warm = None
     warm_mark = None
+    # 0GW: the same version by the store's facts mark alone (`FACTS_KEY`), unmoved by a liveness heartbeat; None when
+    # it cannot be read. Only a memo asking for it (`watermark_memo(quiet=True)`) is keyed on it.
+    warm_quiet = None
 
     def __init__(self, tables, *, errors=None):
         self.tables = tables
@@ -139,6 +142,48 @@ def read_documents(connection, table, **selection):
     return Rows(dict(row) for row in read_rows(connection, table, **selection))
 
 
+# 0E3 (0GW: shared by both stores): THE FACTS MARK, a store's one change mark (`facts_in`): a counter every row
+# write through a writable store handle moves (`mark_facts`, TEMP triggers -- nothing in the store's schema), except
+# the writes a status view never shows: the Job store's trusted-clock watermark row, and (0GW) the control store's
+# liveness heartbeat (`attempts.observe_activity`, which writes only an attempt's `activity_bytes` and
+# `activity_at`: the publisher re-reads that one row at each re-render instead). `PRAGMA data_version` moves for
+# every commit, so the publisher and the caches that mark a store by this row stay quiet on those.
+FACTS_KEY = "store.facts"
+
+
+def facts_in(connection):
+    """0E3: the facts mark of the store open on `connection` (0 before its first write in a store written before
+    the facts mark existed), or `None` when it cannot be read: a detached `Records` snapshot, a closed or contended
+    handle -- never a cache key."""
+    import sqlite3
+    try:
+        row = connection.execute("SELECT value FROM meta WHERE key = ?", (FACTS_KEY,)).fetchall()
+    except (sqlite3.Error, RuntimeError, AttributeError):
+        return None
+    return int(row[0][0]) if row else 0
+
+
+def mark_facts(connection, *, quiet_keys=(), quiet_columns=None):
+    """0E3: TEMP triggers (this connection only) moving `FACTS_KEY` on every row written to any table, except the
+    mark itself, the `meta` rows `quiet_keys` names, and (0GW) an UPDATE that sets only columns `quiet_columns`
+    (`{table: (column, ...)}`) names: its trigger fires only when the statement sets another column."""
+    bump = ("INSERT INTO meta (key, value) VALUES ('%s', '1') ON CONFLICT(key) DO "
+            "UPDATE SET value = CAST(value AS INTEGER) + 1;" % FACTS_KEY)
+    quiet = ", ".join("'%s'" % one for one in (*quiet_keys, FACTS_KEY))
+    tables = [row[0] for row in connection.execute(
+        "SELECT name FROM main.sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").fetchall()]
+    for table in tables:
+        for event, row in (("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")):
+            when = " WHEN %s.key NOT IN (%s)" % (row, quiet) if table == "meta" else ""
+            what = event
+            if event == "UPDATE" and table in (quiet_columns or {}):
+                shown = [one[1] for one in connection.execute('PRAGMA main.table_info("%s")' % table).fetchall()
+                         if one[1] not in quiet_columns[table]]
+                what = "UPDATE OF " + ", ".join('"%s"' % one for one in shown)
+            connection.execute('CREATE TEMP TRIGGER IF NOT EXISTS "facts_%s_%s" AFTER %s ON main."%s"%s BEGIN %s END'
+                               % (table, event.lower(), what, table, when, bump))
+
+
 MEMO_ATTRIBUTE = "_journal_memo"
 
 
@@ -174,7 +219,7 @@ def store_watermark(store):
     return connection_watermark(getattr(store, "_connection", None))
 
 
-def watermark_memo(store, key, compute, *, copy=True, also=None):
+def watermark_memo(store, key, compute, *, copy=True, also=None, quiet=False):
     """047/047b: one derivation per store CHANGE, not per call.
 
     Keyed on the live connection's `(data_version, total_changes)` -- a Job
@@ -193,6 +238,10 @@ def watermark_memo(store, key, compute, *, copy=True, also=None):
     caller read BEFORE calling (so a file moving mid-derivation can only
     over-invalidate). `also=None` from a caller means "no identity needed".
     A Records snapshot with `also` is not memoized: files move under it.
+
+    0GW: `quiet=True` keys a WARM reader's entry on the store's facts mark (`Records.warm_quiet`) instead of its
+    whole version, so a liveness heartbeat (`attempts.observe_activity`, the only write the facts mark ignores) does
+    not discard it -- ONLY for a derivation whose `also` carries every activity value it reads.
     """
     import copy as copying
     connection = getattr(store, "_connection", None)
@@ -200,7 +249,8 @@ def watermark_memo(store, key, compute, *, copy=True, also=None):
         if connection.warm is not None:
             # 04B: rows PROVEN to be one committed store version are keyed on
             # that version (and the caller's file identities) across reads.
-            return connection.warm.memo(key, (connection.warm_mark, also), compute, store, copy=copy)
+            mark = connection.warm_quiet if quiet and connection.warm_quiet is not None else connection.warm_mark
+            return connection.warm.memo(key, (mark, also), compute, store, copy=copy)
         if also is not None:
             return compute(store)
         held = connection.indexes.get(("journal", key))
