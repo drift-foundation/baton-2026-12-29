@@ -11,7 +11,7 @@ import tempfile
 from baton_v12 import provider_policy
 from tools import instance, pool, worker_image_upgrade as images
 from tools.runtime_upgrade import UpgradeRefusal, carried_reader, settle_refusal, unresolved
-from tools.worker_image_upgrade import file_identity, stored_identity
+from tools.worker_image_upgrade import file_identity, identities, stored_identity
 
 
 def selection(path, *, host=True):
@@ -229,7 +229,8 @@ def validate(document, batch, reader, again=None):
     # Read original stores through the new runtime with the complete target
     # deployment, without publishing any part of it. Repeat after interruption.
     for p, old, new in zip(paths(document), batch["before"], batch["after"], strict=True):
-        if p.is_symlink() or stored_identity(p, pool.read_configuration(p)) not in (old, file_identity(new)):
+        # A batch an earlier build recorded holds its documents and identities as that build wrote them (`identities`).
+        if p.is_symlink() or not {old, stored_identity(p, new)} & set(identities(p, pool.read_configuration(p))):
             raise UpgradeRefusal(f"{p.name} differs from both recorded configurations")
     with tempfile.NamedTemporaryFile(dir=document["destination"], mode="w", suffix=".json") as draft:
         json.dump(batch["after"][1], draft)
@@ -241,8 +242,8 @@ def validate(document, batch, reader, again=None):
 
 def publish(document, batch):
     for path, new in zip(paths(document), batch["after"], strict=True):
-        if instance_paths.at(path, pool.read_configuration(path)) != new:
-            instance.publish(path, new)
+        if instance_paths.at(path, pool.read_configuration(path)) != instance_paths.at(path, new):
+            instance.publish(path, instance_paths.at(path, new))
     for row in batch["request"]["workers"]:
         if row["worker"] in batch.get("held", ()):
             continue
@@ -268,7 +269,8 @@ def verify_completed(document, wanted, runtime_digest):
                 continue
             workers = row.get("workers", {})
             if row["to"]["runtime"]["digest"] == runtime_digest and workers.get("request") == wanted:
-                if workers["after"] == [stored_identity(p, pool.read_configuration(p)) for p in paths(document)]:
+                if len(workers["after"]) == len(paths(document)) and all(
+                        one in identities(p, pool.read_configuration(p)) for one, p in zip(workers["after"], paths(document))):
                     return
                 break
     raise UpgradeRefusal("no completed runtime upgrade matches these worker images and installed configuration")

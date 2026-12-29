@@ -23,7 +23,7 @@ from tests.tools import test_broker_accounts as broker_fixtures
 from tests.tools import test_connected_creation as connected
 # THE MODULE AND NOT ITS CLASSES: a module-level case class would be collected here too.
 from tests.tools import test_connected_startup as connected_startup
-from tools import account_command, bootstrap, instance, next_run_bindings, pool, pool_apply, stack, stack_command, stage_execution
+from tools import account_command, bootstrap, command_errors, instance, next_run_bindings, pool, pool_apply, stack, stack_command, stage_execution
 from tools import worker_image_install
 
 GROUP = "4242"
@@ -2477,25 +2477,40 @@ class ANewRuntimeOrCatalogReMintsThePoolGeneration(InstalledPoolCase):
         return self.activate(store, stage_execution._pool_generation(store, configured, None))
 
     def refused_start(self, store):
+        """The serving composition's refusal of a generation that does not lag (`pool.lags`): the exception."""
         from baton_v12.contracts import ContractRefusal
         with self.assertRaises(ContractRefusal) as raised:
             stage_execution._pool_generation(store, stage_execution.held_configuration(self.configuration()), None)
-        return raised.exception.message
+        return raised.exception
 
-    def test_a_generation_activated_without_identity_upgrades_starts_and_serves(self):
-        from baton_v12.job_manager import scheduler
-        store = self.job_store()
+    def lagging(self, store):
+        """Job 0JL: the configured generation is the active one, activated by an older runtime (its workers without
+        the identity this one freezes), so this runtime mints the next (`pool.lags`). Answers it."""
         configured = self.configuration()["pool_generation"]
         older = stage_execution._pool(stage_execution.held_configuration(self.configuration()), None)
         for one in older["workers"]:
             self.assertIn("identity", one)
             one.pop("identity")
         self.assertEqual(self.activate(store, older), configured)
-        said = self.refused_start(store)
-        self.assertIn("would answer generation %d" % (configured + 1), said)
-        self.assertIn("baton-v12-stack pool refresh --instance <instance.json>", said)
+        self.assertIn("so the next start re-derives it", pool.stale_generation(instance.layout(self.state)["deployment"]))
+        return configured
+
+    def written(self):
+        """The configuration's bytes and instants (deployment.json, install-inputs.json)."""
+        places = instance.layout(self.state)
+        return {name: (os.stat(places[name]).st_mtime_ns, Path(places[name]).read_bytes()) for name in ("deployment", "install_inputs")}
+
+    def configured_as(self, generation):
+        """SIMULATED: the deployment alone names GENERATION, written by its one writer."""
+        place = instance.layout(self.state)["deployment"]
+        bootstrap._publish(Path(place), dict(pool.read_configuration(place), pool_generation=generation))
+
+    def test_a_generation_activated_without_identity_upgrades_starts_and_serves(self):
+        from baton_v12.job_manager import scheduler
+        store = self.job_store()
+        configured = self.lagging(store)
         code, checked = self.pool("check", "--instance", self.selector)
-        self.assertIn("start would refuse; fix: ", checked)
+        self.assertIn("the next start re-derives it; fix: ", checked)
         self.assertIn("pool refresh --instance " + self.selector, checked)
         # The fix start names, through the installed command.
         code, out = self.pool("refresh", "--instance", self.selector)
@@ -2512,6 +2527,117 @@ class ANewRuntimeOrCatalogReMintsThePoolGeneration(InstalledPoolCase):
         self.assertIsNone(pool.rederive(self.state, stream=io.StringIO()))
         self.assertEqual(self.starts(store), configured + 1)
 
+    def test_the_first_start_re_derives_a_generation_that_lags_and_serves(self):
+        """Job 0JL (owner ruling 2026-12-29, option (c)): a configured generation that lags this runtime (`pool.lags`)
+        is re-derived by the start (`stack.rederived`, which `instance start` runs before its manager composes)
+        through `pool refresh`'s own facility -- one line, recorded -- and the start activates it; at the derived
+        generation nothing is written. A manager served directly (no `instance start`) re-derives it in its serving
+        composition (`stage_execution._pool_generation`) the same way, and activates it."""
+        from tools import stack
+        from baton_v12.job_manager import model_catalog
+        store = self.job_store()
+        configured = self.lagging(store)
+        out = io.StringIO()
+        stack.rederived(self.state, self.selector, stream=out)
+        self.assertEqual(out.getvalue(), "pool      generation %d -> %d: re-derived for this runtime and model catalog; "
+                         "this start activates it\n" % (configured, configured + 1))
+        self.assertEqual(json.loads(Path(self.state, "install-inputs.json").read_text())["pool_generation"], configured + 1)
+        self.assertEqual(self.starts(store), configured + 1)
+        # At the derived generation: nothing printed, nothing written.
+        before, out = self.written(), io.StringIO()
+        stack.rederived(self.state, self.selector, stream=out)
+        self.assertEqual((out.getvalue(), self.written()), ("", before))
+        # The serving composition alone: the catalog moves on again (an overlay edit), and the manager's own
+        # activation re-derives and activates the next generation.
+        overlay = Path(model_catalog.overlay_path(self.state))
+        overlay.parent.mkdir(parents=True, exist_ok=True)
+        overlay.write_text(json.dumps({"schema": model_catalog.SCHEMA, "models": [
+            {"pattern": "claude-sonnet-*", "vendor": "anthropic", "family": "retuned", "fitted_for": []}]}))
+        logged = io.StringIO()
+        with contextlib.redirect_stderr(logged):
+            self.assertEqual(self.starts(store), configured + 2)
+        self.assertIn("pool      generation %d -> %d: re-derived for this runtime and model catalog; this start "
+                      "activates it" % (configured + 1, configured + 2), logged.getvalue())
+        self.assertEqual(self.configuration()["pool_generation"], configured + 2)
+
+    def test_a_generation_that_does_not_lag_is_never_re_derived_and_refuses_with_its_runnable_fix(self):
+        """Job 0JL (review r2 C-f): a configuration naming a generation ahead of its store's active one is no lag: the
+        start re-derives nothing (no write) and the serving composition refuses before it activates anything, its fix
+        this instance's runnable `pool refresh` as prose and as an exit (never a placeholder)."""
+        from baton_v12 import exits
+        from baton_v12.job_manager import model_catalog, scheduler
+        from tools import stack
+        store = self.job_store()
+        configured = self.configuration()["pool_generation"]
+        self.assertEqual(self.starts(store), configured)
+        self.configured_as(configured + 3)
+        before, out = self.written(), io.StringIO()
+        stack.rederived(self.state, self.selector, stream=out)
+        self.assertEqual((out.getvalue(), self.written()), ("", before))
+        refused = self.refused_start(store)
+        fix = model_catalog.refresh_argv(self.state)
+        self.assertEqual(fix, command_errors.installed_argv(["pool", "refresh", "--instance", self.selector]))
+        self.assertIn("would answer generation %d and the configuration names %d" % (configured, configured + 3),
+                      refused.message)
+        self.assertIn(command_errors.named(fix), refused.message)
+        self.assertNotIn("<instance.json>", refused.message)
+        self.assertEqual([one["command"] for one in exits.exits_of(refused)], [fix])
+        self.assertEqual((self.written(), scheduler.active_generation(store)["generation"]), (before, configured))
+
+    def test_a_start_that_cannot_re_derive_refuses_before_anything_starts_with_its_exit(self):
+        """Job 0JL (review r2 C-d): `instance start` (the stack command) whose re-derivation is refused -- a catalog
+        overlay its catalog refuses, its cause longer than one diagnostic line, or a configuration that cannot be
+        written -- refuses with the runnable `pool refresh` exit printed, the command before the cause in its one line
+        so no bound cuts it, and nothing written."""
+        from baton_v12 import command_line, exits
+        from baton_v12.job_manager import model_catalog
+        from tools import stack
+        store = self.job_store()
+        self.lagging(store)
+        before = self.written()
+        fix = command_errors.installed_argv(["pool", "refresh", "--instance", self.selector])
+        overlay = Path(model_catalog.overlay_path(self.state))
+        overlay.parent.mkdir(parents=True, exist_ok=True)
+        overlay.write_text(json.dumps({"schema": model_catalog.SCHEMA, "models": [
+            {"pattern": "claude-sonnet-*", "vendor": "v" * 1000, "family": "retuned", "fitted_for": []}]}))
+        with self.assertRaises(stack.StackRefusal) as refused:
+            stack.rederived(self.state, self.selector, stream=io.StringIO())
+        self.assertGreater(len(str(refused.exception)), command_line.MAX_LINE)
+        self.assertIn(command_errors.named(fix), command_line.one_line(str(refused.exception)))
+        self.assertEqual([one["command"] for one in exits.exits_of(refused.exception)], [fix])
+        out = io.StringIO()
+        self.assertEqual(stack.main(["--instance", self.selector, "start"], stream=out, dispatched=False), 2)
+        self.assertIn("refused: the configured pool generation could not be re-derived", out.getvalue())
+        self.assertIn(shlex.join(fix), [line.strip() for line in out.getvalue().splitlines()]
+                      + [line.split(command_line.COMMAND_FACT, 1)[-1].strip() for line in out.getvalue().splitlines()])
+        self.assertEqual(self.written(), before)
+        overlay.unlink()
+        # A publication that fails (the instance directory cannot be written): a refusal, never a traceback.
+        os.chmod(self.state, 0o500)
+        try:
+            with self.assertRaises(stack.StackRefusal) as refused:
+                stack.rederived(self.state, self.selector, stream=io.StringIO())
+        finally:
+            os.chmod(self.state, 0o700)
+        self.assertIn("PermissionError", str(refused.exception))
+        self.assertEqual([one["command"] for one in exits.exits_of(refused.exception)], [fix])
+        self.assertEqual(self.written(), before)
+
+    def test_an_interrupted_re_derivation_is_finished_by_the_next(self):
+        """Job 0JL (review r2 EDGE): a re-derivation interrupted after the deployment was written and before the install
+        inputs were (SIMULATED: the deployment alone names the next generation) is finished by the next one: the
+        inputs are brought to it, said in one line, never reported unchanged."""
+        from tools import stack
+        store = self.job_store()
+        configured = self.lagging(store)
+        self.configured_as(configured + 1)
+        out = io.StringIO()
+        stack.rederived(self.state, self.selector, stream=out)
+        self.assertEqual(out.getvalue(), "pool      install inputs generation %d -> %d: an interrupted re-derivation "
+                         "finished\n" % (configured, configured + 1))
+        self.assertEqual(json.loads(Path(self.state, "install-inputs.json").read_text())["pool_generation"], configured + 1)
+        self.assertEqual(self.starts(store), configured + 1)
+
     def test_a_catalog_overlay_edit_is_picked_up_the_same_way(self):
         from baton_v12.job_manager import model_catalog, scheduler
         store = self.job_store()
@@ -2521,7 +2647,7 @@ class ANewRuntimeOrCatalogReMintsThePoolGeneration(InstalledPoolCase):
         overlay.parent.mkdir(parents=True, exist_ok=True)
         overlay.write_text(json.dumps({"schema": model_catalog.SCHEMA, "models": [
             {"pattern": "claude-sonnet-*", "vendor": "anthropic", "family": "retuned", "tier": 3, "fitted_for": []}]}))
-        self.assertIn("would answer generation %d" % (configured + 1), self.refused_start(store))
+        self.assertIn("so the next start re-derives it", pool.stale_generation(instance.layout(self.state)["deployment"]))
         code, out = self.pool("refresh", "--instance", self.selector)
         self.assertEqual(code, 0, out)
         self.assertEqual(self.starts(store), configured + 1)

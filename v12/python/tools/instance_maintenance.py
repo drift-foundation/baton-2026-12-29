@@ -57,6 +57,16 @@ def _binding(document):
     return {key: document[key] for key in ("destination", "authority_uuid")}
 
 
+def _same_upgrade(recorded, operands):
+    """Whether the upgrade journal's RECORDED operands are OPERANDS (Job 0HC, 0EIS6 review C-d): the journal lies in the
+    instance's own directory, so an instance it names by this one's Authority UUID is this one, whatever destination
+    it was recorded at (rule B, DB-9 items 6-7: an upgrade interrupted before the instance moved is retried here)."""
+    held = recorded.get("instance") if type(recorded) is dict else None
+    if type(held) is dict and held.get("authority_uuid") == operands["instance"]["authority_uuid"]:
+        recorded = dict(recorded, instance=dict(held, destination=operands["instance"]["destination"]))
+    return recorded == operands
+
+
 @contextmanager
 def _lock(root):
     descriptor = os.open(Path(root) / ".maintenance.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -402,7 +412,7 @@ def upgrade(place, distro, *, stream, worker_images=None, wait_seconds=600, comm
             _refuse_unconverted_jobs(paths, document, distro)
             record = json.loads(journal.read_bytes()) if journal.exists() else None
             operands = dict(instance=_binding(document), runtime=target, workers=wanted)
-            if record and record["operands"] != operands:
+            if record and not _same_upgrade(record["operands"], operands):
                 if record["phase"] == "convert":
                     # No cutover has been selected: a repaired forward build
                     # may replace the failed converter without restoring data.

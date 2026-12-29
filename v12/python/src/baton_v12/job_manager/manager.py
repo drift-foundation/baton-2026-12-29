@@ -1563,24 +1563,27 @@ def _clean_up_cancelled(store, operations, held, reasons):
                 cancellation.record_cleaned(store, job_id=job_id, attempt_id=attempt["attempt_id"], state=outcome,
                                             acted=answer.get("acted") is True)
             elif answer.get("why"):
-                # 0JJ: a gate the cleanup could not carry yet (`gate-pending`), or a cleanup Docker did not answer
-                # (`cleanup-unanswered`), is asked again at the next tick (`_swept`) whatever its marks say.
+                # 0JJ: a gate the cleanup could not carry yet (`gate-pending`), an ending it waits on that is still owed
+                # (`ending-owed`), or a cleanup Docker did not answer (`cleanup-unanswered`), is asked again at the
+                # next tick (`_swept`) whatever its marks say.
                 detail = {"category": "runtime-observation", "message": answer["why"],
-                          "code": GATE_PENDING if answer.get("gate") else UNANSWERED if answer.get("unanswered") else "cleanup-pending"}
+                          "code": GATE_PENDING if answer.get("gate") else ENDING_OWED if answer.get("ending_owed")
+                          else UNANSWERED if answer.get("unanswered") else "cleanup-pending"}
         acted.append(documents.stage_cancellation(
             stage_id=stage_id, episode=attempt["episode"], attempt_id=attempt["attempt_id"],
             effect=CLEAN_UP, outcome=outcome, **({} if detail is None else {"detail": detail})))
     return acted
 
 
-GATE_PENDING, UNANSWERED = "gate-pending", "cleanup-unanswered"
+GATE_PENDING, ENDING_OWED, UNANSWERED = "gate-pending", "ending-owed", "cleanup-unanswered"
 
 
 def _owed_again(report):
     """0JJ: whether a sweep REPORT left a cancelled attempt's cleanup owed to the next tick: its runtime-quiescence gate
-    outstanding (`GATE_PENDING`), or Docker not answering it (`UNANSWERED`; the engine's digest may still answer
-    unchanged)."""
-    return any((entry.get("detail") or {}).get("code") in (GATE_PENDING, UNANSWERED)
+    outstanding (`GATE_PENDING`), the ending it waits on still owed (`ENDING_OWED`; its gate may already be gone,
+    the discharge committed and its local receipt lost), or Docker not answering it (`UNANSWERED`; the engine's
+    digest may still answer unchanged)."""
+    return any((entry.get("detail") or {}).get("code") in (GATE_PENDING, ENDING_OWED, UNANSWERED)
                for entry in ((report or {}).get("cancelled") or ()) if type(entry) is dict)
 
 

@@ -219,8 +219,9 @@ def _store(dump, name, version, ddl, out, frozen=None):
     return ran
 
 
-def _reader(dump, name, pattern, out):
-    """The owner's validator on the dumped document; any refusal is the part's violation, never an exception."""
+def _reader(dump, name, pattern, out, read_as=None):
+    """The owner's validator on the dumped document (READ_AS(name, bytes) of it when given: the converter's input check,
+    `instance_convert.as_converted`); any refusal is the part's violation, never an exception."""
     module, function, form, *more = READERS[pattern]
     keywords = more.pop() if more and type(more[-1]) is dict else {}
     place = os.path.join(dump.path, instance_dump.entry_of(dump.part(name)))
@@ -234,12 +235,14 @@ def _reader(dump, name, pattern, out):
             read(os.path.join(dump.path, instance_dump.PARTS), *more, **keywords)
         else:
             with open(os.open(place, os.O_RDONLY | os.O_NOFOLLOW), "rb") as held:
-                document = json.loads(held.read())
+                data = held.read()
+            document = json.loads(read_as(name, data) if read_as is not None else data)
             # Rule B (DB-9, Job 0EI slice 6): its places inside the instance are relative to it, so they are joined
             # with the destination the dump declares, as the importing instance joins them with its own.
             origin = dump.identity.get("destination")
             if type(origin) is str and os.path.isabs(origin):
-                document = instance_paths.loaded(document, origin)
+                with instance_paths.as_declared(origin):     # never an installation now at ORIGIN (Job 0HC)
+                    document = instance_paths.loaded(document, origin)
             reason = read(document, **keywords) if form == "document" else read(document, place, **keywords)
             if form == "reason" and reason:
                 raise ValueError(reason)
@@ -248,12 +251,13 @@ def _reader(dump, name, pattern, out):
                               module + ":" + function + ": " + str(refusal)))
 
 
-def check(path, *, table, stores=None, frozen=None):
+def check(path, *, table, stores=None, frozen=None, read_as=None):
     """THE dump check (DEP-3a, R10 as amended): (violations, the dump read without comparing its digests or None
     when its manifest is not of the dump format, [(part, its manifest `versions` value, the checks that ran)]) of
     the dump at `path` against the acceptance table `table` and the owners' store DDL `stores` ({store version:
     DDL}; this build's by default) or, for a store version with no owner DDL here, the DDL digest `frozen` ({store
-    version: digest}, a converter step's `ACCEPTS_DDL`) pins. Reads only."""
+    version: digest}, a converter step's `ACCEPTS_DDL`) pins. `read_as(dump)`, when given, answers how each JSON
+    document is read by its owner's validator (`instance_convert.as_converted`: the converter's input check). Reads only."""
     from tools import instance_convert, instance_export
     stores = owner_stores() if stores is None else stores
     try:
@@ -297,7 +301,7 @@ def check(path, *, table, stores=None, frozen=None):
             if contradiction:
                 out.append(_violation(name, instance_dump.MANIFEST, "version", UNKNOWN_VERSION, contradiction))
             if pattern in READERS:
-                _reader(dump, name, pattern, out)
+                _reader(dump, name, pattern, out, read_as(dump) if read_as is not None else None)
                 by.append("its owner's validator " + ":".join(READERS[pattern][:2]))
             else:
                 by.append("round trip only (no version recorded; a document's round trip is its digest)" if untagged

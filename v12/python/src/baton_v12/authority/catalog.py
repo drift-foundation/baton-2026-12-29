@@ -116,7 +116,7 @@ def logical_source(core, source):
     instance its store belongs to (that instance's own repository) relative to it, any other exactly as the owner gave
     it (DB-9 item 5); `project` hands it back joined with the serving instance. A source an earlier build recorded
     absolutely inside the instance reads as the same relative one (DB-9 item 7)."""
-    root = instance_paths.store_instance(str(core._store.path))
+    root = instance_paths.instance_of(core._store)
     if not root or type(source) is not str or os.path.normpath(source) != source:
         return source   # a spelling that is no canonical place is refused as given
     return instance_paths.relative(root, source)
@@ -124,7 +124,7 @@ def logical_source(core, source):
 
 def joined_source(core, source):
     """SOURCE (as recorded) where it is for the serving instance: `logical_source` joined with it."""
-    root = instance_paths.store_instance(str(core._store.path))
+    root = instance_paths.instance_of(core._store)
     return instance_paths.joined(root, logical_source(core, source)) if root else source
 
 
@@ -216,7 +216,9 @@ def create_project_work(core, owner, *, project_uuid, source, job_id, work_id,
     # An already committed pre-drain operation retains its original signature.
     # Only exact historical operands replay; new requests always bind the instance.
     historical = core._store.operation_row(binding_operation)
-    if historical is not None and historical["signature"] == signature_of("project-work-create", operands):
+    # Compared as every replay is (`instance_paths.same_signature`: an earlier build's names the old destination).
+    if historical is not None and instance_paths.same_signature(core._store, historical["signature"], signature_of(
+            "project-work-create", operands), core.authority_uuid):
         return core._store.replay(binding_operation, signature_of("project-work-create", operands),
                                   lambda: (_ for _ in ()).throw(Refusal("historical admission is not committed")), at=at)
     if instance_id is not None:

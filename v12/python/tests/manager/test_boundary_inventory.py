@@ -2309,7 +2309,7 @@ HANDOFF_OPERANDS = {
     "review_cycles.py:retire_settled_unable_writer": ("writer_id", "review_cycles.py:retire_settled_unable_writer"),
     "sealing.py:sealed_result": ("response_room", "sealing.py:sealed_result"),
     "source_boundary.py:layout_directory": ("create name optional parent", "source_boundary.py:layout_directory"),
-    "source_boundary.py:materialize_verifier_layout": ("coexisting idle_proof", "source_boundary.py:materialize_verifier_layout"),
+    "source_boundary.py:materialize_verifier_layout": ("coexisting existing_only idle_proof", "source_boundary.py:materialize_verifier_layout"),
     "source_boundary.py:policy_layout_name": ("policy_digest", "source_boundary.py:policy_layout_name"),
     "stopped_settlement.py:require_expired_removal": ("request", "stopped_settlement.py:_request"),
     "tokens.py:expiry_return_matches": ("control token", "tokens.py:expiry_return_matches"),

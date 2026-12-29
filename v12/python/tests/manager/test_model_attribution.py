@@ -428,3 +428,45 @@ class AnEarlierSelectionAtItsOwnDirectory(unittest.TestCase):
             self.assertEqual((answered["logs_root"], answered["home_root"]), (roots["logs_root"], roots["home_root"]))
             held = model_attribution._read(control, "provider.selection", "attempt-fresh")
             self.assertEqual((held["logs_root"], held["home_root"]), ("state/logs", "state/homes"))
+
+    def test_a_legacy_pre_start_selection_is_retried_after_the_instance_moved(self):
+        """Job 0HC (the side mapping): the same earlier record, the instance then converted and imported at another
+        directory (`test_run_selection.moved_earlier_instance`): retried there with this instance's own roots it is
+        that record, the journal unchanged, its roots read where they now are; another root still collides."""
+        import os
+        import sqlite3
+        import tempfile
+        from unittest import mock
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.worker_manager import ControlStore, attempts, model_attribution, workspaces
+        from tests.authority.test_run_selection import moved_earlier_instance
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root, moved = os.path.join(temp.name, "one", "instance"), os.path.join(temp.name, "two", "elsewhere")
+        os.makedirs(os.path.join(root, "db"))
+        control = ControlStore.open(os.path.join(root, "db", "control.sqlite3"), incarnation="earlier",
+                                    clock=lambda: "2026-12-28T00:00:00.000Z")
+        earlier = fixture.delivery(attempt="attempt-earlier")
+        recorded = model_attribution._write(control, "provider.selection", "attempt-earlier",
+                                            dict(delivery=earlier, phase="implementation", logs_root=root + "/state/logs",
+                                                 home_root=root + "/state/homes"))
+        control.close()
+        moved_earlier_instance(root, moved)
+        place = os.path.join(moved, "db", "control.sqlite3")
+        control = ControlStore.open(place, incarnation="moved", clock=lambda: "2026-12-28T00:00:00.000Z")
+        self.addCleanup(control.close)
+
+        def journal():
+            with sqlite3.connect(place) as db:
+                return db.execute("SELECT * FROM operations ORDER BY rowid").fetchall()
+        before = journal()
+        roots = dict(logs_root=moved + "/state/logs", home_root=moved + "/state/homes")
+        with mock.patch.object(attempts, "attempt_runtime_of", lambda store, attempt: {"execution_runtime": "not-started"}), \
+                mock.patch.object(workspaces, "_instance_anchor", lambda store: moved):
+            self.assertEqual(model_attribution.select(control, earlier, phase="implementation", **roots),
+                             dict(recorded, **roots))
+            self.assertEqual(journal(), before)
+            self.assertEqual(model_attribution.selection_of(control, "attempt-earlier")["logs_root"], roots["logs_root"])
+            with self.assertRaises(ContractRefusal):
+                model_attribution.select(control, earlier, phase="implementation",
+                                         **dict(roots, logs_root=moved + "/state/other-logs"))

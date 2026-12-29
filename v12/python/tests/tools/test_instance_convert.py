@@ -745,7 +745,7 @@ class TheEarlierRecords(Fixture):
         self.assertEqual(added, [(instance_paths.EARLIER_KEY, old)])                 # and only the marker beside them
         at = type("AtPlace", (), {"path": place})()        # a store object, by the path of its database
         recorded = instance_paths.earlier_of(at, UUID)
-        self.assertEqual(recorded, {"root": old, "authority_uuid": UUID})
+        self.assertEqual(recorded, {"root": old, "serving": old, "authority_uuid": UUID})
         # A reader at that destination: a place, the instance, an earlier signature; free text is never read.
         self.assertEqual(instance_paths.resolve(old + "/projects/a", recorded), "projects/a")
         self.assertEqual(instance_paths.resolve("/elsewhere/repo", recorded), "/elsewhere/repo")
@@ -764,6 +764,78 @@ class TheEarlierRecords(Fixture):
             self.assertEqual((refusal, replays), (None, True))
             refusal, _ = store.replay_refusal("op-1", json.dumps({"instance_id": "another", "reason": "stop " + old}))
             self.assertIsNotNone(refusal)
+
+    def test_after_a_move_the_marker_maps_the_old_destination_and_nothing_else(self):
+        """Job 0HC: the instance directory moved (export, convert, import elsewhere): THE side mapping reads the marker
+        (`instance_paths.earlier_destination`) and maps a place under the old destination, and only such a place, to
+        the same place under the new one (`current`, applied by `relative` and `joined`); the old destination names
+        the instance; an earlier signature compares through it, as canonical JSON (`true` is not `1`)."""
+        from baton_v12 import instance_paths
+        from tests.authority.test_run_selection import moved_earlier_instance
+        old, new = self.place("old-instance"), self.place("moved/new-instance")
+        os.makedirs(os.path.join(old, "db"))
+        Store.create(os.path.join(old, "db", "authority.sqlite3"), authority_uuid=UUID).close()
+        self.assertIsNone(instance_paths.earlier_destination(old))                    # not converted: no mapping
+        self.assertEqual(instance_paths.joined(old, "/elsewhere/repo"), "/elsewhere/repo")
+        moved_earlier_instance(old, new)
+        self.assertEqual(instance_paths.earlier_destination(new), old)
+        self.assertEqual(instance_paths.current(new, old + "/repo"), new + "/repo")
+        self.assertEqual(instance_paths.joined(new, old + "/state/workspaces"), new + "/state/workspaces")
+        self.assertEqual(instance_paths.relative(new, old + "/repo"), "repo")
+        self.assertEqual(instance_paths.relative(new, old), ".")
+        for outside in (old + "-sibling/repo", "/elsewhere/repo", new + "/repo"):         # near misses: unchanged
+            self.assertEqual(instance_paths.current(new, outside), outside)
+        recorded = instance_paths.earlier(new, UUID)
+        self.assertEqual(recorded, {"root": old, "serving": new, "authority_uuid": UUID})
+        self.assertTrue(instance_paths.is_instance(old, UUID, recorded))
+        self.assertFalse(instance_paths.is_instance(new + "-other", UUID, recorded))
+        at = type("AtPlace", (), {"path": os.path.join(new, "db", "authority.sqlite3")})()
+        self.assertTrue(instance_paths.same_signature(at, json.dumps({"instance_id": old, "source": old + "/repo"}),
+                                                      json.dumps({"instance_id": UUID, "source": "repo"}), UUID))
+        self.assertFalse(instance_paths.same_signature(at, json.dumps({"instance_id": old, "source": old + "/repo"}),
+                                                       json.dumps({"instance_id": UUID, "source": "other"}), UUID))
+        # The EDGE: parsed equality would take JSON true for 1; the comparison is canonical JSON.
+        self.assertFalse(instance_paths.same_signature(at, json.dumps({"instance_id": old, "n": True}),
+                                                       json.dumps({"instance_id": UUID, "n": 1}), UUID))
+        self.assertFalse(instance_paths.differs({"instance_id": old, "n": 1}, {"instance_id": UUID, "n": 1}, recorded))
+        self.assertTrue(instance_paths.differs({"instance_id": old, "n": True}, {"instance_id": UUID, "n": 1}, recorded))
+        # Review r1 EDGE: the converter and the dump check read a dump against the destination it declares, never an
+        # installation now there (here NEW, whose marker names OLD).
+        with instance_paths.as_declared(new):
+            self.assertEqual(instance_paths.relative(new, old + "/repo"), old + "/repo")
+        self.assertEqual(instance_paths.relative(new, old + "/repo"), "repo")
+        # Review r2 EDGE: an import checks a dump against its ORIGIN as declared -- an installation now at NEW (whose
+        # marker names OLD) never makes an outside place look like one the converter left absolute.
+        from tools import instance_import
+        dump = type("Dump", (), {"parts": {"deployment.json": {"source": "deployment.json"}},
+                                 "read_document": lambda self, name: json.dumps({"state_root": old + "/state"}).encode()})()
+        self.assertEqual(instance_import.absolute_places(dump, new), [])
+        inside = type(dump)()
+        inside.read_document = lambda name: json.dumps({"state_root": new + "/state"}).encode()   # near miss: counted
+        self.assertEqual(instance_import.absolute_places(inside, new), ["deployment.json"])
+
+    def test_a_store_objects_failed_marker_read_is_raised_never_read_from_its_files(self):
+        """Review r2 EDGE (DB-1/DB-4): the marker of a store object is read on its own connection only (`_held`); a
+        store with no `meta` table yet holds none; any other failure is raised -- no fallback to the store files."""
+        from baton_v12 import instance_paths
+        root = self.place("cold")
+        place = os.path.join(root, "db", "authority.sqlite3")
+        os.makedirs(os.path.dirname(place))
+        self.addCleanup(instance_paths._EARLIER.pop, root, None)
+        fresh = sqlite3.connect(":memory:")
+        fresh.row_factory = sqlite3.Row
+        self.addCleanup(fresh.close)
+        store = type("AtPlace", (), {"path": place, "_db": fresh})()
+        self.assertEqual(instance_paths.instance_of(store), root)
+        self.assertEqual(instance_paths._EARLIER[root], (None, None))
+        instance_paths._EARLIER.pop(root)
+        closed = sqlite3.connect(":memory:")
+        closed.close()
+        store._db = closed
+        with mock.patch.object(instance_paths, "_marker", side_effect=AssertionError("read the store files")):
+            with self.assertRaises(sqlite3.ProgrammingError):
+                instance_paths.instance_of(store)
+        self.assertNotIn(root, instance_paths._EARLIER)
 
     def test_a_store_without_a_declared_destination_is_unchanged(self):
         from tools.convert_steps import control_21

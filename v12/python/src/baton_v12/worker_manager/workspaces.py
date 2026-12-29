@@ -1426,6 +1426,8 @@ def _claim_workspace_authority(store, place):
                 "root to; a shared authority cannot be recorded for a store this build "
                 "cannot name", code="schema")
     held = claimed_workspace_authority(place)
+    # A marker an earlier build wrote names the store under its destination (`_storage_place`, Job 0HC).
+    held = held if held is None else _storage_place(store, held)
     if held is not None and held != mine:
         _denied(f"workspace store {name_value(place)} is already bound to control store "
                 f"{name_value(held)} and this manager's store is {name_value(mine)}; "
@@ -1500,6 +1502,8 @@ def _instance_relative(store, place):
     if anchor is None:
         _denied("this manager has no configured workspace store, so a place cannot be "
                 "named relative to its instance")
+    # A place an earlier build named under its destination is this instance's (`instance_paths.current`, Job 0HC).
+    place = instance_paths.current(anchor, place)
     for base, named in ((anchor, place), (os.path.realpath(anchor), os.path.realpath(place))):
         relative = os.path.relpath(named, base)
         if relative != os.pardir and not relative.startswith(os.pardir + os.sep):
@@ -1557,9 +1561,11 @@ def import_id_at(root):
 
 def _instance_place(store, named):
     """The place a record's NAMED (from `_instance_relative`) is now: joined with this
-    instance's anchor, or the owner's own path as recorded."""
+    instance's anchor, or the owner's own path as recorded (one an earlier build recorded
+    under its destination: under this instance, `instance_paths.current`, Job 0HC)."""
     if os.path.isabs(named):
-        return named
+        anchor = _instance_anchor(store)
+        return named if anchor is None else instance_paths.current(anchor, named)
     anchor = _instance_anchor(store)
     if anchor is None:
         _refuse(f"{name_value(named)} is named relative to an instance whose workspace "
@@ -1668,6 +1674,7 @@ def _agreed_storage_place(store, *, physical):
     # acquires from.
     if physical:
         held = claimed_workspace_authority(committed)
+        held = held if held is None else _storage_place(store, held)    # an earlier build's marker (Job 0HC)
         mine = getattr(store, "database", None)
         if held is not None and type(mine) is str and held != mine:
             _denied(f"workspace store {name_value(committed)} is bound to control "

@@ -44,8 +44,10 @@ class Engine:
         self.raced = None      # a container created when the first removal happens (a create that raced the fence)
         self.broken = {}       # (verb, runtime id) -> the answer Docker gives instead
 
-    def add(self, runtime_id, labels, logs):
-        self.containers[runtime_id] = {"labels": labels, "logs": logs}
+    def add(self, runtime_id, labels, logs, mounts=None, running=True):
+        """MOUNTS (Job 0JR): the binds its inspection reports, as `[(source, target)]`; None reports none at all;
+        RUNNING its `State.Running`."""
+        self.containers[runtime_id] = {"labels": labels, "logs": logs, "mounts": mounts, "running": running}
 
     def __call__(self, argv, *, seconds=None):
         self.calls.append(list(argv))
@@ -65,8 +67,11 @@ class Engine:
         if (verb, runtime_id) in self.broken:
             return self.broken[verb, runtime_id]
         if verb == "inspect":
+            binds = {} if held.get("mounts") is None else {"Mounts": [
+                {"Source": source, "Destination": target, "RW": False} for source, target in held["mounts"]]}
             return {"status": 0, "stdout": json.dumps([{"Id": runtime_id, "Config": {"Labels": held["labels"]},
-                                                        "State": {"Running": True}}]), "stderr": ""}
+                                                        "State": {"Running": held.get("running", True)}, **binds}]),
+                    "stderr": ""}
         if verb == "logs":
             return {"status": 0, "stdout": held["logs"], "stderr": "a provider warning\n"}
         if verb == "rm":

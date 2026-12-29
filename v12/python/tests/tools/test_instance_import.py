@@ -28,7 +28,7 @@ import uuid
 from pathlib import Path
 from unittest import mock
 
-from baton_v12 import exits, mail
+from baton_v12 import exits, instance_paths, mail
 from tools import bootstrap, command_errors, instance, instance_dump, instance_export, instance_import, runtime_upgrade
 from tests.job_manager import fixtures
 from tests.tools import instance_dump_fixture, test_instance_export, test_mail_send
@@ -48,9 +48,9 @@ _identity = instance_dump_fixture.importing_runtime
 _imported = instance_dump_fixture.imported
 
 
-def _elsewhere(test, distro, root):
-    """A copy of the runtime DISTRO under ROOT: the same bytes from another directory."""
-    copy = os.path.join(root, "elsewhere", "distro")
+def _elsewhere(test, distro, root, label="elsewhere"):
+    """A copy of the runtime DISTRO under ROOT (at LABEL/distro): the same bytes from another directory."""
+    copy = os.path.join(root, label, "distro")
     shutil.copytree(distro, copy, symlinks=True)
     test.addCleanup(shutil.rmtree, os.path.dirname(copy), ignore_errors=True)
     return copy
@@ -112,10 +112,11 @@ STILL_NAMING = {
 }
 
 
-def _status_json(selector, fixture_runtime=False):
+def _status_json(selector, fixture_runtime=False, plain=False):
     """What the installed `status --json --instance SELECTOR` prints, at the fixture's clock (`_installed`).
     FIXTURE_RUNTIME: the instance is the export fixture's, whose selector records a placeholder runtime
-    (`instance_dump_fixture.installed`); SIMULATED: its runtime check answers the runtime that is there."""
+    (`instance_dump_fixture.installed`); SIMULATED: its runtime check answers the runtime that is there. PLAIN: what
+    plain `status` prints, as text."""
     from tests.tools.test_cancel_retained_proposal import _installed
     from tools import stack
     held = (mock.patch.object(instance, "verify", lambda document: instance.manifest(
@@ -123,9 +124,9 @@ def _status_json(selector, fixture_runtime=False):
     printed, status = io.StringIO(), stack.status
     # `stack.status` binds its stream when defined; the command's output is taken from it, unchanged.
     with held, mock.patch.object(stack, "status", lambda *a, **k: status(*a, **dict(k, stream=printed))):
-        code, out = _installed(type("Case", (), {"places": {"instance": selector}}), "status", "--json")
+        code, out = _installed(type("Case", (), {"places": {"instance": selector}}), "status", *(() if plain else ("--json",)))
     assert code == 0, out
-    return json.loads(printed.getvalue())
+    return printed.getvalue() if plain else json.loads(printed.getvalue())
 
 
 def _logical(status, destination):
@@ -154,43 +155,75 @@ def _cleaned(held):
         cancellation.require_cleaned(jobs, "job-a", control)
 
 
-class Moved(unittest.TestCase):
-    """The owner-start instance, stopped, exported, converted and checked once; the old instance is then moved aside
-    and each test imports the dump at its own destination."""
+class MoveCase(unittest.TestCase):
+    """THE MOVE FIXTURE, once: the owner-start instance given an installed one's records, `prepare`d, exported as
+    release 12.14.13 wrote it (`export`), converted and checked by the commands, then (after `before_move`) moved
+    aside; each test imports the dump at its own destination."""
+
+    PREFIX = "v12-import-"
+
+    @classmethod
+    def prepare(cls):
+        """The instance as this case's move finds it, before the export."""
+
+    @classmethod
+    def export(cls, dump, released):
+        """The old release's dump at RELEASED (`instance_dump_fixture.released_export`)."""
+        instance_dump_fixture.released_export(cls.selector, dump, released)
+
+    @classmethod
+    def before_move(cls):
+        """What this case reads of the original before it is moved aside."""
 
     @classmethod
     def setUpClass(cls):
         cls.case = test_instance_export.OwnerStartExport("test_a_credential_slot_is_never_carried_and_refuses_nothing")
         cls.case.setUp()
         cls.addClassCleanup(cls.case.doCleanups)
-        cls.root = tempfile.mkdtemp(prefix="v12-import-")
+        cls.root = tempfile.mkdtemp(prefix=cls.PREFIX)
         cls.addClassCleanup(shutil.rmtree, cls.root, ignore_errors=True)
         instance_dump_fixture.installed(cls.case, cls.root, carried=False)
         cls.destination, cls.selector = cls.case.destination, cls.case.selector
-        cls.leaves = cls.case.leaves()
-        cls.work, cls.retry = cls.case.work, cls.case.retry
+        cls.prepare()
         cls.dump = os.path.join(cls.root, "dump")
         cls.released = os.path.join(cls.root, "dump-12.14.13")
         cls.converted = os.path.join(cls.root, "converted")
-        instance_dump_fixture.released_export(cls.selector, cls.dump, cls.released)
+        cls.export(cls.dump, cls.released)
         for argv in (("instance", "convert", "--input", cls.released, "--output", cls.converted),
                      ("instance", "check-dump", cls.converted)):
             code, out, err = _cli(*argv)
             assert code == 0, (argv, out, err)
-        # Job 0EI slice 6: what the original's installed `status --json` says before it is moved
-        # (`test_an_import_elsewhere_...`).
-        cls.status = _status_json(cls.selector, fixture_runtime=True)
+        cls.before_move()
         # The old instance is moved aside; most tests import at its own destination.
         cls.aside = cls.destination + instance_import.ASIDE
         os.rename(cls.destination, cls.aside)
         cls.addClassCleanup(instance_import._remove, cls.aside)
         cls.distro = instance.layout(cls.aside)["distro"]
-        with open(instance.layout(cls.aside)["instance"], encoding="utf-8") as moved:   # a moved selector names D
-            cls.old_identity = json.load(moved)["identity"]
 
     def tearDown(self):
         if os.path.lexists(self.destination):
             instance_import._remove(self.destination)
+
+
+class Moved(MoveCase):
+    """The move fixture (`MoveCase`) of the owner-start instance as it is."""
+
+    @classmethod
+    def prepare(cls):
+        cls.leaves = cls.case.leaves()
+        cls.work, cls.retry = cls.case.work, cls.case.retry
+
+    @classmethod
+    def before_move(cls):
+        # Job 0EI slice 6: what the original's installed `status --json` says before it is moved
+        # (`test_an_import_elsewhere_...`).
+        cls.status = _status_json(cls.selector, fixture_runtime=True)
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        with open(instance.layout(cls.aside)["instance"], encoding="utf-8") as moved:   # a moved selector names D
+            cls.old_identity = json.load(moved)["identity"]
 
     def beside(self):
         """Every name beside the destination that an import could make (the destination, its round trip's scratch,
@@ -388,6 +421,28 @@ class Moved(unittest.TestCase):
         self.assertEqual(said.count("settled    carried attempt " + self.retry + " of Run job-a"), 1, said)
         self.assertEqual(_logical(found, elsewhere), _logical(_status_json(self.selector), self.destination))
 
+    def test_the_converted_12_14_13_dump_imports_elsewhere_starts_and_reads_as_the_original(self):
+        """Job 0HC (DB-9 item 7, the side mapping): the 12.14.13 dump converted by the registered step (its stores
+        marked with the destination it was written at) imports at ANOTHER destination, round-trips (the marker travels
+        as recorded), reads exactly as the original did apart from its identity fields, and starts: the first start
+        settles the carried attempt. Its stores name the old destination as their marker, the converter's record."""
+        from tests.tools.test_cancel_retained_proposal import ProviderSignalConclusion
+        elsewhere = os.path.join(self.root, "elsewhere-converted", "moved-project", "instance")
+        self.addCleanup(lambda: os.path.lexists(elsewhere) and instance_import._remove(os.path.dirname(elsewhere)))
+        code, out, err = _imported(self.converted, self.distro, "--destination", elsewhere)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("compared   the round trip exported it again: every artifact equal to the dump's", out)
+        self.assertEqual(instance_paths.earlier_destination(elsewhere), self.destination)
+        selector = instance.layout(elsewhere)["instance"]
+        held = instance.read(selector)
+        self.maxDiff = None
+        self.assertEqual(_logical(_status_json(selector), elsewhere), _logical(self.status, self.destination))
+        said = ProviderSignalConclusion.started(self, self.case.case, held, json.loads(Path(held["deployment"]).read_text()))
+        self.assertEqual(said.count("settled    carried attempt " + self.retry + " of Run job-a"), 1, said)
+        found = _status_json(selector)
+        self.assertEqual(runtime_upgrade.unresolved(found), [])
+        self.assertEqual(found["admission_control"]["safety"]["blockers"], [])
+
     def test_a_12_14_13_dump_with_review_lines_converts_keeping_every_row(self):
         """Job 0GB: the dump of release 12.14.13 (control store 20, its review line's devices recorded) does not pass
         this release's check; the registered step 20 -> 21 rewrites the table, keeping every row byte for byte, its
@@ -420,7 +475,6 @@ class Moved(unittest.TestCase):
         # the import's strict round trip (the acceptance above) still holds.
         # (Job 0EI slice 6a: the same step rewrites the place documents relative to `D` and adds its marker to each
         # store's `meta` -- every record of every store kept byte for byte, DB-9 item 7.)
-        from baton_v12 import instance_paths
         layout = instance.layout("")
         journals = {layout["job_store"]: "operations", layout["authority_store"]: "operation"}
         for name in (*journals, part):
@@ -606,17 +660,97 @@ class Moved(unittest.TestCase):
         self.assertEqual(found[0]["command"], ["mv", "--", self.destination, self.destination + instance_import.ASIDE + "-3"])
         os.rmdir(self.destination + instance_import.ASIDE + "-2")
         shutil.rmtree(self.destination)
-        # Another destination is no refusal for an instance this release created (Q5 (c), Job 0EI slice 6a:
-        # `test_an_import_elsewhere_...`). One holding records an earlier release wrote (the converted 12.14.13 dump)
-        # imports at its original destination only until Job 0HC, and the refusal names that import.
-        elsewhere = os.path.join(self.root, "elsewhere")
-        said, labels, found = _refused(self, self.converted, self.distro, "--destination", elsewhere)
-        self.assertIn("once Job 0HC lands", said)
-        self.assertIn("imports at " + self.destination + " only, never at " + elsewhere, said)
-        self.assertEqual(labels, ["4. Again"] + TEAM_EXITS)
-        self.assertEqual(found[0]["command"][-5:], ["import", "--input", self.converted, "--distro", self.distro])
-        self.assertFalse(os.path.lexists(elsewhere))
-        self.assertEqual(self.beside(), before)
+        # Another destination is no refusal (Q5 (c)), neither for an instance this release created (Job 0EI slice 6a:
+        # `test_an_import_elsewhere_...`) nor for one the converter made from an earlier release's dump (Job 0HC:
+        # `test_the_converted_12_14_13_dump_imports_elsewhere_...`).
+
+
+def _images_record(distro, record):
+    """RECORD (bytes; None: none) as the runtime DISTRO's worker-images record; DISTRO."""
+    from tools import worker_image_install
+    place = Path(distro, worker_image_install.RECORD)
+    if place.exists():
+        place.unlink()
+    if record is not None:
+        place.write_bytes(record)
+    return distro
+
+
+def _record(digit):
+    """A worker-images record (`worker_image_install`'s own encoding) of the image context DIGIT * 64."""
+    from tools import worker_image_install
+    return worker_image_install.encoded(worker_image_install._held(Path("/nonexistent-0JL"), digit * 64, {}, {}))
+
+
+class RuntimeRecordMove(MoveCase):
+    """Job 0JL: the move fixture (`MoveCase`) of an instance whose runtime A holds a worker-images record, its dump
+    written by `instance export` (this release's) with its control store as release 12.14.13 wrote it
+    (`instance_dump_fixture.as_schema_20`), then imported onto runtime B. SIMULATED: the fixture's runtime holds the
+    record A (`_images_record`) and its selector names that runtime's digest, as an installed one does (the
+    fixture's names a placeholder)."""
+
+    PREFIX = "v12-import-record-"
+
+    @classmethod
+    def prepare(cls):
+        from tools import worker_image_install
+        cls.name = instance_export.BESIDE + worker_image_install.RECORD
+        distro = _images_record(instance.layout(cls.destination)["distro"], _record("a"))
+        held = json.loads(Path(cls.selector).read_text())
+        runtime = instance.manifest(distro)
+        Path(cls.selector).write_text(json.dumps(dict(held, runtime={"files": runtime["files"], "digest": runtime["digest"]})))
+
+    @classmethod
+    def export(cls, dump, released):
+        code, out, err = _cli("instance", "export", "--instance", cls.selector, "--output", dump)
+        assert code == 0, (out, err)
+        instance_dump_fixture.as_schema_20(dump, released)
+
+    def exported_again(self, label):
+        """`instance export` of the imported instance: its dump."""
+        again = os.path.join(self.root, "again-" + label)
+        self.addCleanup(shutil.rmtree, again, ignore_errors=True)
+        code, out, err = _cli("instance", "export", "--instance", self.selector, "--output", again)
+        self.assertEqual(code, 0, out + err)
+        return instance_dump.Dump.open(again)
+
+    def test_onto_a_runtime_with_another_record_or_none_it_compares_what_it_carried(self):
+        """The dump carries A's record and names A's digest; runtime B holds another record, or none. The import
+        leaves the record to B, its round trip compares every other artifact byte for byte and says which it left, and
+        the export of the imported instance carries B's record (or none)."""
+        converted = instance_dump.Dump.open(self.converted)
+        self.assertEqual(converted.read_document(self.name), _record("a"))
+        for label, record in (("runtime-b", _record("b")), ("runtime-none", None)):
+            with self.subTest(runtime=label):
+                self.tearDown()
+                code, out, err = _imported(self.converted, _images_record(_elsewhere(self, self.distro, self.root, label), record))
+                self.assertEqual(code, 0, out + err)
+                self.assertIn("compared   the round trip exported it again: every artifact equal to the dump's but "
+                              + self.name + ", left to the new runtime (a record inside the runtime; the dump is of an "
+                              "instance installed with another runtime)\n", out)
+                exported = self.exported_again(label)
+                self.assertEqual(exported.read_document(self.name) if self.name in exported.parts else None, record)
+                without = lambda manifest: {**manifest, "parts": [one for one in manifest["parts"] if one["name"] != self.name]}  # noqa: E731
+                self.assertEqual(instance_import.differences(without(converted.manifest), without(exported.manifest)), [])
+
+    def test_onto_the_same_runtime_it_compares_whole(self):
+        """A runtime of the same bytes in another directory is the same runtime (its digest): the round trip compares
+        every part, the record included; a dump whose record is not its runtime's then refuses (SIMULATED: the
+        record edited in the dump and resealed, R10), leaving nothing behind."""
+        code, out, err = _imported(self.converted, _elsewhere(self, self.distro, self.root, "runtime-same"))
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("compared   the round trip exported it again: every artifact equal to the dump's\n", out)
+        self.assertEqual(self.exported_again("same").read_document(self.name), _record("a"))
+        self.tearDown()
+        edited = os.path.join(self.root, "edited")
+        self.addCleanup(shutil.rmtree, edited, ignore_errors=True)
+        shutil.copytree(self.converted, edited)
+        Path(edited, instance_dump.entry_of(instance_dump.Dump.open(edited).part(self.name))).write_bytes(_record("b"))
+        self.assertEqual(_cli("instance", "check-dump", edited, "--seal")[0], 0)
+        said, labels, _found = _refused(self, edited, _elsewhere(self, self.distro, self.root, "runtime-same-2"))
+        self.assertIn("part " + self.name + ": round-trip difference (sha256)", said)
+        self.assertEqual(labels, TEAM_EXITS)
+        self.assertFalse(os.path.lexists(self.destination))
 
 
 def installed_storage(case):
@@ -693,6 +827,103 @@ class MovedWithOpenControls(unittest.TestCase):
         self.assertEqual(len(_status_json(selector)["admission_control"]["stop"]["history"]), 2)
 
 
+class TeamCopyOf12_14_13(unittest.TestCase):
+    """Job 0HC, owner ruling 2026-12-28 (option (b)): an unmodified team copy of 12.14.13, whose provider adapters that
+    build realized -- with ITS worker instructions (SIMULATED: the instance is built, run and exported while the
+    packaged instructions are other bytes, as 12.14.13's were: 12940 bytes, sha256:11fd0011..., against this build's) --
+    is refused by this build as written, converts (the registered step composes each provider adapter with this
+    build's code at the worker's own image and CLI build, `worker_image_upgrade.recomposed`), imports at ANOTHER
+    destination and answers plain `status` with no further step; its first start settles the carried attempt."""
+
+    EARLIER = b"# Worker instructions\n\nAs an earlier build delivered them (SIMULATED: not this build's bytes).\n"
+
+    def test_the_relocated_team_copy_answers_plain_status_and_starts(self):
+        from baton_v12 import provider_policy
+        from tests.tools.test_cancel_retained_proposal import ProviderSignalConclusion
+        from tools import installed_worker, stage_execution
+        # SIMULATED, the earlier build on both sides: the host's and its image's (the fake worker's own module).
+        with mock.patch.object(provider_policy, "worker_instructions", lambda: self.EARLIER), \
+                mock.patch("provider_policy.worker_instructions", lambda: self.EARLIER):
+            case = test_instance_export.OwnerStartExport("test_a_credential_slot_is_never_carried_and_refuses_nothing")
+            case.setUp()
+            self.addCleanup(case.doCleanups)
+            root = tempfile.mkdtemp(prefix="v12-import-team-")
+            self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+            instance_dump_fixture.installed(case, root, carried=False)
+            original = _status_json(case.selector, fixture_runtime=True)
+            released = instance_dump_fixture.released_export(case.selector, os.path.join(root, "dump"),
+                                                             os.path.join(root, "dump-12.14.13"))
+        destination = case.destination
+        documents = {name: json.loads(instance_dump.Dump.open(released).read_document(name))
+                     for name in ("deployment.json", "install-inputs.json")}
+        self.assertTrue(installed_worker.provider_workers(documents["deployment.json"]))
+        # The cause: this build refuses the deployment as that build wrote it (its adapters are that build's).
+        with self.assertRaises(Exception) as refused:
+            stage_execution.held_configuration(instance_paths.loaded(documents["deployment.json"], destination), host=False)
+        self.assertIn("adapter is not this build's selected realization", str(refused.exception))
+        # Review r4 K: ONE pass rewrites a document both ways -- as 12.14.13 wrote it, its places absolute AND its
+        # adapters that build's: decoded once, both changed, serialized once; a document neither changes passes as is.
+        from tools import worker_image_upgrade
+        from tools.convert_steps import control_21
+        version = instance_dump.Dump.open(released).parts["deployment.json"]["version"]
+        absolute = instance_paths.loaded(documents["deployment.json"], destination)
+        self.assertNotEqual(instance_paths.stored(absolute, destination), absolute)
+        data, said = control_21.configuration(json.dumps(absolute).encode(), version, {"destination": destination})
+        expected = instance_paths.stored(worker_image_upgrade.recomposed(absolute), destination)
+        self.assertEqual((data, said), ((json.dumps(expected, indent=2, sort_keys=True) + "\n").encode(), version))
+        self.assertNotEqual(worker_image_upgrade.recomposed(documents["deployment.json"]), documents["deployment.json"])
+        current = json.dumps(expected).encode()                    # near miss: relative and this build's already
+        self.assertEqual(control_21.configuration(current, version, {"destination": destination}), (current, version))
+        converted = os.path.join(root, "converted")
+        for argv in (("instance", "convert", "--input", released, "--output", converted), ("instance", "check-dump", converted)):
+            code, out, err = _cli(*argv)
+            self.assertEqual(code, 0, (argv, out, err))
+        for name, before in documents.items():
+            after = json.loads(instance_dump.Dump.open(converted).read_document(name))
+            # Only the provider adapters changed (their digests with them): image, profile and manifest, and so the pool
+            # and its generation, are the same.
+            self.assertEqual(after.get("pool_generation"), before.get("pool_generation"), name)
+            if "workers" not in before:                    # install inputs that configure no worker: unchanged
+                self.assertEqual(after, before, name)
+                continue
+            for old, new in zip(installed_worker.provider_workers(before), installed_worker.provider_workers(after)):
+                self.assertNotEqual(new["deployment"]["adapter_digest"], old["deployment"]["adapter_digest"])
+                self.assertEqual(new["deployment"]["provider_contract"]["adapter"],
+                                 provider_policy.adapter(old["deployment"]["provider_contract"]["selection"],
+                                                         network=old["deployment"]["network"],
+                                                         **provider_policy.adapter_options(old["deployment"]["provider_contract"]["adapter"])))
+                changed = sorted(key for key in {*new["deployment"], *old["deployment"]}
+                                 if new["deployment"].get(key) != old["deployment"].get(key))
+                self.assertEqual(changed, ["adapter_digest", "provider_contract"], [
+                    (key, old["deployment"].get(key), new["deployment"].get(key)) for key in changed
+                    if key not in ("adapter_digest", "provider_contract")])
+                self.assertEqual(new["deployment"]["provider_contract"]["runtime_profile"],
+                                 old["deployment"]["provider_contract"]["runtime_profile"])
+        stage_execution.held_configuration(instance_paths.loaded(json.loads(instance_dump.Dump.open(converted).read_document(
+            "deployment.json")), destination), host=False)
+        aside = destination + instance_import.ASIDE
+        os.rename(destination, aside)
+        self.addCleanup(instance_import._remove, aside)
+        elsewhere = os.path.join(root, "elsewhere", "team-project", "instance")
+        self.addCleanup(lambda: os.path.lexists(elsewhere) and instance_import._remove(os.path.dirname(elsewhere)))
+        code, out, err = _imported(converted, instance.layout(aside)["distro"], "--destination", elsewhere)
+        self.assertEqual(code, 0, out + err)
+        selector = instance.layout(elsewhere)["instance"]
+        said = _status_json(selector, plain=True)
+        self.assertTrue(said.strip())
+        self.assertNotIn(destination + os.sep, said)
+        self.assertNotIn("adapter", said)
+        found = _status_json(selector)
+        self.maxDiff = None
+        self.assertEqual(_logical(found, elsewhere), _logical(original, destination))
+        held = instance.read(selector)
+        started = ProviderSignalConclusion.started(self, case.case, held, json.loads(Path(held["deployment"]).read_text()))
+        self.assertEqual(started.count("settled    carried attempt " + case.retry + " of Run job-a"), 1, started)
+        found = _status_json(selector)
+        self.assertEqual(runtime_upgrade.unresolved(found), [])
+        self.assertEqual(found["admission_control"]["safety"]["blockers"], [])
+
+
 class Drift034Import(unittest.TestCase):
     """0EB's shape moved by import (`CancelledCorrectionRoundAfterAnOlderRuntime.drift_034`: a captured Job whose
     cancelled Run's correction round never prepared and holds a pending settlement hold, as an older runtime left
@@ -701,12 +932,12 @@ class Drift034Import(unittest.TestCase):
     round, then the installed `job revise` and `job replace-run` succeed on the imported instance. SIMULATED as in
     that suite: the provider and engine (the fixture's, `composing`), and the manager process (`started`)."""
 
-    def test_the_first_start_settles_the_carried_round_then_revise_and_replace_run_succeed(self):
-        from baton_v12.authority import Authority
-        from baton_v12.job_manager import scheduler
-        from tests.job_manager.test_run_replacement_dispatch import CancelledCorrectionRoundAfterAnOlderRuntime, ReplaceRunCommand
-        from tests.tools.test_cancel_retained_proposal import ProviderSignalConclusion
-        from tools import job_status
+    def moved(self):
+        """THE MOVE of 0EB's shape, once per test: prepare-stop, exported as release 12.14.13 wrote it, converted,
+        checked, the old instance moved aside and the dump imported at its own destination with the runtime it had.
+        Answers (the drift suite, its case, the first Run, the carried correction attempt, the destination, the imported
+        selector document, the workspace storage's inode before the move)."""
+        from tests.job_manager.test_run_replacement_dispatch import CancelledCorrectionRoundAfterAnOlderRuntime
         drift = CancelledCorrectionRoundAfterAnOlderRuntime(
             "test_a_deploy_carries_it_the_first_start_settles_it_then_revise_and_replace_run_succeed")
         self.addCleanup(drift.doCleanups)
@@ -733,10 +964,19 @@ class Drift034Import(unittest.TestCase):
         code, out, err = _imported(converted, instance.layout(aside)["distro"])
         self.assertEqual(code, 0, out + err)
         self.assertIn("carried    attempt " + correction, out)
+        return drift, case, first, correction, destination, instance.read(case.selector), before
+
+    def test_the_first_start_settles_the_carried_round_then_revise_and_replace_run_succeed(self):
+        from baton_v12.authority import Authority
+        from baton_v12.job_manager import scheduler
+        from tests.job_manager.test_run_replacement_dispatch import ReplaceRunCommand
+        from tests.tools.test_cancel_retained_proposal import ProviderSignalConclusion
+        from tools import job_status
+        drift, case, first, correction, destination, imported, before = self.moved()
         # The workspace storage moved with the instance: recreated under it, another object than the old one.
+        storage = os.path.join(destination, "state", "workspaces")
         self.assertTrue(os.listdir(storage))
         self.assertNotEqual(os.stat(storage).st_ino, before)
-        imported = instance.read(case.selector)
         configuration = json.loads(Path(imported["deployment"]).read_text())
         with drift.composing(case):
             said = ProviderSignalConclusion.started(self, case, imported, configuration)
@@ -756,6 +996,52 @@ class Drift034Import(unittest.TestCase):
         with Authority.open_readonly(instance.layout(destination)["authority_store"]) as authority:
             self.assertEqual(authority.job_runs(first["work_id"])["selected_job_id"], answer["run_id"])
 
+
+    def test_the_first_start_re_derives_a_pool_generation_one_behind_and_its_manager_activates_it(self):
+        """Job 0JL (owner ruling 2026-12-29, option (c), release blocker 3 of 0JE; review r3 C-c): the import is a pure
+        carry of an instance whose configured pool generation is the active one, and this runtime's model catalog
+        freezes another pool document, so it mints the next (`pool.lags`, read by `pool check`; SIMULATED: the newer
+        runtime's catalog, as a catalog overlay starting Jobs at tier 2, in place before the first start, which every
+        generation freezes, `model_catalog.frozen`). Its first `instance start` (the real start,
+        `ProviderSignalConclusion.started`) re-derives it -- recorded, one line -- and its manager composes where
+        production does, BEFORE its acknowledgement: the deployment read by the factory's reader
+        (`stage_execution._configuration`) and composed as the serving composition (`stopped_settlement._composed`
+        with this suite's engine and credential seams, `composing`), which activates the pool. Generation N+1 is the
+        active one when the manager acknowledges; the test activates nothing itself."""
+        from baton_v12.job_manager import JobStore, model_catalog, scheduler
+        from tests.tools.test_cancel_retained_proposal import ProviderSignalConclusion
+        from tools import pool, stage_execution, stopped_settlement
+        drift, case, _first, _correction, destination, imported, _before = self.moved()
+        configured = pool.read_configuration(imported["deployment"])["pool_generation"]
+        with JobStore.open_readonly(imported["job_store"], authority_uuid=imported["authority_uuid"], incarnation="probe",
+                                    clock=lambda: fixtures.NOW) as jobs:
+            self.assertEqual(scheduler.active_generation(jobs)["generation"], configured)
+            self.assertEqual(scheduler.active_pool_document(jobs)["catalog"]["start_tier"], 1)
+        self.assertIsNone(pool.stale_generation(imported["deployment"]))
+        overlay = Path(model_catalog.overlay_path(destination))
+        overlay.parent.mkdir(parents=True, exist_ok=True)
+        overlay.write_text(json.dumps({"schema": model_catalog.SCHEMA, "models": [], "start_tier": 2}))
+        self.assertIn("so the next start re-derives it", pool.stale_generation(imported["deployment"]))
+        seen = {}
+
+        def compose(store, control):
+            with mock.patch.dict(os.environ, instance.settings(imported)):
+                configuration = stage_execution._configuration()
+            composed = stopped_settlement._composed(configuration, store, control)
+            try:
+                seen["at acknowledgement"] = scheduler.active_generation(store)["generation"]
+            finally:
+                composed.close()
+        with drift.composing(case):
+            said = ProviderSignalConclusion.started(self, case, imported, json.loads(Path(imported["deployment"]).read_text()),
+                                                    compose=compose)
+        self.assertEqual(said.count("pool      generation %d -> %d: re-derived for this runtime and model catalog; this "
+                                    "start activates it" % (configured, configured + 1)), 1, said)
+        self.assertEqual(pool.read_configuration(imported["deployment"])["pool_generation"], configured + 1)
+        self.assertEqual(seen, {"at acknowledgement": configured + 1})
+        with JobStore.open_readonly(imported["job_store"], authority_uuid=imported["authority_uuid"], incarnation="probe",
+                                    clock=lambda: fixtures.NOW) as jobs:
+            self.assertEqual(scheduler.active_pool_document(jobs)["catalog"]["start_tier"], 2)
 
 class _Killed(BaseException):
     """SIMULATED: the worker process is killed (no unwinding into the exchange)."""
@@ -820,8 +1106,10 @@ class ForceStoppedImport(unittest.TestCase):
     FORCED = True                       # `instance stop --force` before the export
     CAUSE = ("operator force stop", "host reboot", "force-1")
 
-    def interrupted(self):
-        """The force-stopped (FORCED), exported, checked, imported and started instance: (case, attempt, held, root)."""
+    def interrupted(self, before=None, compose=None):
+        """The force-stopped (FORCED), exported, checked, imported and started instance: (case, attempt, held, root).
+        Job 0JR: BEFORE(held, case), when given, runs on the imported instance before its start, and COMPOSE is the
+        start's composition (`ProviderSignalConclusion.started`)."""
         from baton_v12.worker_manager import attempts
         from tests.tools import test_cancel_retained_proposal as owner_start
         from tests.tools.test_cancel_retained_proposal import ProviderSignalConclusion, _installed
@@ -860,8 +1148,11 @@ class ForceStoppedImport(unittest.TestCase):
                           self.moved_said)
             # SIMULATED: the destination's host has no container of it (a copy moved to another engine).
             case.engine(["docker", "rm", "--force", runtime_id])
+        if before is not None:
+            before(held, case)
         configuration = json.loads(Path(held["deployment"]).read_text())
-        ProviderSignalConclusion.started(self, case, held, configuration, engine_run=_force_stop_engine(case.engine))
+        self.started_said = ProviderSignalConclusion.started(self, case, held, configuration,
+                                                             engine_run=_force_stop_engine(case.engine), compose=compose)
         return case, attempt, held, root
 
     def decisions(self, case, held):
@@ -976,6 +1267,101 @@ class CopiedRunningImport(ForceStoppedImport):
     exits: Resume continues the same provider session, Cancel ends the Run and leaves its replacement due."""
     FORCED = False
     CAUSE = ("runtime absent at first start", None, None)
+
+    def test_the_imported_first_start_re_derives_the_pool_redelivers_every_stale_layout_and_serves(self):
+        """Job 0JR (copilot ruling 2026-12-29, C-f; review r1 9, r2 9): THE COMBINED ACCEPTANCE, through the real first
+        start and its serving composition. The moved instance's three workers each select the verifier layout from
+        their OWN launch home, each holding the document an older runtime delivered (SIMULATED: the selection and the
+        homes set in its deployment, a layout composed for another adapter digest), its configured pool generation is
+        one behind this runtime's catalog (SIMULATED as in 0JL: a catalog overlay), and its review attempt is recorded
+        running with no container on this engine. `instance start` re-derives the pool generation (one line), then
+        composes (`stage_execution.operations_from` over the deployment its reader reads, the fixture's engine at the
+        port) BEFORE acknowledging: Docker shows no container bound, so every stale layout is re-delivered for this
+        runtime, one line each; the composition activates generation N+1; the first start records the attempt
+        interrupted, and the start serves. A second composition with the layouts current asks nothing and writes
+        nothing."""
+        from baton_v12.job_manager import model_catalog, scheduler
+        from baton_v12.worker_manager import source_boundary
+        from tools import pool, single_worker, stage_execution
+        stale, places, generations = {}, {}, {}
+
+        def before(held, case):
+            document = pool.read_configuration(held["deployment"])
+            for one in document["workers"]:
+                one["deployment"]["verifier_layout"] = source_boundary.image_layout_marker()
+                one["deployment"]["launch_home"] = os.path.join("state", "launch", one["worker_id"])
+            Path(held["deployment"]).write_text(json.dumps(document))
+            overlay = Path(model_catalog.overlay_path(held["destination"]))
+            overlay.parent.mkdir(parents=True, exist_ok=True)
+            overlay.write_text(json.dumps({"schema": model_catalog.SCHEMA, "models": [], "start_tier": 2}))
+            self.assertIn("so the next start re-derives it", pool.stale_generation(held["deployment"]))
+            generations["configured"] = pool.read_configuration(held["deployment"])["pool_generation"]
+            with mock.patch.dict(os.environ, instance.settings(held)):
+                configuration = stage_execution._configuration()
+            from baton_v12.worker_manager import ControlStore
+            with ControlStore.open(held["control_store"], incarnation="older-runtime", clock=lambda: fixtures.NOW) as control:
+                group = single_worker.configured_workspace_group(control)
+                for one in stage_execution.held_configuration(configuration)["workers"]:
+                    given = one["deployment"]
+                    os.makedirs(given["launch_home"], 0o700, exist_ok=True)
+                    older = single_worker.layout_delivery(dict(given, adapter_digest="sha256:" + "e" * 64), group)
+                    places[one["worker_id"]], stale[one["worker_id"]] = older.place, Path(older.place).read_bytes()
+
+        def composing(case):
+            def compose(store, control):
+                with mock.patch.dict(os.environ, instance.settings(held_of[0])):
+                    configuration = stage_execution._configuration()
+                composed = stage_execution.operations_from(
+                    configuration, store, control, lifetime_policy=stage_execution.native_lifetime_policy(configuration),
+                    engine_run=_force_stop_engine(case.engine), credential_provider=lambda provider, reference: "a-secret",
+                    clock=lambda: fixtures.NOW)
+                try:
+                    generations.setdefault("at acknowledgement", scheduler.active_generation(store)["generation"])
+                finally:
+                    composed.close()
+
+            def into_log(store, control):
+                # The manager's stderr IS its log (`job_manager serve`), which `instance start` repeats from.
+                from tools import stack
+                if not self.__dict__.get("logging", True):
+                    return compose(store, control)
+                with open(stack.log_path(Path(held_of[0]["state"]), stack.MANAGER), "a") as log, \
+                        contextlib.redirect_stderr(log):
+                    compose(store, control)
+            return into_log
+        held_of = []
+
+        def remembered(held, case):
+            held_of.append(held)
+            before(held, case)
+            self._compose = composing(case)
+        case, _attempt, held, _root = self.interrupted(before=remembered, compose=lambda store, control: self._compose(store, control))
+        said = self.started_said
+        configured = generations["configured"]
+        self.assertEqual(len(set(places.values())), 3, places)          # three workers, three launch homes
+        self.assertEqual(said.count("pool      generation %d -> %d: re-derived for this runtime and model catalog; this "
+                                    "start activates it" % (configured, configured + 1)), 1, said)
+        self.assertEqual(generations["at acknowledgement"], configured + 1)
+        for worker, place in places.items():
+            self.assertNotEqual(Path(place).read_bytes(), stale[worker], worker)
+            self.assertNotEqual(json.loads(Path(place).read_bytes())["adapter_digest"], "sha256:" + "e" * 64, worker)
+        self.assertEqual(said.count("re-delivered for this runtime"), 3, said)
+        self.assertLess(said.index("pool      generation"), said.index("re-delivered for this runtime"))
+        self.assertLess(said.index("re-delivered for this runtime"), said.index("interrupted attempt " + _attempt))
+        self.assertIn("this start submitted no Job", said)
+        before_bytes = {worker: Path(place).read_bytes() for worker, place in places.items()}
+        from baton_v12.job_manager import JobStore
+        from baton_v12.worker_manager import ControlStore
+        with JobStore.open(held["job_store"], authority_uuid=held["authority_uuid"], incarnation="again",
+                           clock=lambda: fixtures.NOW) as store, \
+                ControlStore.open(held["control_store"], incarnation="again", clock=lambda: fixtures.NOW) as control:
+            import io
+            again = io.StringIO()
+            self.logging = False
+            with contextlib.redirect_stderr(again):
+                self._compose(store, control)
+        self.assertEqual(again.getvalue().count("verifier layout of "), 0, again.getvalue())
+        self.assertEqual({worker: Path(place).read_bytes() for worker, place in places.items()}, before_bytes)
 
 
 class ForceStoppedSelectedRun(unittest.TestCase):

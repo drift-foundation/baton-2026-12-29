@@ -1146,7 +1146,10 @@ def default_request_path(named, place, environ=None):
     if not isinstance(instance, str) or legacy.exists():
         return legacy
     keyed, earlier = request_directories(place, environ)
-    return earlier / (named + ".json") if (earlier / (named + ".json")).exists() else keyed / (named + ".json")
+    # Job 0HC (review C-c): while the directory an earlier build kept this instance's requests in is the one there is,
+    # a new request is kept beside them, so one directory holds them all and the export carries every one.
+    alone = earlier != keyed and earlier.is_dir() and not keyed.is_dir()
+    return earlier / (named + ".json") if alone or (earlier / (named + ".json")).exists() else keyed / (named + ".json")
 
 
 def _request_base(environ=None):
@@ -1189,15 +1192,16 @@ class ChangedRequest(ContractRefusal):
 def _kept_place(kept, logical, place):
     """The place a retained file KEPT, as this build compares it: a file an earlier build retained kept its live place
     (an absolute instance root) and is read logically by the Authority UUID LOGICAL names (rule B, DB-9 item 6) -- only
-    when the instance it names is this one, PLACE's live root (such an instance serves only there, DB-9 item 7). A file
-    kept for another installation is refused with its exit. The file lies outside every instance, so no conversion
-    reaches it; it is never rewritten."""
+    when the instance it names is this one: PLACE's live root, or the destination an earlier build wrote this instance
+    at (DB-9 item 7, the side mapping). A file kept for another installation is refused with its exit. The file lies
+    outside every instance, so no conversion reaches it; it is never rewritten."""
     import os
     from baton_v12.job_manager import creation_requests
     if logical is None or place is None or type(kept) is not dict or not os.path.isabs(str(kept.get("instance"))) \
             or type(kept.get("authority")) is not str:
         return kept
-    if os.path.normpath(kept["instance"]) != os.path.normpath(place["instance"]):
+    # The instance an earlier build kept it for names this one by its destination (`instance_paths.earlier`, Job 0HC).
+    if not instance_paths.is_instance(kept["instance"], None, instance_paths.earlier(os.path.normpath(place["instance"]))):
         raise ChangedRequest("refused", "precondition",
                              "the retained request file was kept for the instance at " + kept["instance"]
                              + ", which is not this one; use a new UUID and request file")

@@ -97,11 +97,23 @@ def overlay_place(destination=None, overlay=None):
     return overlay_path(destination) if destination else OVERLAY + " inside this instance's directory"
 
 
+def refresh_selector(destination=None, *, selector=None):
+    """The selector a `pool refresh` names: SELECTOR, else DESTINATION's own instance.json, else None."""
+    return selector or (os.path.join(str(destination), INSTANCE_FILE) if destination else None)
+
+
 def refresh_line(destination=None, *, selector=None):
     """05Q: the runnable command that re-derives an instance's pool after an
     overlay edit, quoted; the instance's own selector when it is known."""
-    selector = selector or (os.path.join(str(destination), INSTANCE_FILE) if destination else None)
-    return instance_line(["pool", "refresh"], selector)
+    return instance_line(["pool", "refresh"], refresh_selector(destination, selector=selector))
+
+
+def refresh_argv(destination=None, *, selector=None):
+    """Job 0JL: THE argv of that command (`refresh_line`'s), carried as a refusal's exit; None when no selector is
+    known (no placeholder is ever carried)."""
+    from baton_v12 import command_line
+    selector = refresh_selector(destination, selector=selector)
+    return command_line.argv(["pool", "refresh", "--instance", selector]) if selector else None
 
 
 def _overlay_destination(overlay):

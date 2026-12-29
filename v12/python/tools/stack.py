@@ -920,6 +920,28 @@ def start(root, environ=None, *, stream=sys.stdout, ready_seconds=None,
     return code
 
 
+def rederived(destination, selector=None, *, stream):
+    """Job 0JL (owner ruling 2026-12-29, option (c)): THE FIRST START RE-DERIVES, the deploy rule's family. A runtime
+    or model catalog that mints another pool document than the configured (active) generation's (an import onto a
+    newer runtime, an overlay edit: `pool.lags`) is re-derived by this start before its manager composes, through the
+    one guarded facility `pool refresh` runs (`pool.rederive_guarded`, LAGGING): recorded, one line printed; at the
+    derived generation nothing is written, and any other mismatch is left to the composition's refusal. One that
+    cannot be re-derived refuses before anything starts, its exit the runnable `pool refresh` on this instance
+    (SELECTOR as typed, else the instance's own), named before the cause so no length cuts it."""
+    from baton_v12 import exits
+    from baton_v12.job_manager import model_catalog
+    from tools import pool
+    try:
+        pool.rederive_guarded(str(destination), stream=stream, activates="this start activates it", lagging=True)
+    except pool.PoolRefusal as refusal:
+        fix = model_catalog.refresh_argv(destination, selector=selector)
+        raise exits.attach(StackRefusal(
+            "the configured pool generation could not be re-derived for this runtime and model catalog, so nothing "
+            "was started. Correct the cause below, then re-derive it and start again: " + command_errors.named(fix)
+            + ". The cause: " + str(refusal)), [exits.exit("1. Re-derive", fix, "re-derive the configured pool generation "
+                                                      "once corrected, then start again")]) from refusal
+
+
 def _start_admitted(root, settings, environ, *, stream, ready_seconds, sleep,
                     monotonic, selector=None, after=None):
     if (Path(settings[CONFIG_ENV]).parent / "runtime-upgrade.json").exists():
@@ -979,6 +1001,8 @@ def _start_admitted(root, settings, environ, *, stream, ready_seconds, sleep,
         if held[name] == GONE:
             clear_record(root, name)
 
+    if held[MANAGER] != LIVE:
+        rederived(Path(settings[CONFIG_ENV]).parent, selector, stream=stream)
     mark = _snapshot_mark(root)
     started = []
     try:
@@ -1039,14 +1063,16 @@ def _first_start_settled(root, settings, started, *, stream, ready_seconds, slee
     beside the deployment), wait -- the lifecycle lock released -- for the manager this start ran to end its first-start
     settlement (`FIRST_START_SETTLED`), then print each line of that pass (`first_start`): one per attempt settled,
     or not settled with its exits. Past READY_SECONDS it says the pass continues, with the status that shows each
-    attempt still held and its exits."""
+    attempt still held and its exits. 0JR: with nothing carried it waits for nothing and prints the lines its
+    composition printed before the acknowledgement (a verifier layout re-delivered for this runtime)."""
     from tools import runtime_upgrade
     journals = runtime_upgrade.carried_journals(Path(settings[CONFIG_ENV]).parent)
     managers = [record for record in started if record["name"] == MANAGER]
-    if not managers or not any(one.is_file() and one.stat().st_size for one in journals):
+    if not managers:
         return
+    carried = any(one.is_file() and one.stat().st_size for one in journals)
     deadline = monotonic() + ready_seconds
-    while FIRST_START_SETTLED.encode() not in (_written(managers[0]) or b""):
+    while carried and FIRST_START_SETTLED.encode() not in (_written(managers[0]) or b""):
         if monotonic() >= deadline:
             print("first start: the manager has not finished settling the carried attempts within %gs; it goes on, "
                   "and `%s` shows each one still held with its exits" % (ready_seconds, _lifecycle("status", root)),
@@ -3064,7 +3090,7 @@ def main(argv=None, *, stream=sys.stdout, environ=None, prog="stack", dispatched
             return tui(root, interval=taken.interval, environ=environ, retired=instances.team_notice(document) if taken.instance else None, **({"max_snapshot_bytes": taken.max_snapshot_bytes} if taken.max_snapshot_bytes != job_viewer.MAX_SNAPSHOT_BYTES else {}), **dict({"project": taken.project} if taken.project else {}, **({"archive": taken.archive} if taken.archive != "visible" else {})))
         return publish(root, environ=environ)
     except StackRefusal as refusal:
-        command_errors.diagnostic("refused: " + str(refusal), file=stream)
+        _refused_with_exits(refusal, stream)       # Job 0JL: a refusal's carried exits are printed, never dropped
         return 2
 
 

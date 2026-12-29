@@ -1663,6 +1663,47 @@ def schema_10_store(path, authority_uuid):
     return authority_uuid[:8] + "-W7"
 
 
+class AnEarlierUpgradeRecordAfterTheInstanceMoved(unittest.TestCase):
+    """Job 0HC (0EIS6 review C-d; DB-9 item 7): an upgrade record an earlier build wrote holds each configuration's
+    identity as that build computed it -- over the document with its places absolute under its destination. Once the
+    instance was converted (its documents relative, its stores marked) and imported at ANOTHER directory, the one
+    comparison (`worker_image_upgrade.identities`) still finds it: the completed upgrade is verified, the configuration
+    after it, and a changed one, is not."""
+
+    def test_a_completed_earlier_upgrade_is_verified_at_the_new_directory(self):
+        import sqlite3
+        from tests.authority.test_run_selection import moved_earlier_instance
+        from tools import adapter_policy_upgrade, worker_image_upgrade
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        old, new = os.path.join(temp.name, "one", "instance"), os.path.join(temp.name, "two", "elsewhere")
+        os.makedirs(os.path.join(old, "db"))
+        with contextlib.closing(sqlite3.connect(os.path.join(old, "db", "jobs.sqlite3"))) as db:
+            db.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+        earlier = [{"schema": "fixture-inputs", "job_store": old + "/db/jobs.sqlite3", "workers": []},
+                   {"schema": "fixture-deployment", "authority_store": old + "/db/authority.sqlite3", "workers": []}]
+        names = ("install-inputs.json", "deployment.json")
+        # As the earlier build wrote them: absolute documents, identities over them.
+        wanted = {"source": "/v12", "workers": []}
+        row = {"to": {"runtime": {"digest": "sha256:" + "d" * 64}},
+               "workers": {"request": wanted, "after": [worker_image_upgrade.file_identity(one) for one in earlier]}}
+        Path(old, runtime_upgrade.HISTORY).write_text(json.dumps(row) + "\n")
+        moved_earlier_instance(old, new)
+        for name, one in zip(names, earlier):          # the converter's step: the documents' places made relative
+            Path(new, name).write_text(json.dumps(instance_paths.stored(one, old)))
+        document = {"destination": new, "deployment": os.path.join(new, "deployment.json")}
+        self.assertEqual(json.loads(Path(new, "deployment.json").read_text())["authority_store"], "db/authority.sqlite3")
+        adapter_policy_upgrade.verify_completed(document, wanted, row["to"]["runtime"]["digest"])
+        for place, one in zip(names, earlier):
+            self.assertEqual(worker_image_upgrade.identities(Path(new, place), instance_paths.loaded(
+                instance_paths.stored(one, old), new)), (worker_image_upgrade.stored_identity(Path(new, place), one),
+                                                         worker_image_upgrade.file_identity(one)))
+        # A configuration changed since: no completed upgrade matches it.
+        Path(new, "deployment.json").write_text(json.dumps(dict(instance_paths.stored(earlier[1], old), workers=[{}])))
+        with self.assertRaises(adapter_policy_upgrade.UpgradeRefusal):
+            adapter_policy_upgrade.verify_completed(document, wanted, row["to"]["runtime"]["digest"])
+
+
 class AWorkerWithNoRoleIsUpgradedInPlace(unittest.TestCase):
     """084B1c: `pool upgrade-image` and the adapter-policy probe take a worker naming no role and no model: its
     replacement keeps its adapter's own variant (`provider_policy.adapter_options`, never the role), and its stage

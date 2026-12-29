@@ -291,7 +291,7 @@ def _read(path):
                 f"document ({type(failure).__name__})")
 
 
-def layout_delivery(given, group, *, idle_proof=None):
+def layout_delivery(given, group, *, idle_proof=None, existing_only=False):
     """The trusted verifier-layout selection this deployment delivers, or None.
 
     W325695. `None` IS THE EXPLICITLY LEGACY ANSWER and is what a `/4` or `/5`
@@ -322,7 +322,7 @@ def layout_delivery(given, group, *, idle_proof=None):
         from tools import pool_policy
         coexisting = list(pool_policy.selection(given)["supported"])
     return source_boundary.materialize_verifier_layout(
-        given["launch_home"], coexisting=coexisting, idle_proof=idle_proof,
+        given["launch_home"], coexisting=coexisting, idle_proof=idle_proof, existing_only=existing_only,
         document=source_boundary.compose_verifier_layout(
             marker=marker, identity=workspaces.identity_for(group),
             image_digest=given["image_digest"],
@@ -4997,8 +4997,21 @@ class _SingleWorker:
             current, held = attempt_runtime_of(self.control, attempt_id), token()
             if found or current["cleanup"] not in ("retained", "complete") or (held and not held["returned"]):
                 return answer("pending", "its held-unable retirement settles its custody (03U)", deferred=True)
-            # 0JJ (Drift 01D): the retirement removed its runtime and settled its custody; the fence's gate is
-            # carried as for any cancelled attempt (`_carried_gate`), never left holding the Run.
+            from baton_v12.job_manager import ending
+            registered = ending.ending_of(self.stage.deployment.jobs, stage["stage_id"], stage["episode"])
+            if registered is not None and registered["settlement"] is None:
+                # 0JJ r5: ITS ENDING IS STILL OWED, and carries the gate its own fence installed (03U's conclude:
+                # `retire_held_unable`, then its own discharge); carried here too, the conclude would find it gone.
+                # r7: the serving manager asks again at its next tick because the ending is owed (`ending_owed`),
+                # whether or not its gate is still visible (a discharge the Authority committed whose local receipt
+                # was lost); the gate is named only while it still holds.
+                fixed = current["assignment"]
+                holding = fixed is not None and intake._holds_quiescence_gate(self.port.project_work(fixed["work_ref"]["work_id"]), fixed)
+                return answer("pending", "its held-unable ending concludes first (03U)", ending_owed=True,
+                              **({"gate": intake._quiescence_gate_token(fixed)} if holding else {}))
+            # 0JJ (Drift 01D): the retirement removed its runtime and settled its custody and its ending concluded
+            # (an owner-settled custody's ending discharges nothing); the fence's gate is carried as for any
+            # cancelled attempt (`_carried_gate`), never left holding the Run.
             return self._carried_gate(attempt_id, current, answer, [], reason=reason, keep_gate=keep_gate)
         try:
             found = listed()
@@ -6798,6 +6811,8 @@ def worker_preflight(given, control_store, *, credential_provider=None,
     # a root manager or an unconfigured group before admission. That is a
     # structural configuration check and it reaches no engine.
     credentials.CredentialHome(given["credential_home"])
+    delivered = serving_layouts(given, group, lambda: layout_idle_proof(
+        given, control_store, engine_run=effective_engine_run(engine_run)))
     # Construct the adapter's static half now.  No runtime or assignment root
     # exists yet, so two distinct absent placeholders are used only to force
     # the engine, identity, network and workspace-group checks before admission.
@@ -6817,35 +6832,81 @@ def worker_preflight(given, control_store, *, credential_provider=None,
         # structural half, so a `/6` configuration whose marker names another
         # topology -- or whose resolved identity disagrees with the document
         # -- is refused BEFORE admission rather than at the first start.
-        layout_delivery=layout_delivery(given, group, idle_proof=lambda: layout_idle_proof(given, control_store)),
+        layout_delivery=delivered,
         network=given["network"], interactive=True)
     return provider
 
 
-def layout_idle_proof(given, control_store):
+def serving_layouts(given, group, prove):
+    """Job 0JR: the serving start's verifier-layout deliveries for one worker (`layout_delivery`), its idle proof
+    PROVE (`layout_idle_proof`): its own policy's, then (review r2 item 10) each other supported policy's document
+    already delivered (EXISTING_ONLY: one not yet delivered is left to its first stage), every replacement said once
+    (`_said_redelivery`). Answers its own policy's delivery, or None."""
+    proofs = []
+
+    def asked():
+        proofs.append(prove())
+        return proofs[-1]
+    delivered = layout_delivery(given, group, idle_proof=asked)
+    _said_redelivery(given, delivered, proofs)
+    if delivered is not None and "execution_policy_selection" in given:
+        from tools import pool_policy
+        for policy in pool_policy.selection(given)["supported"]:
+            if policy != given["policy_digest"]:
+                proofs.clear()
+                other = pool_policy.for_policy(given, policy)
+                _said_redelivery(other, layout_delivery(other, group, idle_proof=asked, existing_only=True), proofs)
+    return delivered
+
+
+def _said_redelivery(given, delivered, proofs):
+    """0JR: the one line saying DELIVERED replaced another selection -- its idle proof (PROOFS, what
+    `materialize_verifier_layout` asked) answered a dict, so the delivered documents were retired and this one
+    written -- on stderr with the `stack.FIRST_START` prefix, so `instance start` repeats it."""
+    if delivered is None or not proofs or type(proofs[-1]) is not dict:
+        return
+    import sys
+    from tools import stack
+    print(stack.FIRST_START + "verifier layout of " + str(given.get("participant")) + " re-delivered for this runtime: "
+          + digest_of_bytes(source_boundary.layout_bytes(delivered.document))[:19] + " ("
+          + str(proofs[-1]["basis"]) + "); the earlier selection is kept in " + delivered.root + ".retired",
+          file=sys.stderr, flush=True)
+
+
+def layout_idle_proof(given, control_store, *, engine_run=None):
     """Work 03E: proof that no runtime may hold this worker's delivered layout.
 
-    Asked only by the serving preflight, AFTER `hold_manager_instance`: no
-    other manager serves this instance, so an attempt `attempts.execution_inert`
-    settles cannot start or resume. A provider worker has its own launch home,
-    so its own attempts (and any not yet bound to a participant) are asked; a
-    shared launch home asks every attempt. Answers the proof as a dict, or the
-    evidence that blocks it as a sentence.
+    Asked only by the serving preflight, AFTER `hold_manager_instance`: no other manager serves this instance, so
+    nothing starts while it is asked. Answers the proof as a dict, or the evidence that blocks it as a sentence
+    beginning with its plain action.
+
+    Job 0JR (copilot ruling 2026-12-29, the deploy rule's family): THE PROOF IS PER DOCUMENT AND DOCKER'S. A launch
+    home can be shared by workers of several participants, so no participant's own records prove anything about it:
+    the document is replaced only when Docker (`force_stop.bound_under`, through ENGINE_RUN) shows no running or
+    unsettled container of this instance, of any worker, binding this verifier-layout storage. An imported
+    instance's attempts whose containers Docker does not have, has exited, or has bound elsewhere (another
+    installation's place) hold none of these bytes.
     """
-    from baton_v12.worker_manager import attempts
     from datetime import datetime, timezone
-    scope = given.get("participant") if given.get("schema") == PROVIDER_CONFIG_SCHEMA else None
-    try:
-        blockers = attempts.execution_blockers(control_store, participant=scope)
-    except Exception as failure:                             # noqa: BLE001
-        return f"the attempts could not be read ({type(failure).__name__}), so nothing is proven idle"
-    if blockers:
-        shown = ", ".join(f"{one['attempt_id']} ({one['execution_runtime']})" for one in blockers[:5])
-        return (f"{len(blockers)} attempt(s) are not proven inert: {shown}"
-                + (" and more" if len(blockers) > 5 else ""))
+    from tools import command_errors, force_stop, instance, worker_image_upgrade
+    root = os.path.dirname(worker_image_upgrade._layout_place(given))
+    answer = force_stop.bound_under(engine_run or effective_engine_run(), given["authority_uuid"], root)
+    if type(answer) is str:
+        return answer
+    bound, unknown = answer
+    if bound or unknown:
+        # The action first, then a bounded account (review r2: no inventory length cuts the action).
+        anchor = workspaces._instance_anchor(control_store)
+        from baton_v12.command_line import fresh_request_id
+        stop = command_errors.named(force_stop.argv(instance.layout(anchor), "re-deliver the verifier layout",
+                                                    fresh_request_id())) if anchor else "`instance stop --force`"
+        held = [f"container {one} running bound to {root}" for one in bound] + [f"container {one}" for one in unknown]
+        return (f"let what Docker shows holding it end, or force-stop the instance with {stop} (it removes every "
+                f"container of this instance and records each running attempt interrupted), then start again: "
+                + "; ".join(held[:3]) + (f" and {len(held) - 3} more" if len(held) > 3 else ""))
     return {"actor": "worker-manager preflight for " + str(given.get("participant")),
-            "basis": "no attempt " + ("of " + str(scope) + " " if scope else "")
-                     + "is live, uncertain or able to start, under the manager instance lock",
+            "basis": f"Docker shows no running container of this instance, of any worker, bound to {root}, under the "
+                     f"manager instance lock",
             "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")}
 
 

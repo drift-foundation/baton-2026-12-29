@@ -43,6 +43,16 @@ def stored_identity(place, document):
     return file_identity(instance_paths.at(place, document))
 
 
+def identities(place, document):
+    """Every identity a record may hold for the configuration DOCUMENT of PLACE (Job 0HC, DB-9 item 7: a record an
+    earlier build wrote is never rewritten): this build's (`stored_identity`), and the one an earlier build recorded
+    -- `file_identity` of it as that build wrote it, each classified place inside the instance absolute under the
+    destination it wrote the instance at (`instance_paths.earlier`), wherever the instance now serves."""
+    written = instance_paths.at(place, document)
+    earlier = instance_paths.earlier(os.path.dirname(os.path.abspath(place)))["root"]
+    return file_identity(written), file_identity(instance_paths.loaded(written, earlier))
+
+
 def arguments(verbs):
     parser = verbs.add_parser("upgrade-image", help="replace one stopped instance worker's image for future admissions")
     for flag in ("instance", "worker-id", "from-image", "image", "cli-build", "source"):
@@ -72,8 +82,7 @@ def replacement(worker, image, build):
     binding = deployment.get("provider_contract")
     if not switchable(worker):
         raise pool.PoolRefusal("upgrade-image selects a provider worker that serves template stages")
-    selection = provider_policy.selection(dict(binding["selection"], cli_build=build))
-    adapter = provider_policy.adapter(selection, network=deployment["network"], **provider_policy.adapter_options(binding["adapter"]))
+    selection, adapter = composed_adapter(deployment, build)
     profile = dict(binding["runtime_profile"], image_reference=image, image_digest=image, cli_build=build)
     # Certification keys include the name. A new digest must never reuse the old certification key.
     profile = next_run_bindings.content_named(profile, selection["provider"])
@@ -84,6 +93,30 @@ def replacement(worker, image, build):
     return dict(image_digest=image, profile_name=profile["name"], profile_digest=digest(profile),
                 adapter_digest=digest(adapter), input_manifest=manifest,
                 provider_contract=dict(selection=selection, adapter=adapter, runtime_profile=profile))
+
+
+def composed_adapter(deployment, build):
+    """(selection, adapter) of the provider worker DEPLOYMENT at CLI BUILD as this build composes them: its stored
+    selection and adapter options (the adapter's own variant). THE one composition `replacement` and `recomposed` use."""
+    binding = deployment["provider_contract"]
+    selection = provider_policy.selection(dict(binding["selection"], cli_build=build))
+    return selection, provider_policy.adapter(selection, network=deployment["network"],
+                                              **provider_policy.adapter_options(binding["adapter"]))
+
+
+def recomposed(document):
+    """DOCUMENT (a deployment or its install inputs) with each provider worker's adapter composed by this build at the
+    worker's own CLI build (`composed_adapter`, as deploy re-composes a worker it keeps at its image) and its digest;
+    its image, runtime profile and input manifest are unchanged, so the pool it configures is the same. An adapter an
+    earlier build realized (its worker instructions, say) becomes this build's. The converter's step applies it (owner
+    ruling 2026-12-28, Job 0HC); DOCUMENT itself is unchanged."""
+    after = deepcopy(document)
+    for worker in installed_worker.provider_workers(after) if "workers" in after else ():
+        held = worker["deployment"]
+        selection, adapter = composed_adapter(held, held["provider_contract"]["selection"]["cli_build"])
+        held["provider_contract"] = dict(held["provider_contract"], selection=selection, adapter=adapter)
+        held["adapter_digest"] = digest(adapter)
+    return after
 
 
 def qualify(worker, source, build):
@@ -632,12 +665,13 @@ def upgrade(args, stream):
                           profiles=switched_profiles(deployment, new_deployment, [args.worker_id], stage_execution._now()))
             intent["content_digest"] = file_identity(intent)
             instance.publish(pending, intent)
+        # An intent an earlier build recorded holds its documents and identities as that build wrote them (`identities`).
         for path, current, original, new in zip(places, (inputs, deployment), intent["before"], intent["after"], strict=True):
-            if instance_paths.at(path, current) != new and stored_identity(path, current) != original:
+            if instance_paths.at(path, current) != instance_paths.at(path, new) and original not in identities(path, current):
                 raise pool.PoolRefusal(f"{path.name} changed during this upgrade; retained the intent")
         for path, current, new in zip(places, (inputs, deployment), intent["after"], strict=True):
-            if instance_paths.at(path, current) != new:
-                instance.publish(path, new)
+            if instance_paths.at(path, current) != instance_paths.at(path, new):
+                instance.publish(path, instance_paths.at(path, new))
         # The manager adopts a delivered verifier layout only if it is byte-identical to the one it composes, and
         # that document names the image, profile and adapter. Retire the old image's document, after the
         # configuration names the new image and before the receipt, so the next start delivers the new one.

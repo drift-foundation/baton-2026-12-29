@@ -16,8 +16,15 @@ destination made relative; a place outside it (an owner's repository, a containe
 document that names none is passed byte for byte. A record an earlier build wrote -- signed, digested, receipted or
 replayable -- is never rewritten (DB-9 item 7): each store gets only a marker beside its records (`earlier_marker`,
 `instance_paths.EARLIER_KEY` in its `meta`): the destination the dump declares, at which an earlier build wrote them.
-Such an instance serves at that destination only (its readers read those records against the directory serving them,
-`instance_paths.earlier`); `tools.instance_import` refuses to move it until Job 0HC.
+Its readers read those records against the directory serving them through that one side mapping
+(`instance_paths.earlier`, Job 0HC), wherever it is imported.
+
+Job 0HC (owner ruling 2026-12-28; the registry pin was renewed for it before any release carried this step): a
+provider worker's adapter is the realization of the build that composed it (its worker instructions, among others),
+so `deployment.json` and `install-inputs.json` also get each provider worker's adapter composed by this build at its
+own CLI build by deploy's one composition (`worker_image_upgrade.recomposed`; its image, runtime profile and input
+manifest unchanged, so its pool is the same): an unmodified team copy of 12.14.13 converts, and its plain `status`
+answers, with no further step.
 """
 
 ID = "0GB-control-21"
@@ -200,22 +207,50 @@ def _stamped(stamp):
     return stamp_receipt
 
 
-def relative_places(data, version, identity):
-    """The document DATA with its classified places inside the dump's declared destination relative to it
-    (`instance_paths.stored`); DATA itself when none is, or when the dump declares no absolute destination."""
-    import json
+def _places(document, identity):
+    """DOCUMENT with its classified places inside the dump's declared destination relative to it
+    (`instance_paths.stored`); DOCUMENT itself when the dump declares no absolute destination."""
     import os
     from baton_v12 import instance_paths
     destination = identity.get("destination") if type(identity) is dict else None
     if type(destination) is not str or not os.path.isabs(destination):
-        return data, version
-    document = json.loads(data)
-    written = instance_paths.stored(document, destination)
-    if written == document:
-        return data, version
-    return (json.dumps(written, indent=2, sort_keys=True) + "\n").encode("utf-8"), version
+        return document
+    return instance_paths.stored(document, destination)
+
+
+def _adapters(document, identity):
+    """DOCUMENT with each provider worker's adapter as this build composes it at the worker's own CLI build
+    (`worker_image_upgrade.recomposed`); a document it cannot compose is refused, naming why."""
+    from baton_v12 import provider_policy
+    from tools import worker_image_upgrade
+    from tools.instance_convert import ConvertRefusal
+    try:
+        return worker_image_upgrade.recomposed(document)
+    except (provider_policy.PolicyRefusal, KeyError, TypeError) as refusal:
+        raise ConvertRefusal("its provider adapters cannot be composed by this build: " + str(refusal)) from None
+
+
+def _one_pass(*transforms):
+    """THE one rewrite of a JSON document part: decoded once, given to each of TRANSFORMS (document, identity) ->
+    document in turn, serialized once -- and DATA itself, byte for byte, when together they change nothing."""
+    def rewrite(data, version, identity):
+        import json
+        document = json.loads(data)
+        written = document
+        for transform in transforms:
+            written = transform(written, identity)
+        if written == document:
+            return data, version
+        return (json.dumps(written, indent=2, sort_keys=True) + "\n").encode("utf-8"), version
+    return rewrite
+
+
+# The place documents: their places relative (`_places`); the worker configuration's provider adapters this build's
+# too (`_adapters`), in the same pass.
+relative_places = _one_pass(_places)
+configuration = _one_pass(_places, _adapters)
 
 
 STORES = {CONTROL: control_21, "db/jobs.sqlite3": earlier_marker, "db/authority.sqlite3": earlier_marker}
-DOCUMENTS = dict({name: _stamped(stamp) for name, stamp in STAMPED.items()},
-                 **{name: relative_places for name in ("deployment.json", "install-inputs.json", "bootstrap.json")})
+DOCUMENTS = dict({name: _stamped(stamp) for name, stamp in STAMPED.items()}, **{"bootstrap.json": relative_places},
+                 **{name: configuration for name in ("deployment.json", "install-inputs.json")})

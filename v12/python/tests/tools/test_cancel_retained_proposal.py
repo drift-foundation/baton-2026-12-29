@@ -1129,13 +1129,16 @@ class ProviderSignalConclusion(unittest.TestCase):
         self.assertEqual(_installed(case, "instance", "resume-execution", "--request-id", "resume", "--epoch", "1")[0], 0)
         return found
 
-    def started(self, case, held, configuration, engine_run=None):
+    def started(self, case, held, configuration, engine_run=None, compose=None):
         """`instance start` (`stack.start`, the real lifecycle lock and readiness gate) of HELD, answering its output.
         SIMULATED: the manager process -- a sleeping process stands for it, and a thread does what `job_manager
         serve` does after composing: acknowledge, then its first-start passes over its own store handles, into its
         log -- with ENGINE_RUN (the composition's engine runner) the interrupted attempts' (`force_stop.first_start`)
         and each pool worker's image (`job_manager._ImageRecheck.first`), then the carried settlements
-        (`runtime_upgrade.first_start`); the publisher's snapshot. The lock, the settlement and `start` are real. Its processes are then gone, so the next call is a restart."""
+        (`runtime_upgrade.first_start`); the publisher's snapshot. The lock, the settlement and `start` are real. Its processes are then gone, so the next call is a restart.
+        COMPOSE(store, control): the manager's composition, run as `job_manager serve` runs its factory -- over its own
+        store handles BEFORE its acknowledgement (Job 0JL), so a composition that refuses is a start that never
+        acknowledges."""
         import datetime
         import io
         import threading
@@ -1150,11 +1153,16 @@ class ProviderSignalConclusion(unittest.TestCase):
 
         def manager(log, named):
             with open(log, "a") as writing:
-                writing.write(stack.SERVING_ACKNOWLEDGEMENT + repr(named) + "\n")
-                writing.flush()
+                if compose is None:
+                    writing.write(stack.SERVING_ACKNOWLEDGEMENT + repr(named) + "\n")
+                    writing.flush()
                 with JobStore.open(held["job_store"], authority_uuid=held["authority_uuid"], incarnation="serving",
                                    clock=lambda: fixtures.NOW) as store, \
                         ControlStore.open(held["control_store"], incarnation="serving", clock=lambda: fixtures.NOW) as control:
+                    if compose is not None:
+                        compose(store, control)
+                        writing.write(stack.SERVING_ACKNOWLEDGEMENT + repr(named) + "\n")
+                        writing.flush()
                     if engine_run is not None:
                         from tools import force_stop
                         force_stop.first_start(control, run=engine_run, stream=writing, places=instance.layout(

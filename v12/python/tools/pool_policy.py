@@ -114,6 +114,8 @@ def transition(args):
     from baton_v12.worker_manager import boundaries
     boundaries.identity(args.operation, "policy transition operation")
     identity, stored = worker_image_upgrade.file_identity, worker_image_upgrade.stored_identity
+    # An intent or receipt an earlier build recorded holds its documents and identities as that build wrote them.
+    held = worker_image_upgrade.identities
     selector = instance.read(args.instance)
     instance.verify(selector)
     actor = _owner_actor(selector, args.instance)
@@ -132,8 +134,9 @@ def transition(args):
                 raise pool.PoolRefusal('policy operation already names different operands')
             if pending.exists():
                 retained = instance_paths.at(pending, pool.read_configuration(pending))
-                if (retained['selection'] != selected or result['after'] != [identity(one) for one in retained['after']]
-                        or result['after'] != [stored(path, pool.read_configuration(path)) for path in places]):
+                if (retained['selection'] != selected or len(result['after']) != len(places) or not all(
+                        one in held(path, after) and one in held(path, pool.read_configuration(path))
+                        for one, path, after in zip(result['after'], places, retained['after'], strict=True))):
                     raise pool.PoolRefusal('committed policy transition conflicts with pending publication')
                 pending.unlink()
             return result
@@ -145,7 +148,7 @@ def transition(args):
             raise pool.PoolRefusal('policy transition identifies different stores')
         if pending.exists():
             intent = instance_paths.at(pending, pool.read_configuration(pending))
-            if intent['selection'] != selected or intent['digest'] != identity({k: v for k, v in intent.items() if k != 'digest'}):
+            if intent['selection'] != selected or intent['digest'] not in held(pending, {k: v for k, v in intent.items() if k != 'digest'}):
                 raise pool.PoolRefusal('retry the exact pending policy transition; intent mismatch')
         else:
             if stored(places[1], document) != args.expected_configuration:
@@ -155,7 +158,7 @@ def transition(args):
             intent['digest'] = identity(intent)
             instance.publish(pending, intent)
         for path, current, original, new in zip(places, (inputs, document), intent['before'], intent['after'], strict=True):
-            if instance_paths.at(path, current) != new and stored(path, current) != original:
+            if instance_paths.at(path, current) != new and original not in held(path, current):
                 raise pool.PoolRefusal('configuration drift during pending policy transition: ' + str(path))
         for path, current, new in zip(places, (inputs, document), intent['after'], strict=True):
             if instance_paths.at(path, current) != new:

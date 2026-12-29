@@ -453,14 +453,10 @@ def _configuration(given):
 
 
 def _canonical(document):
-    """One document as the exact text a reader will parse.
-
-    `json.dumps` writes `true` for a bool and `1` for an integer, so two values
-    Python's `==` cannot separate are two different documents here -- which is
-    what the comparison above needs and what dict equality could not give it.
-    """
-    return json.dumps(document, sort_keys=True, separators=(",", ":"),
-                      ensure_ascii=False, allow_nan=False)
+    """One document as the exact text a reader will parse (`contracts.exact_json`):
+    two values Python's `==` cannot separate (`true`, `1`) are two documents here."""
+    from ..contracts.canonical import exact_json
+    return exact_json(document)
 
 
 def _digest(document):

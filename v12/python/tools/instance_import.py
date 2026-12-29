@@ -9,8 +9,9 @@ the owner (0600; a tree's members keep their archived modes). In this order:
 1. THE dump check (`tools.dump_check.check`, exactly as `instance check-dump` validates, against this release's
    acceptance table): any violation refuses.
 2. The destination given, else the dump's own (Q5 (c), rule B: every place an instance this release created stores
-   inside itself is named relative to it, so it imports anywhere; one holding records an earlier release wrote,
-   `absolute_places`, imports at its own destination only until Job 0HC), which must be free; and its team name must
+   inside itself is named relative to it, so it imports anywhere, and so does one the converter made from an earlier
+   release's dump, whose records are read through its side mapping, Job 0HC; one naming its own destination absolutely
+   elsewhere, `absolute_places`, imports there only), which must be free; and its team name must
    be free to name it (`_team_name_free`).
 3. The installer's own steps (`bootstrap.admit`: custody and the runtime's admission; `bootstrap.install_runtime`;
    `bootstrap.deployed_justfile`), then every part. A part from beside `D` is written at its recorded place when
@@ -19,7 +20,10 @@ the owner (0600; a tree's members keep their archived modes). In this order:
    identity (`instance.IDENTITY_PART`), STAGED outside `D` and not published yet.
 4. THE ROUND TRIP, the final check and nothing looser: the new destination is exported (`instance_export.export`,
    reading the staged selector) and its artifacts (the manifest's `versions`, `parts` and `digest`) must equal the
-   input's byte for byte; any difference refuses, naming each part and member.
+   input's byte for byte; any difference refuses, naming each part and member. A part the import left to the new
+   runtime (`runtime_own`, the one rule the writing above skips by) is compared only for a dump of the same runtime
+   (Job 0JL): for one of an instance installed with another runtime (the dump's `identity` `runtime` digest), the
+   dump holds the old runtime's record and the export the new one's, or none.
 5. Only then: the attempts that hold only records (`runtime_upgrade.records_only_attempts`, read from the stores
    alone) are journalled for the new runtime's first start (`runtime_upgrade.IMPORT_JOURNAL`, which describes this
    installation and is never exported; `settle_carried`, the deploy's one pass, settles them), the instance's import
@@ -32,6 +36,7 @@ staged selector and the round trip's export) is removed, and anything that could
 removal command. Every refusal carries the team's two exits (`instance_convert.team_exits`) after its own. Import
 never refuses because of Baton state; credentials never travel (Q1); nothing is started.
 """
+import functools
 import io
 import itertools
 import json
@@ -180,20 +185,45 @@ def host_own(dump):
     return {instance_export.BESIDE + name for name in mail_command.CARRIED} - set(dump.parts)
 
 
-def _round_trip(dump, selector, staged, scratch):
+def place_of(destination, name, part):
+    """Where the import at DESTINATION writes the dump part NAME (its record PART): one beside `D` where it was beside
+    it (its source), any other at its name under `D`."""
+    from tools import instance_export
+    if name.startswith(instance_export.BESIDE):
+        return os.path.abspath(instance_paths.joined(destination, part["source"]))
+    return os.path.abspath(os.path.join(destination, name))
+
+
+def runtime_own(destination, runtime, name, part):
+    """THE ONE RULE of what the import at DESTINATION leaves to its new runtime at RUNTIME (Job 0JL): a part whose
+    place lies inside the runtime (its worker-images record, `instance_export._beside`) is the runtime's own record.
+    The import never writes it, and its round trip compares it only for a dump of the same runtime (`_round_trip`)."""
+    return instance_paths.inside(runtime, place_of(destination, name, part))
+
+
+def _round_trip(dump, selector, staged, scratch, left):
     """Export the imported instance (its selector SELECTOR, unpublished: read from STAGED) into SCRATCH and compare
-    its artifacts with the dump's; a difference refuses."""
+    its artifacts with the dump's; a difference refuses. LEFT(name, part): whether the import left that part to the
+    new runtime (`runtime_own`); for a dump of an instance installed with another runtime than the one imported to
+    (the manifests' `identity` `runtime` digests, `instance_export.identity_of`; a dump naming none is not known to be
+    of this one), such a part is the old runtime's record in the dump and the new one's in the export (or absent from
+    either), so neither is compared; a dump of the same runtime compares whole. Answers the names not compared."""
     from tools import dump_check, instance_export
     try:
         manifest = instance_export.export(selector, os.path.join(scratch, "dump"), stream=io.StringIO(), staged=staged,
                                           omit=host_own(dump))
     except instance_export.ExportRefusal as refusal:
         raise ImportRefusal("the imported instance could not be exported for the round trip (" + str(refusal) + ").")
-    found = differences(dump.manifest, manifest)
-    if found or manifest["digest"] != dump.manifest["digest"]:
+    same = dump.identity.get("runtime") is not None and dump.identity.get("runtime") == manifest["identity"]["runtime"]
+    before, after = ({**held, "parts": [one for one in held["parts"] if same or not left(one["name"], one)]}
+                     for held in (dump.manifest, manifest))
+    found = differences(before, after)
+    if found or instance_dump.parts_digest(after["parts"]) != instance_dump.parts_digest(before["parts"]):
         raise ImportRefusal("the round trip differs: the imported instance does not export as the dump (" + "; ".join(
             "part " + name + ": " + dump_check.ROUND_TRIP + " (" + ", ".join(members) + ")" for name, members in found)
             + "). The importer changes nothing, so this is a defect of this release.")
+    return sorted({one["name"] for held in (dump.manifest, manifest) for one in held["parts"]}
+                  - {one["name"] for one in before["parts"]})
 
 
 # -- the import ----------------------------------------------------------------------------------------------------
@@ -219,10 +249,9 @@ def import_dump(source, *, stream, destination=None, distro=None):
         named = absolute_places(dump, origin)
         if named:
             at_origin = again_argv(source, distro)
-            raise _refusal("the dump's instance holds records a release before instance-relative places wrote under its "
-                           "destination " + origin + " (" + ", ".join(named[:5]) + (", ..." if len(named) > 5 else "")
-                           + "); such an instance moves to another destination once Job 0HC lands, and until then it "
-                           "imports at " + origin + " only, never at " + own + ".",
+            raise _refusal("the dump names places under its destination " + origin + " absolutely in parts no converter "
+                           "step made relative (" + ", ".join(named[:5]) + (", ..." if len(named) > 5 else "")
+                           + "), so it imports at " + origin + " only, never at " + own + ".",
                            _aside(origin, at_origin) if os.path.lexists(origin) else [exits.exit(
                                "4. Again", at_origin, "import it at its original destination",
                                command_line.fill_of(at_origin))])
@@ -242,12 +271,12 @@ def import_dump(source, *, stream, destination=None, distro=None):
         bootstrap.install_runtime(bootstrap.default_distro(distro), places["distro"], runtime["digest"], made={})
         if instance.has_justfile(instance.channel(document)):
             _write(places["justfile"], made, _document(bootstrap.deployed_justfile(places, identity).encode("utf-8")))
-        runtime_root = places["distro"].rstrip("/") + "/"
+        left = functools.partial(runtime_own, own, places["distro"])
         for name, part in sorted(dump.parts.items()):
             beside = name.startswith(instance_export.BESIDE)
             # A part beside `D` is written where it was beside it; its source inside `D` names a runtime record.
-            place = instance_paths.joined(own, part["source"]) if beside else os.path.join(own, name)
-            if name == instance.IDENTITY_PART or os.path.abspath(place).startswith(runtime_root):
+            place = place_of(own, name, part)
+            if name == instance.IDENTITY_PART or left(name, part):
                 continue                      # the selector's members; a record inside the runtime is the runtime's own
             if beside and os.path.lexists(place):
                 continue                      # this host's own; the round trip compares it
@@ -260,8 +289,12 @@ def import_dump(source, *, stream, destination=None, distro=None):
         made.append(scratch)
         staged = os.path.join(scratch, instance.FILENAME)
         instance.create(staged, document)
-        _round_trip(dump, places["instance"], staged, scratch)
-        print("compared   the round trip exported it again: every artifact equal to the dump's", file=stream)
+        uncompared = _round_trip(dump, places["instance"], staged, scratch, left)
+        print("compared   the round trip exported it again: every artifact equal to the dump's" + (
+            " but " + ", ".join(uncompared) + ", left to the new runtime (a record inside the runtime; " + (
+                "the dump is of an instance installed with another runtime" if dump.identity.get("runtime") is not None
+                else "the dump does not name the runtime its instance was installed with") + ")"
+            if uncompared else ""), file=stream)
         # THE DEPLOY RULE: what holds only records is settled by this runtime's first start (`settle_carried`).
         moved = runtime_upgrade.records_only_attempts(document)
         runtime_upgrade.journal(os.path.join(own, runtime_upgrade.IMPORT_JOURNAL), moved, by=BY)
@@ -293,18 +326,20 @@ def import_dump(source, *, stream, destination=None, distro=None):
 
 
 def absolute_places(dump, origin):
-    """Where the dump holds records a release before instance-relative places wrote under ORIGIN, its own destination
-    (DB-9 item 7): each store part the converter marked (`instance_paths.EARLIER_KEY`), each part whose `source` names a
-    place under ORIGIN absolutely, and each instance document with a classified place (`instance_paths.MEMBERS`) that
-    does. Empty for an instance this release created."""
+    """Where the dump names a place under ORIGIN, its own destination, absolutely in a part the converter did not make
+    relative: each part whose `source` does, and each instance document with a classified place
+    (`instance_paths.MEMBERS`) that does. Empty for an instance this release created or converted: the records an
+    earlier build wrote are read through the converter's side mapping (`instance_paths.EARLIER_KEY`, Job 0HC)
+    wherever the instance is imported. Read against ORIGIN as the dump declares it, never against the installation now
+    lying there (`instance_paths.as_declared`, review r2)."""
     found = sorted(name for name, part in dump.parts.items()
-                   if (part["kind"] == instance_dump.STORE and dump.meta_value(name, instance_paths.EARLIER_KEY))
-                   or (os.path.isabs(part["source"]) and instance_paths.inside(origin, part["source"])))
-    for name in ("deployment.json", "install-inputs.json", "bootstrap.json"):
-        if name in dump.parts:
-            document = json.loads(dump.read_document(name).decode("utf-8"))
-            if instance_paths.stored(document, origin) != document:
-                found.append(name)
+                   if os.path.isabs(part["source"]) and instance_paths.inside(origin, part["source"]))
+    with instance_paths.as_declared(origin):
+        for name in ("deployment.json", "install-inputs.json", "bootstrap.json"):
+            if name in dump.parts:
+                document = json.loads(dump.read_document(name).decode("utf-8"))
+                if instance_paths.stored(document, origin) != document:
+                    found.append(name)
     return found
 
 

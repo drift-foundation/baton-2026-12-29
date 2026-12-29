@@ -2626,3 +2626,54 @@ class TheEndingSurvivesInterruptionAtEveryDirectoryAct(CustodyCase):
             self.assertIsNotNone(custody.adopted_directory_custody(
                 successor, custodian, "attempt-1", which),
                 f"a restarted manager could not adopt its own {which} receipt")
+
+
+class AnEarlierReceiptAfterTheInstanceMoved(unittest.TestCase):
+    """Job 0HC (DB-9 item 7, the side mapping; 0EIS6 review item 10): an earlier build's instance -- its control
+    store at `D/db`, its workspace store at `D/state/workspaces` configured, claimed and signed absolutely, an
+    attempt's normalization journalled under that absolute `workspace_store` -- converted and imported at ANOTHER
+    directory (`test_run_selection.moved_earlier_instance`). There the manager reads its workspace store where it now
+    is, its claim marker names this manager's store, and the historical receipt and an exact retry replay it with no
+    act; a changed custodian still collides. SIMULATED earlier build: the store read with no instance directory."""
+
+    def test_the_historical_normalization_replays_at_the_new_directory(self):
+        from baton_v12 import instance_paths
+        from baton_v12.contracts import canonical_bytes
+        from baton_v12.worker_manager import ControlStore
+        from tests.authority.test_run_selection import moved_earlier_instance
+        temp = tempfile.TemporaryDirectory(prefix="v12-custody-")
+        self.addCleanup(temp.cleanup)
+        root, moved = os.path.join(temp.name, "one", "instance"), os.path.join(temp.name, "two", "elsewhere")
+        os.makedirs(os.path.join(root, "db"))
+        storage = os.path.join(root, "state", "workspaces")
+        os.makedirs(storage)
+
+        def opened(at, incarnation):
+            return ControlStore.open(os.path.join(at, "db", "control.sqlite3"), incarnation=incarnation,
+                                     clock=lambda: "2026-08-29T00:00:00.000Z")
+        Custodian = OneSignedReceiptPerRoot.Custodian
+        store = opened(root, "earlier")
+        with mock.patch.object(instance_paths, "store_instance", lambda database: None):     # the earlier build
+            workspaces.configure_workspace_storage(store, storage)
+            # Its claim marker named the control store absolutely.
+            with open(workspaces._authority_marker(storage), "wb") as marker:
+                marker.write(canonical_bytes({"schema": workspaces.WORKSPACE_AUTHORITY_SCHEMA,
+                                              "control_store": os.path.join(root, "db", "control.sqlite3")}))
+            workspaces.assignment_workspace(input_roots.configured_group(store), storage, "attempt-1")
+            receipt = custody.normalize_directory(store, Custodian(), assignment_id="attempt-1", which="result")
+        signed = store.operation_record(custody._custody_operation_id("attempt-1", "result"))["signature"]
+        self.assertIn(json.dumps(storage), signed)                       # as the earlier build signed it
+        store.close()
+        moved_earlier_instance(root, moved)
+        store = opened(moved, "moved")
+        self.addCleanup(store.close)
+        self.assertEqual(workspaces.configured_workspace_storage(store).place, os.path.join(moved, "state", "workspaces"))
+        self.assertEqual(custody.historical_directory_custody(store, "attempt-1", "result"), receipt)
+        custodian = Custodian()
+        self.assertEqual(custody.normalize_directory(store, custodian, assignment_id="attempt-1", which="result"), receipt)
+        self.assertEqual(custodian.calls, [])
+        self.assertEqual(store.operation_record(custody._custody_operation_id("attempt-1", "result"))["signature"], signed)
+        other = Custodian()
+        other.custodian_image_digest = "sha256:" + "e" * 64
+        with self.assertRaises(ContractRefusal):
+            custody.normalize_directory(store, other, assignment_id="attempt-1", which="result")

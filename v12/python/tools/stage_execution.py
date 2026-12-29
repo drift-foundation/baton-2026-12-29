@@ -11274,16 +11274,37 @@ def _pool_generation(job_store, given, resolved):
         would = active["generation"]
     else:
         would = active["generation"] + 1
+    from baton_v12.job_manager import model_catalog
+    destination = model_catalog.destination_of(given)
+    cause = ""
+    if would != given["pool_generation"] and destination:
+        # Job 0JL (owner ruling 2026-12-29, option (c)): THE FIRST START RE-DERIVES a generation that only lags this
+        # runtime (`pool.lags`), here too, so a manager served directly (`scheduler serve`, no `instance start`) serves
+        # it; through the one guarded facility, which re-reads and records it. Any other mismatch refuses below.
+        from tools import pool as pools
+        if pools.lags(given["pool_generation"], would, None if active is None else active["generation"]):
+            try:
+                if pools.rederive_guarded(destination, stream=sys.stderr, activates="this start activates it",
+                                          lagging=True) == would:
+                    given["pool_generation"] = would
+            except pools.PoolRefusal as refusal:
+                cause = f" (it could not be re-derived here: {refusal})"
     if would != given["pool_generation"]:
-        _refuse(f"activating this deployment's pool would answer generation "
-                f"{would} and the configuration names "
-                f"{given['pool_generation']}; a deployment resuming against a "
-                f"pool that has moved on refuses before it activates one "
-                f"rather than after. If this pool changed because the runtime "
-                f"or the model catalog changed (05C), re-derive the configured "
-                f"generation and start again: `baton-v12-stack pool refresh "
-                f"--instance <instance.json>`", category="refused",
-                code="operation-collision")
+        # Job 0JL: the fix is this instance's runnable `pool refresh` (`model_catalog.refresh_argv`, its own selector),
+        # carried as an exit too.
+        from baton_v12 import command_line, exits
+        fix = model_catalog.refresh_argv(destination)
+        raise exits.refusal("refused", "operation-collision",
+                            f"activating this deployment's pool would answer generation "
+                            f"{would} and the configuration names "
+                            f"{given['pool_generation']}; a deployment resuming against a "
+                            f"pool that has moved on refuses before it activates one "
+                            f"rather than after. If this pool changed because the runtime "
+                            f"or the model catalog changed (05C), re-derive the configured "
+                            f"generation and start again: {command_line.named(fix) if fix else model_catalog.refresh_line(None)}"
+                            f"{cause}",
+                            [exits.exit("1. Re-derive", fix, "re-derive the configured pool generation, then start again")]
+                            if fix else [])
     return pool
 
 

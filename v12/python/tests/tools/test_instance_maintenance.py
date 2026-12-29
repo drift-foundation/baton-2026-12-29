@@ -583,3 +583,19 @@ class ConversionInUpgrade(unittest.TestCase):
         said = self.refused_before_any_effect(self.source / 'baton-v12-stack', "job_store schema %d is a later format than "
                                               "this build's %d" % (schema.SCHEMA_VERSION + 1, schema.SCHEMA_VERSION))
         self.assertNotIn("earlier format", said)
+
+
+class AnUpgradeRecordedBeforeTheInstanceMoved(unittest.TestCase):
+    """Job 0HC (0EIS6 review C-d): the upgrade journal lies in the instance's own directory, so an interrupted upgrade
+    recorded before the instance moved names it by its Authority UUID and is the same upgrade retried at the new
+    destination; another Authority, runtime or image selection is not."""
+
+    def test_the_recorded_destination_is_not_the_instance(self):
+        operands = dict(instance={"destination": "/new/instance", "authority_uuid": "a" * 32},
+                        runtime={"digest": "sha256:" + "1" * 64}, workers=None)
+        moved = dict(operands, instance={"destination": "/old/instance", "authority_uuid": "a" * 32})
+        self.assertTrue(maintenance._same_upgrade(moved, operands))
+        self.assertTrue(maintenance._same_upgrade(operands, operands))
+        for other in (dict(moved, instance={"destination": "/old/instance", "authority_uuid": "b" * 32}),
+                      dict(moved, runtime={"digest": "sha256:" + "2" * 64}), dict(moved, workers={"source": "/v12"})):
+            self.assertFalse(maintenance._same_upgrade(other, operands))

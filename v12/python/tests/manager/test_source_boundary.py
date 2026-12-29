@@ -2502,7 +2502,6 @@ PINNED_COMMAND_TEXT = [
     ('LITERAL', 'tools/stack_command.py', '_identity', '3ff2aa0b68651a64'),
     ('LITERAL', 'tools/stage_execution.py', 'StageComposition.correction_exit_for', 'a02a51305de86143'),
     ('LITERAL', 'tools/stage_execution.py', 'StageComposition.correction_exit_for', 'a02a51305de86143'),
-    ('LITERAL', 'tools/stage_execution.py', '_pool_generation', 'd923e3d4f843036f'),
 ]
 
 

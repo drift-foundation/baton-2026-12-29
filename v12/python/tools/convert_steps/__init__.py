@@ -22,5 +22,5 @@ from tools.convert_steps import control_21
 
 # (step module, sha256 of its source when it was registered), in registration order.
 REGISTRY = (
-    (control_21, "8a9172c9df549c3fb7c6f00019a1c088e2b75cff76910709d440b96b7bd9c26f"),
+    (control_21, "1d7ed4235c4ee833a9881c619f01829a3f5fdd4a35850e57cb3e7afaf54ddca3"),
 )

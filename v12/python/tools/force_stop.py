@@ -46,6 +46,8 @@ ROUNDS = 10
 ENGINE_LOG = "engine.log"
 # Where a container's logs go when no attempt log room is recorded for it (under the instance's logs).
 UNATTRIBUTED = "force-stop"
+# THE engine start every refusal that could not ask Docker offers (`_unreachable`, `bound_under`).
+START_DOCKER = ["sudo", "systemctl", "start", "docker"]
 
 
 class ForceStopRefusal(Exception):
@@ -222,22 +224,61 @@ def _unreachable(answer, retry, removed):
         "Docker cannot be asked which containers this instance has (" + (answer["stderr"].strip()[:400] or "no answer")
         + "); dispatch is fenced (the stack stop's own lines above say what it stopped), "
         + ("nothing was removed yet" if not removed else "removed so far: " + ", ".join(sorted(removed)))),
-        [exits.exit("Start Docker", ["sudo", "systemctl", "start", "docker"], "start the engine"), retry])
+        [exits.exit("Start Docker", START_DOCKER, "start the engine"), retry])
 
 
 def listed(run, authority_uuid, retry, removed=()):
     """The inspected ids of this instance's containers (`oci.state_vector`, its Authority label), or the refusal."""
+    found, answer = _listing(run, authority_uuid)
+    if found is None:
+        raise _unreachable(answer, retry, removed)
+    return found
+
+
+def _listing(run, authority_uuid):
+    """(ids, answer) of `oci.state_vector`'s answer for this instance's Authority label; ids None when Docker could
+    not be asked."""
     from baton_v12.worker_manager import oci
     answer = _engine(run, oci.state_vector(ENGINE, authority_uuid=authority_uuid))
     if answer["status"] != 0:
-        raise _unreachable(answer, retry, removed)
-    return [line.split()[0] for line in answer["stdout"].splitlines() if line.strip()]
+        return None, answer
+    return [line.split()[0] for line in answer["stdout"].splitlines() if line.strip()], answer
+
+
+def bound_under(run, authority_uuid, root):
+    """Job 0JR: Docker's answer to whether any RUNNING container of this instance binds a place at or under ROOT (a
+    worker's verifier-layout storage): (bound, unknown) -- the ids of those that do, and `id: why` of each one whose
+    state or binds Docker does not settle (`identified`; a container Docker reports not running, `quiescent`, holds
+    nothing live) -- or, when Docker cannot be asked, the sentence saying so with its plain action first."""
+    from baton_v12 import instance_paths
+    from tools import command_errors
+    found, answer = _listing(run, authority_uuid)
+    if found is None:
+        return ("start Docker with " + command_errors.named(START_DOCKER) + " and start the instance again: Docker "
+                "cannot be asked which containers this instance has (" + (answer["stderr"].strip()[:200] or "no answer")
+                + ")")
+    bound, unknown = [], []
+    for runtime_id in found:
+        container, why = identified(run, runtime_id, authority_uuid)
+        if container is None:
+            if why:
+                unknown.append(runtime_id + ": " + why[:200])
+        elif container["state"] == "quiescent":
+            continue
+        elif container["mounts"] is None:
+            unknown.append(runtime_id + ": Docker did not report its binds")
+        elif any(instance_paths.inside(root, one["source"]) for one in container["mounts"]):
+            (bound if container["state"] == "running" else unknown).append(
+                runtime_id if container["state"] == "running" else runtime_id + ": " + container["why"])
+    return bound, unknown
 
 
 def identified(run, runtime_id, authority_uuid):
-    """(container, why) of one listed RUNTIME_ID: container is `{"attempt_id", "running"}` only when its inspection
+    """(container, why) of one listed RUNTIME_ID: container is `{"attempt_id", "running", "state", "why", "mounts"}` only when its inspection
     names exactly this id (`oci._named_runtime`) and this instance's Authority label -- the attempt id from its
-    `runtime_attempt_id` label or None, running from its own `State.Running`; (None, None) when Docker says it is gone
+    `runtime_attempt_id` label or None, running, its state and why from its own `State.Running`
+    (`oci._observed_runtime`), its binds as Docker reports them
+    (`oci._observed_mounts`, None when unreadable); (None, None) when Docker says it is gone
     (`_vanished`); (None, why) when it could not be identified, so it is not removed."""
     from baton_v12.worker_manager import oci
     answer = _engine(run, oci.inspect_vector(ENGINE, runtime_id=runtime_id))
@@ -257,8 +298,9 @@ def identified(run, runtime_id, authority_uuid):
     if labels.get(oci.LABEL_PREFIX + "authority_uuid") != authority_uuid:
         return None, "its inspection does not carry this instance's Authority label"
     found = labels.get(oci.LABEL_PREFIX + "runtime_attempt_id")
-    running = (oci._observed_runtime(document) or {}).get("state") == "running"
-    return dict(attempt_id=found if type(found) is str and found else None, running=running), None
+    observed = oci._observed_runtime(document) or {"state": "uncertain", "why": "no state"}
+    return dict(attempt_id=found if type(found) is str and found else None, running=observed["state"] == "running",
+                state=observed["state"], why=observed["why"], mounts=oci._observed_mounts(document)), None
 
 
 def remove_containers(control, places, authority_uuid, run, *, request_id, retry, stream, removed_one=None):

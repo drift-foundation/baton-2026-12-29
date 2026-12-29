@@ -1311,7 +1311,7 @@ class LayoutDelivery:
         return (self.place, LAYOUT_TARGET)
 
 
-def materialize_verifier_layout(storage, *, document, coexisting=None, idle_proof=None):
+def materialize_verifier_layout(storage, *, document, coexisting=None, idle_proof=None, existing_only=False):
     """Put one composed layout selection on disk as this manager's own.
 
     `storage` is the manager's own layout storage and NOT an assignment root,
@@ -1337,6 +1337,9 @@ def materialize_verifier_layout(storage, *, document, coexisting=None, idle_proo
     worker -- an admitted one-hour Job and a new two-hour one. It never replaces
     the delivered bytes: it is written once, beside them, under its own policy
     name, and adopted there byte for byte. Any other difference still refuses.
+
+    Job 0JR: EXISTING_ONLY (the serving start's pass over a worker's other policies) creates nothing: a document
+    not yet delivered answers None; a delivered one is adopted or replaced by the rule above.
     """
     home = boundaries.text(storage, "the manager's verifier-layout storage")
     if not os.path.isabs(home):
@@ -1355,6 +1358,8 @@ def materialize_verifier_layout(storage, *, document, coexisting=None, idle_proo
     os.makedirs(root, mode=0o700, exist_ok=True)
     with layout_directory(root) as primary:
         found = _delivered_layout(LAYOUT_NAME, primary)
+        if found is None and existing_only:
+            return None
         if found is None:
             _write_layout(LAYOUT_NAME, payload, primary)
         elif found != payload:
@@ -1376,12 +1381,24 @@ def materialize_verifier_layout(storage, *, document, coexisting=None, idle_proo
                 return LayoutDelivery(root=root, place=place, document=held)
             name = policy_layout_name(held["policy_digest"])
             place = os.path.join(root, POLICY_LAYOUTS, name)
-            with layout_directory(POLICY_LAYOUTS, parent=primary, create=True) as directory:
-                found = _delivered_layout(name, directory)
+            with layout_directory(POLICY_LAYOUTS, parent=primary, create=not existing_only,
+                                  optional=existing_only) as directory:
+                found = _delivered_layout(name, directory) if directory is not None else None
+                if found is None and existing_only:
+                    return None
                 if found is None:
                     _write_layout(name, payload, directory)
                 elif found != payload:
-                    _denied(f"a different verifier-layout selection is already delivered at {place} for this policy")
+                    # Job 0JR: the primary's rule for this policy's own document: replaced once proven idle,
+                    # alone (the primary and the other policies' documents stay), else refused with the reason.
+                    proof = idle_proof() if idle_proof is not None else None
+                    if type(proof) is not dict:
+                        _denied(f"a different verifier-layout selection is already delivered at {place} for this "
+                                f"policy" + (f" ({proof})" if type(proof) is str and proof else
+                                             "; it is replaced by the serving start once no runtime holds it: stop "
+                                             "the instance and start it again"))
+                    _retire_delivered(root, primary, found, payload, proof, sibling=name)
+                    _write_layout(name, payload, directory)
     return LayoutDelivery(root=root, place=place, document=held)
 
 
@@ -1483,7 +1500,7 @@ RETIREMENT_JOURNAL = "retirements.jsonl"
 RETIREMENT_SCHEMA = "baton.v12.verifier-layout-retirement/1"
 
 
-def _retire_delivered(root, primary, found, payload, proof):
+def _retire_delivered(root, primary, found, payload, proof, sibling=None):
     """Work 03E: move every delivered document aside, then record it.
 
     The primary document and each authorized other-policy sibling go to
@@ -1491,15 +1508,16 @@ def _retire_delivered(root, primary, found, payload, proof):
     name `tools.worker_image_upgrade.retire_stale_layout` uses -- and one
     journal line records the old and new digests, the actor, the time and the
     proof. Nothing is deleted except a document already retained there with
-    the same bytes.
+    the same bytes. Job 0JR: with SIBLING (one policy document's name), that
+    document alone.
     """
-    moves = [(LAYOUT_NAME, primary, found)]
+    moves = [] if sibling is not None else [(LAYOUT_NAME, primary, found)]
     with layout_directory(root + ".retired", create=True) as destination, \
             layout_directory(POLICY_LAYOUTS, parent=primary, optional=True) as alternates:
         if alternates is not None:
             for name in sorted(os.listdir(alternates)):
-                if durable.is_staging(name):
-                    continue  # a staged layout a process death stranded: never delivered
+                if durable.is_staging(name) or sibling not in (None, name):
+                    continue  # a staged layout a process death stranded: never delivered; Job 0JR: or not SIBLING
                 raw = _delivered_layout(name, alternates)
                 if raw is not None:
                     moves.append((name, alternates, raw))

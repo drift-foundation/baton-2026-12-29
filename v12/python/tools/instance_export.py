@@ -271,6 +271,8 @@ def _beside(destination, selector_path, authority_uuid=None):
         # Rule B (Job 0EI slice 6): read where `job` retains them (`creation_ports.request_directories`).
         keyed, earlier = creation_ports.request_directories(dict(instance=destination, authority_uuid=authority_uuid))
         requests = str(keyed if keyed.is_dir() or not earlier.is_dir() else earlier)
+        if keyed != earlier and keyed.is_dir() and earlier.is_dir():
+            _one_request_directory(keyed, earlier, selector_path)
     else:
         requests = str(Path(creation_ports.default_request_path("request", {"instance": selector_path})).parent)
     if os.path.basename(requests) != "creation-requests" and os.path.isdir(requests) and not os.path.islink(requests):
@@ -278,6 +280,23 @@ def _beside(destination, selector_path, authority_uuid=None):
     # 0F8: the team's AWAY notice and its registry entry (when it last read its mail), in the shared mail root.
     found += [(BESIDE + name, DOCUMENT, place) for name, place in mail_command.carried(destination)]
     return found
+
+
+def _one_request_directory(keyed, earlier, selector_path):
+    """Job 0HC (0EIS6 review C-c): the export carries one request directory, the UUID-keyed one when both exist (a
+    new request joins the earlier one while it is alone: `creation_ports.default_request_path`). A request only the
+    earlier one holds -- alone, or under a name the keyed one holds with other contents (a retry reads the earlier one's,
+    `creation_ports.default_request_path`; review r2 C-c) -- would be left behind, so the export refuses, naming each
+    with the move that keeps the request a retry reads there -- and the other version beside it (`--backup=numbered`:
+    `NAME.json.~1~`, which no reader takes for a request; review r3), so nothing is lost."""
+    left = sorted(name for name in os.listdir(earlier) if name.endswith(".json") and not (
+        os.path.isfile(keyed / name) and (keyed / name).read_bytes() == (earlier / name).read_bytes()))
+    if left:
+        raise _refusal("the retained creation requests " + ", ".join(left) + " lie only in " + str(earlier)
+                       + " (or differ from those of the same names in " + str(keyed) + ", which this instance keeps its"
+                       + " requests in), as an earlier build kept them; an export carries one of them.",
+                       [exits.exit("1. Move", ["mv", "--backup=numbered", "--", *[str(earlier / name) for name in left], str(keyed)],
+                                   "move them beside this instance's other requests", None)], again_argv(selector_path))
 
 
 def _requests_source(destination, authority_uuid, place):
@@ -616,14 +635,18 @@ def _version(kind, place, row, fallback):
 def identity_of(context):
     """DEP-3a's declared identity values (the exporter rewrites nothing and reads no schema): the destination, the
     instances root and project name its place implies, the team name, the Authority UUID, the host, every absolute
-    root the selector names and the instant of the export."""
+    root the selector names, the digest of the runtime it is installed with (`runtime`, Job 0JL: which runtime the
+    records inside it, such as its worker-images record, are of; `instance_import.runtime_own`) and the instant of the
+    export."""
     from tools import instance_name
     document, destination = context["document"], context["destination"]
     folder, project = instance_name.beside(destination) if os.path.basename(destination) == instance_name.HOME \
         else (None, None)
     roots = {key: value for key, value in sorted(document.items()) if type(value) is str and os.path.isabs(value)}
+    runtime = document.get("runtime")
     return {"destination": destination, "instances_root": folder, "project": project, "team": document.get("team"),
             "authority_uuid": document.get("authority_uuid"), "host": socket.gethostname(), "roots": roots,
+            "runtime": runtime.get("digest") if type(runtime) is dict else None,
             "exported_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds")
             .replace("+00:00", "Z")}
 

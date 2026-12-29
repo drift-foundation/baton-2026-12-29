@@ -1933,6 +1933,28 @@ class ServingAcknowledgement(Fixture):
         self.assertNotIn(stack.FIRST_START, said)
         self.assertNotIn("an ordinary manager line", said)
 
+    def test_with_nothing_carried_start_repeats_what_the_composition_said_and_waits_for_nothing(self):
+        """Job 0JR: with no carried attempt, `start` waits for no settlement pass but still prints this start's
+        `FIRST_START` lines (a verifier layout re-delivered for this runtime, printed by the composition before the
+        acknowledgement), prefix removed, after `ready:`."""
+        import io
+        line = "verifier layout of w-1 re-delivered for this runtime: sha256:aaaaaaaaaaaa -> sha256:bbbbbbbbbbbb (basis)"
+        calls = []
+
+        def sleep(_seconds):
+            calls.append(1)
+            if len(calls) == 1:
+                with open(stack.log_path(self.root, stack.MANAGER), "a") as writing:
+                    writing.write(stack.FIRST_START + line + "\n")
+                self.acknowledge()
+        stream = io.StringIO()
+        with mock.patch.object(stack, "_spawn", self.fake_spawn(acknowledge=False, publish=True)):
+            self.assertEqual(stack.start(self.root, self.environ, stream=stream, ready_seconds=5, sleep=sleep), 0)
+        said = stream.getvalue()
+        self.assertEqual(said.count(line + "\n"), 1, said)
+        self.assertLess(said.index("ready:"), said.index(line))
+        self.assertNotIn("has not finished settling", said)
+
     def published_once(self):
         return stack.snapshot_path(self.root).exists()
 

@@ -206,6 +206,13 @@ def unique_members(entries, refusal=ValueError):
     return held
 
 
+def exact_json(value):
+    """THE exact text a reader parses for one JSON VALUE: sorted keys, no insignificant whitespace, no NaN. `json.dumps`
+    writes `true` for a bool and `1` for an integer, so two values Python's `==` cannot separate are two texts here.
+    Unlike `canonical_text` it admits any parsed JSON (a record an earlier build wrote included)."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
 def canonical_bytes(value):
     return canonical_text(value).encode("utf-8")
 

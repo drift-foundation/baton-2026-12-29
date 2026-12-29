@@ -54,20 +54,19 @@ def reserve_work_job(core, owner, *, capture, source, job_id, request_digest, ro
     # An already committed pre-drain operation retains its original signature.
     # Only exact historical operands replay; new requests always bind the instance.
     historical = core._store.operation_row(operation)
+    from .. import instance_paths
     for held in (operands, given):
-        if historical is not None and historical["signature"] == signature_of("work-job-select", held):
+        # Compared as every replay is (`instance_paths.same_signature`: an earlier build's names the old destination).
+        if historical is not None and instance_paths.same_signature(core._store, historical["signature"], signature_of(
+                "work-job-select", held), core.authority_uuid):
             return core._store.replay(operation, signature_of("work-job-select", held),
                                       lambda: (_ for _ in ()).throw(Refusal("historical admission is not committed")), at=at)
     if instance_id is not None:
+        # DB-9 item 7 (Jobs 0EI slice 6a, 0HC): a selection an earlier build committed named the source, its capture's
+        # source and the instance by its destination; the store's one comparison (`instance_paths.same_signature`)
+        # reads it through the side mapping, so it replays as signed wherever the instance now serves.
         operands["instance_id"] = instance_id
-        # DB-9 item 7 (Job 0EI slice 6a): a selection an earlier build committed at this instance's own directory named
-        # the source as given and the instance by that directory; it replays exactly as it was signed.
-        from .drain import earlier
-        held = earlier(core) if instance_id == core.authority_uuid else None
-        if held is not None and historical is not None and historical["signature"] == signature_of(
-                "work-job-select", dict(given, instance_id=held["root"])):
-            operands = dict(given, instance_id=held["root"])
-    # The receipt keeps the source exactly as it is signed: logical for a new selection, as given for an earlier one.
+    # The receipt keeps the source exactly as it is signed: logical.
     source = operands["source"]
     def act():
         current = work_capture(core, work_id)

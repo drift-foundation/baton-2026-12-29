@@ -1800,7 +1800,91 @@ class CodexToClaude(SelectedBase):
     def test_cancellation_after_expiry_return(self):
         self.cancel_authentication_failure(expire_first=True)
 
-    def cancel_authentication_failure(self, *, expire_first):
+    def test_repeated_conclude_interruptions_after_expiry_return_keep_the_next_tick_wake(self):
+        """0JJ r6: the same cancellation after expiry return, its last passes served by the real serving loop while the
+        held-unable ending's own discharge is refused identically on every pass (SIMULATED: the Authority's answer).
+        The cleanup leaves that gate to the ending and names it (`gate-pending`)."""
+        from baton_v12.contracts import ContractRefusal
+        refused = ContractRefusal("unavailable", "transport", "simulated interruption of the ending's discharge")
+
+        def interrupted(discharge, *args, **kwargs):
+            raise refused
+        self.cancel_authentication_failure(expire_first=True, served=self.served_through(interrupted, "gate-pending", gone=False))
+
+    def test_a_discharge_whose_local_receipt_keeps_failing_keeps_the_next_tick_wake(self):
+        """0JJ r7: the same, but the Authority COMMITS the ending's discharge and its local receipt write fails on every
+        pass (SIMULATED, `tests.manager.test_intake`'s failing-receipt shape: the control store's transact of the
+        discharge receipt). The gate is gone while the ending is still owed: the cleanup names no gate (`ending-owed`),
+        and the loop still asks again at every tick until the receipt is written and the conclude settles."""
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.worker_manager import intake
+        lost = ContractRefusal("unavailable", "transport", "lost local receipt write")
+
+        def receipt_lost(discharge, store, *args, **kwargs):
+            transact = store.transact
+
+            def failing(operation_id, kind, *more, **options):
+                if kind == intake.GATE_DISCHARGE_KIND:
+                    raise lost
+                return transact(operation_id, kind, *more, **options)
+            with mock.patch.object(store, "transact", failing):
+                return discharge(store, *args, **kwargs)
+        self.cancel_authentication_failure(expire_first=True, served=self.served_through(receipt_lost, "ending-owed", gone=True))
+
+    def served_through(self, interrupt, code, *, gone):
+        """The scenario's last passes served by the real serving loop over the real idle gate
+        (`tools.job_manager._sweep_gate`; 300 s backstop, 5 s tick, never reached here) while INTERRUPT(discharge, ...)
+        stands in for the held-unable ending's own discharge, the cleanup answering CODE (SIMULATED: the engine's
+        container digest, constant). Control first: with the wake disabled (`manager._owed_again`) the same loop goes
+        idle with the conclude still owed (and the gate GONE or held); then with it, the loop asks again at every tick
+        and the conclude settles at the tick the interruption stops."""
+        import contextlib
+        import types
+        from baton_v12.job_manager import ending, manager
+        from baton_v12.worker_manager import attempts
+        from tools import job_manager, stage_execution
+        discharge, sweeping = stage_execution.discharge_quiescence_gate, manager.sweep
+
+        def served(job, control, composed):
+            for wakes, answered in ((False, None), (True, 6)):
+                taken = types.SimpleNamespace(idle_sweep_seconds=300, interval=5, engine="docker")
+                seconds, tick, swept = [0.0], [0], []
+
+                def counted(*args, **kwargs):
+                    swept.append(tick[0])
+                    return sweeping(*args, **kwargs)
+
+                def authority(*args, **kwargs):
+                    if answered is None or tick[0] < answered:
+                        return interrupt(discharge, *args, **kwargs)
+                    return discharge(*args, **kwargs)
+
+                def wait(interval):
+                    tick[0] += 1
+                    seconds[0] += interval
+                with mock.patch.object(job_manager, "_engine_states", return_value=("c0 exited",)), \
+                        mock.patch.object(manager, "sweep", side_effect=counted), \
+                        mock.patch.object(stage_execution, "discharge_quiescence_gate", side_effect=authority), \
+                        (contextlib.nullcontext() if wakes else mock.patch.object(manager, "_owed_again", return_value=False)):
+                    gate = job_manager._sweep_gate(taken, job, control, lambda: composed, monotonic=lambda: seconds[0],
+                                                   clock=lambda: fixtures.NOW)
+                    report = manager.serve(job, composed, clock=lambda: fixtures.NOW, sleep=wait, reconcile_first=False,
+                                           should_continue=lambda: tick[0] < 16, gate=gate)
+                self.assertLess(seconds[0], taken.idle_sweep_seconds, "no backstop decided a sweep")
+                stage = report["refreshed"][0]
+                if not wakes:
+                    self.assertEqual([one["detail"]["code"] for one in report["cancelled"]], [code], report)
+                    fixed = attempts.attempt_runtime_of(control, stage["attempt_id"])["assignment"]
+                    self.assertEqual(composed.authority.project_work(fixed["work_ref"]["work_id"])["gate"] is None, gone)
+                    self.assertIsNone(ending.settlement_of(job, stage["stage_id"], stage["episode"]))
+                    self.assertLess(max(swept), 4, "without the wake the loop goes idle: %s" % swept)
+                    continue
+                self.assertEqual([one for one in swept if one <= answered], list(range(answered + 1)), "every tick: %s" % swept)
+                self.assertEqual([one for one in swept if one > answered + 2], [], "idle again once nothing is owed: %s" % swept)
+            return report
+        return served
+
+    def cancel_authentication_failure(self, *, expire_first, served=None):
         from baton_v12.job_manager import cancellation, ending, scheduler, status, JobStore
         from baton_v12.worker_manager import frozen_output_of, intake, review_cycles, attempts, tokens, ControlStore
         from tools import stage_execution
@@ -1914,8 +1998,11 @@ class CodexToClaude(SelectedBase):
         self.assertEqual(scheduler.allocation_of(job, attempt)["allocation_state"], "reserved")
         self.assertIsNone(ending.settlement_of(job, alloc["stage_id"], alloc["episode"]))
         restart()
-        for _ in range(2):
-            report = sweep(job, composed, now=fixtures.NOW)
+        if served is None:
+            for _ in range(2):
+                report = sweep(job, composed, now=fixtures.NOW)
+        else:
+            report = served(job, control, composed)   # 0JJ r6: the serving loop's passes instead
         settled = ending.settlement_of(job, alloc["stage_id"], alloc["episode"])
         self.assertIsNotNone(settled, report)
         cleanup = intake.cleanup_of(control, attempt_id=attempt, retention_policy_digest=self.config["retention_policy_digest"])

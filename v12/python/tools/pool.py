@@ -253,14 +253,23 @@ def minted_generation(held, proved, *, store=None):
     instance whose scheduler has never run, and this answers 1 for it rather
     than creating the store to find out.
     """
+    return pool_answer(held, proved, store=store)[0]
+
+
+def pool_answer(held, proved, *, store=None):
+    """`minted_generation`'s read, with what it was read against: (the generation the next activation would answer,
+    the active generation or None)."""
     from baton_v12.job_manager import scheduler
 
     pool = scheduler.own_pool(stage_execution._pool(proved, None))
+
+    def answered(active):
+        return _would(pool, active), (active or {}).get("generation")
     if store is not None:
-        return _would(pool, scheduler.active_generation(store))
+        return answered(scheduler.active_generation(store))
     place = job_store_of(held)
     if not os.path.isfile(place):
-        return _would(pool, None)
+        return answered(None)
     from baton_v12.job_manager import JobStore
 
     opened = JobStore.open_readonly(
@@ -270,9 +279,18 @@ def minted_generation(held, proved, *, store=None):
         # a second thing to keep in step with the journal's format.
         incarnation=INCARNATION, clock=stage_execution._now)
     try:
-        return _would(pool, scheduler.active_generation(opened))
+        return answered(scheduler.active_generation(opened))
     finally:
         opened.close()
+
+
+def lags(configured, would, active):
+    """Job 0JL (owner ruling 2026-12-29, option (c)): THE ONE RULE of a configured pool generation that only lags this
+    runtime: it is the ACTIVE generation and this runtime and model catalog mint the next one (a new runtime or catalog
+    changed the pool document), so the first start re-derives it (`rederive(..., lagging=True)`, `stack.rederived`,
+    `stage_execution._pool_generation`). Any other mismatch -- a generation ahead of the store, a store that moved on
+    past it -- is not re-derived automatically: the start refuses, naming `pool refresh`."""
+    return active is not None and configured == active and would == active + 1
 
 
 def stale_generation(place):
@@ -283,12 +301,12 @@ def stale_generation(place):
     held = read_configuration(place)
     if not held.get("workers"):
         return None
-    minted = minted_generation(held, stage_execution.held_configuration(held))
+    minted, active = pool_answer(held, stage_execution.held_configuration(held))
     if minted == held.get("pool_generation"):
         return None
     return ("the configuration names pool generation " + str(held.get("pool_generation")) + " and this build's "
-            "pool for it is generation " + str(minted) + " (the runtime or the model catalog changed), so start "
-            "would refuse")
+            "pool for it is generation " + str(minted) + " (the runtime or the model catalog changed), so "
+            + ("the next start re-derives it" if lags(held.get("pool_generation"), minted, active) else "start would refuse"))
 
 
 def configured_scale(destination, *, store=None):
@@ -337,7 +355,7 @@ def configured_scale(destination, *, store=None):
             "refreshed": minted == held.get("pool_generation"), "catalog": pool["catalog"]}
 
 
-def rederive(destination, *, stream):
+def rederive(destination, *, stream, activates="the next start activates it", lagging=False):
     """05C review R1: re-derive the configured pool generation with THIS
     build, as `worker_image_upgrade` does for an image upgrade (04X).
 
@@ -347,7 +365,10 @@ def rederive(destination, *, stream):
     install-inputs.json it was installed from) is rewritten to name the
     generation the next activation will mint, and nothing else. Idempotent;
     nothing to do without configured workers or a Job store. The caller holds
-    the configuration publication guard.
+    the configuration publication guard. LAGGING (a start's, Job 0JL): only a
+    generation that `lags` is re-derived; any other mismatch is left for the
+    start to refuse. Install inputs an interrupted re-derivation left behind
+    the deployment are brought to it either way.
     """
     from tools import instance
 
@@ -358,37 +379,51 @@ def rederive(destination, *, stream):
     held = read_configuration(place)
     if not held.get("workers"):
         return None
-    minted = minted_generation(held, stage_execution.held_configuration(held))
-    if minted == held.get("pool_generation"):
-        return None
+    minted, active = pool_answer(held, stage_execution.held_configuration(held))
     before = held.get("pool_generation")
-    bootstrap._publish(Path(place), dict(held, pool_generation=minted))
+    if minted != before and lagging and not lags(before, minted, active):
+        return None
+    if minted != before:
+        bootstrap._publish(Path(place), dict(held, pool_generation=minted))
     inputs = places["install_inputs"]
     if os.path.isfile(inputs):
         document = read_configuration(inputs)
         if "pool_generation" in document and document["pool_generation"] != minted:
             instance.publish(inputs, instance_paths.at(inputs, dict(document, pool_generation=minted)))
-    print("pool      generation %s -> %d: re-derived for this runtime and model catalog; the next start "
-          "activates it" % (before, minted), file=stream)
+            if minted == before:
+                print("pool      install inputs generation %s -> %d: an interrupted re-derivation finished"
+                      % (document["pool_generation"], minted), file=stream)
+    if minted == before:
+        return None
+    print("pool      generation %s -> %d: re-derived for this runtime and model catalog; %s" % (before, minted, activates),
+          file=stream)
     return minted
 
 
-def refresh(selector, *, stream):
-    """`pool refresh --instance I`: `rederive` under the publication guard."""
-    from tools import instance
+def rederive_guarded(destination, *, stream, activates="the next start activates it", lagging=False):
+    """THE ONE guarded re-derivation: `rederive` under the configuration publication guard, its refusals (and a
+    publication's I/O failure) as one `PoolRefusal`. `pool refresh` runs it; a start (`stack.rederived`, the serving
+    composition's `stage_execution._pool_generation`, Job 0JL) runs it LAGGING."""
     from tools.fresh_attempt_ports import BindingRefusal, DeploymentBinding
-
-    document = instance.read(instance.selector_path(selector))
-    destination = document["destination"]
     from baton_v12.contracts import ContractRefusal
     from baton_v12.job_manager.model_catalog import CatalogRefusal
     try:
         with DeploymentBinding(Path(destination))._publishing():
-            minted = rederive(destination, stream=stream)
+            return rederive(destination, stream=stream, activates=activates, lagging=lagging)
     except (BindingRefusal, CatalogRefusal) as refusal:
         raise PoolRefusal(str(refusal) + "; nothing was changed") from refusal
+    except OSError as failure:
+        raise PoolRefusal("the configuration could not be written (" + type(failure).__name__ + ": " + str(failure)
+                          + ")") from failure
     except ContractRefusal as refusal:
         raise PoolRefusal(refusal.message + "; nothing was changed") from refusal
+
+
+def refresh(selector, *, stream):
+    """`pool refresh --instance I`: `rederive_guarded`."""
+    from tools import instance
+
+    minted = rederive_guarded(instance.read(instance.selector_path(selector))["destination"], stream=stream)
     if minted is None:
         print("unchanged the configured pool generation is the one this runtime and model catalog activate",
               file=stream)

@@ -401,6 +401,10 @@ class NoPublicOperationTakesInternalState(unittest.TestCase):
     # deriving "is this an operand" from a name is the guessing this case exists
     # to stop -- and an entry here is a claim somebody has to make deliberately.
     OPERANDS = {
+        # Job 0JR (14.16 join, copilot): `source_boundary.materialize_verifier_layout`'s caller-chosen mode -- a serving
+        # start's pass over a worker's OTHER policies replaces only a layout document already on disk and creates no
+        # document; an operand, not state.
+        "existing_only",
         # Job 0EI slice 4 (DB-9 item 2): the instance's import id (`workspaces.import_id`) a credential receipt is
         # stamped with and read under (`provider_home.initialize_credential`); the caller's instance, not bookkeeping.
         "import_id",

@@ -871,6 +871,20 @@ Consequences, binding on new code and on the fix slices of Job 0EI:
    original, and the original's own bytes still verify against its own signature. So
    verbatim preservation and rule B both hold, by one rule for every signed legacy
    record.
+   *Amended 2026-12-28 (owner, the slice 6 class rule; Job 0HC), superseding the
+   per-record "new record beside it" above:* new records store and sign only
+   `D`-relative paths or UUIDs (the Authority UUID for the instance). Existing signed
+   or digested records are never rewritten, by the converter or at read. One side
+   mapping beside the instance resolves their old roots: the converter records once,
+   in the `meta` of each of the instance's stores, the destination at which the
+   earlier build wrote them (`instance_paths.EARLIER_KEY`), and one mapping function
+   (`instance_paths.current`, with `earlier`) reads a place under that destination as
+   the same place under the directory now serving the instance, and that destination
+   as the instance whose Authority UUID this build writes. A replay compares the
+   request's operands with the original's, both read through that mapping, in
+   canonical JSON (so `true` is never `1`). Free text is never parsed for paths. The
+   mapping is read from a store's own connection, so a reader under a store
+   transaction opens no file and no other store (DB-1, DB-4).
 
 *Supersedes (2026-12-27):* the "records hold absolute instance paths, so an instance
 never moves" sentence of *Instance location* (section 16); DEP-3a's *Absolute
@@ -6425,6 +6439,18 @@ depends on one is decided here.
   a completed worker-image or pool-policy receipt written before its stamp is
   stamped by the release's converter step (`0GB-control-21`, which replaced the
   identity step that held it; 14.15 join), never accepted unstamped as current.
+  *Owner ruling 2026-12-28 (Job 0HC, provider adapters):* a provider worker's adapter
+  is the realization of the build that composed it (its worker instructions, among
+  others), so the same step also composes each provider worker's adapter in
+  `deployment.json` and `install-inputs.json` with this build's code at the worker's own
+  CLI build, by the one composition deploy uses (`worker_image_upgrade.composed_adapter`,
+  through `recomposed`); its image, runtime profile and input manifest are unchanged, so
+  the pool and its generation are the same. An
+  unmodified team copy of an earlier release therefore converts, imports anywhere and answers plain
+  `status` with no further step. The converter's input check judges each document as
+  the chain converts it (`instance_convert.as_converted`), so this build's validators
+  never judge an earlier build's realization as their own. The registry pin of
+  `0GB-control-21` was renewed for this before any release carried the step.
 - **Open owner questions.** Each needs an owner ruling before the slice it gates.
   - **Q1 Credentials** (secrets never land in an ordinary file): (a) excluded; after
     import the owner re-adds each account (`account add`, `account login`) and the

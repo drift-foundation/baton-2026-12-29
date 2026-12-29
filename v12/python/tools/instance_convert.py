@@ -20,6 +20,7 @@ the one dump library (`tools.instance_dump`); nothing here parses a dump's files
 """
 import argparse
 from collections import namedtuple
+import contextlib
 import importlib.util
 import json
 import os
@@ -435,13 +436,8 @@ def _apply(step, working, next_table, next_what):
             store(connection, version, *extra)
             working.versions[name] = instance_dump.store_version(connection)
         elif document is not None and part["kind"] == instance_dump.DOCUMENT:
-            try:
-                data, said = document(working.document(name), version, *extra)
-            except ConvertRefusal as refused:      # a step's own refusal, named with the part it refuses
-                raise ConvertRefusal("step " + step.id + " refuses the part " + name + ": " + str(refused)
-                                     + "; nothing was written") from refused
-            check_stamp(name, data, said, "step " + step.id + " says")
-            working.documents[name], working.versions[name] = data, said
+            working.documents[name], working.versions[name] = _document_step(step, document, name, working.document(name),
+                                                                             version, extra)
         elif store is not None or document is not None:
             raise ConvertRefusal("step " + step.id + " changes the part " + name + " as a "
                                  + ("store" if store else "document") + ", but the dump holds it as a " + part["kind"])
@@ -451,6 +447,33 @@ def _apply(step, working, next_table, next_what):
     if found:
         raise ConvertRefusal("step " + step.id + "'s result does not fit " + next_what + ": " + said_misfits(found)
                              + "; nothing was written")
+
+
+def _document_step(step, document, name, data, version, extra):
+    """(bytes, version) of the document part NAME (DATA at VERSION) after STEP's function DOCUMENT for it."""
+    try:
+        data, said = document(data, version, *extra)
+    except ConvertRefusal as refused:      # a step's own refusal, named with the part it refuses
+        raise ConvertRefusal("step " + step.id + " refuses the part " + name + ": " + str(refused)
+                             + "; nothing was written") from refused
+    check_stamp(name, data, said, "step " + step.id + " says")
+    return data, said
+
+
+def as_converted(chain, dump):
+    """THE INPUT CHECK'S READING (Job 0HC, owner ruling 2026-12-28): a function (part name, bytes) -> bytes giving a
+    document of DUMP as CHAIN's steps convert it, so this build's owner validators judge what the conversion makes of
+    it -- an earlier build's realization (its provider adapters) is never judged as this build's -- and a document no
+    step changes as dumped."""
+    def read(name, data):
+        version = dump.parts[name]["version"]
+        for step in chain:
+            _row, _store, document = _functions_of(step, name)
+            if document is not None:
+                data, version = _document_step(step, document, name, data, version,
+                                               (dump.identity,) if step.with_identity else ())
+        return data
+    return read
 
 
 def check_stamp(name, data, version, who):
@@ -515,8 +538,11 @@ def _convert(source, output, *, steps=None, table=None, stores=None):
     table = acceptance_table() if table is None else check_table(table, "the acceptance table")
     steps = check_registry(registered() if steps is None else list(steps), table)
     source = os.path.abspath(source)
-    chain = _chain(steps, instance_dump.Dump.read(source).versions)
-    found, dump, _ = dump_check.check(source, table=chain[0].accepts, stores=stores, frozen=chain[0].accepts_ddl)
+    given = instance_dump.Dump.read(source)
+    chain = _chain(steps, given.versions)
+    with instance_paths.as_declared(given.identity.get("destination")):
+        found, dump, _ = dump_check.check(source, table=chain[0].accepts, stores=stores, frozen=chain[0].accepts_ddl,
+                                          read_as=lambda held: as_converted(chain, held))
     if found:
         raise ConvertRefusal("the dump does not pass the dump check for step " + chain[0].id + "'s input ("
                              + str(len(found)) + " violation(s)): " + "; ".join(map(dump_check.said, found))
@@ -524,7 +550,10 @@ def _convert(source, output, *, steps=None, table=None, stores=None):
     parent = os.path.realpath(os.path.dirname(os.path.abspath(output)))
     scratch = tempfile.mkdtemp(prefix="." + os.path.basename(output) + ".convert-", dir=parent if os.path.isdir(parent) else None)
     working = _Working(dump, scratch)
+    # The dump's places are read against the destination it declares, never an installation now there.
+    declared = contextlib.ExitStack()
     try:
+        declared.enter_context(instance_paths.as_declared(dump.identity.get("destination")))
         for at, step in enumerate(chain):
             later = chain[at + 1] if at + 1 < len(chain) else None
             _apply(step, working, later.accepts if later else table,
@@ -548,6 +577,7 @@ def _convert(source, output, *, steps=None, table=None, stores=None):
             manifest = writer.finish(identity=dump.identity, converted=dump.converted + [one.id for one in chain],
                                      exporter=dump.manifest["exporter"])
     finally:
+        declared.close()
         working.close()
         shutil.rmtree(scratch, ignore_errors=True)
     return manifest, [one.id for one in chain]

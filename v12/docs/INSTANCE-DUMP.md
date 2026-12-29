@@ -42,7 +42,7 @@ one or a member given twice refuses the dump.
 | `versions` | each part's name and version: the dump's version. An optional part the instance does not have is simply absent |
 | `parts` | the parts in name order, each as below |
 | `digest` | the sha256 (hex) of the canonical JSON of `parts`: the integrity of the whole dump, never a comparison |
-| `identity` | the instance's declared identity fields (destination, instances root, project and team names, Authority UUID, host name, other roots and filesystem identities the records hold) and `exported_at` |
+| `identity` | the instance's declared identity fields (destination, instances root, project and team names, Authority UUID, host name, other roots and filesystem identities the records hold), `runtime` (the digest of the runtime the instance is installed with) and `exported_at` |
 | `converted` | the ids of the converter steps applied, in order; empty from an exporter |
 | `exporter` | the VERSION of the build that wrote the dump, or null; a stamp, never consulted for compatibility |
 
@@ -205,7 +205,12 @@ bytes in another directory imports the same dump.
 Its last check is the round trip: before anything is published, it exports the
 new instance (reading the selector it has not yet published) and compares the
 artifacts (the manifest's `versions`, `parts` and `digest`) with the dump's. Any
-difference refuses, naming each part and member. A refused import leaves no
+difference refuses, naming each part and member. One kind of part is left out
+of the comparison: a record inside the runtime (its `worker-images.json`) is the
+runtime's own, so the import never writes it, and when the dump's `identity`
+names another runtime than the one importing it (or none), the dump holds the
+old runtime's record and the new instance its new runtime's, so that part is not
+compared. A dump of an instance on the same runtime is compared whole. A refused import leaves no
 instance and no temporary file; anything it could not remove is named with the
 command that removes it. Every refusal prints the team's two exits: start the
 old instance again on its old release, or retry the move with a later release,

@@ -1274,11 +1274,35 @@ class AChangedSelectionIsReplacedOnlyWhenProvenIdle(TwoAuthorizedPolicyLayoutsCo
             incarnation="w-03e", clock=lambda: "2026-12-13T00:00:00.000Z")
         self.addCleanup(self.control.close)
         self.recomposed = dict(self.installed, profile_digest="sha256:" + "a" * 64)
+        from tests.tools.test_force_stop import Engine
+        self.engine = Engine()
+
+    AUTHORITY = LABELS["authority_uuid"]
 
     def proved(self, given):
-        prove = getattr(single_worker, "layout_idle_proof", None)
-        self.assertIsNotNone(prove, "the serving preflight has no idle proof")
-        return single_worker.layout_delivery(given, self.group, idle_proof=lambda: prove(given, self.control))
+        """The serving start's deliveries for one worker (`single_worker.serving_layouts`, what `worker_preflight`
+        runs): its idle proof asked through `self.engine` (SIMULATED: Docker at the engine port,
+        `test_force_stop.Engine`), each answer kept in `proofs`, what it said in `printed`."""
+        import io
+        self.assertTrue(hasattr(single_worker, "layout_idle_proof"), "the serving preflight has no idle proof")
+        given = dict(given, authority_uuid=self.AUTHORITY, participant="w-1")
+        self.proofs = []
+
+        def asked():
+            self.proofs.append(single_worker.layout_idle_proof(given, self.control, engine_run=self.engine))
+            return self.proofs[-1]
+        said = io.StringIO()
+        try:
+            with mock.patch.object(sys, "stderr", said):
+                return single_worker.serving_layouts(given, self.group, asked)
+        finally:
+            self.printed = said.getvalue()
+
+    def bound(self, runtime_id, source, running=True):
+        """SIMULATED: Docker has this instance's container RUNTIME_ID binding SOURCE at the layout target, RUNNING."""
+        self.engine.add(runtime_id, {oci.LABEL_PREFIX + "authority_uuid": self.AUTHORITY,
+                                     oci.LABEL_PREFIX + "runtime_attempt_id": "attempt-03e"}, "",
+                        mounts=[(source, source_boundary.LAYOUT_TARGET)], running=running)
 
     def attempt(self, runtime):
         from baton_v12.worker_manager import attempts
@@ -1319,7 +1343,8 @@ class AChangedSelectionIsReplacedOnlyWhenProvenIdle(TwoAuthorizedPolicyLayoutsCo
                 old = self.deliver(self.installed)
                 before = self.evidence(old.place)
                 self.attempt(runtime)
-                with self.assertRaisesRegex(ContractRefusal, "attempt-03e .%s." % runtime):
+                self.bound("container-" + runtime, self.primary)     # Job 0JR: Docker shows it bound to the layout
+                with self.assertRaisesRegex(ContractRefusal, "container container-%s running bound to " % runtime):
                     self.proved(self.recomposed)
                 self.assertEqual(self.evidence(self.primary), before)
                 self.assertFalse(os.path.exists(os.path.join(os.path.realpath(self.launch), "verifier-layout.retired")))
@@ -1337,9 +1362,157 @@ class AChangedSelectionIsReplacedOnlyWhenProvenIdle(TwoAuthorizedPolicyLayoutsCo
             self.deliver(self.recomposed)
 
 
+class AnImportedLayoutIsReDeliveredAtFirstStart(AChangedSelectionIsReplacedOnlyWhenProvenIdle):
+    """Job 0JR (the deploy rule's family): a delivered layout an older runtime composed (an import, an upgrade) is
+    re-delivered by the serving start's proof when no runtime holds it, Docker's per document (copilot ruling
+    2026-12-29): Docker shows no running container of this instance, of ANY worker sharing the launch home, bound to
+    the verifier-layout storage -- none at all, one exited, or one bound to another installation's place. A
+    container bound here, one whose binds Docker does not report, or Docker not answering, still refuses, naming a
+    plain action; a current selection asks nothing and writes nothing. Real control store at an instance's places,
+    real proof; SIMULATED: Docker at the engine port."""
+
+    def setUp(self):
+        super().setUp()
+        self.destination = tempfile.mkdtemp(dir=self.home)
+        os.makedirs(os.path.join(self.destination, "db"), 0o700)
+        storage = os.path.join(self.destination, "state", "workspaces")
+        os.makedirs(storage, 0o700)
+        self.control = ControlStore.open(os.path.join(self.destination, "db", "control.sqlite3"),
+                                         incarnation="w-0jr", clock=lambda: "2026-12-29T00:00:00.000Z")
+        self.addCleanup(self.control.close)
+        workspaces.configure_workspace_storage(self.control, storage)
+
+    def tree(self):
+        root = os.path.realpath(self.launch)
+        return {os.path.join(top, name): pathlib.Path(top, name).read_bytes()
+                for top, _dirs, names in os.walk(root) for name in names}
+
+    def retired(self):
+        retired = os.path.join(os.path.realpath(self.launch), source_boundary.LAYOUT_RETIRED)
+        return [self.evidence(os.path.join(retired, one))[0] for one in os.listdir(retired) if one.endswith(".json")]
+
+    def assert_redelivered(self, old_bytes):
+        """The recomposed selection delivered over OLD_BYTES (kept under their digest), said in one line; a second
+        start then asks nothing, writes nothing and says nothing."""
+        from baton_v12.contracts import digest_of_bytes
+        new = self.proved(self.recomposed)
+        self.assertEqual((new.place, new.document["profile_digest"]), (self.primary, "sha256:" + "a" * 64))
+        self.assertIn(old_bytes, self.retired())
+        line, = self.printed.splitlines()
+        self.assertTrue(line.startswith("first start: verifier layout of w-1 re-delivered for this runtime: "
+                                        + digest_of_bytes(self.evidence(self.primary)[0])[:19]), line)
+        self.assertIn(self.proofs[-1]["basis"], line)
+        before = self.tree()
+        self.proved(self.recomposed)
+        self.assertEqual((self.proofs, self.tree(), self.printed), ([], before, ""))
+
+    def test_a_running_record_whose_container_docker_does_not_have_is_redelivered_past(self):
+        old_bytes = self.evidence(self.deliver(self.installed).place)[0]
+        self.attempt("running")
+        self.assert_redelivered(old_bytes)
+        self.assertEqual([one[1] for one in self.engine.calls], ["ps"])
+
+    def test_a_container_bound_to_another_installations_place_holds_nothing_here(self):
+        old_bytes = self.evidence(self.deliver(self.installed).place)[0]
+        self.attempt("running")
+        self.bound("container-elsewhere", os.path.join(self.home, "elsewhere", "verifier-layout", "verifier-layout.json"))
+        self.assert_redelivered(old_bytes)
+        self.assertIn(oci.inspect_vector("docker", runtime_id="container-elsewhere"), self.engine.calls)
+
+    def test_an_exited_container_bound_here_holds_nothing_live(self):
+        """Review r2 item D, C-b: Docker reports the container bound to this layout NOT running (`quiescent`)."""
+        old_bytes = self.evidence(self.deliver(self.installed).place)[0]
+        self.attempt("running")
+        self.bound("container-exited", self.primary, running=False)
+        self.assert_redelivered(old_bytes)
+
+    def test_another_workers_live_container_on_the_shared_launch_home_holds_it(self):
+        """Copilot ruling 2026-12-29 (review r3 item 10): this worker's participant has no attempt at all, and another
+        worker sharing the launch home runs a container bound to the document: refused. Once Docker reports that
+        container exited, replaced."""
+        from baton_v12.worker_manager import attempts
+        old_bytes = self.evidence(self.deliver(self.installed).place)[0]
+        self.assertEqual(attempts.execution_blockers(self.control), [])
+        self.engine.add("container-other", {oci.LABEL_PREFIX + "authority_uuid": self.AUTHORITY,
+                                            oci.LABEL_PREFIX + "runtime_attempt_id": "attempt-of-another-worker"}, "",
+                        mounts=[(self.primary, source_boundary.LAYOUT_TARGET)])
+        before = self.tree()
+        with self.assertRaisesRegex(ContractRefusal, "container container-other running bound to "):
+            self.proved(self.recomposed)
+        self.assertEqual(self.tree(), before)
+        self.engine.containers["container-other"]["running"] = False
+        self.assert_redelivered(old_bytes)
+
+    def test_a_container_bound_here_or_unreported_or_docker_down_still_refuses_naming_a_plain_action(self):
+        from tests.tools.test_force_stop import Engine
+        for case in ("bound", "unreported", "down", "uncertain"):
+            with self.subTest(case=case):
+                self.tearDown_store()
+                self.engine = Engine()
+                shutil.rmtree(self.launch)
+                os.makedirs(self.launch, 0o700)
+                self.deliver(self.installed)
+                self.attempt("running")
+                if case == "down":
+                    self.engine.down = True
+                    action = (r"\(start Docker with `sudo systemctl start docker` and start the instance again: Docker "
+                              r"cannot be asked ")
+                else:
+                    self.bound("container-1", self.primary)
+                    if case == "unreported":
+                        self.engine.containers["container-1"]["mounts"] = None
+                    if case == "uncertain":
+                        self.engine.containers["container-1"]["running"] = "unknown"
+                    action = (r"\(let what Docker shows holding it end, or force-stop the instance with `[^`]*stop --force"
+                              r"[^`]*` \(it removes every container of this instance and records each running attempt "
+                              r"interrupted\), then start again: container container-1")
+                before = self.tree()
+                with self.assertRaisesRegex(ContractRefusal, action):
+                    self.proved(self.recomposed)
+                self.assertEqual(self.tree(), before)
+
+    def test_a_current_selection_asks_nothing_and_writes_nothing(self):
+        self.deliver(self.installed)
+        self.attempt("running")
+        self.bound("container-1", self.primary)
+        before = self.tree()
+        self.proved(self.installed)
+        self.assertEqual((self.proofs, self.tree(), self.engine.calls), ([], before, []))
+
+    def test_a_stale_policy_document_is_replaced_alone_by_the_start_whose_own_policy_is_current(self):
+        """Review r1 item 10, r2 item 10: another policy's document an older runtime wrote (SIMULATED: its bytes
+        rewritten), this worker's own policy current: its delivery without a proof refuses naming the restart; the
+        serving start (`serving_layouts`, its own policy current) replaces it alone, said once, once proven idle."""
+        primary_bytes = self.evidence(self.deliver(self.installed).place)[0]
+        two_hour = self.served(self.two_hour)
+        sibling = self.deliver(two_hour)
+        stale = source_boundary.layout_bytes(dict(sibling.document, adapter_digest="sha256:" + "e" * 64))
+        os.chmod(sibling.place, 0o600)
+        pathlib.Path(sibling.place).write_bytes(stale)
+        os.chmod(sibling.place, 0o444)
+        with self.assertRaisesRegex(ContractRefusal, "for this policy; it is replaced by the serving start once no "
+                                                     "runtime holds it: stop the instance and start it again"):
+            self.deliver(two_hour)
+        self.assertEqual(self.proved(self.installed).place, self.primary)
+        self.assertEqual(self.evidence(sibling.place)[0], source_boundary.layout_bytes(sibling.document))
+        self.assertEqual(self.evidence(self.primary)[0], primary_bytes)
+        self.assertEqual(self.retired(), [stale])
+        self.assertEqual(len(self.proofs), 1)
+        self.assertEqual(self.printed.count("first start: verifier layout of w-1 re-delivered"), 1, self.printed)
+        before = self.tree()
+        self.proved(self.installed)
+        self.assertEqual((self.proofs, self.tree(), self.printed), ([], before, ""))
+
+    def test_the_start_creates_no_other_policy_document(self):
+        self.proved(self.installed)
+        self.assertEqual(os.listdir(os.path.dirname(self.primary)), [source_boundary.LAYOUT_NAME])
+
+
 # The fixture is shared; the base class's own cases are not run twice.
 for _name in [n for n in vars(TwoAuthorizedPolicyLayoutsCoexistForOneWorker) if n.startswith("test")]:
     setattr(AChangedSelectionIsReplacedOnlyWhenProvenIdle, _name, None)
+for _name in [n for n in vars(AChangedSelectionIsReplacedOnlyWhenProvenIdle) if n.startswith("test")]:
+    setattr(AnImportedLayoutIsReDeliveredAtFirstStart, _name, None)
 
 
 if __name__ == "__main__":

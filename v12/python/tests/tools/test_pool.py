@@ -1665,6 +1665,54 @@ class ComposingAWorkerThatSelectsTheVerifierLayout(ComposingCase):
                 sys.path.remove(one)
         return claude_agent
 
+    def test_the_serving_preflight_redelivers_a_layout_an_older_runtime_left_once_nothing_holds_it(self):
+        """Job 0JR (review r1 items 9, C-f): THE SERVING COMPOSITION ITSELF (`worker_preflight`) over a delivered
+        layout an older runtime wrote (SIMULATED: its bytes) and an attempt whose records show it running. Docker
+        (SIMULATED at the engine port, `test_force_stop.Engine`) showing a container bound to it running, or in a
+        state it does not settle: refused naming the force stop, nothing moved. The container exited: re-delivered
+        for this runtime, said once. The selection then current: nothing is
+        asked, written or said."""
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.worker_manager import attempts, oci, source_boundary
+        from tests.tools.test_force_stop import Engine as Docker
+        from tools import stack
+        found, control, place = self.delivered("0jr-layout-preflight")
+        deployment = found["deployment"]
+        current = Path(place).read_bytes()
+        older = source_boundary.layout_bytes(dict(json.loads(current), adapter_digest="sha256:" + "e" * 64))
+        os.chmod(place, 0o600)
+        Path(place).write_bytes(older)
+        os.chmod(place, 0o444)
+        attempts.record_attempt(control, attempt_id="attempt-0jr", adapter_name="acp",
+                                adapter_digest=deployment["adapter_digest"], profile_digest=deployment["profile_digest"],
+                                policy_digest=deployment["policy_digest"])
+        attempts.observe(control, attempt_id="attempt-0jr", axis="execution_runtime", value="running")
+        docker = Docker()
+        docker.add("container-1", {oci.LABEL_PREFIX + "authority_uuid": deployment["authority_uuid"]}, "",
+                   mounts=[(os.path.realpath(place), source_boundary.LAYOUT_TARGET)])
+
+        def preflight():
+            said = io.StringIO()
+            with contextlib.redirect_stderr(said):
+                single_worker.worker_preflight(deployment, control, engine_run=docker,
+                                               credential_provider=lambda provider, reference: self.secret)
+            return said.getvalue()
+        for running, shown in ((True, "container container-1 running bound to "), ("unknown", "container container-1: ")):
+            docker.containers["container-1"]["running"] = running
+            with self.assertRaisesRegex(ContractRefusal, r"\(let what Docker shows holding it end, or force-stop the "
+                                                         r"instance with `[^`]*stop --force[^`]*` \(it removes every "
+                                                         r"container .*then start again: " + shown):
+                preflight()
+            self.assertEqual(Path(place).read_bytes(), older)
+        docker.containers["container-1"]["running"] = False      # exited: Docker reports it not running
+        said = preflight()
+        self.assertEqual(Path(place).read_bytes(), current)
+        self.assertEqual(said.count(stack.FIRST_START + "verifier layout of " + deployment["participant"]
+                                    + " re-delivered for this runtime: "), 1, said)
+        docker.calls.clear()
+        self.assertEqual(preflight(), "")
+        self.assertEqual((docker.calls, Path(place).read_bytes()), ([], current))
+
     def test_the_worker_reads_the_delivered_selection_and_refuses_without_it(self):
         from baton_v12.worker_manager import source_boundary
 

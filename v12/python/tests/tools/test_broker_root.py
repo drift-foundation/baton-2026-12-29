@@ -979,6 +979,69 @@ class CreationRequestsPerInstance(unittest.TestCase):
             self.assertEqual(creation_ports.default_request_path("job", {"instance": "/i/a/instance.json"}, environ), legacy,
                              "a request retained before the upgrade is still found for its retry")
 
+    def test_one_directory_holds_every_request_so_the_export_carries_them_all(self):
+        """Job 0HC (0EIS6 review C-c): while only the directory an earlier build kept an instance's requests in (keyed by
+        its path) exists, a new request is kept there too, never in a second (UUID-keyed) one; the export carries that
+        one directory. An instance with no earlier directory keeps its requests in the UUID-keyed one."""
+        with tempfile.TemporaryDirectory() as state:
+            environ = {"XDG_STATE_HOME": state}
+            place = {"instance": "/i/a", "authority_uuid": "a" * 32}
+            keyed, earlier = creation_ports.request_directories(place, environ)
+            self.assertEqual(creation_ports.default_request_path("job", place, environ), keyed / "job.json")
+            earlier.mkdir(parents=True)
+            (earlier / "old.json").write_text("{}")
+            self.assertEqual(creation_ports.default_request_path("new", place, environ), earlier / "new.json")
+            self.assertEqual(creation_ports.default_request_path("old", place, environ), earlier / "old.json")
+            keyed.mkdir(parents=True)                       # a build that kept both: each found where it is
+            self.assertEqual(creation_ports.default_request_path("new", place, environ), keyed / "new.json")
+            self.assertEqual(creation_ports.default_request_path("old", place, environ), earlier / "old.json")
+            # The export carries the UUID-keyed one; a request only the earlier one holds refuses it, naming the move.
+            from baton_v12 import exits
+            from tools import instance_export
+            with self.assertRaises(instance_export.ExportRefusal) as refused:
+                instance_export._one_request_directory(keyed, earlier, "/i/a/instance.json")
+            self.assertIn("old.json", str(refused.exception))
+            [move] = [one for one in exits.exits_of(refused.exception) if one["label"] == "1. Move"]
+            self.assertEqual(move["command"], ["mv", "--backup=numbered", "--", str(earlier / "old.json"), str(keyed)])
+            # Review r2 C-c: the same name with other contents is no copy -- a retry reads the earlier one's, so the
+            # export refuses, naming the move that puts the request a retry reads in the directory it carries.
+            (keyed / "old.json").write_text('{"other": 1}')
+            with self.assertRaises(instance_export.ExportRefusal) as refused:
+                instance_export._one_request_directory(keyed, earlier, "/i/a/instance.json")
+            [move] = [one for one in exits.exits_of(refused.exception) if one["label"] == "1. Move"]
+            self.assertEqual(move["command"], ["mv", "--backup=numbered", "--", str(earlier / "old.json"), str(keyed)])
+            # Review r3: the move keeps the other version beside it (no request lost), and the export then passes.
+            import subprocess
+            subprocess.run(move["command"], check=True)
+            self.assertEqual(((keyed / "old.json").read_text(), (keyed / "old.json.~1~").read_text()), ("{}", '{"other": 1}'))
+            instance_export._one_request_directory(keyed, earlier, "/i/a/instance.json")
+            (earlier / "old.json").write_text("{}")
+            (keyed / "old.json").write_text("{}")             # the same request in both: nothing is left behind
+            instance_export._one_request_directory(keyed, earlier, "/i/a/instance.json")
+
+    def test_a_file_an_earlier_build_kept_is_this_instances_after_it_moved(self):
+        """Job 0HC: a request file an earlier build retained names the instance by its old destination; once the
+        instance was converted and imported elsewhere (its marker, `test_run_selection.moved_earlier_instance`) it is
+        read logically there; one kept for another instance still refuses."""
+        import sqlite3
+        from baton_v12.job_manager import creation_requests
+        from tests.authority.test_run_selection import moved_earlier_instance
+        with tempfile.TemporaryDirectory() as temp:
+            old, new = os.path.join(temp, "one", "instance"), os.path.join(temp, "two", "elsewhere")
+            os.makedirs(os.path.join(old, "db"))
+            with sqlite3.connect(os.path.join(old, "db", "jobs.sqlite3")) as db:
+                db.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+            db.close()
+            kept = {"instance": old, "authority": old + "/db/authority.sqlite3", "route": "impl"}
+            place = {"instance": new, "authority": new + "/db/authority.sqlite3", "route": "impl"}
+            logical = creation_requests.logical_place(place, "a" * 32)
+            with self.assertRaises(creation_ports.ChangedRequest):         # not converted: another instance's file
+                creation_ports._kept_place(kept, logical, place)
+            moved_earlier_instance(old, new)
+            self.assertEqual(creation_ports._kept_place(kept, logical, place), logical)
+            with self.assertRaises(creation_ports.ChangedRequest):
+                creation_ports._kept_place(dict(kept, instance=old + "-other"), logical, place)
+
 
 if __name__ == "__main__":
     unittest.main()
