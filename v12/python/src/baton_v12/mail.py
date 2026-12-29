@@ -844,19 +844,22 @@ def peers(destination, names, team_name):
     return found
 
 
-def registry_entry(*, team, mailbox, instance, seen_at, team_name, last_read=None):
-    """One team's registry entry: where its mailbox is, what it reads and which instance owns it; 0F8: when the team
-    last read its mail (`last_read`, absent until it first does)."""
+def registry_entry(*, team, mailbox, instance, seen_at, team_name):
+    """One team's registry entry: where its mailbox is, what it reads and which instance owns it -- exactly
+    `REGISTRY_MEMBERS`, never more (Job 0K3: every release on a host reads the shared registry, and one before 12.14.15
+    refuses any other member; when the team last read its mail is `last_read_path`'s)."""
     return check_registry({"schema": REGISTRY_SCHEMA, "team": team, "mailbox": mailbox, "reads": list(READS),
-                           "instance": instance, "seen_at": seen_at,
-                           **({} if last_read is None else {"last_read": last_read})}, team_name)
+                           "instance": instance, "seen_at": seen_at}, team_name)
 
 
 REGISTRY_MEMBERS = {"schema", "team", "mailbox", "reads", "instance", "seen_at"}
+# Job 0K3: the member 12.14.15/16 wrote into the entry (0F8). Read here, never written: the team's next registry
+# write rewrites the entry with `REGISTRY_MEMBERS` alone (`registry_bytes` for an import).
+LEGACY_LAST_READ = "last_read"
 
 
 def check_registry(document, team_name):
-    if type(document) is not dict or not REGISTRY_MEMBERS <= set(document) <= REGISTRY_MEMBERS | {"last_read"}:
+    if type(document) is not dict or not REGISTRY_MEMBERS <= set(document) <= REGISTRY_MEMBERS | {LEGACY_LAST_READ}:
         raise MailRefusal("a registry entry has exactly schema, team, mailbox, reads, instance, seen_at and optionally "
                           "last_read")
     if document["schema"] != REGISTRY_SCHEMA:
@@ -869,9 +872,19 @@ def check_registry(document, team_name):
         raise MailRefusal("the registered reads is a list of format names")
     if type(document["seen_at"]) is not str:
         raise MailRefusal("the registered seen_at is a time")
-    if "last_read" in document:
-        check_instant(document["last_read"], "the registered last_read")
+    if LEGACY_LAST_READ in document:
+        check_instant(document[LEGACY_LAST_READ], "the registered last_read")
     return document
+
+
+def registry_bytes(payload, what, team_name):
+    """Job 0K3: the registry entry PAYLOAD holds (said as WHAT) as this release writes it: checked, and one a
+    12.14.15/16 release wrote with `LEGACY_LAST_READ` rewritten without it (`document_bytes`); any other entry is
+    PAYLOAD unchanged. Export carries an entry so, and import expects a dump's so (a last read is never carried)."""
+    held = check_registry(loads(payload, what), team_name)
+    if LEGACY_LAST_READ not in held:
+        return payload
+    return document_bytes({key: value for key, value in held.items() if key != LEGACY_LAST_READ})
 
 
 def config_document(*, team, registry, mailbox, project, team_name):
@@ -910,9 +923,14 @@ def read_file(path, limit=MAX_DOCUMENT_BYTES):
     return payload
 
 
+def document_bytes(document):
+    """THE BYTES of a private mail document as every writer writes it: its canonical form and a newline."""
+    return canonical(document) + b"\n"
+
+
 def write_document(path, document):
     """Replace the private document at `path` (registry entry, configuration) durably and atomically."""
-    durable.replace(path, canonical(document) + b"\n", mode=0o600, exact_mode=0o600)
+    durable.replace(path, document_bytes(document), mode=0o600, exact_mode=0o600)
     return path
 
 
@@ -1091,11 +1109,12 @@ RECEIPT = ((DONE, RECEIVED), (BAD, REFUSED), (NEW, NOT_RECEIVED))
 UNRECEIVED_SECONDS = 600
 # 0F8 (owner 2026-12-27): a team's presence as every sender sees it, in the mail root every team shares: its AWAY
 # notice (`mail away`), one versioned document `away.json` in the root of its mailbox (`away_path`), and when it last
-# read its mail, the optional `last_read` of its registry entry (`registry_entry`). Every sender reads both from there
-# (the registry entry, then the mailbox it names), never through the instance, so a copy moved aside or imported
-# elsewhere changes neither. `instance export` carries both beside the instance (`tools.instance_export._beside`);
-# `instance import` writes each only where it is absent. Every time is absolute UTC (`check_instant`); an age is
-# computed only where it is shown.
+# read its mail, one versioned record `last-read` beside it (`last_read_path`; Job 0K3: never in the shared registry
+# entry, which every release on a host reads). Every sender reads both from there (the registry entry, then the
+# mailbox it names), never through the instance, so a copy moved aside or imported elsewhere changes neither.
+# `instance export` carries the notice beside the instance (`tools.instance_export._beside`); `instance import` writes
+# it only where it is absent. The last read is never carried (owner 2026-12-29): after a move it shows again at the
+# team's next read. Every time is absolute UTC (`check_instant`); an age is computed only where it is shown.
 AWAY = "away.json"
 AWAY_SCHEMA = "baton.mail-away/1"
 AWAY_REQUIRED, AWAY_OPTIONAL = {"schema", "message", "set_at", "set_by"}, {"until"}
@@ -1188,6 +1207,40 @@ def read_away(place, team_name):
 def declared_away(mailbox, team_name):
     """0F8: the AWAY notice of the team owning `mailbox` (`read_away`), or None."""
     return read_away(away_path(mailbox), team_name)
+
+
+# Job 0K3: a name no registry listing takes as an entry (every release lists only `*.json` there), so even a mailbox
+# set up as the registry directory itself never turns it into a team's entry.
+LAST_READ = "last-read"
+LAST_READ_SCHEMA = "baton.mail-last-read/1"
+
+
+def last_read_path(mailbox):
+    """Job 0K3: where the team owning `mailbox` records when it last read its mail: `<mailbox>/last-read`."""
+    return os.path.join(str(mailbox), LAST_READ)
+
+
+def last_read(mailbox, entry=None):
+    """Job 0K3: when the team owning `mailbox` last read its mail (`last_read_path`, read by `read_file` and `loads`),
+    else the member a 12.14.15/16 entry still holds until it is rewritten (`LEGACY_LAST_READ` of registry `entry`),
+    else None; another version or a malformed record refuses (MailRefusal naming the file)."""
+    place = last_read_path(mailbox)
+    payload = read_file(place)
+    if payload is None:
+        return (entry or {}).get(LEGACY_LAST_READ)
+    held = loads(payload, place)
+    if held.get("schema") != LAST_READ_SCHEMA or set(held) != {"schema", "last_read"}:
+        raise MailRefusal(place + ": this build reads " + LAST_READ_SCHEMA + " with exactly schema and last_read")
+    try:
+        return check_instant(held["last_read"], "the recorded last_read")
+    except MailRefusal as failure:
+        raise MailRefusal(place + ": " + str(failure)) from None
+
+
+def record_last_read(mailbox, when):
+    """Job 0K3: record that the team owning `mailbox` read its mail at `when` (`last_read_path`, `write_document`)."""
+    return write_document(last_read_path(mailbox), {"schema": LAST_READ_SCHEMA,
+                                                    "last_read": check_instant(when, "the recorded last_read")})
 
 
 def entries(mailbox, name):

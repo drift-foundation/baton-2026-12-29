@@ -42,6 +42,17 @@ def clock(*instants):
     return lambda: held.pop(0) if len(held) > 1 else held[0]
 
 
+# Job 0K3: the members 12.14.14's `check_registry` accepts, frozen as that release shipped them (exactly these, no
+# other): every release on a host reads the shared registry, so every entry this release writes must pass it.
+RELEASE_12_14_14_REGISTRY = {"schema", "team", "mailbox", "reads", "instance", "seen_at"}
+
+
+def assert_12_14_14_reads(case, place):
+    """Job 0K3: that 12.14.14 accepts the registry entry at `place` (`RELEASE_12_14_14_REGISTRY`, its schema too)."""
+    document = json.loads(Path(place).read_bytes())
+    case.assertEqual((set(document), document["schema"]), (RELEASE_12_14_14_REGISTRY, "baton.mail-registry/1"), place)
+
+
 class MailCase(test_connected_creation.ConnectedCreationCase):
     def setUp(self):
         super().setUp()
@@ -81,8 +92,9 @@ class MailCase(test_connected_creation.ConnectedCreationCase):
         mail.make_private(os.path.join(self.config_root, "mail", "registry"))
         mail.write_document(os.path.join(self.config_root, "mail", "registry", team + ".json"),
                             mail.registry_entry(team=team, mailbox=box, instance="/elsewhere/" + team + "/instance.json",
-                                                last_read=last_read,
                                                 seen_at="2026-12-23T09:00:00.000Z", team_name=mail_command._team_name))
+        if last_read is not None:
+            mail.record_last_read(box, last_read)
         return box
 
     @staticmethod
@@ -678,8 +690,8 @@ class ReceiptAndAway(MailCase):
 
     def test_a_sender_sees_when_the_team_last_read_its_mail(self):
         """0F8: `mail send` (and each broadcast copy) and `mail list` say when the receiving team last read its mail
-        (its registry entry's `last_read`), an absolute time with its age at display, or `never` for a team that never
-        read it."""
+        (Job 0K3: its mailbox's `last-read` record), an absolute time with its age at display, or `never` for a team that
+        never read it."""
         self.other_team("other2")
         said = self.run_mail("send", "--to", "other2", "--subject", "s", "--body", "b", "--request-id", str(uuid4()))
         self.assertIn("team other2 last read never\n", said)
@@ -697,14 +709,40 @@ class ReceiptAndAway(MailCase):
         refusal = self.refused("send", "--to", "other2", "--subject", "s", "--body", "b", "--request-id", str(uuid4()))
         self.assertIn("the registered last_read is a durable instant in the frozen 0000-00-00T00:00:00.000Z grammar; "
                       "this is '5m'", str(refusal))
-        # Registration and its refresh keep the last read (review r1 #2).
-        self.assertIsNone(mail_command.registered(mail_command.configured(self.state), "ours").get("last_read"))
+        # Job 0K3: a last-read record of another version, or whose time is none, is said unknown, never `never`.
+        box = self.other_team("other2")
+        for bad in ({"schema": "baton.mail-last-read/2", "last_read": "2026-12-23T09:30:00.000Z"},
+                    {"schema": "baton.mail-last-read/1", "last_read": "5m"}):
+            Path(mail.last_read_path(box)).write_text(json.dumps(bad))
+            self.assertIn("  other2  last read unknown (" + mail.last_read_path(box) + ": ", self.run_mail("list"))
+        # Registration and its refresh keep the last read (review r1 #2) and write the six members 12.14.14 reads.
+        config = mail_command.configured(self.state)
+        self.assertIsNone(mail.last_read(config["mailbox"], mail_command.registered(config, "ours")))
         mail_command.record_read(instance.read(self.selector), lambda: "2026-12-23T09:40:00.000Z")
         for again in (lambda: self.set_up(), lambda: mail_command.serving_registration(
                 instance.layout(self.state)["deployment"], clock=lambda: "2026-12-23T09:50:00.000Z")):
             again()
-            entry = mail_command.registered(mail_command.configured(self.state), "ours")
-            self.assertEqual(entry["last_read"], "2026-12-23T09:40:00.000Z")
+            self.assertEqual(mail.last_read(config["mailbox"], mail_command.registered(config, "ours")),
+                             "2026-12-23T09:40:00.000Z")
+            assert_12_14_14_reads(self, mail_command.registry_place(config, "ours"))
+
+    def test_an_entry_12_14_16_wrote_with_its_last_read_is_read_and_rewritten_with_the_six_members(self):
+        """Job 0K3 (Drift, 2026-12-29): 12.14.15/16 wrote `last_read` into the shared registry entry, which 12.14.14
+        refuses (`mail send --to` that team, `mail list`). Such an entry is still read here, its time shown until the
+        team's own record exists, and the team's next registry write rewrites it with exactly the six members."""
+        config = mail_command.configured(self.state)
+        place = mail_command.registry_place(config, "ours")
+        Path(place).write_text(json.dumps(dict(json.loads(Path(place).read_bytes()), last_read="2026-12-23T09:30:00.000Z")))
+        self.assertIn("  ours  last read 2026-12-23T09:30:00.000Z (30m00s ago)  mailbox", self.run_mail("list"))
+        mail_command.serving_registration(instance.layout(self.state)["deployment"], clock=lambda: "2026-12-23T09:50:00.000Z")
+        assert_12_14_14_reads(self, place)
+        self.assertIn("  ours  last read never  mailbox", self.run_mail("list"))      # nothing migrated (owner 2026-12-29)
+        mail_command.record_read(instance.read(self.selector), lambda: "2026-12-23T09:58:00.000Z")
+        assert_12_14_14_reads(self, place)
+        self.assertIn("  ours  last read 2026-12-23T09:58:00.000Z (2m00s ago)  mailbox", self.run_mail("list"))
+        # A mailbox set up as the registry directory itself: its last-read record is no team's entry.
+        mail.record_last_read(config["registry"], "2026-12-23T09:58:00.000Z")
+        self.assertEqual((sorted(mail_command.registry(config)[0]), mail_command.registry(config)[1]), (["other", "ours"], {}))
 
 
 if __name__ == "__main__":

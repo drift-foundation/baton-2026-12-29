@@ -1714,10 +1714,82 @@ class MailImport(test_mail_send.MailCase):
         self.assertEqual(code, 0, out + err)
         self.assertEqual(Path(away).read_bytes(), notice)
         written = mail_command.registered(config, "ours")
-        self.assertEqual((written["instance"], written["last_read"]),
-                         (mail_command.owning_instance(instance.read(self.selector)), "2026-12-23T09:30:00.000Z"))
+        self.assertEqual(written["instance"], mail_command.owning_instance(instance.read(self.selector)))
+        test_mail_send.assert_12_14_14_reads(self, entry)
+        # Job 0K3: the last read is never carried; on this host it is the mailbox's own record, untouched.
         self.assertIn("  ours  AWAY: away since 2026-12-23T09:00:00.000Z (1h00m ago): --clear is not a flag here\nask the "
                       "human  last read 2026-12-23T09:30:00.000Z (30m00s ago)  mailbox", self.run_mail("list"))
+
+    def legacy_dump(self):
+        """Job 0K3 (owner 2026-12-29): the instance's dump as 12.14.15/16 made it, built apart from this release's
+        export: its registry part is the team's entry with `last_read` in it, every other part this export's. Answers
+        (dump, the entry's place, its bytes on this host)."""
+        from tools import mail_command
+        self.set_up()
+        entry = mail_command.registry_place(mail_command.configured(instance.read(self.selector)["destination"]), "ours")
+        own = Path(entry).read_bytes()
+        outside = tempfile.mkdtemp(prefix="v12-import-legacy-")
+        self.addCleanup(shutil.rmtree, outside, ignore_errors=True)
+        instance_export.export(self.selector, os.path.join(outside, "made"), stream=io.StringIO())
+        held = instance_dump.Dump.open(os.path.join(outside, "made"))
+        name = instance_export.BESIDE + mail_command.CARRIED_REGISTRY
+        self.assertEqual(held.read_document(name), own)
+        legacy = mail.document_bytes(dict(json.loads(own), last_read="2026-12-23T09:30:00.000Z"))
+        dump = os.path.join(outside, "dump")
+        with instance_dump.DumpWriter.create(dump, outside=os.path.join(outside, "made"), again=["export", "--output", "FILE"]) as writer:
+            for one, record in sorted(held.parts.items()):
+                if one == name:
+                    writer.add_bytes(one, legacy, source=record["source"], version=record["version"])
+                else:
+                    writer.copy_part(held, one)
+            writer.finish(identity=held.identity, converted=held.converted, exporter=held.manifest["exporter"])
+        self.assertIn(b'"last_read"', instance_dump.Dump.open(dump).read_document(name))
+        return dump, entry, own
+
+    def imported_legacy(self, dump):
+        """Move the instance aside and import the 12.14.15/16 DUMP (`legacy_dump`): clean, its round trip equal."""
+        from tools import instance_convert
+        self.assertEqual([name for name in instance_convert.acceptance_table() if "last-read" in name], [])
+        self.assertEqual([one.id for one in instance_convert.registered()], ["0GB-control-21"])
+        destination = instance.read(self.selector)["destination"]
+        aside = destination + instance_import.ASIDE
+        os.rename(destination, aside)
+        self.addCleanup(instance_import._remove, aside)
+        code, out, err = _imported(dump, instance.layout(aside)["distro"])
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("compared   the round trip exported it again: every artifact equal to the dump's\n", out)
+
+    def test_a_12_14_16_dump_whose_entry_holds_its_last_read_imports_with_the_six_members(self):
+        """Job 0K3 (owner 2026-12-29): a dump 12.14.15/16 made carries the registry entry with `last_read` in it. On
+        a host without the team's entry the import writes it with exactly the six members 12.14.14 reads, dropping
+        the time (a last read is never carried), and its round trip expects it so. No part, no converter step is for
+        presence."""
+        from tools import mail_command
+        dump, entry, own = self.legacy_dump()
+        os.unlink(entry)                                  # a host without the team's entry
+        self.imported_legacy(dump)
+        test_mail_send.assert_12_14_14_reads(self, entry)
+        self.assertEqual(Path(entry).read_bytes(), own)
+        self.assertEqual(mail_command.registered(mail_command.configured(instance.read(self.selector)["destination"]),
+                                                 "ours")["instance"],
+                         mail_command.owning_instance(instance.read(self.selector)))
+
+    def test_an_entry_12_14_16_wrote_with_its_last_read_is_exported_with_the_six_members(self):
+        """Job 0K3 review r5: export carries the team's entry as this release writes it (`mail.registry_bytes`), a
+        12.14.15/16 `last_read` in it dropped; a six-member entry is carried byte for byte."""
+        dump, entry, own = self.legacy_dump()
+        Path(entry).write_bytes(instance_dump.Dump.open(dump).read_document("beside/mail-registry.json"))
+        again = os.path.join(os.path.dirname(dump), "again")
+        instance_export.export(self.selector, again, stream=io.StringIO())
+        self.assertEqual(instance_dump.Dump.open(again).read_document("beside/mail-registry.json"), own)
+
+    def test_a_12_14_16_dump_imports_onto_a_host_keeping_the_same_six_member_entry(self):
+        """Job 0K3 review r5: a host keeping the team's six-member entry the 12.14.15/16 dump carries with its
+        `last_read` is no difference: the round trip compares the entries normalized, and the host's is kept."""
+        dump, entry, own = self.legacy_dump()
+        self.imported_legacy(dump)
+        self.assertEqual(Path(entry).read_bytes(), own)
+        test_mail_send.assert_12_14_14_reads(self, entry)
 
 class ImportedContext(provider_context_tests.ContextCase):
     """Review r2 C-d (DESIGN DEP-3a: the provider context storage is carried with `state/job-work`; DB-9 items 2 and

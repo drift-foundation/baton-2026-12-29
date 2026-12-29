@@ -338,9 +338,14 @@ def away(config, entry, now=None):
 
 
 def presence(entry, now):
-    """0F8: when registered team `entry` last read its mail (its entry's `last_read`), as a sender sees it at `now`:
-    `last read <time> (N ago)`, or `last read never`."""
-    return "last read " + (when(entry["last_read"], now) if "last_read" in entry else "never")
+    """0F8: when registered team `entry` last read its mail (`mail.last_read` of the mailbox it names; Job 0K3), as a
+    sender sees it at `now`: `last read <time> (N ago)`, `last read never`, or why it is unknown."""
+    from baton_v12 import mail
+    try:
+        held = mail.last_read(entry["mailbox"], entry)
+    except mail.MailRefusal as failure:
+        return "last read unknown (" + str(failure) + ")"
+    return "last read " + (when(held, now) if held is not None else "never")
 
 
 CARRIED_AWAY, CARRIED_REGISTRY = "mail-away.json", "mail-registry.json"
@@ -349,7 +354,7 @@ CARRIED = (CARRIED_AWAY, CARRIED_REGISTRY)
 
 def carried(destination):
     """0F8: [(part name beside the instance, place)] of the team's mail documents an export carries from the shared mail
-    root -- its AWAY notice (`mail.away_path`) and its registry entry, which holds its last read -- each a regular
+    root -- its AWAY notice (`mail.away_path`) and its registry entry (Job 0K3: never its last read) -- each a regular
     file when present; none when mail is not set up or its configuration cannot be read (check-dump names that)."""
     from baton_v12 import mail
     try:
@@ -372,6 +377,23 @@ def registry_file(place):
     """0F8: the registry entry at `place` (`mail.registry_file`, this build's team names); check-dump's validator."""
     from baton_v12 import mail
     return mail.registry_file(place, _team_name)
+
+
+def registry_bytes(payload, what):
+    """Job 0K3: a carried registry entry as this release writes it (`mail.registry_bytes`, this build's team names)."""
+    from baton_v12 import mail
+    return mail.registry_bytes(payload, what, _team_name)
+
+
+def carried_registry(place):
+    """Job 0K3: the bytes an export carries of the team's registry entry at PLACE (`registry_bytes`), or None when
+    this build cannot read it as an entry: the file is then carried unchanged and check-dump names why."""
+    from baton_v12 import mail
+    try:
+        payload = mail.read_file(place)
+        return None if payload is None else registry_bytes(payload, place)
+    except mail.MailRefusal:
+        return None
 
 
 def record_read(document, clock):
@@ -580,8 +602,9 @@ def handover(document, config, source=None):
 
 def _entry_written(document, config, earlier, clock, read=False):
     """Write team `config["team"]`'s registry entry for this instance, seen now; EARLIER, the entry there, must name the
-    same mailbox (one team has one mailbox). 0F8: its `last_read` is now when READ, else EARLIER's is kept, so no
-    registration, refresh or import loses it."""
+    same mailbox (one team has one mailbox). 0F8: when READ, the team's last read is recorded now
+    (`mail.record_last_read`). Job 0K3: the entry has exactly the six members every release on a host reads
+    (`mail.registry_entry`), so an entry 12.14.15/16 wrote with `last_read` is rewritten without it."""
     from baton_v12 import mail
     if earlier is not None and earlier["mailbox"] != config["mailbox"]:
         raise mail.MailRefusal("team " + config["team"] + " is registered with the mailbox " + earlier["mailbox"]
@@ -589,8 +612,9 @@ def _entry_written(document, config, earlier, clock, read=False):
                                "mailbox")
     now = clock()
     entry = mail.registry_entry(team=config["team"], mailbox=config["mailbox"], instance=owning_instance(document),
-                                seen_at=now, team_name=_team_name,
-                                last_read=now if read else (earlier or {}).get("last_read"))
+                                seen_at=now, team_name=_team_name)
+    if read:
+        mail.record_last_read(config["mailbox"], now)
     mail.make_private(config["registry"])
     mail.write_document(registry_place(config, config["team"]), entry)
     return entry

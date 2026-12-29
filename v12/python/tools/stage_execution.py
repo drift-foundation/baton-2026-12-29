@@ -9094,7 +9094,9 @@ def job_binding(given, jobs, job_id):
                 _refuse("replacement has no configured implementation worker", category="refused", code="precondition")
             prior = dict(prior, source_worker_id=producers[0])
         return dict(prior, job_id=job_id, work_selection=project,
-                    project_source=reserved['source'], project_pool=creation.project_pool_of(jobs, job_id),
+                    # 0K9: the reservation records the source as rule B keeps it; the binding uses it where this instance has it.
+                    project_source=instance_paths.loaded_member(instance_paths.instance_of(jobs), 'project_source', reserved['source']),
+                    project_pool=creation.project_pool_of(jobs, job_id),
                     line_declared_base=reserved['source']['revision'])
     _refuse(f"this deployment binds no Job {job_id!r}; a source, a base, a "
             f"Work and a target are facts about a Job, and one it cannot "

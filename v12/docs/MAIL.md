@@ -323,18 +323,25 @@ forever. Now nobody waits on a team that cannot receive.
   running, and a wait still ends at once. A `mail away` whose write is not confirmed names the same command again
   (each value by the one option rule; a message of several lines as a fill).
 - **Last read (presence, no action needed).** Each time a team reads its mail -- the serving manager's intake, `mail
-  receive`, `mail show --job J`, `mail show MSG` (once its output is written) -- its registry entry is rewritten seen
-  and read now: the optional member `last_read` of `baton.mail-registry/1`. Only the instance that owns the team's
-  mail writes it, a refused command writes nothing, an entry this build cannot read is left as it is (said on standard
-  error), and every registration and refresh (`mail setup`, the manager's, an import) keeps it. `mail send` (each
+  receive`, `mail show --job J`, `mail show MSG` (once its output is written) -- it is recorded read now in
+  `last-read` in the root of its mailbox (`baton.mail-last-read/1`: `schema`, `last_read`; a name no registry listing
+  takes as an entry), and its registry entry is rewritten seen now. Never in the registry entry (Job 0K3): every
+  release on a host reads the shared registry, and an earlier one refuses any member it does not know, so the
+  entry keeps exactly its six members; an entry an earlier release wrote with a `last_read` member is still read (that time
+  shown until the team's own record exists) and is rewritten with the six at the team's next registry write. Only the
+  instance that owns the team's mail writes it, a refused command writes nothing, and an entry this build cannot read
+  is left as it is (said on standard error). `mail send` (each
   broadcast copy too) prints `team T last read <time> (N ago)` after any AWAY notice, and `mail list` shows it for
   every team: `last read never` for a team that never read its mail. Every time is absolute UTC (`set_at`, `until`,
   `last_read`); its age is computed where it is shown (`away since <time> (N ago), until <time> (in N)`), so a copy on
   another box still says when. Status keeps the times alone (no age), so its member is stable between reads.
-- **Moves.** `instance export` carries both from the shared mail root beside the instance (`beside/mail-away.json`,
-  `beside/mail-registry.json`; `check-dump` validates each with its reader); `instance import` writes each only where
-  this host has none, and a registry entry it wrote that way is the dump's own: it then names the imported instance,
-  its last read kept. A host that has them keeps its own (the round trip compares them).
+- **Moves.** `instance export` carries the notice and the registry entry from the shared mail root beside the
+  instance (`beside/mail-away.json`, `beside/mail-registry.json`; `check-dump` validates each with its reader);
+  `instance import` writes each only where this host has none, and a registry entry it wrote that way is the dump's
+  own: it then names the imported instance. A host that has them keeps its own (the round trip compares them). The
+  last read is never carried (owner 2026-12-29): after a move it shows again at the team's next read. Export carries
+  an entry holding a `last_read` member with the six members; one a dump carries so is written with the six members,
+  and the round trip compares it so, written or this host's own.
 - **The receiver's own view.** Its `status` (and `--for-us`) prints under the `mail` line
   `this team is AWAY: this instance's manager is not running, so no message waiting in its mailbox is received; other
   teams see this team AWAY; 1 message waiting in its mailbox`, then the exits: start the instance (its lifecycle
@@ -544,7 +551,8 @@ as mail.
 
 ### The registry entry and the configuration
 
-- `<registry>/<team>.json` (`baton.mail-registry/1`) holds `{schema, team, mailbox, reads, instance, seen_at}`.
+- `<registry>/<team>.json` (`baton.mail-registry/1`) holds exactly `{schema, team, mailbox, reads, instance, seen_at}`:
+  every release on a host reads it, so a release never writes a member an earlier one does not read (Job 0K3).
   - `reads` lists the formats the team reads: `baton.mail/1` and, from the release that added the kind, `baton.mail/1+reply_required`.
   - `instance` is the instance.json reached through the team name (`<folder>/<team>/instance/instance.json`), so it
     stays right across a move. An instance without a team name records its own instance.json.

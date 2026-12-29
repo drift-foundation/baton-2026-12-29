@@ -331,7 +331,8 @@ def replace_run(store, authority, owner, *, operation_id, instance_id, work_id, 
         # Authenticate and check the current Job before reserving any identity.
         run_selection.validate(core, owner, operands)
         templates.submission_for_admission(resolution)
-        _verify_source(source)
+        # The place is verified where the serving instance has it (`loaded_member`), never against the cwd.
+        _verify_source(instance_paths.loaded_member(instance_paths.instance_of(store), 'project_source', source))
         original, base = _original(store, expect_run)
         # 0B6 (owner 2026-12-25): the successor executes the Job's CURRENT objective revision. A captured Job's is
         # compared by `run_selection.validate` (above); an uncaptured Job's is its Job-store text (`work_views.job_text`).

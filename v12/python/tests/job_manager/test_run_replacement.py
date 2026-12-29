@@ -3,14 +3,17 @@
 No Scheduler, provider or engine runs. Faults interrupt the three real commits;
 concurrent callers open independent connections and meet before election.
 """
+import contextlib
 import copy
 import json
+import os
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 from uuid import uuid4
 
+from baton_v12 import host_git, instance_paths
 from baton_v12.authority import Authority, Refusal
 from baton_v12.authority import run_selection
 from baton_v12.authority.identity import V12
@@ -18,11 +21,14 @@ from baton_v12.contracts import ContractRefusal
 from baton_v12.job_manager import JobStore, creation, manual, submission, templates
 from baton_v12.job_manager import admission_drain, run_replacement
 from tests.tools import test_parked_work_nomination
+from tools import stage_execution
 
 
 class Replacement(unittest.TestCase):
+    FIXTURE = test_parked_work_nomination.NominationCase
+
     def setUp(self):
-        self.fixture = test_parked_work_nomination.NominationCase('runTest')
+        self.fixture = self.FIXTURE('runTest')
         self.addCleanup(self.fixture.doCleanups)
         self.fixture.setUp()
         self.first = self.fixture.start()
@@ -47,6 +53,22 @@ class Replacement(unittest.TestCase):
 
     def accept(self, operands):
         return run_replacement.replace_run(self.store, self.authority, self.owner, **operands)
+
+    def accepted_elsewhere(self, operands):
+        """`accept` from a cwd outside the instance (0K9), its places as the reservation records them."""
+        root = instance_paths.instance_of(self.store)
+        with contextlib.chdir(self.fixture.root):
+            self.assertFalse(instance_paths.inside(root, os.getcwd()))
+            receipt = self.accept(operands)
+        reserved, = [one for one in run_replacement.reservations(self.store._connection) if one['job_id'] == receipt['job_id']]
+        return root, reserved['source'], receipt
+
+    def test_outside_instance_source_is_verified_as_given_from_any_cwd(self):
+        # 0K9: an owner's repository outside the instance is configuration, recorded and verified exactly as given.
+        operands = self.operands()
+        root, recorded, _ = self.accepted_elsewhere(operands)
+        self.assertFalse(instance_paths.inside(root, operands['source']['source']))
+        self.assertEqual(recorded, operands['source'])
 
     def assert_inert(self, operands):
         job = operands['resolution']['task']['job_id']
@@ -274,4 +296,52 @@ class Replacement(unittest.TestCase):
         # UUID), so another instance is named by another logical identity.
         with self.assertRaisesRegex(Refusal, 'another instance'):
             self.accept(self.operands(instance_id='foreign-instance'))
+        self.assertEqual(run_replacement.reservations(self.store._connection), [])
+
+
+class InstanceLocalSource(unittest.TestCase):
+    """0K9 (PushCoin 2026-12-29): a source inside the instance is recorded relative to it (rule B) and verified and
+    dispatched where the serving instance has it, never against the command's cwd."""
+
+    class FIXTURE(test_parked_work_nomination.NominationCase):
+        """The nomination fixture with its repositories cloned under the instance by the real installer
+        (`--repository-source`), as a team instance's are: the registered source is `D/repo/...`. Nested, so the
+        loader does not collect the nomination tests again."""
+
+        def setUp(self):
+            test_parked_work_nomination.test_connected_creation.ConnectedCreationCase.setUp(self)
+            upstream = os.path.join(self.root, 'upstream')
+            host_git.run(host_git.fresh('init', '-q', upstream), check=True, capture_output=True)
+            base = test_parked_work_nomination.commit(upstream, 'upstream base')
+            document, storage = self.document, os.path.join(self.state, 'workspaces')
+            def local(**members):
+                held = document(**members)
+                held['workers'] = [dict(one, deployment=dict({name: value for name, value in one['deployment'].items() if name != 'nominated_source'},
+                                                              workspace_storage=storage)) for one in held['workers']]
+                return held
+            with mock.patch.object(self, 'document', local):
+                self.installed(jobs=[], line_declared_base=base, canonical_target_id='target-1', repository_source=upstream)
+            self.capture_pair()
+
+    setUp, operands, accept, accepted_elsewhere = Replacement.setUp, Replacement.operands, Replacement.accept, Replacement.accepted_elsewhere
+
+    def test_instance_local_source_is_verified_where_the_instance_has_it_from_any_cwd(self):
+        operands = self.operands()
+        root, recorded, receipt = self.accepted_elsewhere(operands)
+        self.assertTrue(instance_paths.inside(root, operands['source']['source']))
+        self.assertFalse(os.path.isabs(recorded['source']))
+        self.assertEqual(instance_paths.joined(root, recorded['source']), operands['source']['source'])
+        self.assertEqual(recorded['revision'], operands['source']['revision'])
+        # The successor's dispatch binding uses the place, as its retained admission does (`_job_workers` refuses
+        # any difference) and as its workspace is nominated from (`stage_execution._served_deployment`).
+        successor = operands['resolution']['task']['job_id']
+        creation.admit_replacement(self.store, receipt)    # the scheduler's admission of the elected successor
+        binding = stage_execution.job_binding(stage_execution.held_configuration(self.fixture.configuration()), self.store, successor)
+        self.assertEqual(binding['project_source'], creation.project_source_of(self.store, successor))
+        self.assertEqual(binding['project_source']['source'], operands['source']['source'])
+
+    def test_instance_local_source_missing_its_commit_still_refuses(self):
+        operands = self.operands()
+        with contextlib.chdir(self.fixture.root), self.assertRaisesRegex(ContractRefusal, 'unavailable'):
+            self.accept(dict(operands, source=dict(operands['source'], revision='0' * 40)))
         self.assertEqual(run_replacement.reservations(self.store._connection), [])

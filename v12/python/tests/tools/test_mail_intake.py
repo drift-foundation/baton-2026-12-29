@@ -315,12 +315,14 @@ class Routing(IntakeCase):
         self.assertEqual(self.snapshot_mail()[work], dict(total=2, new=0, waiting=0))
 
     def last_read(self):
-        return mail_command.registered(mail_command.configured(self.state), "ours").get("last_read")
+        config = mail_command.configured(self.state)
+        return mail.last_read(config["mailbox"], mail_command.registered(config, "ours"))
 
     def test_each_read_of_the_mail_records_when_the_team_last_read_it(self):
         """0F8 (owner 2026-12-27): automatic presence, with no action: the serving manager's intake, `mail receive`,
         `mail show --job` and `mail show MSG` each record when this team last read its mail (its registry entry's
-        `last_read`, an absolute UTC time); a team that never read it has no record ('never'); a refused read records nothing."""
+        `last_read`, an absolute UTC time); a team that never read it has no record ('never'); a refused read records nothing.
+        Job 0K3: the record is the mailbox's `last-read`; the registry entry keeps exactly the six members 12.14.14 reads."""
         self.assertIsNone(self.last_read())
         self.assertIn("  ours  last read never  mailbox", self.run_mail("list"))
         with self.assertRaises(Exception):
@@ -329,8 +331,10 @@ class Routing(IntakeCase):
         self.arrive()
         manager_receive(self.selector, "2026-12-23T11:00:00.000Z")
         self.assertEqual(self.last_read(), "2026-12-23T11:00:00.000Z")
-        self.assertEqual(json.loads(Path(mail_command.registry_place(mail_command.configured(self.state), "ours")).read_bytes())
-                         ["last_read"], "2026-12-23T11:00:00.000Z")
+        config = mail_command.configured(self.state)
+        self.assertEqual(json.loads(Path(mail.last_read_path(config["mailbox"])).read_bytes()),
+                         {"schema": "baton.mail-last-read/1", "last_read": "2026-12-23T11:00:00.000Z"})
+        test_mail_send.assert_12_14_14_reads(self, mail_command.registry_place(config, "ours"))
         (work,) = self.mail_jobs()
         test_mail_send.run_mail(self.selector, "receive", at="2026-12-23T11:10:00.000Z")
         self.assertEqual(self.last_read(), "2026-12-23T11:10:00.000Z")

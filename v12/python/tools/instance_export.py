@@ -696,6 +696,7 @@ def export(selector_path, output, *, stream, staged=None, omit=frozenset()):
         print("exporting " + str(len(carried) + 1) + " parts of " + destination + ", " + str(_size(carried))
               + " bytes, every part whole; credential locations are never carried", file=stream)
         before = _fingerprint(carried), _listing(entries)
+        from tools import mail_command
         with instance_dump.DumpWriter.create(output, outside=destination, again=again) as writer:
             # Rule B (DB-9, Job 0EI slice 6): a part names its place relative to `D` (`instance_paths.relative`); one
             # beside `D` keeps the path it has there.
@@ -711,8 +712,14 @@ def export(selector_path, output, *, stream, staged=None, omit=frozenset()):
                     finally:
                         connection.close()
                 elif kind == DOCUMENT:
-                    writer.add_document(name, place, source=instance_paths.relative(destination, place),
-                                        version=_version(kind, place, row, fallback))
+                    # Job 0K3: the registry entry as this release writes it (a last read is never carried).
+                    data = mail_command.carried_registry(place) if name == BESIDE + mail_command.CARRIED_REGISTRY else None
+                    if data is None:
+                        writer.add_document(name, place, source=instance_paths.relative(destination, place),
+                                            version=_version(kind, place, row, fallback))
+                    else:
+                        writer.add_bytes(name, data, source=instance_paths.relative(destination, place),
+                                         version=_version(kind, place, row, fallback))
                 else:
                     writer.add_tree(name, place, source=_requests_source(destination, document.get("authority_uuid"), place)
                                     if name == BESIDE_REQUESTS else instance_paths.relative(destination, place),

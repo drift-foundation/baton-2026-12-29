@@ -8,7 +8,7 @@ deployment it configured holds, its review line named at its installed place (th
 `state/` by `installed_layout`, so the line's recorded `storage/...` is rewritten to `state/workspaces/...`, and
 the deployment's nominated source, checkout and task to theirs), its held attempt carried by a replacement
 (`runtime_upgrade.carry`: the carried-attempts journal), an image-switches marker, mail set up
-(`mail.config_document`) with an AWAY notice and a last-read time (0F8), a temp-space setting (`temp_space.write_setting`), an image hold
+(`mail.config_document`) with an AWAY notice (0F8), a temp-space setting (`temp_space.write_setting`), an image hold
 (`installed_worker.keep_holds`), and pool settings naming the worker image record (`worker_image_install._held`,
 `save`) its workers were added from. No Docker, engine, provider or network.
 """
@@ -115,7 +115,7 @@ def installed(case, root, *, carried=True):
     mail.write_document(mail.config_path(destination), mail.config_document(
         team="fixture-team", registry=str(Path(root, "registry")), mailbox=str(Path(root, "mailbox")),
         project="0f6d2c1e-5b7a-4c3d-9e8f-1a2b3c4d5e6f", team_name=mail_command._team_name))
-    # 0F8: in the shared mail root, the team's AWAY notice and its registry entry with its last read, each as its
+    # 0F8: in the shared mail root, the team's AWAY notice and its registry entry, each as its
     # writer writes it (`mail_command.carried` carries both beside the instance); the entry names another instance,
     # so neither this one nor an import of it elsewhere owns the team's mail and both read the same.
     mail.make_mailbox(str(Path(root, "mailbox")))
@@ -125,7 +125,7 @@ def installed(case, root, *, carried=True):
     mail.make_private(str(Path(root, "registry")))
     mail.write_document(str(Path(root, "registry", "fixture-team.json")), mail.registry_entry(
         team="fixture-team", mailbox=str(Path(root, "mailbox")), instance="/elsewhere/fixture-team/instance.json",
-        seen_at="2026-12-27T09:59:00.000Z", last_read="2026-12-27T09:59:00.000Z", team_name=mail_command._team_name))
+        seen_at="2026-12-27T09:59:00.000Z", team_name=mail_command._team_name))
     temp_space.write_setting(str(destination), 8 * 2 ** 30)
     installed_worker.keep_holds(destination, [{"worker": "implementation-worker", "image": "sha256:" + "1" * 64,
                                                "reference": "fixture/worker:1"}])

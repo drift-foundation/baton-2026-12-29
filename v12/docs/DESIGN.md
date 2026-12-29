@@ -5589,11 +5589,16 @@ messages. [MAIL.md](MAIL.md) is the reference. The format has one owner, `baton_
     manager (the serving manager, which receives) is positively not running, or while it set an AWAY notice (Job 0F8:
     `mail away --message TEXT [--until WHEN]`, free text shown verbatim, a `baton.mail-away/1` document `away.json`
     in the root of its mailbox; `mail away --clear` ends it); one classification keeps both causes. Presence needs no
-    action (0F8): each read of the mail (the manager's intake, `mail receive`, `mail show`) records `last_read` in the
-    team's registry entry, kept by every registration and refresh; `mail send` and `mail list` show each team's notice
+    action (0F8): each read of the mail (the manager's intake, `mail receive`, `mail show`) records `last_read` in
+    `last-read` in the root of its mailbox (Job 0K3, 2026-12-29: never in the shared registry entry, which keeps
+    exactly the six members every release on a host reads -- mixed releases are a host's normal state, so a release
+    never writes a shared mail document an earlier one refuses); `mail send` and `mail list` show each team's notice
     and `last read <time> (N ago)` or `never`, read from the mail root, never through the instance. Every time is
-    absolute UTC, its age computed at display. Export carries both beside the instance; import writes each only where
-    the host has none. Its own `status` (and `--for-us`, `--json`) carries
+    absolute UTC, its age computed at display. Export carries the notice beside the instance; import writes it only
+    where the host has none. The last read is never carried (owner 2026-12-29, superseding 0F8's carried last read):
+    after a move it shows again at the team's next read; an earlier release's `last_read` member is dropped where it is
+    rewritten (the team's next registry write; an export; an import writing a dump's entry), and the import's round
+    trip compares a dump's entry without it. Its own `status` (and `--for-us`, `--json`) carries
     `mail.away = {states, why, exits}` with the waiting intake and the exits as data (lifecycle `start`, `mail
     receive`; `mail away --clear`); the TUI header says `AWAY: not receiving`, its Jobs list one bounded line, `:workers` the exits whole; a
     `status --until-change` baseline whose manager is not running ends at once (exit 0) saying so. The sender reads a

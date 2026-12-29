@@ -37,6 +37,7 @@ removal command. Every refusal carries the team's two exits (`instance_convert.t
 never refuses because of Baton state; credentials never travel (Q1); nothing is started.
 """
 import functools
+import hashlib
 import io
 import itertools
 import json
@@ -201,13 +202,15 @@ def runtime_own(destination, runtime, name, part):
     return instance_paths.inside(runtime, place_of(destination, name, part))
 
 
-def _round_trip(dump, selector, staged, scratch, left):
+def _round_trip(dump, selector, staged, scratch, left, normalized=None):
     """Export the imported instance (its selector SELECTOR, unpublished: read from STAGED) into SCRATCH and compare
     its artifacts with the dump's; a difference refuses. LEFT(name, part): whether the import left that part to the
     new runtime (`runtime_own`); for a dump of an instance installed with another runtime than the one imported to
     (the manifests' `identity` `runtime` digests, `instance_export.identity_of`; a dump naming none is not known to be
     of this one), such a part is the old runtime's record in the dump and the new one's in the export (or absent from
-    either), so neither is compared; a dump of the same runtime compares whole. Answers the names not compared."""
+    either), so neither is compared; a dump of the same runtime compares whole. NORMALIZED ({part name: bytes}, Job
+    0K3): a part the import wrote as this release writes it (a 12.14.15/16 registry entry without its `last_read`) is
+    expected as written. Answers the names not compared."""
     from tools import dump_check, instance_export
     try:
         manifest = instance_export.export(selector, os.path.join(scratch, "dump"), stream=io.StringIO(), staged=staged,
@@ -215,8 +218,9 @@ def _round_trip(dump, selector, staged, scratch, left):
     except instance_export.ExportRefusal as refusal:
         raise ImportRefusal("the imported instance could not be exported for the round trip (" + str(refusal) + ").")
     same = dump.identity.get("runtime") is not None and dump.identity.get("runtime") == manifest["identity"]["runtime"]
+    expected = {**dump.manifest, "parts": [_as_written(one, (normalized or {}).get(one["name"])) for one in dump.manifest["parts"]]}
     before, after = ({**held, "parts": [one for one in held["parts"] if same or not left(one["name"], one)]}
-                     for held in (dump.manifest, manifest))
+                     for held in (expected, manifest))
     found = differences(before, after)
     if found or instance_dump.parts_digest(after["parts"]) != instance_dump.parts_digest(before["parts"]):
         raise ImportRefusal("the round trip differs: the imported instance does not export as the dump (" + "; ".join(
@@ -224,6 +228,13 @@ def _round_trip(dump, selector, staged, scratch, left):
             + "). The importer changes nothing, so this is a defect of this release.")
     return sorted({one["name"] for held in (dump.manifest, manifest) for one in held["parts"]}
                   - {one["name"] for one in before["parts"]})
+
+
+def _as_written(part, data):
+    """PART's record as the import wrote it: with DATA's size and sha256 when it wrote other bytes (`_round_trip`)."""
+    if data is None:
+        return part
+    return dict(part, bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
 
 
 # -- the import ----------------------------------------------------------------------------------------------------
@@ -272,24 +283,36 @@ def import_dump(source, *, stream, destination=None, distro=None):
         if instance.has_justfile(instance.channel(document)):
             _write(places["justfile"], made, _document(bootstrap.deployed_justfile(places, identity).encode("utf-8")))
         left = functools.partial(runtime_own, own, places["distro"])
+        normalized = {}
         for name, part in sorted(dump.parts.items()):
             beside = name.startswith(instance_export.BESIDE)
             # A part beside `D` is written where it was beside it; its source inside `D` names a runtime record.
             place = place_of(own, name, part)
             if name == instance.IDENTITY_PART or left(name, part):
                 continue                      # the selector's members; a record inside the runtime is the runtime's own
+            registry = name == instance_export.BESIDE + mail_command.CARRIED_REGISTRY
+            if registry:
+                # Job 0K3 (owner 2026-12-29): the entry as this release writes and exports it, a 12.14.15/16
+                # `last_read` dropped (a last read is never carried); the round trip expects it so, written here or
+                # this host's own (`_round_trip` NORMALIZED).
+                data = mail_command.registry_bytes(dump.read_document(name), name)
+                if data != dump.read_document(name):
+                    normalized[name] = data
             if beside and os.path.lexists(place):
                 continue                      # this host's own; the round trip compares it
             # 0F8: a registry entry this import writes (none was on this host) is the dump's own (`_mail_registration`).
-            written_entry = written_entry or name == instance_export.BESIDE + mail_command.CARRIED_REGISTRY
+            written_entry = written_entry or registry
             kind = part["kind"]
+            if registry:
+                _write(place, made, _document(data))
+                continue
             _write(place, made, _document(dump.read_document(name)) if kind == instance_dump.DOCUMENT
                    else _tree(dump, name) if kind == instance_dump.TREE else _store(dump, name))
         scratch = tempfile.mkdtemp(prefix="." + os.path.basename(own) + ".import-", dir=os.path.dirname(own))
         made.append(scratch)
         staged = os.path.join(scratch, instance.FILENAME)
         instance.create(staged, document)
-        uncompared = _round_trip(dump, places["instance"], staged, scratch, left)
+        uncompared = _round_trip(dump, places["instance"], staged, scratch, left, normalized)
         print("compared   the round trip exported it again: every artifact equal to the dump's" + (
             " but " + ", ".join(uncompared) + ", left to the new runtime (a record inside the runtime; " + (
                 "the dump is of an instance installed with another runtime" if dump.identity.get("runtime") is not None
