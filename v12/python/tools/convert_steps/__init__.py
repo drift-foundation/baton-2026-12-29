@@ -18,9 +18,10 @@ that declares `WITH_IDENTITY = True` (Job 0EI slice 6) is given one more argumen
 (its manifest `identity`: the destination it was exported from), so its functions are pure functions of that too.
 """
 
-from tools.convert_steps import control_21
+from tools.convert_steps import control_21, identity_1417
 
 # (step module, sha256 of its source when it was registered), in registration order.
 REGISTRY = (
     (control_21, "1d7ed4235c4ee833a9881c619f01829a3f5fdd4a35850e57cb3e7afaf54ddca3"),
+    (identity_1417, "66fb261926d317e2f449076e288ac9f0a2f933c33c5b49cd4dfd5467d4762597"),
 )

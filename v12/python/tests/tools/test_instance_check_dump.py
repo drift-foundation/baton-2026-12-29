@@ -456,12 +456,13 @@ class Seal(Fixture):
         self.assertEqual((code, said["valid"], said["violations"]), (0, True, []))
         self.assertEqual(said["sealed"], json.loads(Path(dump, instance_dump.MANIFEST).read_text())["digest"])
         instance_dump.Dump.open(dump)
-        # It is this release's dump: no step converts it (Job 0GB), and the same dump as 12.14.13 wrote it converts.
-        with self.assertRaises(instance_convert.ConvertRefusal):
-            instance_convert.convert(dump, os.path.join(self.root, "never"))
+        # It is this release's dump: only the identity steps after 12.14.16's convert it, unchanged (Job 0GB; step
+        # 0K3-identity-1417), and the same dump as 12.14.13 wrote it goes through the whole chain.
+        _, applied = instance_convert.convert(dump, os.path.join(self.root, "unchanged"))
+        self.assertEqual(applied, instance_dump_fixture.CHAIN_FROM_12_14_13[1:])
         released = instance_dump_fixture.as_schema_20(dump, os.path.join(self.root, "released"))
         _, applied = instance_convert.convert(released, os.path.join(self.root, "converted"))
-        self.assertEqual(applied, ["0GB-control-21"])
+        self.assertEqual(applied, instance_dump_fixture.CHAIN_FROM_12_14_13)
         self.assertEqual(self.check(os.path.join(self.root, "converted")), [])
         self.assertEqual([one for one in os.listdir(dump) if one.startswith(".")], [])
 
@@ -472,7 +473,7 @@ class ConvertValidatesThroughTheOneCheck(Fixture):
         source = instance_dump_fixture.as_schema_20(DUMP, os.path.join(self.root, "released"))
         with mock.patch.object(dump_check, "check", wraps=dump_check.check) as checked:
             _, applied = instance_convert.convert(source, os.path.join(self.root, "converted"))
-        self.assertEqual(applied, ["0GB-control-21"])
+        self.assertEqual(applied, instance_dump_fixture.CHAIN_FROM_12_14_13)
         self.assertEqual(checked.call_args.kwargs["table"], instance_convert.registered()[0].accepts)
         self.assertEqual(self.check(os.path.join(self.root, "converted")), [])
         bad = os.path.join(self.root, "bad")

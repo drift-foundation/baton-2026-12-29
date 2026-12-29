@@ -452,7 +452,7 @@ class Moved(MoveCase):
         released, converted = instance_dump.Dump.open(self.released), instance_dump.Dump.open(self.converted)
         self.assertEqual((released.versions[part], converted.versions[part]),
                          ("baton.v12.python.worker-manager/20", "baton.v12.python.worker-manager/21"))
-        self.assertEqual(converted.converted, ["0GB-control-21"])
+        self.assertEqual(converted.converted, instance_dump_fixture.CHAIN_FROM_12_14_13)
         found, _, _ = dump_check.check(self.released, table=instance_convert.acceptance_table())
         self.assertEqual({(one["part"], one["violation"]) for one in found}, {(part, dump_check.UNKNOWN_VERSION)})
         rows = []
@@ -1750,7 +1750,7 @@ class MailImport(test_mail_send.MailCase):
         """Move the instance aside and import the 12.14.15/16 DUMP (`legacy_dump`): clean, its round trip equal."""
         from tools import instance_convert
         self.assertEqual([name for name in instance_convert.acceptance_table() if "last-read" in name], [])
-        self.assertEqual([one.id for one in instance_convert.registered()], ["0GB-control-21"])
+        self.assertEqual([one.id for one in instance_convert.registered()], instance_dump_fixture.CHAIN_FROM_12_14_13)
         destination = instance.read(self.selector)["destination"]
         aside = destination + instance_import.ASIDE
         os.rename(destination, aside)

@@ -26,6 +26,10 @@ from baton_v12.worker_manager import temp_space
 from tools import (bootstrap, installed_worker, instance, instance_export, job_status, mail_command, pool_apply,
                    release_label, runtime_upgrade, worker_image_install, worker_image_upgrade)
 
+# The converter steps a 12.14.13 dump goes through to this build, in order: every release appends its one step
+# (`tools/convert_steps`; 0K3-identity-1417 is an identity step), so tests that convert a 12.14.13 dump name the chain here once.
+CHAIN_FROM_12_14_13 = ["0GB-control-21", "0K3-identity-1417"]
+
 
 def importing_runtime(distro):
     """The built command's `identity` answer, substituted: this build's spelling, naming the directory it runs from

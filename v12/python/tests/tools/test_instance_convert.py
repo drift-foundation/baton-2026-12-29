@@ -335,12 +335,17 @@ class TheRegistry(Fixture):
         self.refused(lambda: instance_convert.check_registry([], TC), "has no step")
 
     def test_this_release_registers_its_one_step_to_this_builds_table(self):
-        """This release's one step produces this build's table and accepts it with the control store at 20 (Job 0GB)
-        and the receipts' earlier unstamped form, which it stamps (Job 0DY S5 review r2 #9)."""
+        """12.14.16's step (Job 0GB) accepts this build's table with the control store at 20 and the receipts' earlier
+        unstamped form, which it stamps (Job 0DY S5 review r2 #9); the next release's one step (0K3-identity-1417) is the identity on that table,
+        which is this build's (no store or document version changed), and converts nothing."""
         steps = instance_convert.registered()
         table = instance_convert.acceptance_table()
         self.assertEqual([one.id for one in steps], [module.ID for module, _ in convert_steps.REGISTRY])
-        last = steps[-1]
+        self.assertEqual([one.id for one in steps], instance_dump_fixture.CHAIN_FROM_12_14_13)
+        identity = steps[-1]
+        self.assertEqual((identity.comes_from, identity.accepts, identity.produces, identity.stores, identity.documents),
+                         ("0GB-control-21", table, table, {}, {}))
+        control_step = next(one for one in steps if one.id == "0GB-control-21")
         control = instance.layout("")["control_store"]
         receipts = {"worker-image-*.json", "pool-policy-*.json"}
         # Job 0EI slice 6: the same step writes the instance's place documents relative to it (their versions kept).
@@ -348,10 +353,10 @@ class TheRegistry(Fixture):
         # ... and adds its marker to each store's `meta` (DB-9 item 7); no record of any store is rewritten.
         layout = instance.layout("")
         stores = sorted(layout[key] for key in ("control_store", "job_store", "authority_store"))
-        self.assertEqual((last.produces, sorted(last.stores), set(last.documents)), (table, stores, receipts | places))
-        self.assertTrue(last.with_identity)
+        self.assertEqual((control_step.produces, sorted(control_step.stores), set(control_step.documents)), (table, stores, receipts | places))
+        self.assertTrue(control_step.with_identity)
         # Job 0GB: the control store's version moves (20 -> 21); the receipts' unstamped form is stamped.
-        self.assertEqual({name: row for name, row in last.accepts.items() if last.produces[name] != row},
+        self.assertEqual({name: row for name, row in control_step.accepts.items() if control_step.produces[name] != row},
                          {control: {"versions": ["baton.v12.python.worker-manager/20"], "required": True},
                           **{name: dict(table[name], versions=sorted(table[name]["versions"] + [LABEL])) for name in receipts}})
         instance_convert.check_registry(steps, table)       # one chain, its frozen digests held
@@ -366,7 +371,9 @@ class TheRegistry(Fixture):
         instance_convert.check_released_ddl(steps)
         frozen = {version for step in steps for version in step.accepts_ddl}
         held = {instance_convert.store_version(module) for _, module in instance_convert.store_modules()}
-        self.assertEqual(len(frozen & held), 3)            # authority, jobs and integration unchanged since 12.14.13
+        # authority, jobs and integration unchanged since 12.14.13; the control store at 21 since 12.14.16 (frozen by
+        # step 0K3-identity-1417).
+        self.assertEqual(len(frozen & held), 4)
         # The 0G4 defect: this build's control DDL (rule B) at the released version 20.
         part = instance.layout("")["control_store"]
         unbumped = SimpleNamespace(__name__=control.__name__, STORE_KIND=control.STORE_KIND, SCHEMA_VERSION=20,
@@ -577,13 +584,13 @@ class TheStepOnBatonStores(Fixture):
                     "pool-policy-0a1b.json": "baton.v12.pool-policy-receipt/1"}
         good = [(name, self.document("good-" + name, {"schema": schema, "selection": {}})) for name, schema in receipts.items()]
         _, applied = instance_convert.convert(self.released_dump("stamped", good), self.place("output"))
-        self.assertEqual(applied, ["0GB-control-21"])
+        self.assertEqual(applied, instance_dump_fixture.CHAIN_FROM_12_14_13)
         self.assertEqual({name: Dump.open(self.place("output")).versions[name] for name in receipts}, receipts)
         earlier = [(name, self.document("earlier-" + name, {"selection": {"worker": "w1"}, "before": []})) for name in receipts]
         unstamped = self.released_dump("unstamped", earlier)
         self.assertEqual({name: Dump.open(unstamped).versions[name] for name in receipts}, dict.fromkeys(receipts, LABEL))
         _, applied = instance_convert.convert(unstamped, self.place("stamped-output"))
-        self.assertEqual(applied, ["0GB-control-21"])
+        self.assertEqual(applied, instance_dump_fixture.CHAIN_FROM_12_14_13)
         output = Dump.open(self.place("stamped-output"))
         self.assertEqual({name: output.versions[name] for name in receipts}, receipts)
         for name, schema in receipts.items():
@@ -645,7 +652,7 @@ class TheStepOnBatonStores(Fixture):
         self.assertEqual({name: source.versions[name] for name in list(intents) + list(receipts)},
                          dict.fromkeys(list(intents) + list(receipts), LABEL))
         _, applied = instance_convert.convert(source.path, self.place("output"))
-        self.assertEqual(applied, ["0GB-control-21"])
+        self.assertEqual(applied, instance_dump_fixture.CHAIN_FROM_12_14_13)
         output = Dump.open(self.place("output"))
         for name in intents:
             self.assertEqual(output.versions[name], LABEL, name)
@@ -656,13 +663,14 @@ class TheStepOnBatonStores(Fixture):
     def test_the_step_converts_a_dump_of_12_14_13_changing_only_the_control_store(self):
         """Job 0GB, 0 `review_lines` rows: the control store 20 -> 21 (the table's definition this build's, the store
         passing the dump check), every other part byte for byte but the marker each store gains (Job 0EI slice 6a,
-        `instance_paths.EARLIER_KEY`); a dump of this release fits no step's input."""
+        `instance_paths.EARLIER_KEY`); a dump of 12.14.16 or of this release fits only the identity steps after it
+        (0K3-identity-1417), which convert nothing."""
         from baton_v12 import instance_paths
         from tools import dump_check
         source = self.released_dump()
         before = self.digest_tree(source)
         manifest, applied = instance_convert.convert(source, self.place("output"))
-        self.assertEqual(applied, ["0GB-control-21"])
+        self.assertEqual(applied, instance_dump_fixture.CHAIN_FROM_12_14_13)
         held = Dump.open(source).manifest
         layout = instance.layout("")
         control, marked = layout["control_store"], (layout["control_store"], layout["job_store"], layout["authority_store"])
@@ -673,12 +681,15 @@ class TheStepOnBatonStores(Fixture):
         # Owner R8: an unstamped part keeps its one schema version through the conversion; only the control store moves.
         self.assertEqual(held["versions"]["carried-attempts.jsonl"], LABEL)
         self.assertEqual(manifest["versions"], dict(held["versions"], **{control: "baton.v12.python.worker-manager/21"}))
-        self.assertEqual(manifest["converted"], ["0GB-control-21"])
+        self.assertEqual(manifest["converted"], instance_dump_fixture.CHAIN_FROM_12_14_13)
         self.assertEqual(dump_check.check(self.place("output"), table=instance_convert.acceptance_table())[0], [])
         self.assertEqual(Dump.open(self.place("output")).versions["carried-attempts.jsonl"], LABEL)
         self.assertEqual(self.digest_tree(source), before)
-        self.refused(lambda: instance_convert.convert(self.place("input-21"), self.place("again")),
-                     "fits no registered step's input table", "db/control.sqlite3 is at baton.v12.python.worker-manager/21")
+        identical, again = instance_convert.convert(self.place("input-21"), self.place("again"))
+        self.assertEqual(again, instance_dump_fixture.CHAIN_FROM_12_14_13[1:])
+        # The identity conversion changes no part and no version (review J17A r1 #3).
+        given = Dump.open(self.place("input-21")).manifest
+        self.assertEqual((identical["parts"], identical["versions"]), (given["parts"], given["versions"]))
 
     def test_a_schema_20_store_not_as_12_14_13_served_it_refuses_naming_its_digest(self):
         """Review r1 EDGE: the input store at 20 has no owner DDL in this build, so it is held to the digest the step
@@ -700,7 +711,7 @@ class TheStepOnBatonStores(Fixture):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = stack_command.cli(["instance", "convert", "--input", source, "--output", self.place("output")])
         self.assertEqual((code, err.getvalue()), (0, ""))
-        self.assertIn("1 step(s): 0GB-control-21", out.getvalue())
+        self.assertIn(str(len(instance_dump_fixture.CHAIN_FROM_12_14_13)) + " step(s): " + ", ".join(instance_dump_fixture.CHAIN_FROM_12_14_13), out.getvalue())
         self.assertIn("converted " + source + " to " + self.place("output"), out.getvalue())
         # A refusal is one line, and nothing is written.
         out, err = io.StringIO(), io.StringIO()
@@ -903,7 +914,8 @@ class TheReleaseBuildCheck(Fixture):
 
     def test_a_newest_release_from_before_the_converter_must_fit_the_first_step(self):
         steps = instance_convert.registered()
-        record = self.record(steps, instance_convert.acceptance_table())
+        # The first release with the converter (12.14.16) registered its first step alone.
+        record = self.record(steps[:1], steps[0].produces)
         served = {store: int(record["first_accepts"][os.path.relpath(instance.layout("")[store])]["versions"][0].rsplit("/", 1)[1])
                   for store in release.STORE_SOURCES}
         release.check_conversion(record, self.newest(stores=served))
