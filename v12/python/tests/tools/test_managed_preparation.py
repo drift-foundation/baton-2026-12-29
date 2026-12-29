@@ -1295,6 +1295,20 @@ class TheOperandsAreResolvedFromOwnerAnswers(unittest.TestCase):
                 intent, dict(held, execution_work_id="0123abcd-W9"))
         self.assertIn("already decided child Work", str(caught.exception))
 
+    def test_a_resumed_sweep_runs_under_the_workers_current_profile(self):
+        """0ER (DB-9 rule B, 0EI B5): the intent's plan names the profile the
+        worker had when it was decided; after a recomposition the resumed sweep
+        offers and records under the configured child's CURRENT profile, the
+        one its attempt identity names, so the ordinary worker accepts it."""
+        held = self.resolved()
+        intent = {"request_digest": held["task_digest"],
+                  "execution_work_id": held["execution_work_id"]}
+        current = "sha256:" + "n" * 64
+        resumed = self.preparing()._preserved(intent, dict(
+            held, identity=dict(held["identity"], profile_digest=current)))
+        self.assertEqual(resumed["profile_digest"], current)
+        self.assertEqual(resumed["request"], held["request"])
+
     def test_an_agreeing_resumed_sweep_passes_through(self):
         """RESUME AGREEMENT, which is the case that has to keep working.
 
@@ -1387,6 +1401,18 @@ class TheOperandsAreResolvedFromOwnerAnswers(unittest.TestCase):
         with self.assertRaises(ContractRefusal) as caught:
             self.resolved(published=other)
         self.assertIn("one document", str(caught.exception))
+
+    def test_a_worker_recomposed_since_publication_keeps_its_published_request(self):
+        """0ER (DB-9 rule B, 0EI B5): the request was published while the worker
+        had one profile and this sweep composes with the recomposed worker's. It
+        is the same request: carried forward with its own bytes (the case above is
+        the near miss that still refuses), and the plan names the current profile."""
+        published = self.publish(self.accepted(), self.target)
+        current = "sha256:" + "n" * 64
+        held = self.resolved(published=published, profile_digest=current)
+        self.assertEqual(held["request"], published["request"])
+        self.assertEqual(held["request"]["profile_digest"], "sha256:" + "p" * 64)
+        self.assertEqual(held["profile_digest"], current)
 
     # -- and the identities a restart has to reach again -------------------
 
@@ -1493,12 +1519,12 @@ class ASelectedDeploymentComposesTheManagedPath(unittest.TestCase):
         self.assertEqual(resolver.apply_task_digest(), digest_of_bytes(held))
 
 
-def installed_status(case, held, job_id="job-a"):
+def installed_status(case, held, job_id="job-a", *, with_document=False):
     """06A r6: one Job as INSTALLED status reads it -- `job status`, `status --json` and the
     TUI. 07F r4 (join): through THE status read, `tools.job_status.read`, over read-only opens of
     the stores with the installed observation (`stage_execution.observation_from`), never the
     serving composition: Job-scoped as `job status J` reads it and whole as `status --json` does,
-    and both say the same word and reason. The Job-scoped Run is returned."""
+    and both say the same word and reason. The Job-scoped Run is returned (WITH_DOCUMENT: with its scoped document)."""
     import json as _json
     import os as _os
     from unittest import mock as _mock
@@ -1515,7 +1541,8 @@ def installed_status(case, held, job_id="job-a"):
         whole = job_status.read(settings, clock=lambda: fixtures.NOW)
     said = job_status.run_words(scoped, [job_id])
     assert said == job_status.run_words(whole, [job_id]), (said, job_status.run_words(whole, [job_id]))
-    return next(one for one in scoped["jobs"] if one["job_id"] == job_id)
+    job = next(one for one in scoped["jobs"] if one["job_id"] == job_id)
+    return (job, scoped) if with_document else job
 
 
 class OneManagedPreparationCompletes(unittest.TestCase):
@@ -2353,8 +2380,28 @@ class OneManagedPreparationCompletes(unittest.TestCase):
     def test_06a_docker_unavailable_leaves_the_cleanup_pending_and_the_manager_finishes_it(self):
         self.complete(cancelled=lambda *operands: self.cancel_while_preparing(*operands, unavailable_first=True))
 
+    def test_a_settlement_of_a_root_still_preparing_and_not_cancelled_is_refused_and_records_nothing(self):
+        """J15D review r2 8: only a CANCELLED managed integration's root whose preparation began bypasses the 0H4
+        never-admitted release (to its cancellation cleanup). While its preparation runs and nothing cancelled it, the
+        owner settlement refuses and records nothing -- no settlement, no intent, the allocation kept -- and the
+        cancellation that follows is cleaned up as before (`cancel_while_preparing`, which runs this before it)."""
+        def settle_before_cancel(held, root):
+            from baton_v12.contracts import ContractRefusal
+            from baton_v12.job_manager import owner_settlement, scheduler
+            before = scheduler.allocation_of(held.job, root)
+            operands = {"job_id": "job-a", "phase": "integration", "attempt_id": root, "operation_id": "settle-while-preparing"}
+            with self.assertRaises(ContractRefusal):
+                owner_settlement.settle(held.job, held.control, held.composed, operands, {"participant": "baton.slaw"},
+                                        {"runtime_digest": "sha256:" + "0" * 64})
+            operation = owner_settlement.identity(operands)
+            self.assertIsNone(held.job.operation_record(operation))
+            self.assertIsNone(held.job.operation_record(operation + owner_settlement.UNADMITTED_INTENT_KEY))
+            self.assertEqual(scheduler.allocation_of(held.job, root), before)
+        self.complete(cancelled=lambda *operands: self.cancel_while_preparing(*operands, before_cancel=settle_before_cancel))
+
     def cancel_while_preparing(self, held, case, tick, reopen, orchestrating, vectors, unavailable,
-                               target_before, target_revision, target_tree, *, crash=False, unavailable_first=False):
+                               target_before, target_revision, target_tree, *, crash=False, unavailable_first=False,
+                               before_cancel=None):
         from baton_v12.integration import reconciliation
         from baton_v12.job_manager import cancellation, integration_capacity, scheduler, status as projected
         from baton_v12.worker_manager import attempts, attempt_runtime_of
@@ -2382,10 +2429,18 @@ class OneManagedPreparationCompletes(unittest.TestCase):
         self.assertEqual(state["execution_runtime"], "running", "the preparation never started")
         runtime_id, root = state["runtime_id"], capacity()["root"]["root_assignment_id"]
         self.assertNotEqual(scheduler.allocation_of(held.job, root)["allocation_state"], "released")
+        if before_cancel is not None:
+            before_cancel(held, root)       # J15D review r3 D: a check made while preparing, before the cancellation
         first = cancellation.request(held.job, job_id="job-a", reason="the owner cancels")
         # A4: THE SAME REQUEST REPLAYS ITS ONE RECORD.
         self.assertEqual(cancellation.request(held.job, job_id="job-a", reason="the owner cancels"), first)
         if unavailable_first:
+            # 0EC: the preparation worker (no reservation of its own) is classified in its Run's integration phase
+            # while the cleanup is PENDING (nothing served yet) ...
+            from tests.tools import held_attempt_views
+            pending, document = installed_status(case, held, with_document=True)
+            self.assertEqual(pending["cancellation"]["cleanup"]["state"], "pending", pending["cancellation"])
+            self.assertEqual(held_attempt_views.shown(self, document, "job-a", prep, member="prepare")["execution"], "running")
             unavailable.append(True)
             report = tick()
             self.assertEqual(cleaned(report), ["pending"])
@@ -2397,6 +2452,9 @@ class OneManagedPreparationCompletes(unittest.TestCase):
             cleanup = job["cancellation"]["cleanup"]
             self.assertEqual(cleanup["state"], "needs-attention", job["cancellation"])
             [worker, stage] = cleanup["leftovers"]
+            # 0EC: ... and once it needs attention, with its own facts (never its root's).
+            facts = held_attempt_views.shown(self, installed_status(case, held, with_document=True)[1], "job-a", prep, member="prepare")
+            self.assertEqual((facts["runtime_id"], facts["cleanup"], facts["records_only"]), (runtime_id, "pending", False), facts)
             # 06A r5 (H4): THE PREPARATION WORKER'S WHOLE HOLD -- its container, its custody and
             # its workspace token (the real state: Docker never answered, nothing was settled).
             self.assertEqual((worker["phase"], worker["attempt_id"], worker["holds"]), ("prepare", prep, ["container", "custody", "token"]))

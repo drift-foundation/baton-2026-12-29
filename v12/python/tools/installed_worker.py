@@ -26,6 +26,7 @@ Run: `python -m tools.installed_worker --deployment <deployment.json>
 --source <v12 tree> [--docker docker] [--report out.json]`. Exit 0 when every
 configured worker qualifies, 1 when one does not, 2 when one cannot be read.
 """
+from baton_v12 import instance_paths
 import argparse
 import hashlib
 import io
@@ -261,6 +262,19 @@ BATON_IMAGES = "config/baton-images.json"
 BATON_IMAGES_SCHEMA = "baton.v12.baton-images/1"
 
 
+def image_records(destination):
+    """THE worker-images records of the installation at `destination` (`images_of`; Job 0DY S2 `instance export`
+    carries them): its installed runtime's, then the state its workers were added from (`config/pool.json`'s
+    `images`, `pool add-worker --images`) when named. Paths only; none need exist."""
+    from tools import instance, pool, pool_apply, worker_image_install
+    try:
+        added = pool_apply.settings_of(destination).get("images")
+    except pool.PoolRefusal:
+        added = None
+    return [Path(instance.layout(destination)["distro"]) / worker_image_install.RECORD,
+            *([Path(added) / worker_image_install.RECORD] if added else [])]
+
+
 def images_of(destination, distro, builds=None):
     """0AS round 3: THE ONE CLASSIFICATION of worker images, for deploy planning, upgrade-runtime (plan, apply,
     --no-images, manual plans) and upgrade-image alike: an `Images` over every worker-images record Baton wrote for
@@ -268,13 +282,8 @@ def images_of(destination, distro, builds=None):
     --images`), the images earlier upgrades recorded (`BATON_IMAGES`) -- the target runtime's at `distro`, and every
     build state under `builds` (`builds_of`: a deploy's images directory, this deploy's and every earlier deploy's
     local builds). Never by an image's name."""
-    from tools import instance, pool, pool_apply, worker_image_install
-    try:
-        added = pool_apply.settings_of(destination).get("images")
-    except pool.PoolRefusal:
-        added = None
-    records = [Path(instance.layout(destination)["distro"]) / worker_image_install.RECORD,
-               *([Path(added) / worker_image_install.RECORD] if added else []),
+    from tools import worker_image_install
+    records = [*image_records(destination),
                Path(distro) / worker_image_install.RECORD,
                *(sorted(Path(builds).glob("*/" + worker_image_install.RECORD)) if builds else [])]
     found = {}
@@ -429,7 +438,7 @@ def main(argv=None, *, stream=None):
     parser.add_argument("--report")
     taken = parser.parse_args(argv)
     try:
-        report = measure(json.loads(Path(taken.deployment).read_text()), taken.source, docker=taken.docker)
+        report = measure(instance_paths.load(taken.deployment), taken.source, docker=taken.docker)
     except (Unreadable, OSError, ValueError) as failure:
         print("unreadable: " + str(failure), file=stream)
         return 2

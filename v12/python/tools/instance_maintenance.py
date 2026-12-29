@@ -3,6 +3,7 @@
 This composes the existing drain, conversion, runtime/image and lifecycle owners.
 It never bumps a pool generation or restores a store over new activity.
 """
+from baton_v12 import instance_paths
 from contextlib import ExitStack, closing, contextmanager
 import datetime
 import fcntl
@@ -309,9 +310,7 @@ def _conversion_plan(paths):
     for key, current, source, converter in (("authority_store", authority_schema.SCHEMA_VERSION, 9, authority_conversion),
                                            ("job_store", job_schema.SCHEMA_VERSION, job_store_conversion.SOURCE_VERSION, job_store_conversion)):
         version = _schema_version(paths[key])
-        if version != current and not (key == "authority_store" and version in authority_schema.IN_PLACE_FROM):
-            # Job 015: an IN_PLACE_FROM Authority needs no converter; the
-            # runtime upgrade below migrates it (10 -> 11) under its intent.
+        if version != current:
             _require(version == source, f"{key} schema {version} has no converter to {current}; install an intermediate forward release with upgrade --distro INTERMEDIATE")
             result.append(converter)
     return result
@@ -323,16 +322,16 @@ def _schema_version(path):
 
 
 def _refuse_unconverted_jobs(paths, document, distro):
-    """09I (084L, DESIGN SCH-1c/DEP-3a): an instance whose Job store (PATHS) is at a format this build converts no
-    further refuses, as a `MoveRefusal`, BEFORE the upgrade's first effect (superseded journal, drain, stop, snapshot), naming the move as exits (`store.move_exits`): schema 18 by the
-    converter's own format check (`job_store_conversion._shapes`), the previous release's format (which this release
-    exports read-only, `store.EXPORT_READABLE`) by its export with the NEW release DISTRO's command (INSTALL.md,
-    "Move to a later release"), a fresh install and load."""
+    """09I (DESIGN SCH-1c/DEP-3a): an instance whose Job store (PATHS) is at a format this build converts no further
+    refuses, as a `MoveRefusal`, BEFORE the upgrade's first effect (superseded journal, drain, stop, snapshot): schema
+    18 by the converter's own format check (`job_store_conversion._shapes`), any other earlier format naming the move
+    with the NEW release DISTRO's command (`command_line.move_exits`: export, convert, import; INSTALL.md, "Move to a later
+    release")."""
     from baton_v12 import exits
-    from baton_v12.job_manager.store import EXPORT_READABLE, move_exits
+    from baton_v12.command_line import move_exits
     from baton_v12.job_manager import schema as job_schema
-    from tools import job_export, job_store_conversion, stack_command
-    if job_store_conversion.TARGET_VERSION == EXPORT_READABLE[-1]:
+    from tools import job_store_conversion, stack_command
+    if job_store_conversion.TARGET_VERSION == job_schema.SCHEMA_VERSION:
         return  # a build the in-place converter still carries
     if (version := _schema_version(paths["job_store"])) == job_schema.SCHEMA_VERSION:
         return
@@ -341,15 +340,12 @@ def _refuse_unconverted_jobs(paths, document, distro):
             job_store_conversion._shapes(document)
         except job_store_conversion.ConversionRefusal as refused:
             raise MoveRefusal(str(refused)) from refused  # its exits travel by the cause chain (`exits.carried`)
-    if version == EXPORT_READABLE[0]:
-        raise exits.attach(MoveRefusal(
-            f"job_store schema {version} is the previous release's format and this build converts no store in place; "
-            f"move the instance's Jobs by export, fresh install and load. Nothing was changed"),
-            move_exits(instance.own_argv(dict(instance.layout(document["destination"]),
-                                              command=str(Path(distro) / stack_command.COMMAND)),
-                                         ["job", "export", "--output", "<jobs.json>"]),
-                       "export the instance's Jobs with this release's command, which reads that format read-only",
-                       job_export.load_argv("<jobs.json>"), job_export.LOAD_FILL))
+    said = ("a later format than this build's " + str(job_schema.SCHEMA_VERSION) if version > job_schema.SCHEMA_VERSION
+            else "an earlier format")
+    raise exits.attach(MoveRefusal(
+        f"job_store schema {version} is {said} and this build converts no store in place; move the "
+        f"instance by export, convert and import. Nothing was changed"),
+        move_exits(Path(distro) / stack_command.COMMAND, instance.layout(document["destination"])["instance"]))
 
 
 def _converted_status_reader(document, snapshot, status_file):
@@ -369,6 +365,14 @@ def _converted_status_reader(document, snapshot, status_file):
     return status
 
 
+def upgrade_argv(place, distro, *, worker_images=None, wait_seconds=600):
+    """THE forward upgrade's command line (its own retry; Job 0DY S2: `instance export`'s finish of a recorded one):
+    the target runtime's executable at DISTRO upgrading the instance at PLACE, each operand kept (0BN r2)."""
+    return ([str(Path(distro) / "baton-v12-stack"), "upgrade", "--instance", str(place), "--distro", str(distro)] +
+            (["--worker-images", str(worker_images)] if worker_images else [])
+            + (["--wait-seconds", str(wait_seconds)] if wait_seconds != 600 else []))
+
+
 def upgrade(place, distro, *, stream, worker_images=None, wait_seconds=600, command=_command, sleep=time.sleep, monotonic=time.monotonic):
     from tools import adapter_policy_upgrade
     document = instance.read(place)
@@ -378,9 +382,7 @@ def upgrade(place, distro, *, stream, worker_images=None, wait_seconds=600, comm
         paths = instance.layout(document["destination"])
         journal = Path(document["destination"]) / "upgrade.json"
         wanted = adapter_policy_upgrade.selection(worker_images) if worker_images else None
-        again = ([str(Path(distro) / "baton-v12-stack"), "upgrade", "--instance", str(place), "--distro", str(distro)] +
-                 (["--worker-images", str(worker_images)] if worker_images else [])
-                 + (["--wait-seconds", str(wait_seconds)] if wait_seconds != 600 else []))  # 0BN r2: kept on retry
+        again = upgrade_argv(place, distro, worker_images=worker_images, wait_seconds=wait_seconds)
         retry = shlex.join(again)
         # 0E5 DEPLOY RULE (review r5): the one records-only classifier; such an attempt is carried, never refused.
         moved = runtime_upgrade.carried_reader(document)
@@ -415,7 +417,7 @@ def upgrade(place, distro, *, stream, worker_images=None, wait_seconds=600, comm
                 instance.verify(document)
                 from tools import bootstrap
                 bootstrap._identity_of(Path(distro) / "baton-v12-stack", target, str(distro))
-                deployment = json.loads(Path(document["deployment"]).read_bytes())
+                deployment = instance_paths.load(document["deployment"])
                 providers = [w for w in deployment.get("workers", []) if w["deployment"].get("provider_contract")]
                 _require(not providers or wanted is not None, "provider workers require --worker-images PLAN; repeat upgrade with the complete image selection")
                 _conversion_plan(paths)  # unsupported formats refuse before draining
@@ -482,7 +484,7 @@ def upgrade(place, distro, *, stream, worker_images=None, wait_seconds=600, comm
                     if converter.__name__ == "tools.job_store_conversion" and any(c.__name__ == "tools.authority_conversion" for c in converters):
                         from tools import authority_conversion, job_status
                         def staged_reader(settings, *, clock=None):
-                            deployment = json.loads(Path(document["deployment"]).read_bytes())
+                            deployment = instance_paths.load(document["deployment"])
                             deployment["authority_store"] = authority_conversion.names(paths["authority_store"])["converted"]
                             with tempfile.NamedTemporaryFile(mode="w", dir=document["destination"], suffix=".json") as draft:
                                 json.dump(deployment, draft)

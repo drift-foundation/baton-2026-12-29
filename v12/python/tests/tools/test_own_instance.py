@@ -2,8 +2,8 @@
 
 `status`, `monitor` and `tui` with --instance omitted read the instance whose distro holds the command
 (`instance.own_selector`) and never BATON_V12_STACK_ROOT or the XDG state root; a required --instance of any
-installed verb defaults the same way (`command_errors.own_instance`); a parked Job with no Run (a `job load` on a
-fresh instance) is a `status` row and a TUI row. Deterministic: installed fixtures, no Docker, no provider."""
+installed verb defaults the same way (`command_errors.own_instance`); a parked Job with no Run is a `status` row and
+a TUI row. Deterministic: installed fixtures, no Docker, no provider."""
 import contextlib
 import io
 import json
@@ -14,34 +14,39 @@ from unittest import mock
 
 from tools import stack
 from tests.tools import test_connected_creation as _connected  # a module, never its TestCase (TESTING §6)
-from tests.tools import test_job_export as _job_export
+from tests.tools import test_instance_export, test_job_capture_command
 
 
 class AParkedLoadedJobIsListedAndAVerbReadsItsOwnInstance(_connected.ConnectedCreationCase):
-    """09K (owner 2026-12-23, PushCoin): `status` lists an open parked Job that has no Run -- one `job load`
-    made on a fresh instance -- and the TUI lists it from the same `status --json`; with --instance omitted a stack
-    verb reads the instance its own distro belongs to (`instance.own_selector`) and, with none of its own, refuses
-    naming --instance instead of reading BATON_V12_STACK_ROOT or the XDG state root."""
+    """09K (owner 2026-12-23, PushCoin): `status` lists an open parked Job that has no Run, and the TUI lists it from
+    the same `status --json`; with --instance omitted a stack verb reads the instance its own distro belongs to
+    (`instance.own_selector`) and, with none of its own, refuses naming --instance instead of reading
+    BATON_V12_STACK_ROOT or the XDG state root. (Its Job was loaded by the retired `job load` until Job 0DY S5; a
+    parked Job is now created there.)"""
 
-    # The export/load fixture's own steps, reached as attributes of its module (never a second copy).
-    stack = _job_export.ExportAndLoad.stack
-    create = _job_export.ExportAndLoad.create
-    export = _job_export.ExportAndLoad.export
-    named = _job_export.ExportAndLoad.named
-    fresh_instance = _job_export.ExportAndLoad.fresh_instance
-    load = _job_export.ExportAndLoad.load
-    works = _job_export.ExportAndLoad.works
-    NAMED = _job_export.ExportAndLoad.NAMED
+    def stack(self, *argv, expected=0):
+        code, out, err = test_instance_export._cli(*argv)      # the one installed-CLI capture (review r1 K)
+        self.assertEqual(code, expected, (out, err))
+        return out, err
+
+    def create(self, title, objective, *argv, selector=None):
+        out, _ = self.stack('job', 'create', '--instance', selector or self.selector, '--project', self.creation_project, '--title', title,
+                            '--objective', objective, '--request-id', test_job_capture_command.request_id(), '--json', *argv)
+        return json.loads(out)['work_id']
+
+    def works(self, selector):
+        from baton_v12.authority import Authority
+        from tools import instance
+        with Authority.open_readonly(instance.layout(instance.read(selector)['destination'])['authority_store']) as authority:
+            return {work: authority.project_work(work) for work in authority.works_with_labels()}
 
     def setUp(self):
         super().setUp()
         from tools import instance
         self.installed(jobs=[], line_declared_base='a' * 40, canonical_target_id='target-1')
         self.selector = instance.layout(self.state)['instance']
-        self.parked = self.create('Parked idea', 'Loaded and never run')
-        path, _ = self.export(self.selector, 'parked.json')
-        self.fresh = self.fresh_instance()
-        self.load(self.fresh, path)
+        self.parked = self.create('Parked idea', 'Created and never run')
+        self.fresh = self.selector
         self.assertEqual(self.works(self.fresh)[self.parked]['phase'], 'parked')
 
     def status_text(self, *argv):

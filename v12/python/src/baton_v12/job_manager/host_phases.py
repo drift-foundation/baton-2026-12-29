@@ -19,13 +19,14 @@ Every refusal names the command that resolves it.
 
 import hashlib
 import json
+import re
 import uuid
 
 from ..contracts import digest
 from ..contracts.errors import refuse
 from ..records import read_rows
 from ..worker_manager import boundaries
-from . import main_thread
+from . import main_thread, model_catalog
 from .store import job_signature
 
 OPEN = 'host.open-run'
@@ -187,6 +188,37 @@ def fold(records):
 
 def report(store, job_id):
     return fold(records_of(store, job_id))
+
+
+# 0F4: a model a host note names, right after the words of its role -- the block's own trailer word or a plain phrase:
+# `Co-Authored-By: MODEL[@LEVEL]`, `landed by MODEL[@LEVEL]`, `Reviewed-By-Model: ...`, `reviewed by ...` -- the model
+# spelled as a selection is (`model_catalog`). The model word must end there: an address (`gpt-6-sol@example.com`)
+# names nothing.
+ROLE_WORDS = {"implementers": ("Co-Authored-By", "implemented by", "landed by", "authored by", "written by", "coded by", "fixed by"),
+              "reviewers": ("Reviewed-By-Model", "reviewed by", "accepted by", "approved by")}
+def _phrase(words):
+    return re.sub(r"\s+", " ", words.lower())
+
+
+_NAMED_ROLE = {_phrase(word): role for role, words in ROLE_WORDS.items() for word in words}
+_NAMED_MODEL = re.compile(r"\b(" + "|".join(re.escape(word).replace(r"\ ", r"\s+") for word in _NAMED_ROLE) + r")[ \t]*:?[ \t]*"
+                          r"([a-z0-9][a-z0-9._-]*?)(?:@(" + model_catalog._LEVEL.pattern + r"))?(?![\w@-]|\.\w)", re.IGNORECASE)
+
+
+def named_models(state):
+    """0F4: `{"implementers": [...], "reviewers": [...]}` -- the models a host Run's recorded notes name (`fold`), each
+    `{model, vendor, level}`, in record order: a model the RELEASE catalog places (its vendor the catalog's), named
+    right after one of its role's `ROLE_WORDS` in a phase's notes or finish note; no `@LEVEL` is level unknown. The role
+    is those words, never guessed from the phase's name, so a model named with no role words names nothing."""
+    held = {"implementers": [], "reviewers": []}
+    for phase in (state or {}).get("phases") or []:
+        texts = [one["body"] for one in phase["notes"]] + ([phase["finish"]["note"]] if phase.get("finish") else [])
+        for text in texts:
+            for role, model, level in _NAMED_MODEL.findall(text):
+                vendor = model_catalog.release_vendor(None, model)
+                if vendor is not None:
+                    held[_NAMED_ROLE[_phrase(role)]].append({"model": model, "vendor": vendor, "level": level or None})
+    return held
 
 
 def _target(store, connection, job_id):

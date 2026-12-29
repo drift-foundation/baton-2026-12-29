@@ -56,3 +56,59 @@ def write_wheels(lock_text, destination):
             continue
         filename = name.replace('-', '_') + '-' + entry['version'] + '-py3-none-any.whl'
         (destination / filename).write_bytes(wheel_bytes(name, entry['version']))
+
+
+
+def provider_of(argv):
+    """The provider a simulated `docker build` ARGV builds, read from its tag."""
+    return "codex" if "codex" in argv[argv.index("-t") + 1] else "claude"
+
+
+def simulated_build(calls, image_of, built=None):
+    """THE simulated `docker build` of the installer's engine runner (`worker_image_install.command`'s shape): each
+    call is appended to CALLS as (argv, its keywords), its log says it was simulated, and its iidfile names
+    `image_of(provider)`, which BUILT (a set the fake engine reads), when given, then holds."""
+    import subprocess
+
+    def run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        provider = provider_of(argv)
+        Path(kwargs["log"]).write_text("simulated " + provider + " build\n")
+        Path(argv[argv.index("--iidfile") + 1]).write_text(image_of(provider))
+        if built is not None:
+            built.add(image_of(provider))
+        return subprocess.CompletedProcess(argv, 0)
+    return run
+
+
+def installed_command(argv, runner):
+    """THE installed `pool install-images ARGV`, through `stack_command.cli`, its `docker build` the given RUNNER:
+    (exit code, stdout, stderr)."""
+    import contextlib
+    import io
+    from unittest import mock
+    from tools import stack_command, worker_image_install
+
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+            mock.patch.object(worker_image_install, "command", runner):
+        code = stack_command.cli(["pool", "install-images", *argv])
+    return code, out.getvalue(), err.getvalue()
+
+
+def install_images(root, image, present):
+    """Job 0G3: the installed `pool install-images` (`installed_command`: the real installer over a real
+    worker-context written from this fixture's sources) whose `docker build` is SIMULATED (`simulated_build`): each
+    provider builds IMAGE -- the reproducible image ID a worker names -- which the fake engine then has (added to
+    PRESENT). Answers (exit code, stdout, stderr)."""
+    import uuid
+    from tools import worker_image_context
+
+    root = Path(root)
+    source, wheels, context = root / "source", root / "wheels", root / "worker-context"
+    source.mkdir(parents=True)
+    write_sources(source)
+    write_wheels((source / "python/requirements.lock").read_text(), wheels)
+    worker_image_context.write_context(source, context, wheels=wheels)
+    return installed_command(["--request-id", str(uuid.uuid4()), "--state", str(root / "images"), "--context", str(context)],
+                             simulated_build([], lambda provider: image, present))

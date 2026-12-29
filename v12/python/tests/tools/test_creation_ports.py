@@ -476,7 +476,9 @@ class TheDerivedJobIsServable(DerivationCase):
                 self.assertIn("`, then ", caught.exception.message)
                 self.assertNotIn("` or `", caught.exception.message)
 
-    def test_a_wrong_derived_profile_makes_that_stage_unservable(self):
+    def test_a_recomposed_derived_profile_leaves_that_stage_servable_under_the_current_one(self):
+        """Rule B (DB-9 item 1): a stage's frozen profile is provenance, never matched -- a worker recomposed under
+        another profile still serves it, under its CURRENT profile (`profile_choices.served`)."""
         document = self.document()
         held = self.derivation(document).derived()
         held["profiles"]["review"] = dict(held["profiles"]["review"],
@@ -486,16 +488,12 @@ class TheDerivedJobIsServable(DerivationCase):
         given = stage_execution.held_configuration(document,
                                                    checkout=self.checkout)
         binding = self.binding_for(entry["job_id"], held, document)
-        from baton_v12.contracts import ContractRefusal
-
         review = next(one for one in entry["stages"]
                       if one["kind"] == "review")
-        with self.assertRaises(ContractRefusal) as caught:
-            stage_execution.servable_workers(
-                given, binding, dict(review, job_id=entry["job_id"]), entry)
-        self.assertIn("the workload profile digest", caught.exception.message)
-        # AND THE IMPLEMENTATION STAGE IS UNAFFECTED, which is what makes the
-        # per-stage derivation worth having.
+        served = stage_execution.servable_workers(given, binding, dict(review, job_id=entry["job_id"]), entry)
+        self.assertTrue(served)
+        self.assertNotIn(review["profile_digest"], {one["deployment"]["profile_digest"] for one in served})
+        # AND THE IMPLEMENTATION STAGE IS UNAFFECTED.
         implementation = next(one for one in entry["stages"]
                               if one["kind"] == "implementation")
         self.assertTrue(stage_execution.servable_workers(
@@ -1486,31 +1484,201 @@ class EveryStageIsCheckedUpFront(unittest.TestCase):
             templates._configuration({"schema": templates.CONFIGURATION_SCHEMA, "profiles": {}, "keyed": "role"})
         self.assertIn("Fix: remove keyed", str(refused.exception))
 
-    def test_084B2c_a_successor_inherits_the_profiles_its_stages_were_resolved_with(self):
-        """084B2b r3 EDGE: `job replace-run`'s up-front check binds the profiles the successor inherits (it is resolved
-        with them, `replace_run._successor_resolution`): a Codex-only review profile limited to tier 1 refuses the
-        successor at tier 2, which the pool's Claude reviewer alone would have passed. Review r1 5: a worker is admitted
-        by its profile's name AND frozen digest (`profile_choices.matches`), so a same-named profile whose digest moved
-        is not inherited."""
+    def test_084B2c_a_successor_inherits_its_pins_by_worker_id_not_profile(self):
+        """084B2b r3 EDGE, rule B (DB-9 item 1): `job replace-run`'s up-front check binds the pins the successor
+        inherits (it is resolved with them, `replace_run._successor_resolution`): a review pinned to the Codex reviewer
+        refuses the successor at tier 2, which the pool's Claude reviewer alone would have passed. A pin names WORKERS,
+        so the pinned worker recomposed under another profile is still inherited; an unpinned stage restricts
+        nothing."""
         from unittest import mock
-        from baton_v12.job_manager import creation, stage_roles
+        from baton_v12.job_manager import submission
         from tools import creation_ports
         named = (("impl-c", "implementation", "claude"), ("review-c", "review", "claude"), ("review-x", "review", "codex"))
         pool = stand_in_pool({"claude": {"1": entry("opus"), "2": entry("opus")}, "codex": {"1": entry("gpt")}},
                              workers=named)
         for one in pool["workers"]:
             one.update(profile_name="p-" + one["worker_id"], profile_digest="d-" + one["worker_id"])
-        resolution = {"stages": [{"kind": "implementation", "profile_name": "p-impl-c", "profile_digest": "d-impl-c"},
-                                 {"kind": "review", "profile_name": "p-review-x", "profile_digest": "d-review-x",
-                                  "eligible_profiles": [{"profile_name": "p-review-x", "profile_digest": "d-review-x"}]}]}
-        with mock.patch.object(stage_roles, "origin_job", return_value="job"), \
-                mock.patch.object(creation, "resolution_of", return_value=resolution):
-            candidates = creation_ports.inherited_candidates(object(), "job", pool, self.stages())
-            self.assertEqual(candidates, {"implementation": {"impl-c"}, "review": {"review-x"}})
+        rows = [{"job_id": "job-a", "kind": "implementation", "profile_name": "p-impl-c", "profile_digest": "d-impl-c"},
+                {"job_id": "job-a", "kind": "review", "profile_name": "p-review-x", "profile_digest": "d-review-x",
+                 "eligible_profiles": [{"profile_name": "p-review-x", "profile_digest": "d-review-x",
+                                        "worker_ids": ["review-x"]}]}]
+        jobs = self.store()
+        with mock.patch.object(submission, "stages_of", return_value=rows):
+            candidates, pins = creation_ports.inherited_candidates(jobs, "job-a", pool)
+            self.assertEqual((candidates, pins), ({"review": {"review-x"}}, {"review": [{"workers": ["review-x"]}]}))
             pool["workers"][2]["profile_digest"] = "d-moved"
-            self.assertEqual(creation_ports.inherited_candidates(object(), "job", pool, self.stages())["review"], set())
+            self.assertEqual(creation_ports.inherited_candidates(jobs, "job-a", pool)[0], candidates)
+            unpinned = [dict(one) for one in rows]
+            del unpinned[1]["eligible_profiles"]
+            with mock.patch.object(submission, "stages_of", return_value=unpinned):
+                self.assertEqual(creation_ports.inherited_candidates(jobs, "job-a", pool), (None, {}))
         self.assertIsNone(creation_ports.infeasible(pool, self.stages(), tier=2))
-        self.assertIsNotNone(creation_ports.infeasible(pool, self.stages(), tier=2, candidates=candidates))
+        # Review r2 item 8: the cause is judged among the pinned workers -- Codex lacks tier 2 -- never independence.
+        said = creation_ports.infeasible(pool, self.stages(), tier=2, candidates=candidates)
+        self.assertIn("tier 2", said)
+        self.assertNotIn("independen", said)
+        self.assertNotIn("must not be a producer", said)
+
+    def test_a_pin_the_pool_cannot_meet_names_its_slot_and_workers_never_independence(self):
+        """Rule B (Drift 034): an empty inherited candidate set says WHICH slot and WHY -- its pin's workers are not
+        configured -- with `pool add-worker` as its exit; never the independence text a binding-set search gives."""
+        from unittest import mock
+        from baton_v12 import exits
+        from baton_v12.job_manager import submission
+        from tools import creation_ports
+        pool = stand_in_pool({"claude": {"1": entry("opus")}, "codex": {"1": entry("gpt")}})
+        rows = [{"job_id": "job-a", "kind": "review", "profile_name": "p", "profile_digest": "d",
+                 "eligible_profiles": [{"profile_name": "p", "profile_digest": "d", "worker_ids": ["review-gone"]}]}]
+        jobs = self.store()
+        with mock.patch.object(creation_ports, "instance_pool", return_value=pool), \
+                mock.patch.object(submission, "stages_of", return_value=rows), \
+                self.assertRaises(BindingRefusal) as caught:
+            creation_ports.refuse_infeasible_run(jobs, "job-a", "work", "/root", "/i.json", effect="nothing was replaced")
+        said = str(caught.exception)
+        self.assertIn("the review slot is held to its pin to worker(s) review-gone and no worker in the pool meets it", said)
+        self.assertEqual(said.count("review-gone"), 1)  # 0GK r1 item 3: named once; its exit says what to add back
+        self.assertIn("nothing was replaced", said)
+        self.assertNotIn("independen", said)
+        carried = exits.carried(caught.exception)
+        self.assertEqual([one["label"] for one in carried], ["Worker", "supersede", "finish"])
+        self.assertEqual(carried[0]["command"][1:3], ["pool", "add-worker"])
+        self.assertEqual(carried[0]["text"], "add back the review worker(s) its pin names (review-gone) with pool add-worker")
+
+    def test_0GK_drift_01q_frozen_profiles_matching_no_current_worker_both_ways(self):
+        """0GK (Drift 01Q): a Run created before every worker was rebuilt froze profiles no current worker carries.
+        (a) Frozen by an earlier build with no owner pin (no worker ids, its request named no profile): 0EI slice 1
+        reads eligibility by worker id, so nothing is restricted and the successor is resolved against today's pool
+        -- `job replace-run`'s up-front check passes. (b) Pins whose workers left the pool in BOTH slots: the refusal
+        names EACH slot and its pins, with the exits that help -- add back what they name, or supersede the Job -- and
+        (c) the shared feasibility function never falls through to the independence text for an empty slot."""
+        from unittest import mock
+        from baton_v12 import exits
+        from baton_v12.job_manager import submission
+        from tools import creation_ports
+        pool = stand_in_pool({"claude": {"1": entry("opus")}, "codex": {"1": entry("gpt")}})
+        for one in pool["workers"]:
+            one.update(profile_name="now-" + one["worker_id"], profile_digest="d-now")
+        jobs = self.store()
+        legacy = [{"job_id": "job-a", "kind": kind, "profile_name": "old-" + kind, "profile_digest": "d-old",
+                   "eligible_profiles": [{"profile_name": "old-" + kind, "profile_digest": "d-old"}]}
+                  for kind in ("implementation", "review")]
+        with mock.patch.object(creation_ports, "instance_pool", return_value=pool), \
+                mock.patch.object(submission, "stages_of", return_value=legacy):
+            self.assertEqual(creation_ports.inherited_candidates(jobs, "job-a", pool), (None, {}))
+            creation_ports.refuse_infeasible_run(jobs, "job-a", "work", "/root", "/i.json", effect="nothing was replaced")
+        gone = [{"job_id": "job-a", "kind": kind, "profile_name": "old-" + kind, "profile_digest": "d-old",
+                 "eligible_profiles": [{"profile_name": "old-" + kind, "profile_digest": "d-old",
+                                        "worker_ids": [kind + "-gone"]}]} for kind in ("implementation", "review")]
+        with mock.patch.object(creation_ports, "instance_pool", return_value=pool), \
+                mock.patch.object(submission, "stages_of", return_value=gone), \
+                self.assertRaises(BindingRefusal) as caught:
+            creation_ports.refuse_infeasible_run(jobs, "job-a", "work", "/root", "/i.json", effect="nothing was replaced",
+                                                 display="01Q")
+        said = str(caught.exception)
+        for kind in ("implementation", "review"):
+            self.assertIn(f"the {kind} slot is held to its pin to worker(s) {kind}-gone and no worker in the pool "
+                          f"meets it", said)
+        self.assertIn("or supersede the Job with a new one", said)
+        self.assertNotIn("must not be a producer", said)
+        carried = exits.carried(caught.exception)
+        self.assertEqual([one["label"] for one in carried], ["Worker", "Worker", "supersede", "finish"])
+        self.assertEqual(carried[2]["command"][1:3], ["job", "create"])
+        self.assertIn("<objective> (supersedes 01Q)", carried[2]["command"])
+        self.assertEqual(carried[3]["command"][1:4], ["job", "finish", "01Q"])
+        self.assertEqual([one["text"] for one in carried[:2]],
+                         [f"add back the {kind} worker(s) its pin names ({kind}-gone) with pool add-worker"
+                          for kind in ("implementation", "review")])
+        # 0GK r1 item 4: 32 long ids in each slot stay under the refusal limit, through replace-run's own re-raise:
+        # every slot named (by its count), every exit kept, each exit naming its slot's workers whole.
+        from baton_v12.exits import exits_of, refusal
+        def refused(count, width):
+            many = {kind: [f"{kind[:6]}-{at:03d}-{'x' * (width - 11)}" for at in range(count)]
+                    for kind in ("implementation", "review")}
+            wide = [dict(one, eligible_profiles=[dict(one["eligible_profiles"][0], worker_ids=many[one["kind"]])])
+                    for one in gone]
+            with mock.patch.object(creation_ports, "instance_pool", return_value=pool), \
+                    mock.patch.object(submission, "stages_of", return_value=wide), \
+                    self.assertRaises(BindingRefusal) as caught:
+                creation_ports.refuse_infeasible_run(jobs, "job-a", "work", "/root", "/i.json",
+                                                     effect="nothing was replaced", display="01Q")
+            return many, refusal("refused", "precondition", str(caught.exception), exits_of(caught.exception))
+        # The review's r1 case (32 ids of 30 characters per slot): no id twice, every slot named, one printable line.
+        from baton_v12 import command_line
+        many, again = refused(32, 30)
+        self.assertTrue(all(str(again).count(one) <= 1 for ids in many.values() for one in ids))
+        self.assertLessEqual(len("refused: " + str(again)), command_line.MAX_LINE)
+        for kind in ("implementation", "review"):
+            self.assertIn(f"the {kind} slot is held to its pin", str(again))
+        many, again = refused(2, 30)  # a few short ids: named whole
+        self.assertTrue(all(str(again).count(one) == 1 for ids in many.values() for one in ids))
+        # r2 item 4 and concern: what the CLI prints (`command_errors.run`, one line of at most `MAX_LINE` per message
+        # and per exit's prose) keeps every slot -- a qualified one after 48 long ids too -- the effect, and every
+        # exit's command, and an exit never promises ids it cannot print: it names a sample and the count.
+        import contextlib
+        import io
+        from tools import command_errors
+        ids = [f"implem-{at:03d}-{'x' * 29}" for at in range(48)]
+        held = ({"implementation": set(), "review@codex": set()},
+                {"implementation": [{"workers": ids}], "review@codex": [{"workers": ["review-gone"]}]})
+
+        def command(_argv):
+            creation_ports.refuse_infeasible_run(jobs, "job-a", "work", "/root", "/i.json", effect="nothing was replaced",
+                                                 display="01Q")
+        stderr = io.StringIO()
+        with mock.patch.object(creation_ports, "instance_pool", return_value=pool), \
+                mock.patch.object(creation_ports, "inherited_candidates", return_value=held), \
+                contextlib.redirect_stderr(stderr):
+            self.assertEqual(command_errors.run(command, []), 1)
+        printed = stderr.getvalue().splitlines()
+        self.assertTrue(all(len(line) <= command_line.MAX_LINE for line in printed), printed)
+        first = printed[0]
+        self.assertFalse(first.endswith("..."), first)
+        self.assertIn("the implementation slot is held to its pins to 48 worker(s) and no worker in the pool meets it",
+                      first)
+        self.assertIn("the review@codex slot is held to its pin to worker(s) review-gone", first)
+        self.assertIn("nothing was replaced", first)
+        self.assertIn("add back the implementation worker(s) its pin names (48: 'implem-000-", stderr.getvalue())
+        self.assertIn("and 45 more) with pool add-worker", stderr.getvalue())
+        self.assertIn("add back the review worker(s) its pin names (review-gone) with pool add-worker", stderr.getvalue())
+        for words in (["pool", "add-worker"], ["job", "create"], ["job", "finish", "01Q"]):
+            self.assertTrue(any(" ".join(words) in line for line in printed), words)
+        # r3 EDGE: an oversized legacy profile list relaxed to provider eligibility is named by its providers, never as
+        # zero pinned workers (`profile_choices.unmet`, the one bounded text).
+        relaxed = ({"review": set()}, {"review": [{"relaxed": ["codex"], "profiles": [f"codex-{at:03d}-{'f' * 60}"
+                                                                                    for at in range(64)]}]})
+        with mock.patch.object(creation_ports, "instance_pool", return_value=pool), \
+                mock.patch.object(creation_ports, "inherited_candidates", return_value=relaxed), \
+                self.assertRaises(BindingRefusal) as caught:
+            creation_ports.refuse_infeasible_run(jobs, "job-a", "work", "/root", "/i.json", effect="nothing was replaced")
+        said = str(caught.exception)
+        self.assertIn("the review slot is held to its pins relaxed to provider(s) codex workers and no worker in the "
+                      "pool meets it", said)
+        self.assertNotIn("0 worker", said)
+        self.assertLessEqual(len("refused: " + said), command_line.MAX_LINE)
+        self.assertEqual(exits.carried(caught.exception)[0]["text"],
+                         "add a review worker running provider(s) codex with pool add-worker")
+        # (c) 12.14.13's cause: empty inherited slots went to the generic sentence; now each stage names its slot.
+        for held in (pool, stand_in_pool()):
+            cause = creation_ports.infeasible(held, self.stages(), candidates={"implementation": set(), "review": set()})
+            self.assertIn("stage implementation (Implementation) runs in the implementation slot, and no pool worker "
+                          "is eligible for it in this Run", cause)
+            self.assertIn("stage review (Review) runs in the review slot", cause)
+            self.assertNotIn("must not be a producer", cause)
+        # Near miss: a slot whose pins a worker meets is judged as before (feasible).
+        self.assertIsNone(creation_ports.infeasible(pool, self.stages(), candidates={"implementation": {"impl-c"}}))
+
+    def store(self):
+        from baton_v12.job_manager import JobStore
+        from tests.job_manager import fixtures
+        from tests.manager import disk_roots
+        import tempfile
+        root = tempfile.mkdtemp(prefix="successor-", dir=disk_roots.disk_backed_root())
+        self.addCleanup(disk_roots.remove_owned_root, root)
+        jobs = JobStore.open(os.path.join(root, "jobs.sqlite3"), authority_uuid="0" * 32, incarnation="t",
+                             clock=lambda: fixtures.NOW)
+        self.addCleanup(jobs.close)
+        fixtures.template_row(jobs, "job-a", templates.IMPLEMENTATION_REVIEW)
+        return jobs
 
     def test_without_a_tier_map_every_record_goes_to_the_shared_function_with_none(self):
         """Review r3 9/K: no filter and no copy here -- every stage record and the map (None when unset) go to
@@ -1594,7 +1762,7 @@ class EveryStageIsCheckedUpFront(unittest.TestCase):
         fixtures.template_row(jobs, "job-a", templates.IMPLEMENTATION_REVIEW)
         pool = stand_in_pool({"claude": {"1": entry("opus")}, "codex": {"1": entry("gpt")}})
         # The profiles a successor inherits bind it too (`inherited_candidates`, its own case below); none here.
-        self.enterContext(mock.patch.object(creation_ports, "inherited_candidates", return_value=None))
+        self.enterContext(mock.patch.object(creation_ports, "inherited_candidates", return_value=(None, {})))
         with mock.patch.object(creation_ports, "instance_pool", return_value=pool):
             creation_ports.refuse_infeasible_run(jobs, "job-a", fixtures.WORK_A, root, "/i.json",
                                                  effect="nothing was replaced")

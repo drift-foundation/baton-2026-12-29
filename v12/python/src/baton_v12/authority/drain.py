@@ -8,6 +8,7 @@ returns its original receipt.
 """
 
 from ..records import read_documents as read_rows
+from .. import instance_paths
 import json
 
 from .catalog import _owner
@@ -26,7 +27,7 @@ def permit(core, *, instance_id, job_id, request_digest, operation_id, work_id, 
     prior = core._store.get("SELECT receipt FROM admission_permits WHERE job_id=?", job_id)
     if prior is not None:
         receipt = json.loads(prior["receipt"])
-        if any(receipt[k] != v for k, v in operands.items()):
+        if any(_mapped(core, receipt).get(k) != v for k, v in operands.items()):
             raise Refusal("Job admission permit belongs to different operands")
         return receipt
     receipt = dict(schema="baton.v12.job-admission-permit/1", authority_uuid=core.authority_uuid, at=core._now(), **operands)
@@ -36,7 +37,21 @@ def permit(core, *, instance_id, job_id, request_digest, operation_id, work_id, 
 
 def permits(core, instance_id):
     check_text(instance_id, "instance identity")
-    return [json.loads(row["receipt"]) for row in read_rows(core._store._db, 'admission_permits', columns=('receipt',), equal=(('instance_id', instance_id),), order=('rowid',)).fetchall()]
+    # Rule B (DB-9 item 7): a permit an earlier build wrote names this instance by its directory and is kept as written.
+    held = earlier(core) if instance_id == core.authority_uuid else None
+    names = (instance_id,) + ((held["root"],) if held is not None else ())
+    return [json.loads(row["receipt"]) for row in read_rows(core._store._db, 'admission_permits', columns=('receipt',), within=(('instance_id', names),), order=('rowid',)).fetchall()]
+
+
+def earlier(core):
+    """How this Authority reads a record an earlier build wrote (`instance_paths.earlier_of`)."""
+    return instance_paths.earlier_of(core._store, core.authority_uuid)
+
+
+def _mapped(core, receipt):
+    """A permit RECEIPT, an earlier build's read as this build names it, for a comparison with this build's operands
+    (rule B, DB-9 item 7; `instance_paths.mapped`). The receipt itself is returned as written."""
+    return instance_paths.mapped(receipt, earlier(core))
 
 
 class _Continuation:
@@ -57,15 +72,17 @@ def recovery_permit(core, *, instance_id, job_id, work_id, operation_id, request
         operands["work_creation"] = work_creation
     def act():
         if relation is None:
-            from .catalog import select_project, work_project
+            from .catalog import logical_source, select_project, work_project
             if association is None:
                 raise Refusal("new recovery admission requires a project/source association")
-            if association["authority_uuid"] != core.authority_uuid or association["instance_id"] != instance_id:
+            # A pending association an earlier build recorded names this instance by its directory (DB-9 item 7).
+            if association["authority_uuid"] != core.authority_uuid or not instance_paths.is_instance(
+                    association["instance_id"], instance_id, earlier(core) if instance_id == core.authority_uuid else None):
                 raise Refusal("recovery association belongs to another instance")
             selected = select_project(core, owner, association["project_uuid"], association["source"])
             binding = dict(schema="baton.v12.project-job-binding/1", authority_uuid=core.authority_uuid,
                            job_id=job_id, work_id=work_id, project_uuid=association["project_uuid"],
-                           source=association["source"], revision=association["revision"],
+                           source=logical_source(core, association["source"]), revision=association["revision"],
                            team_uuid=selected["team_uuid"], project_name=selected["display_name"],
                            catalog_revision=selected["history"][-1]["operation_id"], request_digest=request_digest,
                            operation_id=operation_id, actor=_owner(core, owner), at=core._now())
@@ -87,7 +104,7 @@ def recovery_permit(core, *, instance_id, job_id, work_id, operation_id, request
         prior = core._store.get("SELECT receipt FROM admission_permits WHERE job_id=?", job_id)
         if prior is not None:
             held = json.loads(prior["receipt"])
-            if any(held.get(k) != v for k, v in operands.items()):
+            if any(_mapped(core, held).get(k) != v for k, v in operands.items()):
                 raise Refusal("successor admission belongs to different recovery lineage")
             return held
         receipt = dict(schema="baton.v12.continuation-permit/1", authority_uuid=core.authority_uuid,

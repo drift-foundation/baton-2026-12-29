@@ -15,6 +15,7 @@ from. The Work authorization, the instance guard and the host exclusion are
 `WorkAuthorization` would be a second account of the Authority.
 """
 
+from baton_v12 import instance_paths
 import json
 from pathlib import Path
 
@@ -203,8 +204,7 @@ def infeasible_exits(pool, records, selector, *, tier=None):
     found = {}
 
     def one_exit(label, words, text):
-        argv, fill = pools.template(words)
-        found.setdefault(tuple(argv), exits.exit(label, argv, text, fill))
+        pool_exit(found, label, words, text)
 
     for one in cost_tier._template_stages(records):
         lane, provider = cost_tier._slot_parts(cost_tier.slot(one))
@@ -223,6 +223,14 @@ def infeasible_exits(pool, records, selector, *, tier=None):
     return list(found.values())[:_EXITS]
 
 
+def pool_exit(found, label, words, text):
+    """THE ONE collector of an up-front refusal's command exits: WORDS as a template (`pool.template`) into FOUND,
+    once per label and text (a fresh request id makes every `pool add-worker` argv differ)."""
+    from tools import pool as pools
+    argv, fill = pools.template(words)
+    found.setdefault((label, text), exits.exit(label, argv, text, fill))
+
+
 def refuse_infeasible(pool, records, what, selector, *, tier=None, diverse=False, candidates=None, fixed=None,
                       effect="nothing was created or scheduled"):
     """Refuse (BindingRefusal, its fixes as data) when POOL cannot run every stage of RECORDS (`infeasible`); WHAT
@@ -236,42 +244,56 @@ def refuse_infeasible(pool, records, what, selector, *, tier=None, diverse=False
     raise exits.attach(refusal, infeasible_exits(pool, records, selector, tier=tier))
 
 
-def refuse_infeasible_run(jobs, job_id, work_id, root, selector, *, tier=None, effect):
+def refuse_infeasible_run(jobs, job_id, work_id, root, selector, *, tier=None, effect, display=None):
     """084B2b (review r1 8): a successor Run of Job JOB_ID's template (its frozen stage records,
     `stage_roles.job_stages`) is checked against the pool of the instance at ROOT (its destination) before it is
     recorded, at TIER (the owner's `--tier` for it), else the Work's recorded owner tier, else the start tier, under
-    the provider diversity the Job's Runs were created with (`scheduler.run_diversity`, review r1 8)."""
+    the provider diversity the Job's Runs were created with (`scheduler.run_diversity`, review r1 8). DISPLAY is the
+    Job's display id its exits name (default WORK_ID)."""
     from baton_v12.job_manager import cost_tier, scheduler, stage_roles
     if tier is None:
         owner = cost_tier.owner_tier(jobs, work_id)
         tier = owner["tier"] if owner else None
     stages = stage_roles.job_stages(jobs, job_id)
     pool = instance_pool(root)
+    candidates, pins = inherited_candidates(jobs, job_id, pool)
+    empty = sorted(key for key, ids in (candidates or {}).items() if not ids)
+    if empty:
+        # Rule B, 0GK (Drift 01Q): EVERY SLOT WHOSE PINS THE POOL CANNOT MEET says so, naming the slot and its pins
+        # (`profile_choices.unmet`, the scheduler's words too) -- never the independence text -- with the exits that
+        # help: add back what the pins name, or supersede the Job with a new one resolved against today's pool.
+        # 0GK r1 items 3/4, r2 item 4: each slot's pinned workers are named once (its cause, which starts with its
+        # slot); its exit names what to add back. The refusal is printed as one line of at most `command_line.MAX_LINE`
+        # characters, and so is each exit's prose: a slot whose cause would not fit its share is named by its count,
+        # and an exit naming too many workers names a sample and the count -- every slot, its count and every exit kept.
+        from baton_v12 import command_line
+        from baton_v12.job_manager import job_words, profile_choices
+        from tools import pool as pools
+        head = "this instance's pool cannot run this Job's template: "
+        tail = (" -- add back the workers their pins name (the commands below), then run the same command again; or "
+                "supersede the Job with a new one, whose Run is resolved against today's pool (the supersede and finish "
+                "commands below); " + effect)
+        share = (command_line.MAX_LINE - len("refused: " + head + tail)) // len(empty) - 2
+        found, causes = {}, []
+        for key in empty:
+            lane = cost_tier._slot_parts(key)[0]
+            cause, advice = profile_choices.unmet(key, pins[key], lane, cause_limit=share,
+                                                  advice_limit=command_line.MAX_LINE // 2)
+            causes.append(cause)
+            pool_exit(found, "Worker", pools.add_worker_words(lane, selector), advice)
+        raise exits.attach(BindingRefusal(head + "; ".join(causes) + tail),
+                           [*found.values(), *job_words.successor_exits(display or work_id, selector)])
     refuse_infeasible(pool, stages, "this Job's template", selector, tier=tier,
-                      diverse=scheduler.run_diversity(jobs, job_id) == "required",
-                      candidates=inherited_candidates(jobs, job_id, pool, stages), effect=effect)
+                      diverse=scheduler.run_diversity(jobs, job_id) == "required", candidates=candidates, effect=effect)
 
 
-def inherited_candidates(jobs, job_id, pool, stages):
-    """084B2c (084B2b r3 EDGE): `binding_sets`' CANDIDATES a successor of Job JOB_ID inherits -- each template stage's
-    slot restricted to the workers of POOL (`instance_pool`) whose profile, name and digest, its resolution's stage
-    admits (`profile_choices.matches`: its eligible profiles, else its one profile), which the successor is resolved
-    with (`replace_run._successor_resolution`); kinds sharing a slot hold the workers they all name. None for a Job
-    with no retained resolution."""
-    from baton_v12.job_manager import cost_tier, creation, profile_choices, stage_roles
-    origin = stage_roles.origin_job(jobs, job_id)
-    resolution = None if origin is None else creation.resolution_of(jobs, origin)
-    if resolution is None:
-        return None
-    records = {one["key"]: one for one in cost_tier._template_stages(stages)}
-    candidates = {}
-    for one in resolution["stages"]:
-        if one["kind"] not in records:
-            continue
-        ids = {w["worker_id"] for w in _workers(pool) if profile_choices.matches(one, w.get("profile_name"), w.get("profile_digest"))}
-        key = cost_tier.slot(records[one["kind"]])
-        candidates[key] = ids if key not in candidates else candidates[key] & ids
-    return candidates
+def inherited_candidates(jobs, job_id, pool):
+    """084B2c (084B2b r3 EDGE), rule B: `(candidates, pins)` -- `binding_sets`' CANDIDATES a successor of Job JOB_ID
+    inherits over POOL (`instance_pool`), which the successor is resolved with (`replace_run._successor_resolution`):
+    `cost_tier.pinned_slots`, None for candidates when no stage is pinned."""
+    from baton_v12.job_manager import cost_tier
+    candidates, pins = cost_tier.pinned_slots(jobs, job_id, _workers(pool))
+    return candidates or None, pins
 
 
 def preflight(request, place):
@@ -355,7 +377,7 @@ class DeploymentDerivation:
                 f"{place} does not exist; this instance has emitted no "
                 f"deployment configuration, so there is nothing to derive a "
                 f"Job's input, policy, Work or profiles from")
-        return json.loads(place.read_text())
+        return instance_paths.load(place)
 
     def _destination(self):
         return self._root if self._root.is_dir() else None
@@ -398,7 +420,7 @@ class DeploymentDerivation:
             producer, choices, diversity = request_choices(selection)
             for member in ("implementation_worker", "eligible_profiles", "provider_diversity"):
                 selection.pop(member, None)
-        from baton_v12.job_manager import cost_tier, scheduler, stage_roles
+        from baton_v12.job_manager import cost_tier, profile_choices, stage_roles
         records = [stage_roles.key_stage(kind) for kind in self._kinds]
         version = selection.get("template_version") if isinstance(selection, dict) else None
         if version:
@@ -423,13 +445,11 @@ class DeploymentDerivation:
                  for kind, found in lanes.items()}
         # Provider diversity is a review's (each review stage's own lane, by its frozen kind).
         reviews = {one["key"] for one in records if stage_roles.is_review(one)}
-        peers = scheduler.run_slots(records)
 
         def chosen(kind):
             # A profile flag names its stage's binding (`chosen_workers` applies it to every stage sharing the slot),
-            # so each of those stages freezes the flag's eligible profiles.
-            return kind in choices or any(each["key"] in choices
-                                          for each in peers.get(cost_tier.slot(stage_roles.stage_of(records, kind)), []))
+            # so each of those stages freezes the flag's pin.
+            return profile_choices.pinned(records, kind, choices)
         # 05Q (review r2): EVERY selected worker is checked against the model
         # catalog as activation checks it -- the vendor of its model and
         # model@level entries (06D: never its level) -- whatever the Job's
@@ -848,11 +868,12 @@ class DeploymentDerivation:
         if len({name for name, value in profiles}) != len(profiles):
             # A name with conflicting bytes is ambiguous, not another choice.
             self._profile(kind, found)
-        if not chosen and len(profiles) == 1:
-            answer = self._profile(kind, found)
-        else:
-            entries = [dict(profile_name=name, profile_digest=value) for name, value in profiles]
-            answer = dict(entries[0], eligible_profiles=entries)
+        # Rule B (DB-9 item 1): an owner's pin is frozen as the WORKERS carrying its profiles; a stage with none is
+        # held to its requirements. The profile frozen beside it is provenance, never matched.
+        from baton_v12.job_manager import profile_choices
+        pinned = profile_choices.pinned_profiles(found, chosen)
+        answer = dict(profile_name=profiles[0][0], profile_digest=profiles[0][1],
+                      **({"eligible_profiles": pinned} if pinned else {}))
         if diversity is not None:
             answer["provider_diversity"] = diversity
         from baton_v12.job_manager import worker_resources
@@ -923,13 +944,16 @@ class NewJobBinding(DeploymentBinding):
 
         from tools import bootstrap
 
+        # Rule B (DB-9; Job 0EI slice 6): the Job store keeps its source relative to the instance; this document is
+        # composed with it joined (`instance_paths.loaded_member`) and written relative again (`instance_paths.at`).
+        project_source = instance_paths.loaded_member(str(self._root), "project_source", project_source)
         # RE-READ INSIDE THE LOCK, because the caller that just released it
         # may have published exactly this.
         existing = self.binding_of(job_id)
         if existing is not None:
             if existing.get("project_pool", False) != project_pool:
                 raise BindingRefusal("Job execution selection differs from retained binding")
-            if existing.get("project_source") != project_source:
+            if not instance_paths.same(str(self._root), existing.get("project_source"), project_source, "project_source"):
                 raise BindingRefusal("Job project source differs from retained binding")
             if implementation_worker is not None and existing["source_worker_id"] != implementation_worker:
                 raise BindingRefusal(f"Job {job_id!r} is already bound to another implementation worker")
@@ -964,9 +988,9 @@ class NewJobBinding(DeploymentBinding):
                 raise BindingRefusal("installed Job execution selection differs from retained admission")
             if implementation_worker is not None and fresh.get("source_worker_id") != implementation_worker:
                 raise BindingRefusal(f"installed Job {job_id!r} names another implementation worker")
-            if fresh.get("project_source") != project_source:
+            if not instance_paths.same(str(self._root), fresh.get("project_source"), project_source, "project_source"):
                 raise BindingRefusal("installed Job project source differs from retained admission")
-            if fresh.get("work_selection") != work_selection:
+            if not instance_paths.same(str(self._root), fresh.get("work_selection"), work_selection, "work_selection"):
                 raise BindingRefusal("installed nomination differs from its durable selection")
             if fresh.get("work_id") != work_id:
                 raise BindingRefusal(
@@ -1116,21 +1140,68 @@ def default_request_path(named, place, environ=None):
     the old, shared directory is still found there, so a retry after an upgrade
     names the same request.
     """
-    import hashlib
-    import os
-
-    environ = os.environ if environ is None else environ
-    base = Path(environ.get("XDG_STATE_HOME") or str(Path.home() / ".local/state")) / "baton-v12/creation-requests"
+    base = _request_base(environ)
     legacy = base / (named + ".json")
     instance = place.get("instance") if isinstance(place, dict) else None
     if not isinstance(instance, str) or legacy.exists():
         return legacy
-    return base / ("instance-" + hashlib.sha256(instance.encode("utf-8")).hexdigest()[:16]) / (named + ".json")
+    keyed, earlier = request_directories(place, environ)
+    return earlier / (named + ".json") if (earlier / (named + ".json")).exists() else keyed / (named + ".json")
+
+
+def _request_base(environ=None):
+    """The one directory every retained creation request lies under (`XDG_STATE_HOME`, else `~/.local/state`)."""
+    import os
+    environ = os.environ if environ is None else environ
+    return Path(environ.get("XDG_STATE_HOME") or str(Path.home() / ".local/state")) / "baton-v12/creation-requests"
+
+
+def _authority_uuid(root):
+    """The Authority UUID the selector of the instance at ROOT names, read on the spot; None when it cannot be read."""
+    from tools import instance
+    logical = (instance.installed(root) or {}).get("authority_uuid")
+    return logical if type(logical) is str and logical else None
+
+
+def request_directories(place, environ=None):
+    """(where this instance's requests are retained, where an earlier build retained them): Rule B (DB-9 item 6, Job
+    0EI slice 6) keys the directory by the instance's Authority UUID (PLACE's `authority_uuid`, else read on the spot
+    from the selector of the instance at PLACE's `instance`), so a moved instance finds its own; a file an earlier
+    build retained in the directory it keyed by the instance path is still found there (`default_request_path`)."""
+    import hashlib
+
+    base = _request_base(environ)
+    by_path = base / ("instance-" + hashlib.sha256(place["instance"].encode("utf-8")).hexdigest()[:16])
+    logical = place.get("authority_uuid") or _authority_uuid(place["instance"])
+    if not isinstance(logical, str):
+        return by_path, by_path
+    keyed = base / ("authority-" + hashlib.sha256(logical.encode("utf-8")).hexdigest()[:16])
+    return keyed, by_path
+
+
 
 
 class ChangedRequest(ContractRefusal):
     """085: `retain_request`'s exact-replay decision said NO -- the kept request file holds other operands, so this
     is a changed request, not a retry. A caller that knows a better exit (`tools.start_work`, D46) catches it."""
+
+
+def _kept_place(kept, logical, place):
+    """The place a retained file KEPT, as this build compares it: a file an earlier build retained kept its live place
+    (an absolute instance root) and is read logically by the Authority UUID LOGICAL names (rule B, DB-9 item 6) -- only
+    when the instance it names is this one, PLACE's live root (such an instance serves only there, DB-9 item 7). A file
+    kept for another installation is refused with its exit. The file lies outside every instance, so no conversion
+    reaches it; it is never rewritten."""
+    import os
+    from baton_v12.job_manager import creation_requests
+    if logical is None or place is None or type(kept) is not dict or not os.path.isabs(str(kept.get("instance"))) \
+            or type(kept.get("authority")) is not str:
+        return kept
+    if os.path.normpath(kept["instance"]) != os.path.normpath(place["instance"]):
+        raise ChangedRequest("refused", "precondition",
+                             "the retained request file was kept for the instance at " + kept["instance"]
+                             + ", which is not this one; use a new UUID and request file")
+    return creation_requests.logical_place(kept, logical["instance"])
 
 
 def retained_request(path):
@@ -1142,8 +1213,12 @@ def retained_request(path):
     return held
 
 
-def retain_request(request, *, path=None, place=None):
+def retain_request(request, *, path=None, place=None, logical=None):
     """Persist client operands before dispatch; an existing file is immutable.
+
+    LOGICAL (rule B, Job 0EI slice 6: `creation_requests.logical_place`) is the place the file keeps and is compared
+    as; PLACE, the live one, is what the preflight reads. A file an earlier build retained keeps the live place it was
+    written with and is compared as that.
 
     A complete fsynced file is published with link(2), so concurrent clients
     cannot observe a partial document or overwrite another client's UUID.
@@ -1175,7 +1250,7 @@ def retain_request(request, *, path=None, place=None):
         candidate = json.loads(json.dumps(request))
         candidate["task"].setdefault("job_id", held["request"]["task"]["job_id"])
         creation.intent_of(candidate)
-        if held != {"request": candidate, "place": place}:
+        if held["request"] != candidate or _kept_place(held.get("place"), logical, place) not in ((place if logical is None else logical), place):
             raise ChangedRequest("refused", "precondition",
                                  "retained creation operands differ; use the original operands or a new UUID and request file")
         return candidate, path
@@ -1204,7 +1279,8 @@ def retain_request(request, *, path=None, place=None):
     descriptor, temporary = tempfile.mkstemp(prefix=".creation-", dir=path.parent)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            json.dump({"request": request, "place": place}, stream, sort_keys=True, ensure_ascii=False)
+            json.dump({"request": request, "place": place if logical is None else logical}, stream, sort_keys=True,
+                      ensure_ascii=False)
             stream.flush()
             os.fsync(stream.fileno())
         try:
@@ -1233,7 +1309,8 @@ class ProjectAdmission:
         from baton_v12.authority import Refusal
         self.authorization = authorization
         self.authority = authorization._authority
-        self.instance_id = instance_identity(root)["root"]
+        self.root = instance_identity(root)["root"]
+        self.instance_id = self.authority.authority_uuid   # rule B (DB-9 item 6): the instance by its Authority UUID
         try:
             path = instance.layout(root)["instance"]
             selector = instance.read(path)
@@ -1286,7 +1363,7 @@ class ProjectAdmission:
         from baton_v12.job_manager import work_dependencies
         from baton_v12.job_manager.creation import SourceBaseHeld
         from tools import command_errors, instance
-        selector = str(instance.layout(self.instance_id)["instance"])
+        selector = str(instance.layout(self.root)["instance"])
         shown = self.authority.work_display_id(work_id) or work_id
         ready = work_dependencies.evaluate(store, self.authority, work_id)
         if not ready["ready"]:

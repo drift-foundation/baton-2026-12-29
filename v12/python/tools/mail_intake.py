@@ -51,11 +51,9 @@ def _waiting(mailbox, name, now=None):
         return bool(held)
     now = time.time() if now is None else now
     for message_id in held:
-        try:
-            if now - os.lstat(os.path.join(mailbox, name, mail.message_file(message_id))).st_mtime >= SETTLE_AFTER_SECONDS:
-                return True
-        except FileNotFoundError:
-            continue
+        written = mail.written_at(mailbox, name, message_id)
+        if written is not None and now - written >= SETTLE_AFTER_SECONDS:
+            return True
     return False
 
 
@@ -356,11 +354,8 @@ def run(selector, *, clock, wait=True, outgoing_age=SETTLE_AFTER_SECONDS):
                     results.append(("in", message_id, state, said))
             now = time.time()
             for message_id in mail.entries(mailbox, mail.OUTGOING):
-                try:
-                    age = now - os.lstat(os.path.join(mailbox, mail.OUTGOING, mail.message_file(message_id))).st_mtime
-                except FileNotFoundError:
-                    continue
-                if age < outgoing_age:
+                written = mail.written_at(mailbox, mail.OUTGOING, message_id)
+                if written is None or now - written < outgoing_age:
                     continue
                 state, said = republish(authority, config, message_id)
                 if state not in ("gone", "unrecorded") or outgoing_age == 0:
@@ -371,6 +366,8 @@ def run(selector, *, clock, wait=True, outgoing_age=SETTLE_AFTER_SECONDS):
                 results.append(("registry", config["team"], "refreshed", "registry entry rewritten, seen now"))
             except mail.MailRefusal as failure:
                 results.append(("registry", config["team"], "kept", str(failure)))
+        # 0F8: an intake (the serving manager's, or `mail receive`) is this team reading its mail.
+        mail_command.record_read(document, clock)
     finally:
         os.close(lock)
     return results

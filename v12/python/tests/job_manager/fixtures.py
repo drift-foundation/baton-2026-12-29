@@ -205,6 +205,13 @@ class PoolComposedWorkers:
         self.manifest = self.config["input_manifest"] = pool_composed(self.config["input_manifest"])
 
 
+def command_page_columns(command, least=60):
+    """A narrow worker page (at least LEAST columns), yet wide enough for COMMAND's longest shell word (its
+    `--instance` path, as long as the temporary directory makes it) on a continuation line (`job_tui.command_lines`:
+    indent 8 + 4, ` \\`), so the split between words is what is tested whatever TMPDIR is (J15C, J15H)."""
+    return max(least, 8 + 4 + max(len(word) for word in command.split(" ")) + 2)
+
+
 def stage(kind="implementation", work_id=WORK_A, depends_on=None,
           profile_name="reference", profile_digest=PROFILE):
     return {"kind": kind, "work_id": work_id, "profile_name": profile_name,
@@ -739,7 +746,7 @@ def admitted_submit(store, document, *, request_id=None):
     found, answer = store.replay(recorder.operation_id(owned['submission_id']), signature, kind=recorder._KIND)
     if found:
         return answer
-    root = Path(store.database).parent / ('document-admission-fixture-' + store.authority_uuid)
+    root = Path(ADMISSION_ROOM or Path(store.database).parent) / ('document-admission-fixture-' + store.authority_uuid)
     root.mkdir(exist_ok=True)
     port = object.__new__(ProjectAdmission)
     port.path = str(root / 'project-authority.sqlite3')
@@ -749,7 +756,7 @@ def admitted_submit(store, document, *, request_id=None):
     else:
         from baton_v12.authority.catalog import _Owner
         port.owner = _Owner(store.authority_uuid, 'fixture.owner', 'fixture-owner', 0, (port.source,))
-    port.instance_id = port.source
+    port.root, port.instance_id = port.source, store.authority_uuid   # rule B (DB-9 item 6): the port's live root, the UUID
     port.authorization = SimpleNamespace(_route='impl')
     port.nomination_source = lambda commit: dict(project_uuid=PROJECT, source=port.source)
     accepted = [json.loads(row[0]) for row in store._connection.execute(
@@ -761,6 +768,11 @@ def admitted_submit(store, document, *, request_id=None):
         port.authority = authority
         return recorder.submit(store, document, request_id=request_id, project_uuid=PROJECT,
             source_commit='f' * 40, project_admission=port, ownership=ownership)
+
+
+# Job 0FE: where the document admission's project fixture store lies; None, beside the Job store (an installed-layout
+# case keeps it outside the instance, which holds no such store).
+ADMISSION_ROOM = None
 
 
 def as_before_the_facts_mark(path):
@@ -819,7 +831,7 @@ def admitted_manual(store, job_id, document):
         port = ProjectAdmission(root, store.authority_uuid)
     else:
         port.owner = _Owner(store.authority_uuid, 'fixture.owner', 'fixture-owner', 0, (port.source,))
-    port.instance_id = port.source
+    port.root, port.instance_id = port.source, store.authority_uuid   # rule B (DB-9 item 6): the port's live root, the UUID
     port.authorization = SimpleNamespace(_route='impl')
     port.nomination_source = lambda commit: dict(project_uuid=PROJECT, source=port.source)
     prior = request_acceptance.manual_binding(store, job_id)

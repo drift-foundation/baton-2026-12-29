@@ -2,6 +2,7 @@ import contextlib
 import json
 import os
 import sqlite3
+import shutil
 import tempfile
 import threading
 import unittest
@@ -652,6 +653,28 @@ class ReviewCycles(unittest.TestCase):
                 self.store, attachment_id=review["attachment_id"],
                 profile=self.profile)
 
+    def test_0EI_a_linked_review_checkout_is_refused_before_its_refill(self):
+        """r2 concern: the checkout is proved its own directory BEFORE the refill
+        empties it, so a line home linked to another directory empties nothing."""
+        line = self.line()
+        writer = self.writer(line["line_id"], 1)
+        checkpoint = self.freeze(writer, 1)
+        review = self.review(checkpoint["checkpoint_id"], 1)
+        assignment_workspace(self.group, self.storage, "review-attempt-1")
+        refills = []
+        self.profile.deliver = refills.append
+        os.rename(line["path"], line["path"] + "-other")
+        os.symlink(line["path"] + "-other", line["path"])
+        with self.assertRaises(ContractRefusal) as caught:
+            review_boundary(self.store, attachment_id=review["attachment_id"], profile=self.profile)
+        self.assertEqual(caught.exception.code, "path")
+        self.assertEqual(refills, [])
+        # NEAR MISS: its own checkout is refilled and mounted.
+        os.unlink(line["path"])
+        os.rename(line["path"] + "-other", line["path"])
+        review_boundary(self.store, attachment_id=review["attachment_id"], profile=self.profile)
+        self.assertEqual(refills, [line["path"]])
+
     def test_restart_preserves_review_to_correction_and_rejected_is_ineligible(self):
         line = self.line()
         writer = self.writer(line["line_id"], 1)
@@ -768,6 +791,28 @@ class ReviewCycles(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class IntegrationTrailersComeFromTheLinesRecords(unittest.TestCase):
+    """0F4 (owner 2026-12-27): an attempt with no recorded provider selection, and a checkpoint the store does not
+    hold, print unknown, never a guess. Known models over Runs driven through the fake provider:
+    tests.tools.test_owner_phase_start (test_0f4_...). ReviewCycles' fixture, not its tests."""
+
+    setUp, tearDown, attempt, line, port, complete = (ReviewCycles.setUp, ReviewCycles.tearDown, ReviewCycles.attempt, ReviewCycles.line,
+                                                      ReviewCycles.port, ReviewCycles.complete)
+    freeze, verdict, writer, review = ReviewCycles.freeze, ReviewCycles.verdict, ReviewCycles.writer, ReviewCycles.review
+
+    def test_an_attempt_with_no_recorded_selection_and_an_unknown_line_print_unknown(self):
+        from baton_v12.checkpoint_profiles import integration_trailers
+        from baton_v12.worker_manager.model_attribution import line_attribution
+        line = self.line()
+        writer = self.writer(line["line_id"], 1)
+        checkpoint = self.freeze(writer, 1)
+        held = line_attribution(self.store, line["line_id"], checkpoint["checkpoint_id"])
+        self.assertEqual(integration_trailers("0F4", None, held["implementers"], held["reviewers"]), [
+            "Baton-Job: 0F4", "Baton-Run: unknown", "Co-Authored-By: unknown (unknown), level unknown",
+            "Reviewed-By-Model: unknown (unknown), level unknown"])
+        self.assertEqual(line_attribution(self.store, "line-nobody-recorded", "checkpoint-none"), {"implementers": [], "reviewers": []})
 
 
 class TheNextProducerFollowsAnIntermediateCheckpoint(unittest.TestCase):
@@ -1331,8 +1376,8 @@ class StableLineLifecycle(unittest.TestCase):
 
         def interleave(operation, kind, signature, act):
             if kind == "review-line.create" and "path" not in changed:
-                path = self.store._connection.execute(
-                    "SELECT line_path FROM review_lines").fetchone()[0]
+                path = line_of(self.store, self.store._connection.execute(
+                    "SELECT line_id FROM review_lines").fetchone()[0])["line_path"]
                 changed["path"] = path
                 os.rename(path, path + "-original")
                 os.mkdir(path, 0o700)
@@ -1563,7 +1608,8 @@ class StableLineLifecycle(unittest.TestCase):
 
         def interleave(operation, kind, signature, act):
             if kind == "review-line.create":
-                path = self.store._connection.execute("SELECT line_path FROM review_lines").fetchone()[0]
+                path = line_of(self.store, self.store._connection.execute(
+                    "SELECT line_id FROM review_lines").fetchone()[0])["line_path"]
                 changed["path"] = path
                 os.rename(path, path + "-original")
                 os.mkdir(path, 0o700)
@@ -1701,13 +1747,17 @@ class TheConsumptionSubjectIsResolvedFromDurableState(ReviewCycles):
                 "'worker-9', 'baton.impl', 'writer-9', NULL, 'active', ?)",
                 (line["line_id"], NOW))
 
-    def test_a_replaced_line_object_refuses_before_anything_reads_it(self):
+    def test_a_replaced_line_object_is_caught_by_the_act_that_measures_it_twice(self):
+        """Rule B (DB-9, Job 0EI slice 5): the subject names the line by id and its
+        checkout measured ON THE SPOT. The consumer asks twice around its walk and
+        requires the same answer, so a checkout swapped in between is refused there;
+        no device or inode is recorded or compared across acts."""
         line, _ = self.granted()
-        self.store._connection.execute(
-            "UPDATE review_lines SET line_inode = line_inode + 1 "
-            "WHERE line_id = ?", (line["line_id"],))
-        with self.assertRaises(ContractRefusal):
-            self.subject()
+        before = self.subject()
+        self.assertIsNone(line_of(self.store, line["line_id"])["line_device"])
+        os.rename(line["path"], line["path"] + "-original")
+        os.mkdir(line["path"])
+        self.assertNotEqual(self.subject(), before)
 
     def test_the_subject_is_stable_for_one_unchanged_grant(self):
         self.granted()
@@ -3467,6 +3517,187 @@ def _read_git(place, *argv, raw=False):
 
 ATTRIBUTION = {"job": "W-06O", "run": "run-06O", "vendor": "Anthropic",
                "model": "claude-opus-5-5", "level": "high"}
+
+
+class ReviewLinesAreNamedByIdAcrossAWholeInstanceMove(unittest.TestCase):
+    """Job 0EI slice 5 (rule B, DB-9): a review line, its nominated source, its creation
+    act and its restoration lock are named by the line id and positions under the
+    workspace storage. Device and inode are measured only on the spot inside one act, so
+    the WHOLE instance copied in place to new inodes keeps every line usable, while a
+    line swapped during a live act is caught by that act or by content."""
+
+    attempt = ReviewCycles.attempt
+    line = ReviewCycles.line
+    port = ReviewCycles.port
+    writer = ReviewCycles.writer
+    labels = StableLineLifecycle.labels
+
+    def setUp(self):
+        # ONE instance root holding the control store, the workspace storage and the
+        # nominated source, so `moved_instance` copies everything at once.
+        self.root = os.path.join(disk_backed_under(self), "instance")
+        self.source = os.path.join(self.root, "source")
+        self.storage = os.path.join(self.root, "storage")
+        for place in (self.root, self.source, self.storage):
+            os.mkdir(place)
+        self.control_path = os.path.join(self.root, "control.sqlite3")
+        self.store = ControlStore.open(self.control_path, incarnation="manager-1", clock=lambda: NOW)
+        self.profile = Profile()
+        self.group = input_roots.configured_group(self.store)
+        configure_workspace_storage(self.store, self.storage)
+        self.ports = {}
+
+    def tearDown(self):
+        self.store.close()
+
+    def moved(self):
+        """The whole instance copied in place to new inodes; the manager restarts."""
+        from tests.manager.test_stopped_settlement import moved_instance
+        self.store.close()
+        moved = moved_instance(self, self.root)
+        self.store = ControlStore.open(self.control_path, incarnation="manager-2", clock=lambda: NOW)
+        # The restarted manager reads its own recorded group (a configuration, not moved).
+        from baton_v12.worker_manager.workspaces import configured_workspace_group
+        self.group = configured_workspace_group(self.store)
+        return moved
+
+    def live(self):
+        line = self.line()
+        writer = self.writer(line["line_id"], 1)
+        assignment_workspace(self.group, self.storage, "writer-attempt-1")
+        return line, writer
+
+    def lock(self, line):
+        from baton_v12.worker_manager import workspaces
+        return workspaces.hold_restoration_lock(self.storage, line["line_id"], control=self.store)
+
+    def test_0EI_a_live_line_moved_to_new_inodes_is_opened_replayed_and_its_lock_held(self):
+        from baton_v12.worker_manager import workspaces
+        line, writer = self.live()
+        with self.lock(line) as held:
+            self.assertTrue(held)
+        row = self.store._connection.execute(
+            "SELECT line_path, source_path, line_device, line_inode, source_device, source_inode "
+            "FROM review_lines").fetchone()
+        # NOTHING PHYSICAL IS RECORDED: the line and the nominated source by their positions
+        # inside the instance (the source lies outside the workspace storage), no numbers;
+        # the creation is signed with the same instance-relative source.
+        self.assertEqual(tuple(row), (os.path.relpath(line["path"], self.root), "source",
+                                      None, None, None, None))
+        signed = json.loads(self.store.operation_record(
+            "review-line.create:" + line["line_id"])["signature"])["operands"]
+        self.assertEqual(signed["source"], "source")
+        moved = self.moved()
+        for place in (line["path"], self.source, workspaces.restoration_lock_path(self.storage, line["line_id"])):
+            before, after = moved[os.path.relpath(place, self.root)]
+            self.assertNotEqual(before, after)
+        # ITS CREATOR'S REPLAY FINDS ITS ACT.
+        self.assertEqual(self.line(), line)
+        # IT IS OPENED: the writer's launch is composed and proved on the moved line.
+        delivered = writer_boundary(self.store, writer_id=writer["writer_id"], generation=1)
+        self.assertEqual(delivered["roots"]["workspace"], line["path"])
+        workspaces._prove_execution_workspace(delivered["roots"], self.group.gid, self.labels())
+        # ITS RESTORATION LOCK IS HELD, by its content.
+        with self.lock(line) as held:
+            self.assertTrue(held)
+
+    def test_0EI_a_line_swapped_while_its_launch_is_live_is_refused_by_that_launch(self):
+        from baton_v12.worker_manager import workspaces
+        line, writer = self.live()
+        delivered = writer_boundary(self.store, writer_id=writer["writer_id"], generation=1)
+        os.rename(line["path"], line["path"] + "-original")
+        os.mkdir(line["path"])
+        os.chmod(line["path"], 0o2775)
+        with self.assertRaises(ContractRefusal) as caught:
+            workspaces._prove_execution_workspace(delivered["roots"], self.group.gid, self.labels())
+        self.assertEqual(caught.exception.code, "identity-mismatch")
+
+    def test_0EI_a_replaced_restoration_lock_is_refused_by_its_content(self):
+        from baton_v12.worker_manager import workspaces
+        line, _ = self.live()
+        with self.lock(line) as held:
+            self.assertTrue(held)
+        place = workspaces.restoration_lock_path(self.storage, line["line_id"])
+        # The pathname renamed aside and a new object put there: same name, no token.
+        os.rename(place, place + "-aside")
+        with open(place, "w"):
+            pass
+        with self.assertRaises(ContractRefusal) as caught:
+            with self.lock(line):
+                self.fail("a replaced lock object was held")
+        self.assertEqual(caught.exception.code, "identity-mismatch")
+        # NEAR MISS: a NEW object holding the original's bytes at the name is the same
+        # exclusion by content, which is exactly what a whole-instance copy is.
+        shutil.copyfile(place + "-aside", place + "-copy")
+        os.replace(place + "-copy", place)
+        self.assertNotEqual(os.stat(place).st_ino, os.stat(place + "-aside").st_ino)
+        with self.lock(line) as held:
+            self.assertTrue(held)
+
+    def test_0EI_a_line_an_earlier_build_recorded_keeps_its_creation_act_verbatim(self):
+        """DB-9 item 7: a line row an earlier build wrote (absolute paths, device and
+        inode, under the earlier NOT NULL schema) and its signed creation are kept
+        verbatim; the upgrade relaxes the table without touching them, the creator's
+        replay still verifies against the record's own signature after the move, and
+        nothing compares the recorded numbers."""
+        from baton_v12.worker_manager import review_cycles, schema
+        from baton_v12.worker_manager.store import manager_signature
+        line = self.line()
+        connection = self.store._connection
+        held = os.stat(line["path"])
+        source = os.stat(self.source)
+        legacy = {"line_id": line["line_id"], "authority_uuid": AUTHORITY, "work_id": WORK,
+                  "profile_name": self.profile.name, "declared_base": BASE,
+                  "source_path": self.source, "source_device": source.st_dev, "source_inode": source.st_ino,
+                  "line_path": line["path"], "line_device": held.st_dev, "line_inode": held.st_ino}
+        definition = schema.SCHEMA[schema.SCHEMA.index('CREATE TABLE review_lines ('):]
+        definition = definition[:definition.index(') STRICT;') + len(') STRICT;')]
+        earlier = definition.replace(
+            "source_device       INTEGER CHECK", "source_device       INTEGER NOT NULL CHECK").replace(
+            "source_inode        INTEGER CHECK", "source_inode        INTEGER NOT NULL CHECK")
+        self.assertNotEqual(earlier, definition)
+        connection.execute('PRAGMA foreign_keys=OFF')
+        connection.execute('BEGIN IMMEDIATE')
+        connection.execute(
+            "UPDATE review_lines SET source_path = ?, source_device = ?, source_inode = ?, "
+            "line_path = ?, line_device = ?, line_inode = ?",
+            (self.source, source.st_dev, source.st_ino, line["path"], held.st_dev, held.st_ino))
+        connection.execute(earlier.replace('CREATE TABLE review_lines (', 'CREATE TABLE earlier_lines ('))
+        connection.execute('INSERT INTO earlier_lines SELECT * FROM review_lines')
+        connection.execute('DROP TABLE review_lines')
+        connection.execute('ALTER TABLE earlier_lines RENAME TO review_lines')
+        connection.execute(
+            "UPDATE operations SET signature = ?, result = ? WHERE operation_id = ?",
+            (manager_signature("review-line.create", legacy),
+             json.dumps(dict(line)), "review-line.create:" + line["line_id"]))
+        connection.execute('COMMIT')
+        connection.execute('PRAGMA foreign_keys=ON')
+        operations = [tuple(one) for one in connection.execute('SELECT * FROM operations ORDER BY rowid')]
+        self.moved()
+        # The upgrade runs on the next creation (another Run's line) ...
+        review_cycles.create_line(self.store, source=nominate_source(self.source), declared_base=BASE,
+                                  profile=self.profile, authority_uuid=AUTHORITY, work_id=WORK,
+                                  run_id="6f1c7e0a-0000-4000-8000-000000000002")
+        self.assertTrue(review_cycles._lines_current(self.store._connection))
+        # ... keeping the earlier row and every earlier record byte for byte,
+        kept = self.store._connection.execute(
+            "SELECT source_device, line_device FROM review_lines WHERE line_id = ?", (line["line_id"],)).fetchone()
+        self.assertEqual(tuple(kept), (source.st_dev, held.st_dev))
+        self.assertEqual([tuple(one) for one in self.store._connection.execute(
+            'SELECT * FROM operations ORDER BY rowid')][:len(operations)], operations)
+        # ... and the creator's replay still finds its act, although every inode moved.
+        self.assertEqual(self.line(), line)
+        # ... and after a withdrawal cleared its device columns (the row is `materializing`
+        # again) the recovery replays the same verbatim record rather than colliding.
+        self.store._connection.execute(
+            "UPDATE review_lines SET state = 'materializing', line_device = NULL, line_inode = NULL "
+            "WHERE line_id = ?", (line["line_id"],))
+        self.assertEqual(self.line(), line)
+        self.assertEqual(review_cycles.line_of(self.store, line["line_id"])["state"], "idle")
+        writer = self.writer(line["line_id"], 1)
+        assignment_workspace(self.group, self.storage, "writer-attempt-1")
+        self.assertEqual(writer_boundary(self.store, writer_id=writer["writer_id"],
+                                         generation=1)["roots"]["workspace"], line["path"])
 
 
 class WorkerResultsAreFiles(unittest.TestCase):

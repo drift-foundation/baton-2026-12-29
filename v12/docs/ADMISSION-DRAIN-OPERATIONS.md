@@ -37,6 +37,35 @@ receipt binds the epoch, actor, observation time and both store revisions. Exact
 replay returns that historical event; later resume or work makes its observation
 stale. This command never kills or cancels runtimes.
 
+**Attempts reserved but never started (Job 0H4).** An attempt admitted and
+reserved before the stop but never started (waiting for a shared login, say)
+blocks lossless stop and would launch at resume-execution. Its refusal names
+each such attempt and carries one command that releases them all:
+
+```sh
+baton-v12-stack instance release-unstarted --instance /instance/instance.json --request-id maintenance-release
+```
+
+Under the open stop epoch (refused otherwise, naming prepare-stop) it records
+which attempts it selected under its request id, then settles each through its
+own `run settle-attempt` act. An attempt that was admitted is fenced at the
+Authority so it can no longer start; a bare reservation whose admission never
+happened holds nothing at its runtime owner, and the stop's fence holds every
+new admission, so it is released directly (a managed integration's planned
+children with it). Either way its custody and allocation are released and its
+phase is queued again on the same Run for a new attempt after
+resume-execution. Running attempts are never touched. It prints `released`,
+`pending` (the serving manager has not answered yet), `refused` (each with its
+commands) and `left`. `left` names what it cannot release and why: an
+integration operation's attempt (its own settlement, the command shown) and an
+offer admitted but never claimed, which no fence can end: the serving manager
+settles it once its settle-by instant passes, which releases the allocation
+with the phase queued. Anything refused or left makes the command refuse after
+printing its answer, ending with the command to run again (a fresh request id
+when an attempt was reserved after the recorded selection). The same request id replays its recorded
+selection; it never releases an attempt reserved later, and after the epoch
+closes it refuses.
+
 **The epoch (Job 0CT).** `--epoch` is optional on `instance lossless-stop`,
 `instance resume-execution` and `scheduler resume`: omitted, the command takes
 the open stop epoch (the drain epoch for `scheduler resume`), says which on
@@ -69,8 +98,9 @@ names this order as exits, filled in for the instance's own command:
    work: "settle now, start after the move". Any other
    phase that is not settled but not running (quiescent, ended) is named
    apart, to settle, with its `run settle-attempt`. An attempt that holds only
-   records (never prepared on the host) is not refused: it is listed "carried,
-   settled by the new runtime at first start", and the new runtime's manager
+   records (it never started; a prepared room moves with the store) is not
+   refused: it is listed "carried, settled by the new runtime at first
+   start", and the new runtime's manager
    settles it when it starts, before execution resumes (DESIGN, DEPLOY RULE).
 3. The deploy or upgrade again.
 4. After it, in the new runtime's spelling: `instance resume-execution --epoch
@@ -178,22 +208,21 @@ submission but cannot create a new unassociated Job.
 
 This release's formats are Authority 12 and Job store 20 (Job 084L, DESIGN
 SCH-1c). It converts no store in place: ordinary store opening never migrates
-data, and there is no converter from Job store 19 (DEP-3a). An instance moves by
-export, fresh install and load, as INSTALL.md "Move to a later release" shows:
-stop the old instance with its own command, export its Jobs with this
-release's command (`job export` reads the previous release's Job store
-read-only), install this release fresh under a new project name with the same
-`--team`, and load the export into the new instance:
+data, and only the converter of DEP-3a knows an earlier version. An instance
+moves whole by export, convert (only when a schema changed) and import, as
+INSTALL.md "Move to a later release" shows, each with this release's command:
 
 ```sh
 /instance/distro/baton-v12-stack instance stop --instance /instance/instance.json
-/new-release/distro/baton-v12-stack job export --instance /instance/instance.json --output /evidence/jobs-export.json
-/new-instance/distro/baton-v12-stack job load --instance /new-instance/instance.json --input /evidence/jobs-export.json --request-id NEW_UUID
+/new-release/distro/baton-v12-stack instance export --instance /instance/instance.json --output /evidence/dump
+/new-release/distro/baton-v12-stack instance convert --input /evidence/dump --output /evidence/converted
+mv -- /instance /instance.before-import
+/new-release/distro/baton-v12-stack instance import --input /evidence/converted
 ```
 
 `upgrade`, `admin authority-store convert` and `admin run-store convert` on an
-instance this release cannot convert refuse before any effect and name these
-three steps as their exits. The earlier forward converters (Authority 7-to-9
+instance this release cannot convert refuse before any effect and name the
+export, convert and import as their exits. The earlier forward converters (Authority 7-to-9
 and 9-to-10, Job store 16-to-17 in
 `python/release-records/job-store-conversion-16-17.py`, 17-to-18 and 18-to-19)
 are historical: each is run, with its own documentation, by the release that

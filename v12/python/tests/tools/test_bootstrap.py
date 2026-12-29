@@ -32,6 +32,7 @@ from unittest import mock
 _DISTRIBUTION = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_DISTRIBUTION))
 sys.path.insert(1, str(_DISTRIBUTION / "src"))
+from baton_v12 import instance_paths
 from tools import bootstrap
 
 # The checkpoint and integration profile kind this fixture names. Built rather
@@ -220,7 +221,7 @@ class AnInstanceMayNameItsSourceWithoutAJob(ValidFixture):
                          0, said.getvalue())
         # THE ONE-OPERAND REPEAT KEEPS THE DOCUMENT IT CONSUMED beside the
         # configuration, which is what the first ordinary creation binds from.
-        kept = json.loads(Path(self.state, "install-inputs.json").read_text())
+        kept = instance_paths.load(os.path.join(self.state, "install-inputs.json"))
         self.assertEqual(kept["line_declared_base"], "b" * 40)
         self.assertEqual(kept["canonical_target_id"], "b" * 40)
         self.assertEqual(kept["workers"], [])
@@ -465,8 +466,7 @@ class ARepeatProvisionsTheWorkerSourcesItNames(ValidFixture):
         (record / "FINDING.md").write_text("# Finding\n")
         (record / "PLAN.md").write_text("# Plan\n")
 
-        configured = json.loads(
-            Path(instances.layout(destination)["deployment"]).read_bytes())
+        configured = instance_paths.load(instances.layout(destination)["deployment"])
         task = os.path.join(self.root, "task-" + worker_id + ".json")
         held = json.loads(Path(self.config["task_document"]).read_bytes())
         held["task_id"] = "installed-task"
@@ -503,7 +503,7 @@ class ARepeatProvisionsTheWorkerSourcesItNames(ValidFixture):
         from tools import instance as instances
 
         places = instances.layout(destination)
-        configured = json.loads(Path(places["deployment"]).read_bytes())
+        configured = instance_paths.load(places["deployment"])
         carried = {name: configured[name]
                    for name in ("integration_target", "integration_workspace")
                    if configured.get(name)}
@@ -549,7 +549,7 @@ class ARepeatProvisionsTheWorkerSourcesItNames(ValidFixture):
         for name in ("source-impl-a", "source-review-a"):
             self.assertTrue(os.path.isdir(
                 os.path.join(places["repository"], name)))
-        configured = json.loads(Path(places["deployment"]).read_bytes())
+        configured = instance_paths.load(places["deployment"])
         self.assertEqual([one["worker_id"] for one in configured["workers"]],
                          ["impl-a", "review-a"])
         # THE SELECTION SURVIVES THE REPEAT, for both roles, as the manager's
@@ -577,7 +577,7 @@ class ARepeatProvisionsTheWorkerSourcesItNames(ValidFixture):
         self.assertIn(["git", "-C", target, "cat-file", "-e",
                        "b" * 40 + "^{commit}"], issued[again:])
         self.assertIn("2 proved", said)
-        self.assertEqual(json.loads(Path(places["deployment"]).read_bytes()),
+        self.assertEqual(instance_paths.load(places["deployment"]),
                          configured)
 
     def refusing_base(self, issued):
@@ -668,7 +668,7 @@ class ARepeatProvisionsTheWorkerSourcesItNames(ValidFixture):
         self.assertTrue((broken / "partial").is_file())
         self.assertEqual((broken / "partial").read_text(),
                          "an interrupted clone's leftovers")
-        configured = json.loads(Path(places["deployment"]).read_bytes())
+        configured = instance_paths.load(places["deployment"])
         self.assertEqual(configured["workers"], [])
 
     def roots_of(self, workers):
@@ -747,7 +747,7 @@ class ARepeatProvisionsTheWorkerSourcesItNames(ValidFixture):
         self.assertEqual(Path(places["deployment"]).read_bytes(), before)
         self.assertEqual([one for one in issued if one[1] == "clone"
                           and "source-" in one[-1]], [])
-        configured = json.loads(Path(places["deployment"]).read_bytes())
+        configured = instance_paths.load(places["deployment"])
         self.assertEqual(configured["workers"], [])
 
     def test_a_file_at_a_configured_root_is_refused_and_kept(self):
@@ -762,7 +762,7 @@ class ARepeatProvisionsTheWorkerSourcesItNames(ValidFixture):
                                            "--repository-source", self.SOURCE)
         self.assertEqual(code, 2, said)
         self.assertEqual(Path(credentials).read_text(), "not a directory")
-        self.assertEqual(json.loads(Path(places["deployment"]).read_bytes())
+        self.assertEqual(instance_paths.load(places["deployment"])
                          ["workers"], [])
 
     def test_without_a_source_checkout_the_absence_is_said_and_refused(self):
@@ -1878,7 +1878,7 @@ class TheCustodyRecordIsEvidenceOrItIsNothing(ValidFixture):
 
     def test_a_configuration_that_disagrees_with_its_record_is_refused(self):
         answer, before = self.composed()
-        emitted = json.loads(Path(answer["places"]["configuration"]).read_bytes())
+        emitted = instance_paths.load(answer["places"]["configuration"])
         emitted["canonical_target_id"] = "drifted-elsewhere"
         self.rewrite(answer, "configuration", emitted)
         said = self.refusing()
@@ -1887,7 +1887,7 @@ class TheCustodyRecordIsEvidenceOrItIsNothing(ValidFixture):
 
     def test_a_configuration_naming_another_authority_is_refused(self):
         answer, _before = self.composed()
-        emitted = json.loads(Path(answer["places"]["configuration"]).read_bytes())
+        emitted = instance_paths.load(answer["places"]["configuration"])
         emitted["authority_uuid"] = "f" * 32
         self.rewrite(answer, "configuration", emitted)
         self.assertIn("names Authority", self.refusing())
@@ -1903,7 +1903,7 @@ class TheCustodyRecordIsEvidenceOrItIsNothing(ValidFixture):
         """H1: the review Work was dropped by a projection of my own, so a
         configuration binding a different one passed preflight."""
         answer, before = self.composed()
-        emitted = json.loads(Path(answer["places"]["configuration"]).read_bytes())
+        emitted = instance_paths.load(answer["places"]["configuration"])
         emitted["review_work_id"] = "0000000a-W9"
         self.rewrite(answer, "configuration", emitted)
         said = self.refusing()
@@ -1912,7 +1912,7 @@ class TheCustodyRecordIsEvidenceOrItIsNothing(ValidFixture):
 
     def test_an_unsupported_schema_in_the_configuration_is_refused(self):
         answer, before = self.composed()
-        emitted = json.loads(Path(answer["places"]["configuration"]).read_bytes())
+        emitted = instance_paths.load(answer["places"]["configuration"])
         emitted["schema"] = "baton.v12.stage-execution-deployment/99"
         self.rewrite(answer, "configuration", emitted)
         said = self.refusing()
@@ -1925,7 +1925,7 @@ class TheCustodyRecordIsEvidenceOrItIsNothing(ValidFixture):
         one implementation worker -- which is what makes a renamed producer
         visible at all."""
         answer, before = self.composed()
-        emitted = json.loads(Path(answer["places"]["configuration"]).read_bytes())
+        emitted = instance_paths.load(answer["places"]["configuration"])
         for worker in emitted["workers"]:
             if worker["role"] == "implementation":
                 worker["worker_id"] = "impl-renamed"
@@ -1937,7 +1937,7 @@ class TheCustodyRecordIsEvidenceOrItIsNothing(ValidFixture):
 
     def test_a_malformed_nested_binding_is_refused_rather_than_escaping(self):
         answer, before = self.composed()
-        emitted = json.loads(Path(answer["places"]["configuration"]).read_bytes())
+        emitted = instance_paths.load(answer["places"]["configuration"])
         for broken in (17, [], None, {"job_id": "job-a"}):
             emitted["job_bindings"] = [broken]
             self.rewrite(answer, "configuration", emitted)
@@ -1952,7 +1952,7 @@ class TheCustodyRecordIsEvidenceOrItIsNothing(ValidFixture):
             answer = bootstrap.prepare(self.document(**self.several()), stream=quiet)
         before = {name: Path(answer["places"][name]).read_bytes()
                   for name in ("record", "configuration")}
-        emitted = json.loads(Path(answer["places"]["configuration"]).read_bytes())
+        emitted = instance_paths.load(answer["places"]["configuration"])
         emitted["job_bindings"] = [one for one in emitted["job_bindings"]
                                    if one["job_id"] != "job-b"]
         self.rewrite(answer, "configuration", emitted)
@@ -2588,7 +2588,7 @@ class TheINSTALLED_INSTANCE_SERVES_THE_SAME_WAY(unittest.TestCase):
 
     def effective(self):
         """What the installed deployment actually selects, read from it."""
-        return json.loads(Path(self.places["deployment"]).read_bytes())
+        return instance_paths.load(self.places["deployment"])
 
     def test_a_repeat_that_would_DROP_a_derived_selection_is_refused(self):
         """Review 2026-09-16T23-16-06Z [P2], and the reviewer's own case.
@@ -3322,7 +3322,7 @@ class TheInstallerOperandNeverReachesTheManager(ValidFixture):
                                   stream=out, runner=runner)
         self.assertEqual(code, 0, out.getvalue())
         self.assertEqual(len([one for one in issued if one[1] == "clone"]), 5)
-        written = json.loads(Path(places["deployment"]).read_bytes())
+        written = instance_paths.load(places["deployment"])
         self.assertNotIn("repository_source", written)
         self.assertEqual(written["integration_target"],
                          os.path.join(places["repository"], "target.git"))
@@ -3664,7 +3664,9 @@ class CredentialCustodyPreflight(ValidFixture):
             source.write_text("fixture-secret-not-for-diagnostics")
             source.chmod(0o600)
         self.registry.write_text(json.dumps({"schema": "baton.user-credential-sources/1",
-            "sources": [{"provider": "fixture", "reference": str(i), "path": str(path)}
+            # Job 0ET (one rule): the first names the pair these workers select (`fixture:fixture/one`), so the real
+            # resolver resolves it and only custody is measured here; the second no worker selects.
+            "sources": [{"provider": "fixture", "reference": "fixture/one" if i == 0 else str(i), "path": str(path)}
                         for i, path in enumerate(self.sources)]}))
         self.registry.chmod(0o600)
         self.document_with_credentials = self.document()
@@ -3703,10 +3705,10 @@ class CredentialCustodyPreflight(ValidFixture):
             start.assert_called_once()
             return result
 
-    def assert_refused_unchanged(self, path, expected):
+    def assert_refused_unchanged(self, path, expected, *, unavailable=()):
         from tools import pool, stack
         before = self.snapshot()
-        for operation in ("pool", "bootstrap", "install", "prepare", "start"):
+        for operation in ("pool", "bootstrap", "install"):
             with self.subTest(operation=operation):
                 with self.assertRaises((bootstrap.BootstrapRefusal, pool.PoolRefusal, stack.StackRefusal)) as caught:
                     self.exercise(operation)
@@ -3714,24 +3716,59 @@ class CredentialCustodyPreflight(ValidFixture):
                 self.assertIn(expected, str(caught.exception))
                 self.assertNotIn("fixture-secret-not-for-diagnostics", str(caught.exception))
                 self.assertEqual(before, self.snapshot())
+        # Job 0ET (owner ruling 2026-12-27, DESIGN DEP-0): A JOB'S BINDING (`prepare`) AND START NEVER REFUSE for a
+        # credential. Start prints unavailable exactly the workers whose OWN registry or selected source fails (review
+        # r1: one bad source never marks a worker that does not read it), and starts without them.
+        with self.subTest(operation="prepare"):
+            self.exercise("prepare")
+        with self.subTest(operation="start"):
+            out = io.StringIO()
+            with mock.patch.object(stack, "_start_admitted", return_value=0) as start:
+                self.assertEqual(stack.start(Path(self.root, "stack-state"), {
+                    stack.CONFIG_ENV: str(self.inputs), "BATON_V12_JOB_STORE": str(Path(self.root, "jobs")),
+                    "BATON_V12_CONTROL_STORE": str(Path(self.root, "control")), "BATON_V12_AUTHORITY_UUID": "0" * 32}, stream=out), 0)
+            start.assert_called_once()
+            said = [one for one in out.getvalue().splitlines() if " unavailable: " in one]
+            self.assertEqual([one.split()[1] for one in said], list(unavailable))
+            for line in said:
+                self.assertIn(str(path), line)
+                self.assertIn(expected, line)
+            self.assertNotIn("fixture-secret-not-for-diagnostics", out.getvalue())
 
     def test_public_registry_refuses_every_entry_before_effects(self):
         self.registry.chmod(0o644)
-        self.assert_refused_unchanged(self.registry, "0o644")
+        # Every worker here selects a credential from it, so every worker reads it.
+        self.assert_refused_unchanged(self.registry, "0o644", unavailable=["impl-a", "review-a", "integ-a"])
 
     def test_public_second_source_refuses_every_entry_before_effects(self):
         self.sources[1].chmod(0o644)
-        self.assert_refused_unchanged(self.sources[1], "0o644")
+        self.assert_refused_unchanged(self.sources[1], "0o644")  # no worker selects it
 
     def test_foreign_owner_uses_the_launch_readers_rule(self):
         from tools import user_credentials
         with mock.patch.object(user_credentials.os, "geteuid", return_value=os.geteuid() + 1):
-            self.assert_refused_unchanged(self.registry, "owned by uid")
+            self.assert_refused_unchanged(self.registry, "owned by uid", unavailable=["impl-a", "review-a", "integ-a"])
+
+    def test_an_absent_login_or_registry_is_no_custody_fault(self):
+        """Job 0ET (review r1 finding 4): a login that does not exist (yet) only makes the worker selecting it
+        unavailable; the custody preflight of bootstrap and pool changes passes, and custody faults still refuse."""
+        self.sources[1].unlink()
+        bootstrap.credential_preflight(self.document_with_credentials)
+        self.assertEqual(self.exercise("pool"), 0)
+        self.registry.unlink()
+        bootstrap.credential_preflight(self.document_with_credentials)
 
     def test_private_files_pass_pool_prepare_and_start(self):
         self.assertEqual(self.exercise("pool"), 0)
         self.exercise("prepare")
         self.assertEqual(self.exercise("start"), 0)
+        # Job 0ET: the real resolver resolves every worker's pair, so start names no worker unavailable.
+        from tools import stack
+        out = io.StringIO()
+        with mock.patch.object(stack, "_start_admitted", return_value=0):
+            stack.start(Path(self.root, "stack-state"), {stack.CONFIG_ENV: str(self.inputs), "BATON_V12_JOB_STORE": str(Path(self.root, "jobs")),
+                        "BATON_V12_CONTROL_STORE": str(Path(self.root, "control")), "BATON_V12_AUTHORITY_UUID": "0" * 32}, stream=out)
+        self.assertNotIn(" unavailable: ", out.getvalue())
 
     def test_private_files_pass_both_bootstrap_preflights(self):
         # Stop at the first installation/preparation effect, after the real proof.

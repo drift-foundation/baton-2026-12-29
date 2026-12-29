@@ -1,8 +1,7 @@
 # Cross-team mail
 
 Teams whose instances run on one host send each other messages. Each message is a file in the receiving team's
-mailbox and a post on the Job it is about. Owner approval 2026-12-23 (Job 092, decision D1). It supersedes the
-earlier ruling that kept teams apart (RULINGS.md:1189). DESIGN.md, "Cross-team mail", is the normative summary.
+mailbox and a post on the Job it is about.
 
 This release covers the format, the mailbox, the registry, `mail setup`, sending (slice M1), receiving (slice M2)
 delivery to workers (slice M3, "Delivery to workers") and the display (slice M4, "Seeing the mail"). See "What comes
@@ -73,8 +72,8 @@ Its serving manager registers the kind by itself once it runs this release. `mai
   and its objective is the rendered message.
 - A closed Job never takes mail. Start a new conversation instead; the refusal prints the command. The Job is
   checked again inside the recording transaction, so a send interrupted before its post never posts after the close.
-- Only the instance its team name names may use the team's mail. A retired instance, or one awaiting its `job load`,
-  is refused naming the live one, before `mail setup` or `mail send` writes anything.
+- Only the instance its team name names may use the team's mail. A retired instance, or one its team name does not
+  name yet, is refused naming the live one, before `mail setup` or `mail send` writes anything.
 
 **The steps, in this order.**
 1. **Checks.** The receiving team must be registered, must read `baton.mail/1`, and its `new/` must be a private
@@ -99,7 +98,9 @@ Its serving manager registers the kind by itself once it runs this release. `mai
 The same request id with any other operand (an omitted `--reply-to` included) is refused, naming the operand that
 differs.
 
-**Across a move (M2).** The request record does not travel with `job export`/`job load`, but the message does:
+**Across a move (M2).** The whole-instance move (`instance export`, `instance import`) carries the request record, so
+a rerun there replays. A request whose record is missing (a move by the retired Jobs-only `job export`/`job load` of
+an earlier release carried none) is still matched by its message:
 - **the kept envelope is the message's identity.** Before binding anything, the rerun is compared with this team's
   copy in `outgoing/` or `sent/`: its Job, thread, replies, receiver, subject, body, `regarding` and `--closes`,
   each resolved as a fresh send resolves it (`--job` omitted means "the Job this request captures"; a default thread
@@ -121,11 +122,57 @@ already hold it. The refusal prints the same command to rerun.
 part names the conversation with `--job` and `--thread`. Citing a file in your repository is no substitute, because
 the receiving team cannot read your source.
 
+### Broadcast: `--to-all` (Job 089, owner 2026-12-20, 2026-12-25, 2026-12-27)
+
+```
+baton-v12-stack mail send --instance <instance.json> --to-all --subject <subject> --body-file <file> --request-id <new-uuid>
+```
+
+One command sends the same message to every other team in the shared registry, for an instance-wide notice such as
+a policy change. Any team may send one. `--to-all` replaces `--to`; it starts a new conversation, so `--job`,
+`--thread`, `--reply-to` and `--closes` are refused with it. The body limit, `--regarding` and the kind (FYI by
+default, `--reply-required` to ask each team for an answer) are as for one message.
+
+- **Built on team mail.** Each receiving team gets its own message, an ordinary `baton.mail/1` envelope in a thread
+  of its own; nothing in the format names a broadcast. Each team receives it on one conversation Job of its own and
+  reads and answers it there. No thread is ever shared between teams.
+- **One Job on the sender's side.** The broadcast captures ONE parked Job titled with the subject (labelled `mail`
+  and `later`; its objective says it went to every registered team). It holds one thread per receiving team, and
+  each team's replies come back to its own thread there, counted on that Job.
+- **The broadcast record.** Before anything is bound, this team keeps one record of the broadcast
+  (`baton.mail-broadcast/1`, `<mailbox>/broadcasts/<broadcast-id>.json`, written once and never replaced): the
+  request id, the time, the conversation Job, the subject, the body's SHA-256, `regarding`, the kind and the roster,
+  every other team the registry named then, each with its copy's message and thread id (derived from the request id
+  and the team). A registry that cannot be listed refuses; one that names no other team refuses; so does one that
+  names more other teams than one record can (512, the canonical document bound; a host has a handful of teams),
+  naming the count and the bound, with `mail send --to TEAM` for each team as the exit. Nothing is sent.
+- **The steps.** The request id is bound in the transaction that captures the Job. Then each team's copy goes
+  through the steps of one message above (check, persist, record, publish, move), by the same code.
+- **A team not delivered.** A team whose registry entry or mailbox refuses, or whose publication is not confirmed, is
+  named with the reason. Every other team is still delivered. The command then exits refused with one exit per such
+  team: the same command, under the same request id, to rerun once that is repaired. When the broadcast's Job was
+  closed meanwhile, nothing more is recorded on it: that team's exit sends it the message alone, as a new
+  conversation.
+- **Rerunning.** The same request id sends nothing new to a team already delivered and prints the same receipt
+  (each delivered copy, then the totals). It delivers only to the teams of the record, never to a team registered
+  since. The record and the copies travel with a move, the binding does not: the exact rerun on the new instance
+  finds the record and its Job (the instance move keeps the Job's id, so it is found even when no copy was recorded on it)
+  and replays the same way. A request bound here whose record is missing (a mailbox restored without it) sends
+  nothing more: whom it went to is not composed again from today's registry; the exits are `mail list` and a
+  fresh-id send. Any other operands under that request id
+  are refused, with a fresh-id send as the exit.
+
 ## Reading what was sent
 
-- `mail list --instance I` lists the registered teams, then every message in `outgoing/` ("publication not
-  confirmed") and `sent/` ("sent").
+- `mail list --instance I` lists the registered teams (each AWAY one with its notice, and each with when it last read
+  its mail; "AWAY and receipts"), then every message in `outgoing/`
+  ("publication not confirmed") and `sent/` ("sent", with its receipt: "received" or "not received yet"; "AWAY and
+  receipts").
 - `mail show MSG --instance I` prints one of those messages as JSON: its state, its file and the envelope.
+- Each broadcast is listed from its record under `Broadcasts sent:`: its id, subject, Job, time, kind and team count,
+  then each team of its roster with its copy's message id and state: "sent", "publication not confirmed" or "not
+  delivered" (nothing was persisted for it yet). `mail show` of a copy adds `broadcast`, the record with each team's
+  state.
 
 The conversation itself is the Job's thread, read with `job discussion` or `job status`.
 
@@ -141,7 +188,7 @@ stopped. One lock, `<mailbox>/.lock`, keeps the two from reading `new/` at once;
 command holds it. **Ownership is positive:** only the instance the team's registry entry names receives, sends or
 registers, and it checks that before reading the mailbox. A missing entry is no ownership; neither is an entry
 naming another instance (another installation ran `mail setup` for the team), nor a team name naming another
-installation (retired, or awaiting its `job load`). Only `mail setup` (an explicit act) writes the entry, never a
+installation (retired, or not named by it yet). Only `mail setup` (an explicit act) writes the entry, never a
 manager's registration. A refusal names the owner and `mail setup --instance I --team T --project P`.
 
 **Where a message goes.** A thread has at most one open holder, and each message goes to exactly one Job:
@@ -195,8 +242,8 @@ waiting counts again. M4 shows it ("Seeing the mail").
 
 ## Seeing the mail
 
-A copilot keeps one `status --until-change` wait running and answers on the Job a message arrived on: [Stay in the
-loop](effective_baton/stay-in-the-loop.md).
+A copilot keeps one watch running (`utils/baton-watch`, shipped beside the release, which wakes while any Job holds
+mail for us) and answers on the Job a message arrived on: [Stay in the loop](effective_baton/stay-in-the-loop.md).
 
 Every Job's mail is counted from its records by one function (`mail.counts`): **total** is every mail post of its
 `mail-*` threads, in and out; **new** is the messages for us (incoming and not read yet: no reply of ours answers
@@ -251,6 +298,71 @@ the TUI list and Messages tab, `mail show --job`) reads this one rule (`mail.owe
   reply-required message as on any new mail (it raises `new`).
   `baton status --for-us` (and the TUI's `f`) lists only the Jobs with new mail; when the mail cannot be read it says
   the mail is unknown, never that there is none. With none, it says `No Jobs with new mail for us`.
+
+### AWAY and receipts (Job 0G9, owner 2026-12-27)
+
+Found 2026-12-27: a team's manager was not running while its publisher was. A reply sat in its `new/` for hours, the
+sender's `mail show` said `sent`, and the receiver's `status --for-us` said nothing new, so its copilot waited
+forever. Now nobody waits on a team that cannot receive.
+
+- **AWAY.** A team is AWAY while its instance's manager is not running (it receives; its process record is absent or
+  names no live process), or while it set an AWAY notice (Job 0F8, owner 2026-12-27; set it before going down):
+
+      baton mail away --instance I --message "Moving to a new box. Ask team web meanwhile." --until 2026-12-29T08:00Z
+      baton mail away --instance I --clear
+
+  The message is free text (several lines allowed, at most 4096 bytes), whatever the team wants senders to find (who
+  to ask instead, when it is back, what is running, links), shown verbatim; there are no fixed fields. `--until` is
+  optional, an absolute time with its zone (a time without one is refused, never read as local). The notice is one
+  document, `away.json` in the root of the team's mailbox (`baton.mail-away/1`: `message`, `set_at`, `set_by` (the
+  team), optional `until`), which every sender reads from the mailbox the team's registry entry names, never through
+  its instance, so a copy moved aside or imported elsewhere changes nothing. Another version, or a time that names no
+  real moment, is refused by every reader and said (`its AWAY notice is unreadable`), never read as no notice. Mail
+  still arrives while away and is received as ever. One classification (`mail_command.away_causes`) serves both sides
+  and keeps both causes when both hold: a team AWAY by notice whose manager also stopped still says its manager is not
+  running, and a wait still ends at once. A `mail away` whose write is not confirmed names the same command again
+  (each value by the one option rule; a message of several lines as a fill).
+- **Last read (presence, no action needed).** Each time a team reads its mail -- the serving manager's intake, `mail
+  receive`, `mail show --job J`, `mail show MSG` (once its output is written) -- its registry entry is rewritten seen
+  and read now: the optional member `last_read` of `baton.mail-registry/1`. Only the instance that owns the team's
+  mail writes it, a refused command writes nothing, an entry this build cannot read is left as it is (said on standard
+  error), and every registration and refresh (`mail setup`, the manager's, an import) keeps it. `mail send` (each
+  broadcast copy too) prints `team T last read <time> (N ago)` after any AWAY notice, and `mail list` shows it for
+  every team: `last read never` for a team that never read its mail. Every time is absolute UTC (`set_at`, `until`,
+  `last_read`); its age is computed where it is shown (`away since <time> (N ago), until <time> (in N)`), so a copy on
+  another box still says when. Status keeps the times alone (no age), so its member is stable between reads.
+- **Moves.** `instance export` carries both from the shared mail root beside the instance (`beside/mail-away.json`,
+  `beside/mail-registry.json`; `check-dump` validates each with its reader); `instance import` writes each only where
+  this host has none, and a registry entry it wrote that way is the dump's own: it then names the imported instance,
+  its last read kept. A host that has them keeps its own (the round trip compares them).
+- **The receiver's own view.** Its `status` (and `--for-us`) prints under the `mail` line
+  `this team is AWAY: this instance's manager is not running, so no message waiting in its mailbox is received; other
+  teams see this team AWAY; 1 message waiting in its mailbox`, then the exits: start the instance (its lifecycle
+  `start`), or `mail receive --instance I` by hand. An AWAY notice offers `mail away --clear`. `status --json`
+  carries it as the member `mail.away = {states, why, exits}` (`states` holding `manager-stopped` and/or `declared`).
+  The TUI header says `AWAY: not receiving` (or `AWAY`). The Jobs list gives the attention at most one line, bounded
+  like the temp-space notices (the first line, the count and `:workers`; a marker on a head line when no row is
+  left), so the Jobs stay; `:workers` prints every line and the exits whole first, and scrolls
+  (`work_views.away_lines`, what status prints). Declaring away while the manager is stopped says nothing is
+  received until it starts; a rerun of a send to an AWAY team names the message's receipt. `status --until-change` whose first reading finds this instance's manager not
+  running ends at once with `mail: this team is AWAY: ...` (exit 0) instead of waiting for mail that cannot come.
+- **Receipt.** `sent` says the message was published into the other team's `new/`. The sender then reads, by the
+  file name alone, where the receiver's mailbox holds it: `done/` is `received` and `bad/` `refused by the receiver as
+  bad` (both first: a send's recovery may publish again what the receiver already took), else `new/` is `not received
+  yet`. `mail list` prints `sent, received` or `sent, not received yet` (naming the team's
+  AWAY when it is), each broadcast copy too; `mail show` adds `receipt`.
+- **The sender's view.** `mail send` says `team T is AWAY: ...; the message waits in its mailbox until it is
+  received` (the message is delivered all the same), then `team T last read ...`; `mail list` marks each AWAY
+  registered team with its notice and says when each last read its mail. The sender's status names each reply-required message of
+  ours still in another team's `new/` after 10 minutes (`mail.UNRECEIVED_SECONDS`), or at once while that team is
+  AWAY: `not received by T (AWAY: why): subject (REPLY NEEDED, message M, sent T)`, the member `mail.unreceived`; an
+  FYI is not named. Received or not, while our reply-required messages wait on a team that is AWAY (each Job's
+  `mail.waiting_on`, `{team: count}` from `mail.turn`; the mailbox's `teams_away`), status says `waiting for team T,
+  which is AWAY: why (N reply-required messages of ours unanswered)` (`mail.waiting_away`). The TUI header says
+  `N not received`. A new such line wakes `status --until-change`.
+- **Cost.** Each status read lists this team's `sent/` and each registered team's `new/` by name, and opens only our
+  own copy of a message still waiting there. The member holds no age, so the publisher's mark moves only when a
+  message is received, crosses the 10 minutes, or a team's AWAY changes.
 
 **What each side sees.** One rule on both sides (owner, 2026-12-25: like an email client, reading makes it read):
 - **new** (for us) is the messages delivered to us that we have not read yet, closed thread or not, so a closing
@@ -403,7 +515,7 @@ so a reply-required message goes only to a team whose registry entry reads `bato
 kind").
 
 **Identities.** Every identity is derived from the request id (`authority.identity.derived`, the one derivation
-`job load` also uses):
+the retired `job load` used too):
 - the message id is `derived(request id, "mail")`;
 - a new thread is `derived(request id, "thread")`;
 - a captured Job's operation is `derived(request id, "capture")`.
@@ -449,6 +561,7 @@ Both files are mode 0600 and replaced atomically (`durable.replace`).
 <mailbox>/outgoing/   this team's messages, written before publication
 <mailbox>/sent/       after publication
 <mailbox>/receipts/   receipts other teams publish to this team (later)
+<mailbox>/broadcasts/ this team's broadcast records (mail send --to-all), made when it first broadcasts
 ```
 
 Rules for every mailbox:

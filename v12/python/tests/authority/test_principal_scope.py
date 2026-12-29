@@ -512,9 +512,9 @@ class SchemaTwoIsACleanInitializationBoundary(unittest.TestCase):
             Authority.open(path)
         message = str(caught.exception)
         self.assertIn("does not migrate", message)
-        self.assertIn("explicit forward conversion first", message)
         self.assertIn("has not read, changed or removed one byte", message)
-        self.assertIn("`admin authority-store` convert, verify and cutover", message)
+        # Job 0DY S5 (DEP-3a, Q7): the refusal names the move.
+        self.assertIn("`instance export`, `instance convert` and `instance import`", message)
 
     def test_the_refusal_changes_not_one_byte(self):
         path = self.schema_one()

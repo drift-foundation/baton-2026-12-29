@@ -366,6 +366,22 @@ class ThePromoteRecipeOnlyRefuses(unittest.TestCase):
         self.assertEqual(self.promote(self.STAMP, justfile=self.ROOT_JUSTFILE), self.fixed)
         self.assertEqual(self.promote(justfile=self.ROOT_JUSTFILE), self.fixed)
 
+    def test_the_repository_root_justfile_forwards_to_v12_and_names_nothing_under_v11(self):
+        """0H8 (owner 2026-12-27): v11 is frozen. The root justfile imports, enters and names nothing under v11/; each
+        recipe is one v12/justfile has, run there from where it was typed with every operand."""
+        from tests.tools import justfile_dump
+        self.assertNotIn("v11", self.ROOT_JUSTFILE.read_text())
+        root = justfile_dump(self.ROOT_JUSTFILE)
+        self.assertIsNone(root["settings"]["working_directory"])
+        self.assertEqual(root["modules"], {})
+        self.assertEqual(set(root["recipes"]), {"default", "promote", "provider-checks", "start", "stop", "status"})
+        self.assertLessEqual(set(root["recipes"]), set(justfile_dump(self.V12_JUSTFILE)["recipes"]))
+        for name, recipe in root["recipes"].items():
+            self.assertEqual(recipe["body"], [[
+                "cd ", [["call", "quote", ["call", "invocation_directory"]]], " && just --justfile ",
+                [["call", "quote", ["join", ["call", "justfile_directory"], ["join", "v12", "justfile"]]]],
+                " " + name + ("" if name == "default" else ' "$@"')]], name)
+
     def test_the_printed_bootstrap_reaches_the_helper_with_the_project_path(self):
         """Run from the repository root with the build and the helper recorded, not performed."""
         shadow, asked = self.top / "shadow", self.top / "asked.log"

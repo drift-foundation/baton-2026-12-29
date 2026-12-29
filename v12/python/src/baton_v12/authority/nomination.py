@@ -46,17 +46,29 @@ def reserve_work_job(core, owner, *, capture, source, job_id, request_digest, ro
         raise Refusal('Run ' + job_id + ' was withdrawn by `job cancel` before it started; schedule the Job again as a new request')
     if not isinstance(producers, (tuple, list)) or not producers:
         raise Refusal('nomination requires configured implementation participants')
-    operands = dict(capture=capture, source=source, job_id=job_id, request_digest=request_digest,
-                    route=route, producers=list(producers), actor=actor)
+    from .catalog import logical_source
+    given = dict(capture=capture, source=source, job_id=job_id, request_digest=request_digest,
+                 route=route, producers=list(producers), actor=actor)
+    operands = dict(given, source=logical_source(core, source))    # rule B (DB-9, Job 0EI slice 6)
     at = core._now()
     # An already committed pre-drain operation retains its original signature.
     # Only exact historical operands replay; new requests always bind the instance.
     historical = core._store.operation_row(operation)
-    if historical is not None and historical["signature"] == signature_of("work-job-select", operands):
-        return core._store.replay(operation, signature_of("work-job-select", operands),
-                                  lambda: (_ for _ in ()).throw(Refusal("historical admission is not committed")), at=at)
+    for held in (operands, given):
+        if historical is not None and historical["signature"] == signature_of("work-job-select", held):
+            return core._store.replay(operation, signature_of("work-job-select", held),
+                                      lambda: (_ for _ in ()).throw(Refusal("historical admission is not committed")), at=at)
     if instance_id is not None:
         operands["instance_id"] = instance_id
+        # DB-9 item 7 (Job 0EI slice 6a): a selection an earlier build committed at this instance's own directory named
+        # the source as given and the instance by that directory; it replays exactly as it was signed.
+        from .drain import earlier
+        held = earlier(core) if instance_id == core.authority_uuid else None
+        if held is not None and historical is not None and historical["signature"] == signature_of(
+                "work-job-select", dict(given, instance_id=held["root"])):
+            operands = dict(given, instance_id=held["root"])
+    # The receipt keeps the source exactly as it is signed: logical for a new selection, as given for an earlier one.
+    source = operands["source"]
     def act():
         current = work_capture(core, work_id)
         if current != capture:

@@ -164,7 +164,7 @@ class ANominatedProviderIsReadOffTheOnePass(unittest.TestCase):
     """0CM (Drift 2026-12-25, split from 0BU): after an owner Start nominates a provider, the phase's outcome is read
     off the scheduler's ONE filter pass (`scheduler._eligible_workers`): its busy surviving worker is the ordinary
     capacity WAIT naming that worker and what it runs; a filter that removed every one of the provider's workers is a
-    DECISION naming THAT filter -- the tier map, the frozen profile, the deployment's recorded exclusions -- and the
+    DECISION naming THAT filter -- the tier map, the frozen pin, the deployment's recorded exclusions -- and the
     Start's own eligibility (`provider_workers`) is the same pass, a single worker's image upgrade included.
 
     Real Job store, pool activation, reservations, role reassignment, episodes and status projection. The owner
@@ -181,8 +181,9 @@ class ANominatedProviderIsReadOffTheOnePass(unittest.TestCase):
         self.case.setUp()
         self.jobs = self.case.jobs
 
-    def activate(self, *, claude_profile=None, catalog=None, upgrade=None):
-        """codex and claude implementation workers and a codex reviewer; CLAUDE_PROFILE replaces the claude worker's."""
+    def activate(self, *, claude_profile=None, catalog=None, upgrade=None, pin=None):
+        """codex and claude implementation workers and a codex reviewer; CLAUDE_PROFILE replaces the claude worker's;
+        PIN: the worker ids job-a's implementation is pinned to (rule B, DB-9 item 1)."""
         workers = [dict(self.scheduling.worker('impl-codex', 'implementation', 'baton.impl-codex', ['implementation']), provider='codex'),
                    dict(self.scheduling.worker('impl-claude', 'implementation', 'baton.impl-claude', ['implementation']), provider='claude'),
                    dict(self.scheduling.worker('review-codex', 'review', 'baton.review-codex', ['review']), provider='codex')]
@@ -194,7 +195,11 @@ class ANominatedProviderIsReadOffTheOnePass(unittest.TestCase):
         if upgrade is not None:
             document['stage_image_upgrades'] = upgrade
         self.case.activate(document)
-        admitted_submit(self.jobs, self.fixtures.submission())
+        submitted = self.fixtures.submission()
+        if pin is not None:
+            submitted['jobs'][0]['stages'][0]['eligible_profiles'] = [dict(
+                profile_name='reference', profile_digest=self.fixtures.PROFILE, worker_ids=pin)]
+        admitted_submit(self.jobs, submitted)
 
     def implementation(self, job_id):
         return self.case.attempting(self.jobs, job_id + '/implementation')
@@ -399,16 +404,17 @@ class ANominatedProviderIsReadOffTheOnePass(unittest.TestCase):
         self.assertIn('tier map', shown['admission_impossible']['cause'])
         self.assertEqual(caught.exception.impossible['filter'], 'cost-tier')
 
-    def test_a_nominated_providers_worker_without_the_frozen_profile_is_a_decision_naming_the_profile(self):
+    def test_a_nominated_providers_worker_its_pin_does_not_name_is_a_decision_naming_the_pin(self):
         from baton_v12.job_manager import scheduler
-        self.activate(claude_profile=dict(profile_name='other', profile_digest='sha256:' + '5' * 64))
+        self.activate(pin=['impl-codex'])
         stage = self.implementation('job-a')
         self.assertIsNone(scheduler.admission_impossible(self.jobs, stage))
         with self.nominated('claude'):
             shown = self.phase('job-a/implementation')
         decision = shown['admission_impossible']
-        self.assertEqual((decision['state'], decision['filter']), ('DECISION', 'profile'))
+        self.assertEqual((decision['state'], decision['filter']), ('DECISION', 'pin'))
         self.assertIn('of the nominated provider claude', decision['cause'])
+        self.assertIn('(its pin to worker(s) impl-codex)', decision['cause'])
         with self.assertRaisesRegex(ContractRefusal, 'eligible independent worker'):
             manual_direction.provider_workers(self.jobs, stage, 'claude')
         # Near miss: a provider no worker runs is the nomination's own DECISION.

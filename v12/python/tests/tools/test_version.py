@@ -31,11 +31,15 @@ E0, E1, _ = release_fixture.EXAMPLES
 
 
 def copies(number, places):
-    """07J V2: every `file:line` that spells `number`, except the example table's own line in release_fixture.py."""
+    """07J V2: every `file:line` that spells `number`, except the example table's own line in release_fixture.py.
+    The number is matched whole (J15H): an earlier release named as history, a longer number that merely starts
+    with it, is not a copy of it."""
+    import re
+    spelled = re.compile(r"(?<![0-9])(?<![0-9]\.)" + re.escape(number) + r"(?![0-9])")
     found = []
     for place in places:
         for at, line in enumerate(Path(place).read_text().splitlines(), 1):
-            if number in line and not (Path(place).name == "release_fixture.py" and line.startswith("EXAMPLES = (")):
+            if spelled.search(line) and not (Path(place).name == "release_fixture.py" and line.startswith("EXAMPLES = (")):
                 found.append("%s:%d" % (place, at))
     return found
 
@@ -103,6 +107,9 @@ class TheVersionIsWrittenOnce(unittest.TestCase):
             fixture.write_text('EXAMPLES = ("%s",)\nFIRST = "%s"\n' % (E0, E0))
             self.assertEqual(copies(E0, [code, fixture]), [str(code) + ":1", str(fixture) + ":2"])
             self.assertEqual(copies(E1, [code, fixture]), [])
+            # A near miss: a longer number that merely starts with E1 is another release, not a copy of E1.
+            code.write_text('EARLIER = "baton %s3"\nTHIS = "baton %s"\nARCHIVE = "baton.%s.tar.gz"\n' % (E1, E1, E1))
+            self.assertEqual(copies(E1, [code]), [str(code) + ":2", str(code) + ":3"])
 
     def test_living_docs_state_the_scheme_and_no_concrete_version(self):
         import re

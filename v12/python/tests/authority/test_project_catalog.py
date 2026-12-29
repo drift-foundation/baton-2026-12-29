@@ -13,7 +13,8 @@ from uuid import uuid4
 
 from baton_v12.authority import Authority, Refusal
 from baton_v12.authority import store as store_module
-from tools import instance, project_catalog, stack_command
+from tools import instance, manual_job, project_catalog, stack_command
+from tests import another_account
 
 
 class ProjectCatalog(unittest.TestCase):
@@ -118,7 +119,7 @@ class ProjectCatalog(unittest.TestCase):
             ('register-team', dict(team=self.team, name='Baton', operation_id='team')),
             ('register-project', dict(project=self.first, name='Baton', team=self.team, source=self.source, operation_id='project')),
             ('rename-project', dict(project=self.first, name='Other', operation_id='rename'))):
-            with self.subTest(verb=verb), mock.patch('tools.manual_job.os.getuid', return_value=os.getuid() + 1), \
+            with self.subTest(verb=verb), another_account(manual_job), \
                     mock.patch.object(Authority, 'open', side_effect=AssertionError('unauthenticated writable open')):
                 self.call(verb, expected=2, **operands)
         self.assertEqual(self.call('list-teams'), [])
@@ -150,6 +151,46 @@ class ProjectCatalog(unittest.TestCase):
         Path(self.places['deployment']).write_text(json.dumps(self.deployment))
         Path(self.source).rmdir()
         self.register(expected=2)
+        self.assertEqual(self.call('list-projects'), [])
+
+    def test_an_empty_pool_registers_on_the_integration_target_and_no_installed_source_names_its_restore(self):
+        """0ET (owner ruling 2026-12-28, DEP-0 item 5; replaces 0EQ's empty-pool refusal): workers come later. With no
+        worker the deployment's integration target is the installed source a project registers against; only an
+        instance whose integration target is missing too refuses, naming what to restore (no worker exit)."""
+        self.team_register()
+        target = str(self.root / 'repo' / 'target.git')
+        Path(target).mkdir(parents=True)
+        Path(self.places['deployment']).write_text(json.dumps({'workers': [], 'integration_target': target}))
+        # A near miss first: the old worker source is no longer installed, and the refusal names the target.
+        said = self.register(operation_id='stray', expected=2)
+        self.assertIn("is not a source this instance installed; allowed: " + target + ". Nothing was registered.", said)
+        again = [line for line in said.splitlines() if ' catalog register-project ' in line]
+        self.assertEqual(len(again), 1, said)
+        self.assertIn("--source " + target + " ", again[0])
+        self.assertNotIn(' pool add-worker ', said)
+        receipt = self.register(source=target, operation_id='on-target')
+        # The receipt names it as the Authority records it (rule B, DB-9: inside the instance, `D`-relative).
+        self.assertEqual(receipt['source'], os.path.relpath(target, self.root))
+        # No installed source at all: the integration target is gone and no worker names one.
+        Path(self.places['deployment']).write_text(json.dumps({'workers': []}))
+        said = self.register(project=self.second, operation_id='register-2', expected=2)
+        self.assertIn("refused: this instance has no installed source: neither the deployment's integration_target", said)
+        self.assertIn("restore the deployment's integration_target", said)
+        self.assertNotIn(' pool add-worker ', said)
+        self.assertNotIn(' catalog register-project ', said)
+
+    def test_a_source_no_worker_nominates_names_each_allowed_source(self):
+        """0EQ: a near miss (a source beside the nominated one) is refused naming the allowed source, with its exact
+        registration as the exit; nothing is registered."""
+        self.team_register()
+        stray = str(self.root / 'installed-source-2')
+        Path(stray).mkdir()
+        said = self.register(source=stray, expected=2)
+        self.assertIn("is not a source this instance installed; allowed: " + self.source + ". Nothing was registered.", said)
+        again = [line for line in said.splitlines() if ' catalog register-project ' in line]
+        self.assertEqual(len(again), 1, said)
+        self.assertIn("--source " + self.source + " ", again[0])
+        self.assertNotIn(' pool add-worker ', said)
         self.assertEqual(self.call('list-projects'), [])
 
     def test_readback_is_readonly_and_packaged_dispatch_reaches_command(self):

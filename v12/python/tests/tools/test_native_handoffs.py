@@ -36,6 +36,7 @@ import copy
 import io
 import json
 import os
+import pathlib
 import re
 import unittest
 from types import SimpleNamespace
@@ -664,16 +665,26 @@ class ANativeHandoffCorrectionIsToldTheFindings(HandoffJobCase):
 
     FINDINGS = "Job rows must prefer the Job's own name over the Run's"
 
+    # 0EK: the project's own ignore rules, committed in the base beside harness.py.
+    IGNORE_RULES = "*.log\nbuild/\n"
+
     def setUp(self):
-        super().setUp()
+        write = self.write
+
+        def with_rules(place, body):
+            write(place, body)
+            if place == os.path.join(self.source, "harness.py"):
+                write(os.path.join(self.source, ".gitignore"), self.IGNORE_RULES)
+        with mock.patch.object(self, "write", with_rules):
+            super().setUp()
         # Every native-handoff control profile admits zero correction rounds;
         # the 04R Job ran the handoff template with no control profile, which
         # is what opens a round here too.
         self.submission["jobs"][0].pop("control")
 
-    def test_the_correction_prompt_carries_the_findings_and_the_addendum(self):
-        import claude_agent
-
+    def corrected(self):
+        """Round one edits harness.py, the review requests changes, and the
+        correction round's implementation attempt is waiting."""
         held = self.started()
         self.assertEqual(
             self.turn(held.control, "implementation", held.attempt_id,
@@ -690,8 +701,13 @@ class ANativeHandoffCorrectionIsToldTheFindings(HandoffJobCase):
                       edits={"review-report.json": json.dumps(report)}), 0)
         self.drive(held.job, held.composed, "implementation", "waiting",
                    ticks=12)
-        second = self.only_attempt_of(held.composed, "implementation",
-                                      exclude=held.attempt_id)
+        return held, self.only_attempt_of(held.composed, "implementation",
+                                          exclude=held.attempt_id)
+
+    def test_the_correction_prompt_carries_the_findings_and_the_addendum(self):
+        import claude_agent
+
+        held, second = self.corrected()
         self.assertEqual(
             self.turn(held.control, "implementation", second,
                       self.mounted(held.composed, "implementation", second),
@@ -702,6 +718,124 @@ class ANativeHandoffCorrectionIsToldTheFindings(HandoffJobCase):
         self.assertIn(claude_agent.worker_response.instruction("proposal", "request"),
                       self.prompts[-1])
         self.assertIn("outcome request", self.prompts[-1])
+
+    # -- 0EK: which files are the candidate, one table ------------------------
+
+    FINAL = b"print('from the older state')\n"
+    NOTHING = ("no-candidate", "the provider ended cleanly and changed nothing in the candidate copy")
+
+    def repository(self, place, files):
+        """A committed nested repository at `place` holding `files` (bytes)."""
+        self.files(place, files)
+        self.vcs("-C", place, "init", "-q")
+        self.vcs("-C", place, "add", "--all")
+        self.vcs("-C", place, "commit", "-qm", "nested")
+
+    def files(self, cwd, files):
+        for relative, content in files.items():
+            os.makedirs(os.path.dirname(os.path.join(cwd, relative)), exist_ok=True)
+            with open(os.path.join(cwd, relative), "wb") as writing:
+                writing.write(content)
+
+    def reset(self, cwd):
+        self.vcs("-C", cwd, "reset", "-q", "--hard", "HEAD~1")
+
+    def commit(self, cwd, *paths):
+        self.vcs("-C", cwd, "add", "--", *paths)
+        self.vcs("-C", cwd, "commit", "-qm", "redo")
+
+    def recloned(self, cwd):
+        import shutil
+        shutil.rmtree(os.path.join(cwd, ".git"))
+        self.vcs("-C", cwd, "init", "-q")
+
+    # name: (what the round-two provider does in its working copy, what the
+    # candidate is -- path -> exact bytes, or a suffix of the admitted entry
+    # ("~1": its parent) whose blob it must equal -- or NOTHING: no candidate, said plainly).
+    # The base carries `.gitignore` (*.log, build/). A NOTHING row is the
+    # first turn (a correction round's delivery is cumulative from the base,
+    # so round one's edit would still be its candidate); every other row is
+    # round two, after round one edited harness.py.
+    CANDIDATE_CASES = {
+        "plain_edit": (lambda self, cwd: self.files(cwd, {"harness.py": self.FINAL}),
+                       {"harness.py": FINAL}),
+        "reset_then_edit": (lambda self, cwd: (self.reset(cwd), self.files(cwd, {"harness.py": self.FINAL}),
+                                               self.commit(cwd, "harness.py")),
+                            {"harness.py": FINAL}),
+        "re_clone": (lambda self, cwd: (self.recloned(cwd), self.files(cwd, {"harness.py": self.FINAL}),
+                                        self.commit(cwd, "harness.py")),
+                     {"harness.py": FINAL}),
+        "repository_removed": (lambda self, cwd: (__import__("shutil").rmtree(os.path.join(cwd, ".git")),
+                                                  self.files(cwd, {"harness.py": self.FINAL})),
+                               {"harness.py": FINAL}),
+        "nested_repository_only": (lambda self, cwd: (self.reset(cwd), self.repository(
+            os.path.join(cwd, "vendor", "lib"), {"x.py": b"VENDORED = 1\r\n"}), self.commit(cwd, "vendor/lib")),
+            {"vendor/lib/x.py": b"VENDORED = 1\r\n", "harness.py": "~1"}),
+        "nested_repository_beside_empty_directory": (lambda self, cwd: (self.repository(
+            os.path.join(cwd, "vendor", "lib"), {"x.py": b"x = 1\n"}),
+            os.makedirs(os.path.join(cwd, "vendor", "lib", "empty")), os.makedirs(os.path.join(cwd, "hollow"))),
+            {"vendor/lib/x.py": b"x = 1\n"}),
+        "empty_directories_only": (lambda self, cwd: (os.makedirs(os.path.join(cwd, "a", "b", "c")),
+                                                      os.makedirs(os.path.join(cwd, "d"))), NOTHING),
+        "ignored_files_only": (lambda self, cwd: (self.files(cwd, {"debug.log": b"noise\n", "build/out.o": b"\0\1"}),
+                                                  self.repository(os.path.join(cwd, "build", "dep"), {"y.py": b"y\n"})),
+                               NOTHING),
+        "deep_nesting": (lambda self, cwd: (self.repository(os.path.join(cwd, "a", "b"), {"top.txt": b"top\n"}),
+                                            self.repository(os.path.join(cwd, "a", "b", "c", "d", "e"),
+                                                            {"f/g/h/deep.txt": b"deep\r\n", "skip.log": b"no\n"})),
+                         {"a/b/top.txt": b"top\n", "a/b/c/d/e/f/g/h/deep.txt": b"deep\r\n"}),
+    }
+
+    def candidate_case(self, name):
+        """One row: round two's provider reshapes its working copy any way at
+        all; the turn hands in, and Baton's candidate -- committed by Baton on
+        top of the admitted entry -- is exactly the expected change, compared
+        by object id (no text decoding), or no candidate is said plainly."""
+        from baton_v12.checkpoint_profiles import line_repository
+
+        rework, expected = self.CANDIDATE_CASES[name]
+        if expected is self.NOTHING:
+            held = self.started()
+            second = held.attempt_id
+        else:
+            held, second = self.corrected()
+        write, seen = self.write_provider_response, {}
+
+        def reworking(cwd, given):
+            seen["entry"], seen["workspace"] = self.vcs("-C", cwd, "rev-parse", "HEAD").strip(), cwd
+            rework(self, cwd)
+            write(cwd, given)
+        with mock.patch.object(self, "write_provider_response", reworking):
+            self.assertEqual(self.turn(held.control, "implementation", second,
+                                       self.mounted(held.composed, "implementation", second), edits={}), 0)
+        if expected is self.NOTHING:
+            [result] = [json.loads(path.read_text()) for path in pathlib.Path(seen["workspace"]).rglob("result.json")
+                        if ".git" not in path.parts and json.loads(path.read_text()).get("task_id")]
+            self.assertEqual((result["disposition"], result["why"]), self.NOTHING)
+            self.assertEqual(result["changed_paths"], [])
+            return
+        self.drive(held.job, held.composed, "review", "waiting", ticks=12)
+        line = self.line(held)
+        checkpoint = review_cycles.checkpoint_of(self.deployment_of(held).control, line["current_checkpoint_id"])
+        candidate, repository = checkpoint["evidence"]["head"], line_repository(line["line_path"])
+        self.assertEqual(self.vcs("-C", repository, "rev-parse", candidate + "^").strip(), seen["entry"])
+        changed = self.vcs("-C", repository, "diff", "--name-only", "-z", "--no-renames", seen["entry"], candidate)
+        self.assertEqual(sorted(one for one in changed.split("\0") if one), sorted(expected))
+        blob = os.path.join(self.root, "expected-blob")
+        for relative, content in expected.items():
+            if type(content) is str:
+                wanted = self.vcs("-C", repository, "rev-parse", f"{seen['entry']}{content}:{relative}")
+            else:
+                with open(blob, "wb") as writing:
+                    writing.write(content)
+                wanted = self.vcs("hash-object", "--no-filters", blob)
+            self.assertEqual(self.vcs("-C", repository, "rev-parse", f"{candidate}:{relative}").strip(),
+                             wanted.strip(), relative)
+
+
+for _name in ANativeHandoffCorrectionIsToldTheFindings.CANDIDATE_CASES:
+    setattr(ANativeHandoffCorrectionIsToldTheFindings, f"test_the_candidate_is_every_unignored_file__{_name}",
+            lambda self, name=_name: self.candidate_case(name))
 
 
 class AZeroEditYieldContinuesTheSameWay(HandoffJobCase):
@@ -999,8 +1133,13 @@ class ARequestToItsOwnAuthorIsRefusedAndServingGoesOn(HandoffJobCase):
             return real_engine(engine, argv, **kwargs)
         self.enterContext(mock.patch.object(type(self.engine), "__call__", filtered))
         cancellation.request(held.job, job_id="job-a", reason="the request is addressed to its own author")
-        for _ in range(6):
-            tick(held.job, held.composed, now=fixtures.NOW)
+        # The stuck Run an earlier build left (SIMULATED: its cancellation cleanup ran without Job 0FE's fence of a
+        # ceased runtime whose lease is still live, `single_worker` `clean_up_cancelled`); this build's cleanup takes
+        # that fence itself (0FE), so only such a Run still holds its assignment. Everything after runs as built.
+        from baton_v12.worker_manager import attempts
+        with mock.patch.object(attempts, "fence_cancellation", lambda *_, **__: None):
+            for _ in range(6):
+                tick(held.job, held.composed, now=fixtures.NOW)
         authority = self.authority()
         self.assertIsNotNone(authority.assignment_of(self.work))
 
@@ -2038,36 +2177,25 @@ class PreManifestFaultSettlement(HandoffJobCase):
         self.assertEqual(json.loads(response.read_text())['outcome'], 'proposal')
         self.check_settlement(held, code, failure.args[0] if code == 'output' else 'publication failed token=[redacted]')
 
-    def provider_fault(self, *, commit):
-        import subprocess
+    def test_invalid_provider_response_refusal_survives_cleanup(self):
+        # 0EK: a rewritten private history is no longer a refusal (see
+        # ANativeHandoffCorrectionIsToldTheFindings); this provider fault is
+        # the one that still has to survive cleanup.
         from contextlib import redirect_stderr
         from pathlib import Path
 
         held = self.started()
-        write = self.write_provider_response
-        def respond(cwd, edits):
-            write(cwd, edits)
-            if commit:
-                subprocess.run(['git', 'checkout', '--orphan', 'rewritten'], cwd=cwd, env=self.environment(), check=True)
-                subprocess.run(['git', 'add', 'harness.py'], cwd=cwd, env=self.environment(), check=True)
-                subprocess.run(['git', '-c', 'user.name=simulated provider', '-c', 'user.email=provider@example.invalid',
-                                'commit', '-qm', 'provider edit'], cwd=cwd, env=self.environment(), check=True)
-
-        if commit:
-            edits = {'harness.py': "print('provider edit')\n"}
-            reason, raw_message = 'entry-not-ancestor', "the private line's HEAD does not descend from the admitted entry"
-        else:
-            # A valid request envelope cites a file that does not exist. The
-            # adapter must refuse when binding the response to actual evidence.
-            request = dict(REQUEST, evidence=[{'reference': 'absent-private-value', 'note': 'missing'}])
-            edits = {'handoff/request.json': json.dumps(request)}
-            reason, raw_message = 'invalid-provider-response', 'absent-private-value'
+        # A valid request envelope cites a file that does not exist. The
+        # adapter must refuse when binding the response to actual evidence.
+        request = dict(REQUEST, evidence=[{'reference': 'absent-private-value', 'note': 'missing'}])
+        edits = {'handoff/request.json': json.dumps(request)}
+        reason, raw_message = 'invalid-provider-response', 'absent-private-value'
 
         import baton_worker
         from baton_v12 import attempt_log_format
         log_room = Path(self.root, 'fault-log')
         log_room.mkdir()
-        with mock.patch.object(self, 'write_provider_response', respond), redirect_stderr(io.StringIO()) as capture, \
+        with redirect_stderr(io.StringIO()) as capture, \
                 mock.patch.object(baton_worker, '_log_format', return_value=attempt_log_format), baton_worker._WorkerCapture(log_room):
             self.assertEqual(self.turn(held.control, 'implementation', held.attempt_id, held.roots, edits=edits), 1)
         self.assertEqual((log_room / 'worker.stderr.log').read_text(), capture.getvalue())
@@ -2103,12 +2231,6 @@ class PreManifestFaultSettlement(HandoffJobCase):
         self.assertEqual([row["git_range"] for row in report["rows"] if "git_range" in row], [])
         snapshot = job_viewer.read_snapshot(json.dumps(observed).encode(), received_at=0)
         self.assertNotIn("Agent commits", "\n".join(job_viewer.render_detail(snapshot, "job-a", now=0)))
-
-    def test_rewritten_history_refusal_survives_cleanup(self):
-        self.provider_fault(commit=True)
-
-    def test_invalid_provider_response_refusal_survives_cleanup(self):
-        self.provider_fault(commit=False)
 
     def check_settlement(self, held, code, expected, raw_message=None):
         from pathlib import Path

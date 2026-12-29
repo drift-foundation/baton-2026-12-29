@@ -4,7 +4,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from baton_v12.contracts import ContractRefusal
+from baton_v12.contracts import ContractRefusal, digest
 from baton_v12.job_manager import episodes, scheduler
 from tests.job_manager import test_scheduling as pools
 from tests.tools import test_cancel_retained_proposal as retained
@@ -14,20 +14,27 @@ from tools import instance
 
 
 def upgraded_document(case):
-    """A new immutable pool generation with the same workers and profiles.
-
-    Pinning explicit stage image eligibility changes the pool document, as
-    runtime image upgrades do, without requiring an image build or live engine.
-    """
+    """A new immutable pool generation: the implementation worker switched to another image, as `pool upgrade-image`
+    switches it (`worker_image_upgrade.replacement`, its new runtime profile), without an image build or live engine
+    (simulated).
+    0FD (DB-9 rule B): no remap is recorded; a live stage keeps its reservation."""
+    from tools import worker_image_upgrade
     original = case.composed_document
     def document(**kwargs):
         result = original(**kwargs)
         worker = next(row for row in result['workers'] if row['role'] == 'implementation')
+        held = worker['deployment']
+        if held.get('provider_contract'):
+            build = held['provider_contract']['selection']['cli_build']
+            held.update(worker_image_upgrade.replacement(worker, 'sha256:' + '8' * 64, build))
+        else:
+            # A fixture worker with no provider contract: its runtime profile alone changes, its manifest with it.
+            manifest = dict(held['input_manifest'], runtime_profile_digest='sha256:' + '8' * 64)
+            del manifest['manifest_digest']
+            # A new digest never reuses the old certification key, which names the profile.
+            held.update(profile_name=held['profile_name'] + '-upgraded', profile_digest=manifest['runtime_profile_digest'],
+                        input_manifest=dict(manifest, manifest_digest=digest(manifest)))
         result['pool_generation'] = 2
-        result['stage_image_upgrades'] = {'job-a/implementation': {
-            'kind': 'implementation', 'worker_id': worker['worker_id'],
-            'original_name': worker['deployment']['profile_name'],
-            'original_digest': worker['deployment']['profile_digest']}}
         return result
     case.enterContext(mock.patch.object(case, 'composed_document', side_effect=document))
     if hasattr(case, 'places'):

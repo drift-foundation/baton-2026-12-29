@@ -253,9 +253,9 @@ class Details(tui.Case):
         self.assertTrue(job_tui.HELP.startswith("d (in a Run's Details): show or hide every diagnostic"))
         session.key("help")    # 09R: ? opens the Help tab; its legend is reached by paging at 60x8
         small = []
-        for _ in range(200):
+        for _ in range(200):      # 0IO: line by line -- a 10-line pgdn skips lines a 4-line window never shows
             small.extend(session.frame(8, 60).lines[:-1])
-            session.key("pgdn")
+            session.key("down")
         self.assertIn("d (in a Run's Details): show or hide every", _flat(small), "the d binding is read at 60x8")
 
     def test_long_findings_wrap_without_loss_at_60_columns(self):

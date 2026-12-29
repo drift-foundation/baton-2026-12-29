@@ -191,15 +191,11 @@ def _drifted(message):
     raise ContractRefusal("runtime-observation", "identity-mismatch", message)
 
 
-def _custody(repository, line):
-    """The line directory, nominated and compared with the manager's row."""
-    held = nominate_source(repository)
-    if (held.device, held.inode) != (line["line_device"], line["line_inode"]):
-        raise ContractRefusal(
-            "runtime-observation", "identity-mismatch",
-            f"the private line at {name_value(repository)} is not the "
-            f"directory this manager recorded")
-    return held
+def _custody(repository):
+    """The line directory, nominated ON THE SPOT. Rule B (DB-9, Job 0EI slice 5): the
+    manager's row records no device or inode; this producer compares its two
+    nominations of the same act and reads the checkpoint by its evidence (content)."""
+    return nominate_source(repository)
 
 
 def _gap(message):
@@ -1301,12 +1297,12 @@ def compose_bundle(destination, *, manager, jobs, authority,
                                  instructions=instructions)
 
     # THE LINE'S OWN CUSTODY, PROVED BEFORE IT IS READ. A public locator is not
-    # host access: the row's recorded directory identity is compared with what
-    # is on disk now, so a line path re-pointed between the manager's record
-    # and this read refuses instead of being cloned into a bundle.
+    # host access: the line directory is nominated here and again after the reads,
+    # so a line path re-pointed during this act refuses instead of being cloned
+    # into a bundle; the checkpoint's content is its evidence.
     line = resolved["line"]
     workspace = _repository(line["line_path"], "the private line repository")
-    proved = _custody(workspace, line)
+    proved = _custody(workspace)
     # 06O: the checkpoint's objects are read from Baton's own line repository
     # beside the recorded workspace; host Git never opens the worker's.
     repository = line_git(line["line_path"])
@@ -1351,7 +1347,7 @@ def compose_bundle(destination, *, manager, jobs, authority,
         if again[name] != resolved[name]:
             _drifted(f"the accepted {name} changed while this bundle was "
                      f"being extracted")
-    after = _custody(workspace, again["line"])
+    after = _custody(workspace)
     if (after.device, after.inode) != (proved.device, proved.inode):
         _drifted(f"the private line at {name_value(repository)} was replaced "
                  f"while this bundle was being extracted")

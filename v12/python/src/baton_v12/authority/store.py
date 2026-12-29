@@ -70,7 +70,7 @@ import os
 import sqlite3
 
 from .errors import Refusal, label_of, name_of, type_name_of
-from .schema import (IN_PLACE_FROM, META_AUTHORITY_UUID, META_SCHEMA_VERSION,
+from .schema import (META_AUTHORITY_UUID, META_SCHEMA_VERSION,
                      META_STORE_KIND, SCHEMA, SCHEMA_VERSION, STORE_KIND)
 
 __all__ = ["Store"]
@@ -354,71 +354,23 @@ class Store:
                 # reason: it wrote nothing, and `COMMIT` would be this build
                 # claiming an act it did not perform.
                 connection.execute("ROLLBACK")
-            # Job 015: an IN-PLACE-upgradable older store is READABLE, so the
-            # new runtime's pre-upgrade durable read can see it before
-            # `upgrade_in_place` commits the step; readers of the added
-            # tables find them absent and answer as for an unrevised store.
-            _check_compatibility(path, live, expected_authority_uuid, readable=IN_PLACE_FROM)
+            _check_compatibility(path, live, expected_authority_uuid)
         except BaseException:
             connection.close()
             raise
         return Store(connection, path, live[META_AUTHORITY_UUID],
                      readonly=True)
 
-    @staticmethod
-    def upgrade_in_place(path, *, expected_authority_uuid):
-        """Job 015: migrate an IN_PLACE_FROM store to SCHEMA_VERSION, once.
-
-        Run only by `instance upgrade-runtime` of the runtime that will serve
-        the store, after its stopped-and-settled checks and its durable intent.
-        One write transaction rechecks kind, identity and version under the
-        lock, adds the (additive, `IF NOT EXISTS`) schema and records the new
-        version, so an interruption leaves the old version or the new one,
-        never a mixture. Returns (old, new), or None when already current.
-        Any other version is refused exactly as `open` refuses it.
-        """
-        from .identity import check_authority_uuid
-
-        _require_path(path)
-        check_authority_uuid(expected_authority_uuid, what="expected_authority_uuid")
-        recorded = _probe(path)
-        _check_compatibility(path, recorded, expected_authority_uuid, readable=IN_PLACE_FROM)
-        if recorded[META_SCHEMA_VERSION] == str(SCHEMA_VERSION):
-            return None
-        connection = _connect(path, persist_journal_mode=False)
-        try:
-            connection.execute("BEGIN IMMEDIATE")
-            try:
-                live = _read_meta_all(connection)
-                _check_compatibility(path, live, expected_authority_uuid, readable=IN_PLACE_FROM)
-                if live[META_AUTHORITY_UUID] != recorded[META_AUTHORITY_UUID]:
-                    raise Refusal(f"the store at {name_of(path)} was replaced while it was being upgraded")
-                old = live[META_SCHEMA_VERSION]
-                if old != str(SCHEMA_VERSION):
-                    _apply_schema(connection)
-                    connection.execute("UPDATE meta SET value = ? WHERE key = ?",
-                                       (str(SCHEMA_VERSION), META_SCHEMA_VERSION))
-                connection.execute("COMMIT")
-            except BaseException:
-                connection.execute("ROLLBACK")
-                raise
-        finally:
-            connection.close()
-        return None if old == str(SCHEMA_VERSION) else (int(old), SCHEMA_VERSION)
-
     # -- connection ----------------------------------------------------------
 
     def close(self):
         # 02L D-ai: a writer folds its WAL before it leaves, so a reader that
         # closes last cannot strand committed frames in `-wal` (see the Job
-        # store's `close`). Best effort; it never replaces the close.
+        # store's `close`). Best effort; it never replaces the close. 0EE: the
+        # shared fold, which leaves an empty WAL (and every reader's mark) alone.
         if not self._readonly:
-            try:
-                if not self._db.in_transaction:
-                    self._db.execute("PRAGMA busy_timeout = 1000")
-                    self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-            except sqlite3.Error:
-                pass
+            from ..records import fold_wal
+            fold_wal(self._db)
         self._db.close()
 
     @property
@@ -524,7 +476,7 @@ class Store:
         prior = self.operation_row(operation_id)
         if prior is None:
             return None, False
-        refusal = _prior_refusal(prior, signature)
+        refusal = _prior_refusal(prior, signature, self)
         return refusal, refusal is None
 
     def replay(self, operation_id, signature, action, *, at):
@@ -552,7 +504,7 @@ class Store:
         def body():
             prior = self.operation_row(operation_id)
             if prior is not None:
-                refusal = _prior_refusal(prior, signature)
+                refusal = _prior_refusal(prior, signature, self)
                 if refusal is not None:
                     return {"ok": False, "refusal": refusal}
                 return {"ok": True, "value": json.loads(prior["result"]),
@@ -828,7 +780,7 @@ def _probe(path):
                 pass
 
 
-def _check_compatibility(path, recorded, expected_authority_uuid, *, readable=()):
+def _check_compatibility(path, recorded, expected_authority_uuid):
     """Whose store is this, how old is it, is its identity well formed, and is
     it the one we asked for."""
     """Whose store is this, how old is it, and is it the one we asked for.
@@ -856,18 +808,7 @@ def _check_compatibility(path, recorded, expected_authority_uuid, *, readable=()
             f"{STORE_KIND}; a "
             f"shared schema version number is not shared ownership")
     version = recorded.get(META_SCHEMA_VERSION)
-    upgradable = version in tuple(str(one) for one in IN_PLACE_FROM)
-    if upgradable and version in tuple(str(one) for one in readable):
-        pass
-    elif upgradable:
-        # Job 015: an older store this build upgrades IN PLACE, but only
-        # through the runtime upgrade, never as a side effect of an open.
-        raise Refusal(
-            f"the authority at {name_of(path)} is schema {name_of(version)} "
-            f"and this build speaks schema {SCHEMA_VERSION}; it upgrades in "
-            f"place when this runtime is installed over the instance: "
-            f"{_upgrade_fix()}. Nothing was changed")
-    elif version.isdigit() and int(version) > SCHEMA_VERSION if type(version) is str else False:
+    if version.isdigit() and int(version) > SCHEMA_VERSION if type(version) is str else False:
         raise Refusal(
             f"the authority at {name_of(path)} is schema {name_of(version)}, "
             f"written by a newer runtime, and this runtime speaks schema "
@@ -894,14 +835,15 @@ def _check_compatibility(path, recorded, expected_authority_uuid, *, readable=()
         # disposable proof state and the ruling says no migration is required
         # for them; it does not say a program may delete somebody's database
         # because it decided the contents were expendable.
-        raise Refusal(
+        # Review r2 #10: the move travels as exits (`command_line.move_exits`).
+        from .. import command_line, exits
+        raise exits.attach(Refusal(
             f"the authority at {name_of(path)} is schema {name_of(version)} "
             f"and this build speaks schema {SCHEMA_VERSION}; this authority "
             f"does not migrate, in either direction, and has not read, "
-            f"changed or removed one byte of that file. For schema 9, stop the "
-            f"instance and use `admin authority-store` convert, verify and cutover "
-            f"before Run-store conversion. Older formats require their "
-            f"explicit forward conversion first")
+            f"changed or removed one byte of that file. No release converts a store "
+            f"in place (DEP-3a): the instance moves by `instance export`, `instance "
+            f"convert` and `instance import` (INSTALL.md, \"Move to a later release\")"), command_line.move_exits())
     uuid = recorded.get(META_AUTHORITY_UUID)
     if uuid is None:
         raise Refusal(
@@ -927,12 +869,14 @@ def _check_compatibility(path, recorded, expected_authority_uuid, *, readable=()
             f"an authority UUID is durable and is never reassigned")
 
 
-def _prior_refusal(prior, signature):
+def _prior_refusal(prior, signature, store):
     """The refusal a journalled identity answers a request with, or `None` when it replays its committed result.
-    RETIREMENT before the signature: see `Store.replay`."""
+    RETIREMENT before the signature: see `Store.replay`. Signatures compare as every store's do
+    (`instance_paths.same_signature`: a signature an earlier build wrote names this instance by its directory)."""
+    from .. import instance_paths
     if prior["state"] == "retired":
         return Refusal(json.loads(prior["detail"])["reason"])
-    if prior["signature"] != signature:
+    if not instance_paths.same_signature(store, prior["signature"], signature, store.authority_uuid):
         return Refusal("operation id was reused for different operands")
     if prior["state"] == "refused":
         return Refusal(prior["detail"])

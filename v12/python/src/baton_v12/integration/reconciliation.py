@@ -37,7 +37,8 @@ from ..contracts import (ContractRefusal, canonical_text, digest,
                         digest_of_bytes)
 from ..contracts.errors import refuse as _refuse
 from ..contracts.errors import name_value, sample_of
-from ..worker_manager import boundaries
+from .. import instance_paths
+from ..worker_manager import boundaries, workspaces
 from . import admission, managed_execution, schema
 from .git_profile import PROFILE_NAME, PROFILE_VERSION
 from .store import integration_signature
@@ -48,6 +49,7 @@ __all__ = ["EVIDENCE_KIND", "IMPORT_KIND", "INTENT_KIND", "OBSERVATION_KIND",
            "record_causal_observations", "record_imported",
            "record_managed_result", "record_result_evidence",
            "resolve_import_account", "result_identity", "result_of",
+           "storage_location",
            "managed_result_of", "PUBLICATION_OPERANDS", "publication_of",
            "adopt_prepared_candidate", "PREPARED_CANDIDATE_SCHEMA",
            "PREPARED_CANDIDATE_MEMBERS", "PREPARATION_REPORT_SCHEMA",
@@ -78,6 +80,16 @@ IMPORT_KIND = "result.imported"
 # managed result is an account of an execution, and which target verb it earns
 # is still decided by the owners that hold the target.
 MANAGED_KIND = "result.managed"
+
+# DB-9 item 2 (Job 0EF, J15C review r2 item 1): THE HOST CHECK MEASURED AFRESH on
+# an imported instance. A result whose places were measured under another import
+# id (or none) has them measured again here, once per import id, and this act
+# records those measurements: its operands are the result and the import id, its
+# committed result the devices and inodes -- outside every signature, operand
+# set and identity of the result itself. Later proofs under that import id are
+# held to it, so a replacement after the first proof refuses even with
+# identical bytes.
+HINT_KIND = "result.storage-hint"
 
 # THE THREE INDEPENDENT OWNERS A RESULT MUST SATISFY IN ITS OWN RIGHT. The
 # producer's verification, review and approval prove the SUBMISSION; they say
@@ -163,6 +175,18 @@ _FIXED = ("canonical_target_id", "authority_uuid", "work_id", "job_id",
           "profile_name", "profile_version", "target_revision",
           "target_source", "target_reference")
 
+# THE TWO OPERANDS THAT NAME STORAGE. Owner ruling 2026-12-27 (Job 0EF,
+# option d): a device and an inode are host-local facts and never part of a
+# published identity. Each place is recorded as the path it was nominated by,
+# its device and inode -- the check made on this host between preparation and
+# import -- and its `name`: the path relative to the instance root the
+# coordinator was opened with (`IntegrationStore.home`), or the nominated path
+# where the storage lies outside it or no root was named. The identity names the place by that name alone, so the same
+# result keeps its identity, and finds its storage, wherever the instance moves.
+_STORAGE = (("workspace", "the private workspace"),
+            ("target_source", "the nominated target source"))
+_PLACE = ("path", "device", "inode")
+
 
 def _object(value, what):
     """One full object name, so no revision expression reaches a record."""
@@ -187,8 +211,177 @@ def _assignment(value, what):
 
 
 def _place(value, what):
-    return boundaries.document(value, what,
-                               required=("path", "device", "inode"))
+    """A RECORDED place: the host check, and the name a portable result
+    carries (absent from a result an earlier build recorded)."""
+    held = boundaries.document(value, what, required=_PLACE,
+                               optional=("name", "import_id"))
+    for member in ("name", "import_id"):
+        if member in held:
+            boundaries.text(held[member], f"{what}'s {member}")
+    return held
+
+
+def _storage_name(store, path):
+    """The name a result gives its storage: relative to the instance root when
+    the storage lies inside it (`instance_paths.relative`, rule B), else the
+    path it was nominated by."""
+    home = getattr(store, "home", None)
+    return path if home is None else instance_paths.relative(home, path)
+
+
+def _stamped(store, place):
+    """PLACE with its host check stamped with the instance's CURRENT import id
+    (DB-9 item 2): absent on an instance never imported."""
+    current = workspaces.import_id_at(getattr(store, "home", None))
+    return place if current is None else dict(place, import_id=current)
+
+
+def storage_location(store, place):
+    """Where a recorded place is on THIS host, now.
+
+    A name relative to the instance root resolves against the root the store
+    is opened with, so a moved instance finds its storage where it moved to. A result an earlier build recorded names no such thing and is where it
+    was nominated.
+    """
+    name = place.get("name")
+    if name is None:
+        return place["path"]
+    if os.path.isabs(name):
+        return name
+    home = getattr(store, "home", None)
+    if home is None:
+        _refuse(f"this result names its storage {name_value(name)} relative to "
+                f"the instance root, and this coordinator handle was opened "
+                f"without one; open the store with its instance root "
+                f"(IntegrationStore.open(..., home=ROOT)) to read it",
+                category="integrity", code="path")
+    location = instance_paths.joined(home, name)
+    if not os.path.isabs(location):   # a `..` name is no place inside the instance
+        _refuse(f"this result names its storage {name_value(name)}, which is no "
+                f"place inside the instance", category="integrity", code="path")
+    return location
+
+
+def _directory_stat(path, what):
+    try:
+        seen = os.stat(path)
+    except OSError as failure:
+        _refuse(f"{what} names {name_value(path)}, which this host "
+                f"cannot stat ({type(failure).__name__}); nominated storage is "
+                f"proved before it is used",
+                category="integrity", code="path")
+    if not stat.S_ISDIR(seen.st_mode):
+        _refuse(f"{what} names {name_value(path)}, which is not a "
+                f"directory", category="integrity", code="file-type")
+    return seen
+
+
+def _same_storage(held, seen, path, what):
+    if seen.st_dev != held["device"] or seen.st_ino != held["inode"]:
+        _refuse(f"{what} was nominated as device {held['device']} inode "
+                f"{held['inode']} and {name_value(path)} is now device "
+                f"{seen.st_dev} inode {seen.st_ino}; replaced or "
+                f"misidentified storage refuses rather than being written to",
+                category="integrity", code="path")
+
+
+def _prove_places(store, held):
+    """Both RECORDED places of the result row HELD, proved (`_prove_recorded`):
+    ({member: place with the path it resolves to here}, the fresh measurement).
+
+    Places measured under another import id than this instance's (they arrived
+    by an import) are held to the hint measured afresh under the current one
+    (`HINT_KIND`) when one is recorded. The fresh measurement answered (None
+    when no place arrived or a hint already holds them) is recorded only by
+    `_record_storage_hint`, after the result's content proof succeeded (J15C
+    round 4): a failed proof records nothing, so restored storage still passes."""
+    current = workspaces.import_id_at(getattr(store, "home", None))
+    proved, seen = {}, {}
+    for name, what in _STORAGE:
+        proved[name], seen[name] = _prove_recorded(store, held[name], what, current)
+    arrived = [name for name, _what in _STORAGE if held[name].get("import_id") != current]
+    if not arrived:
+        return proved, None
+    hint = _storage_hint(store, held["result_id"], current)
+    if hint is None:
+        return proved, {"current": current, "places": {name: {"device": seen[name].st_dev, "inode": seen[name].st_ino}
+                                                       for name in arrived}}
+    for name, what in _STORAGE:
+        if name in arrived:
+            _same_storage(hint[name], seen[name], proved[name]["path"], what)
+    return proved, None
+
+
+def _hint_operands(result_id, current):
+    return {"subject": result_id, "import_id": current}
+
+
+def _hint_operation(result_id, current):
+    """The one hint act of RESULT_ID under import id CURRENT."""
+    return _operation_id(HINT_KIND, "hint-" + digest(_hint_operands(result_id, current)).split(":", 1)[1])
+
+
+def _hint_document(value, members):
+    held = boundaries.document(value, "a storage hint", required=tuple(members))
+    for name in members:
+        place = boundaries.document(held[name], f"a storage hint's {name}", required=("device", "inode"))
+        for one in ("device", "inode"):
+            if type(place[one]) is not int:
+                _refuse(f"a storage hint's {name} {one} is not an integer", category="integrity", code="schema")
+    return held
+
+
+def _storage_hint(store, result_id, current):
+    """The hint recorded for RESULT_ID under import id CURRENT, proved by the
+    store's one replay facility (`IntegrationStore.replay`, `_witness`), or None."""
+    found, held = store.replay(_hint_operation(result_id, current),
+                               _signature(HINT_KIND, _hint_operands(result_id, current)),
+                               kind=HINT_KIND, witness=_witness)
+    return held if found else None
+
+
+def _record_storage_hint(store, result_id, measured):
+    """Record MEASURED (`_prove_places`) once its result's content proof passed.
+    A read-only or in-transaction proof records nothing; the content proof
+    stands for it. A concurrent first record wins and this one is held to it."""
+    if measured is None or store._readonly or store._connection.in_transaction:
+        return
+    current, places = measured["current"], measured["places"]
+    held = store.transact(_hint_operation(result_id, current), HINT_KIND,
+                          _signature(HINT_KIND, _hint_operands(result_id, current)),
+                          lambda _connection: places, witness=_witness)
+    if held != places:
+        _refuse(f"result {name_value(result_id)}'s storage was measured as {held} under this import id and is "
+                f"now {places}; replaced or misidentified storage refuses rather than being written to",
+                category="integrity", code="path")
+
+
+def _prove_recorded(store, place, what, current):
+    """A RECORDED place is still the storage it was, where that can be asked.
+
+    Owner ruling 2026-12-27 (Job 0EF) under DB-9 item 2's import-id rule: the
+    device and inode are a check made on this host between preparation and
+    import, stamped with the instance's import id when they were measured (no
+    stamp: an instance never imported, or an earlier build's record). A check
+    stamped with the CURRENT import id is compared, so storage swapped under
+    the instance refuses exactly as `_prove_storage` refuses it, even at the
+    same path and with identical bytes. One stamped with another id or none,
+    on an imported instance, arrived by an import: it says nothing about this
+    host and is not compared; the result's content is still proved by the
+    profile against its prepared revision and digests.
+
+    CURRENT is this instance's import id; a check stamped with another is
+    measured afresh by `_prove_places`, which this answers what it saw.
+
+    Answers (the place with the path it resolves to here, for the callers that
+    hand a path on; its stat now).
+    """
+    held = _place(place, what)
+    location = storage_location(store, held)
+    seen = _directory_stat(location, what)
+    if held.get("import_id") == current:
+        _same_storage(held, seen, location, what)
+    return dict(held, path=location), seen
 
 
 def _prove_storage(place, what):
@@ -206,23 +399,9 @@ def _prove_storage(place, what):
     The profile is only ever handed a path string, so this is the boundary
     where the path is bound to the object it was nominated as.
     """
-    held = _place(place, what)
-    try:
-        seen = os.stat(held["path"])
-    except OSError as failure:
-        _refuse(f"{what} names {name_value(held['path'])}, which this host "
-                f"cannot stat ({type(failure).__name__}); nominated storage is "
-                f"proved before it is used",
-                category="integrity", code="path")
-    if not stat.S_ISDIR(seen.st_mode):
-        _refuse(f"{what} names {name_value(held['path'])}, which is not a "
-                f"directory", category="integrity", code="file-type")
-    if seen.st_dev != held["device"] or seen.st_ino != held["inode"]:
-        _refuse(f"{what} was nominated as device {held['device']} inode "
-                f"{held['inode']} and {name_value(held['path'])} is now device "
-                f"{seen.st_dev} inode {seen.st_ino}; replaced or "
-                f"misidentified storage refuses rather than being written to",
-                category="integrity", code="path")
+    held = boundaries.document(place, what, required=_PLACE)
+    _same_storage(held, _directory_stat(held["path"], what), held["path"],
+                  what)
     return held
 
 
@@ -379,15 +558,62 @@ def _live_assignment(authority, given):
     return held
 
 
-def result_identity(operands):
+def result_identity(operands, *, legacy=False):
     """The identity one result is derived from, and only from what cannot move.
 
     Deriving it here, from the closed fixed-operand set, is what lets a reader
     RE-DERIVE it from a materialized row and refuse a row whose recorded
     identity does not follow from its own contents.
+
+    THE STORAGE IS NAMED, NOT LOCATED (owner ruling 2026-12-27, Job 0EF): each
+    place enters the identity by its `name` only, never by its device, inode
+    or the absolute path it was observed at. `legacy=True` is the derivation
+    an earlier build used, over the whole recorded place: a result recorded so
+    keeps that identity verbatim and still re-derives wherever it travels
+    (DB-9 item 3).
     """
     held = {name: operands[name] for name in _FIXED}
+    if not legacy:
+        for name, _what in _STORAGE:
+            held[name] = {"name": held[name].get("name", held[name]["path"])}
     return "result-" + digest(held).split(":", 1)[1]
+
+
+def _derives_identity(operands, result_id):
+    """Whether a record's own operands derive its identity -- the portable
+    derivation, or the earlier build's for a record naming no portable place."""
+    if result_identity(operands) == result_id:
+        return True
+    return all("name" not in operands[name] for name, _what in _STORAGE) \
+        and result_identity(operands, legacy=True) == result_id
+
+
+def _recorded_operands(store, nominated):
+    """The identity and operands one preparation is recorded under.
+
+    A fresh result records each place with its portable name beside the host
+    check. A result already recorded is resumed under ITS OWN recorded places
+    -- proved still to be the storage they were, where that can be asked -- so
+    a retry after the instance moved signs exactly what the intent signed. A
+    record an earlier build made, whose identity carries the inode, is found by
+    that derivation and resumed as it was recorded.
+    """
+    operands = dict(nominated)
+    for name, _what in _STORAGE:
+        operands[name] = _stamped(store, dict(nominated[name], name=_storage_name(
+            store, nominated[name]["path"])))
+    result_id = result_identity(operands)
+    legacy_id = result_identity(nominated, legacy=True)
+    recorded = _recorded(store, _operation_id(INTENT_KIND, result_id))
+    if recorded is None and _recorded(
+            store, _operation_id(INTENT_KIND, legacy_id)) is not None:
+        return legacy_id, nominated
+    if recorded is not None:
+        held = _row(store, result_id)
+        _prove_places(store, held)   # compared with a recorded hint; nothing is recorded before a content proof
+        for name, _what in _STORAGE:
+            operands[name] = held[name]
+    return result_id, operands
 
 
 def _fixed_operands(given):
@@ -519,7 +745,7 @@ def prepare_result(store, profile, manager, jobs, authority, *, line_id,
     if target_revision is None:
         target_revision = profile.revision(target_source["path"],
                                            target_reference)
-    operands = _fixed_operands(dict(
+    nominated = _fixed_operands(dict(
         submission, workspace=workspace, target_source=target_source,
         target_reference=target_reference,
         integration_attempt_id=integration_attempt_id,
@@ -528,9 +754,9 @@ def prepare_result(store, profile, manager, jobs, authority, *, line_id,
         target_revision=target_revision,
         profile_name=getattr(profile, "name", None),
         profile_version=getattr(profile, "version", None)))
-    result_id = result_identity(operands)
-    intent_id = INTENT_KIND + ":" + result_id
-    outcome_id = OUTCOME_KIND + ":" + result_id
+    result_id, operands = _recorded_operands(store, nominated)
+    intent_id = _operation_id(INTENT_KIND, result_id)
+    outcome_id = _operation_id(OUTCOME_KIND, result_id)
     intent_signature = _signature(INTENT_KIND, operands)
 
     # 1. THE OUTCOME FIRST. A settled result is settled; nothing below it runs
@@ -574,12 +800,12 @@ def prepare_result(store, profile, manager, jobs, authority, *, line_id,
     # 3. THE OPERANDS THE PROFILE IS ASKED WITH ARE THE RECORD'S OWN, recovered
     #    rather than recomputed -- so a resume cannot select a later target.
     held = _row(store, result_id)
+    place = storage_location(store, held["workspace"])
     answer = profile.prepare(
-        held["workspace"]["path"], result_id=result_id,
+        place, result_id=result_id,
         base=held["source_base"], candidate=held["source_candidate"],
-        target=held["target_revision"],
-        candidate_source=held["workspace"]["path"],
-        target_source=held["target_source"]["path"])
+        target=held["target_revision"], candidate_source=place,
+        target_source=storage_location(store, held["target_source"]))
     return _settle(store, result_id, operands, answer)
 
 
@@ -605,7 +831,7 @@ def _settle(store, result_id, operands, answer):
             boundaries.text(one, "a conflicted path")
         if conflicts:
             reason = reason + " (" + ", ".join(conflicts) + ")"
-    outcome_id = OUTCOME_KIND + ":" + result_id
+    outcome_id = _operation_id(OUTCOME_KIND, result_id)
     signature = _signature(OUTCOME_KIND, {
         "result_id": result_id, "state": answer["state"],
         "prepared": prepared, "content_digest": content_digest,
@@ -1781,13 +2007,13 @@ def resolve_import_account(store, profile, manager, jobs, authority, *,
                 f"{generation}; a result approved under a superseded policy is "
                 f"judged again rather than imported",
                 category="policy", code="denied")
-    _prove_storage(held["workspace"], "the private workspace")
-    _prove_storage(held["target_source"], "the nominated target source")
-    _prove_isolation(profile, manager, held["workspace"],
-                     held["target_source"], held["line_id"])
-    profile.validate(held["workspace"]["path"], held["prepared"],
+    proved, measured = _prove_places(store, held)
+    workspace, target_source = (proved[name] for name, _what in _STORAGE)
+    _prove_isolation(profile, manager, workspace, target_source,
+                     held["line_id"])
+    profile.validate(workspace["path"], held["prepared"],
                      target=held["target_revision"])
-    current = profile.revision(held["target_source"]["path"],
+    current = profile.revision(target_source["path"],
                                held["target_reference"])
     if current != held["target_revision"]:
         _refuse(f"this result was prepared onto "
@@ -1795,6 +2021,9 @@ def resolve_import_account(store, profile, manager, jobs, authority, *,
                 f"target now holds {name_value(current)}; a result whose "
                 f"target moved is reconciled again rather than imported",
                 category="stale-assignment", code="target")
+    # The content proof above passed: only now is a fresh storage measurement
+    # recorded (J15C round 4), so a failed proof leaves restored storage free.
+    _record_storage_hint(store, result_id, measured)
     return {"result_id": result_id,
             "canonical_target_id": held["canonical_target_id"],
             "authority_uuid": held["authority_uuid"],
@@ -2017,13 +2246,12 @@ def result_of(store, result_id):
     # READER did, so a store carrying a duplicate answered it normally from
     # whichever side was asked. Reader ownership is where that is decided -- a
     # writer's care is not a property of the bytes a later reader finds.
-    if store.managed_results_available():
-        _one_representation(store._connection, held["canonical_target_id"],
-                            held["source_proposal_id"],
-                            held["target_revision"],
-                            expected="integration_results")
+    _one_representation(store._connection, held["canonical_target_id"],
+                        held["source_proposal_id"],
+                        held["target_revision"],
+                        expected="integration_results")
     operands = {name: held[name] for name in _FIXED}
-    if result_identity(operands) != held["result_id"]:
+    if not _derives_identity(operands, held["result_id"]):
         _refuse(f"result {name_value(result_id)} does not derive its own "
                 f"identity from its recorded operands",
                 category="integrity", code="digest")
@@ -3371,11 +3599,6 @@ def managed_result_of(store, managed_result_id):
     A row that survives all three is one the journal actually accounts for.
     """
     boundaries.identity(managed_result_id, "a managed result identity")
-    if not store.managed_results_available():
-        _refuse(f"this integration coordinator is schema "
-                f"{store.schema_version} and holds no managed results; a "
-                f"store that predates them has none rather than an empty one",
-                category="refused", code="precondition")
     # ONE SNAPSHOT for the row, its phases, the cross-representation proof and
     # the journal: reads at four instants would be a composite that never
     # existed.
@@ -3834,6 +4057,16 @@ def _witness(store, row):
     the act that has an owner is the act that can be witnessed.
     """
     kind = row["kind"]
+    if kind == HINT_KIND:
+        # A hint's proof: committed, its subject a result this owner reads, its
+        # result a hint document (`replay` held it to its kind and operands).
+        if row["state"] != "committed":
+            _refuse(f"storage hint {name_value(row['operation_id'])} is recorded {name_value(row['state'])}; "
+                    f"a hint is only ever committed", category="integrity", code="schema")
+        signed = json.loads(row["signature"])["operands"]
+        result_of(store, signed["subject"])
+        held = json.loads(row["result"])
+        return _hint_document(held, list(held))
     if kind not in (INTENT_KIND, OUTCOME_KIND, OBSERVATION_KIND,
                     EVIDENCE_KIND, PUBLISH_KIND, IMPORT_KIND):
         _refuse(f"this owner does not witness {name_value(kind)} acts",

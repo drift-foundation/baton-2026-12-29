@@ -845,11 +845,11 @@ class ASettledRemovalIsOverAndNeverRedispatched(ExchangeCase):
         episodes.open_next(self.jobs, stage_id, episodes.episode_of(self.jobs, stage_id, 4))
         pool = copy.deepcopy(pool)
         pool["workers"][1]["profile_digest"] = new_profile
-        pool["stage_image_upgrades"] = {stage_id: dict(worker_id="review", kind="review",
-                                                       original_name="reference", original_digest=old_profile)}
         activate_pool(self.jobs, pool, pool_fixture.principals(pool))
-        current = scheduler.effective_stage(self.attempting(self.jobs, stage_id), pool)
-        scheduler.reserve(self.jobs, current)
+        # 0FD (DB-9 rule B): the recomposed reviewer serves the stage with no remap; the attempt takes its reservation's
+        # profile.
+        current = self.attempting(self.jobs, stage_id)
+        current = scheduler.effective_stage(current, scheduler.reserve(self.jobs, current))
         scheduler.release(self.jobs, current["attempt_id"], "cleanup-retained")
         observations = {}
         for attempt in (old, current):

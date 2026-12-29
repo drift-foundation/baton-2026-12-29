@@ -834,20 +834,50 @@ def _registry(raw):
     return held_registry(document)
 
 
-def preflight(places):
+def preflight(places, *, absent=False):
     """Read-only operator proof of each registry and EVERY source it names.
 
     The launch reader remains the sole owner of descriptor/type/uid/mode
     policy. Source contents are neither read nor returned by this preflight.
     Paths are explicit operator diagnostics, not worker-visible resolver errors.
+
+    Job 0ET (DESIGN DEP-0): with `absent`, a registry or source that does not
+    exist is no fault (the worker selecting it is unavailable until its login
+    exists); custody faults of what does exist still refuse.
     """
     for place in dict.fromkeys(places):
         _held_path(place, "a credential source registry path")
+        if absent and source_fault(place, "") == "absent":
+            continue
         raw = _proved_read(place, limit=MAX_REGISTRY_BYTES,
                            what=f"credential source registry {place!r}")
         for source in _registry(raw):
+            if absent and source_fault(source["path"], "") == "absent":
+                continue
             _proved_read(source["path"], limit=0, proof_only=True,
                          what=f"credential source {source['path']!r}")
+
+
+def source_fault(place, what):
+    """Job 0ET: the launch reader's custody proof of ONE source file, without reading it: None when it passes,
+    "absent" when nothing is there, else the refusal's text (naming `what`)."""
+    if examine("file", place, what) == "absent":
+        return "absent"
+    try:
+        _proved_read(place, limit=0, proof_only=True, what=what)
+    except SourceRefusal as refusal:
+        return str(refusal)
+    return None
+
+
+def only_too_open(place):
+    """Job 0ET: whether `place`'s only custody fault is a group or other permission (an ordinary file this user owns),
+    so `chmod 600` alone clears it."""
+    try:
+        found = os.lstat(place)
+    except OSError:
+        return False
+    return bool(stat.S_ISREG(found.st_mode) and found.st_uid == os.geteuid() and stat.S_IMODE(found.st_mode) & _PRIVATE)
 
 
 # -- the resolver ----------------------------------------------------------------
@@ -918,6 +948,28 @@ class UserCredentialSources:
                 return reader.resolve(provider, reference, ceiling=ceiling, subscription_file=True)
         return ForRun()
 
+    def unusable(self, provider, reference):
+        """Job 0ET (DESIGN DEP-0): why THIS resolver would refuse `provider:reference` now, read-only and without
+        reading a secret: None when it would resolve it, else `{kind, why, path, entry}`. The kinds are its refusals:
+        `unresolved` (no registry is named, or the registry is absent or names no such pair), `registry` (the registry
+        exists and cannot be read: its custody or its document), `absent` (the source it names does not exist) and
+        `custody` (that source exists and fails the launch reader's proof). The same reads `resolve` makes: the
+        registry and the pair by `selected` (`examine`, `_chosen`), the source by `_proved_read` (`source_fault`)."""
+        found = selected(self.place, provider, reference)
+        if found["kind"] != "resolved":
+            return found
+        entry = found["entry"]
+        path = entry["path"]
+        fault = source_fault(path, "credential source " + repr(path))
+        if fault == "absent":
+            return dict(kind="absent", why="credential source " + repr(path) + " does not exist", path=path, entry=entry)
+        if fault is not None:
+            return dict(kind="custody", why=fault, path=path, entry=entry)
+        if entry.get("format") not in credential_broker.BROKER_FORMATS and _blank(path):
+            # `resolve` refuses an empty plain source (a bearer or a subscription file): so does availability, by size.
+            return dict(kind="empty", why="credential source " + repr(path) + " is empty", path=path, entry=entry)
+        return None
+
     def resolve(self, provider, reference, *, ceiling, subscription_file=False, canonical=None):
         """The bearer for EXACTLY this provider and this reference.
 
@@ -961,9 +1013,7 @@ class UserCredentialSources:
             entries = None if found == "absent" else found
         if entries is None:
             entries = _registry(_proved_read(self.place, limit=MAX_REGISTRY_BYTES, what="the credential source registry"))
-        chosen = [one for one in entries
-                  if one["provider"] == provider
-                  and one["reference"] == reference]
+        chosen = _chosen(entries, provider, reference)
         if not chosen:
             unknown = (f"the credential source registry names no source for "
                        f"{named}; an unknown selection is refused and there is "
@@ -1065,6 +1115,38 @@ class UserCredentialSources:
                     f"file is not a credential, and delivering one would fail "
                     f"three layers away from its cause")
         return bearer
+
+
+def _blank(path):
+    """Whether a source that passed custody is empty, by its size alone: availability reads no credential byte (a
+    whitespace-only file, which `resolve` also refuses, is refused at launch)."""
+    try:
+        return os.lstat(path).st_size == 0
+    except OSError:
+        return False
+
+
+def selected(place, provider, reference, *, read=None):
+    """Job 0ET: THE ONE lookup of a selected pair in registry `place`, shared by availability (`unusable`) and identity
+    resolution (`account_identities.of_deployment`): `{kind, why, path, entry}` with kind `resolved` (`entry`, the one
+    entry naming the pair), `unresolved` (no registry is named, or it is absent or names no such pair) or `registry`
+    (it exists and cannot be read; `hold` is the `examine` Hold). `read`: the registry's examination already made
+    (`examine("registry", place, ...)`), so one read serves every pair of it."""
+    if type(place) is not str or not place:
+        return dict(kind="unresolved", why="the worker names no credential registry", path=None, entry=None)
+    found = examine("registry", place, "the registry " + place) if read is None else read
+    if isinstance(found, Hold):
+        return dict(kind="registry", why=found.cause, path=place, entry=None, hold=found)
+    chosen = [] if found == "absent" or type(provider) is not str or type(reference) is not str else _chosen(found, provider, reference)
+    if not chosen:
+        return dict(kind="unresolved", why="the registry " + place + (" does not exist yet, so it" if found == "absent" else "")
+                    + " has no source " + str(provider) + ":" + str(reference), path=None, entry=None)
+    return dict(kind="resolved", why=None, path=chosen[0]["path"], entry=chosen[0])
+
+
+def _chosen(entries, provider, reference):
+    """The registry entries naming EXACTLY this pair (at most one: `held_registry` refuses a duplicate)."""
+    return [one for one in entries if one["provider"] == provider and one["reference"] == reference]
 
 
 def descriptor_proof(admitted, *, kind, what, named, actual=None):

@@ -4188,6 +4188,9 @@ UNSTARTED_DISCHARGE_KIND = "authority.discharge-quiescence-unstarted"
 
 PRELAUNCH_SETTLE_KIND = "attempt.prelaunch-settle"
 
+# 0F6: a never-started attempt's cleanup, recorded `complete` only after its prepared room is off the disk.
+UNSTARTED_CLEANUP_KIND = "attempt.unstarted-cleanup"
+
 
 def _settle_prelaunch_custody(store, attempt_id, finish):
     """Work 03Q: release what a launch that FAILED BEFORE ITS RUNTIME STARTED holds.
@@ -4220,7 +4223,7 @@ def _settle_prelaunch_custody(store, attempt_id, finish):
         operation_id += ":finish"
     found, settled = store.replay(operation_id, signature, kind=PRELAUNCH_SETTLE_KIND)
     if found:
-        return settled
+        return dict(settled, cleanup=_unstarted_cleanup(store, attempt_id, operation_id, "not-started")) if finish else settled
 
     def proved(row):
         return (row["runtime_id"] is None and row["execution_runtime"] in ("not-started", "cancel-requested")
@@ -4243,18 +4246,11 @@ def _settle_prelaunch_custody(store, attempt_id, finish):
         if finish and row["execution_runtime"] != "not-started":
             raise ContractRefusal("refused", "precondition",
                                   f"attempt {name_value(attempt_id)} was fenced; its ending belongs to the fenced settlement")
+        from .review_cycles import revoke_never_started
         for writer in (connection.execute("SELECT writer_id, line_id FROM line_writers WHERE runtime_attempt_id=? AND state='active'",
                                           (attempt_id,)).fetchall() if finish else ()):
-            line = connection.execute("SELECT state, current_checkpoint_id FROM review_lines WHERE line_id=?",
-                                      (writer["line_id"],)).fetchone()
-            if line is None or line["state"] != "writing":
-                raise ContractRefusal("refused", "precondition",
-                                      f"the never-started writer {name_value(writer['writer_id'])} holds no writing line")
-            returning = "correction-ready" if line["current_checkpoint_id"] is not None else "idle"
-            connection.execute("UPDATE line_writers SET state='revoked', revoked_at=?, revocation_reason='never-started' "
-                               "WHERE writer_id=? AND state='active'", (now, writer["writer_id"]))
-            connection.execute("UPDATE review_lines SET state=? WHERE line_id=? AND state='writing'", (returning, writer["line_id"]))
-            lines.append({"writer_id": writer["writer_id"], "line_id": writer["line_id"], "state": returning})
+            revoked = revoke_never_started(store, connection, now, writer["writer_id"], writer["line_id"])
+            lines.append({key: revoked[key] for key in ("writer_id", "line_id", "state")})
         for review in connection.execute("SELECT attachment_id, line_id, checkpoint_id FROM review_attachments "
                                          "WHERE runtime_attempt_id=? AND state='active'", (attempt_id,)).fetchall():
             line = connection.execute("SELECT state, current_checkpoint_id FROM review_lines WHERE line_id=?",
@@ -4266,14 +4262,12 @@ def _settle_prelaunch_custody(store, attempt_id, finish):
                                (now, review["attachment_id"]))
             connection.execute("UPDATE review_lines SET state='review-ready' WHERE line_id=? AND state='reviewing'", (review["line_id"],))
             lines.append({"attachment_id": review["attachment_id"], "line_id": review["line_id"], "state": "review-ready"})
-        cleanup = "pending"
-        if finish:
-            connection.execute("UPDATE attempts SET cleanup='complete' WHERE runtime_attempt_id=? "
-                               "AND execution_runtime='not-started' AND runtime_id IS NULL AND cleanup='pending'", (attempt_id,))
-            cleanup = "complete"
+        # 0F6: cleanup stays `pending` here; with `finish` it is recorded `complete` by `_unstarted_cleanup`, only
+        # once the room is off the disk (the writer revoked above no longer holds it).
         return {"attempt_id": attempt_id, "assignment": expect, "runtime_id": None, "ended_before_start": True,
-                "execution_runtime": row["execution_runtime"], "cleanup": cleanup, "lines": lines, "settled_at": now}
-    return store.transact(operation_id, PRELAUNCH_SETTLE_KIND, signature, act)
+                "execution_runtime": row["execution_runtime"], "cleanup": "pending", "lines": lines, "settled_at": now}
+    settled = store.transact(operation_id, PRELAUNCH_SETTLE_KIND, signature, act)
+    return dict(settled, cleanup=_unstarted_cleanup(store, attempt_id, operation_id, "not-started")) if finish else settled
 
 
 def release_prelaunch_review(store, *, attempt_id):
@@ -4307,6 +4301,10 @@ def settle_fenced_unstarted(store, port, *, attempt_id):
     terminal `destroyed`, and cleanup `complete`, in ONE transaction. The
     Authority gate is then discharged with the absence evidence naming the
     never-started attempt. Both halves replay by their own identities.
+
+    0F6: BEFORE that transaction the attempt's prepared room comes off the
+    disk (`_removed_unstarted_room`), so `complete` is never recorded over a
+    room still there; a removal that fails leaves cleanup `pending` (owed).
     """
     boundaries.identity(attempt_id, "a runtime attempt id")
     boundaries.capability(getattr(port, "satisfy_gate", None), "the authority session's gate discharge")
@@ -4341,27 +4339,110 @@ def settle_fenced_unstarted(store, port, *, attempt_id):
                                       f"attempt {name_value(attempt_id)} holds an active review attachment")
             now = store._now()
             lines = []
+            from .review_cycles import revoke_never_started
             for writer in connection.execute("SELECT writer_id, line_id FROM line_writers WHERE runtime_attempt_id=? AND state='active'",
                                              (attempt_id,)).fetchall():
-                line = connection.execute("SELECT state, current_checkpoint_id FROM review_lines WHERE line_id=?",
-                                          (writer["line_id"],)).fetchone()
-                if line is None or line["state"] != "writing":
-                    raise ContractRefusal("refused", "precondition",
-                                          f"the never-started writer {name_value(writer['writer_id'])} holds no writing line")
-                returning = "correction-ready" if line["current_checkpoint_id"] is not None else "idle"
-                connection.execute("UPDATE line_writers SET state='revoked', revoked_at=?, revocation_reason='never-started' "
-                                   "WHERE writer_id=? AND state='active'", (now, writer["writer_id"]))
-                connection.execute("UPDATE review_lines SET state=? WHERE line_id=? AND state='writing'",
-                                   (returning, writer["line_id"]))
-                lines.append({"writer_id": writer["writer_id"], "line_id": writer["line_id"], "state": returning,
-                              "checkpoint_id": line["current_checkpoint_id"]})
-            connection.execute("UPDATE attempts SET execution_runtime='destroyed', cleanup='complete' "
+                lines.append(revoke_never_started(store, connection, now, writer["writer_id"], writer["line_id"]))
+            # 0F6: the axis is terminal here; cleanup is recorded `complete` by `_unstarted_cleanup` below, only once
+            # the room is off the disk (the writer revoked above no longer holds it).
+            connection.execute("UPDATE attempts SET execution_runtime='destroyed' "
                                "WHERE runtime_attempt_id=? AND execution_runtime='cancel-requested' AND cleanup='pending'",
                                (attempt_id,))
             return {"attempt_id": attempt_id, "assignment": expect, "runtime_id": None,
                     "ended_before_start": True, "cleanup": _attempt_of(connection, attempt_id)["cleanup"], "lines": lines, "settled_at": now}
         settled = store.transact(operation_id, attempts.UNSTARTED_SETTLE_KIND, signature, act)
+    settled = dict(settled, cleanup=_unstarted_cleanup(store, attempt_id, operation_id, "destroyed"))
     return dict(settled, discharge=_discharge_unstarted(store, port, attempt, expect))
+
+
+def _unstarted_cleanup(store, attempt_id, settlement, axis):
+    """0F6: the cleanup of a never-started attempt whose settlement (operation SETTLEMENT) committed with its axis at
+    AXIS: its prepared room off the disk (`_removed_unstarted_room`), THEN cleanup `complete`, journalled once by its
+    own identity. Asked on every call of its settlement, so a removal that failed or a crash before this record is
+    finished by the next one; an already removed room settles. Answers the attempt's cleanup now.
+
+    Only a cleanup still `pending` beside AXIS with no runtime is this act's to record. One already `complete` (an
+    earlier build recorded it with the room left on disk) keeps its record, and a room still there is removed now;
+    `retained` (material kept on purpose) is never touched."""
+    row = _attempt_of(store._connection, attempt_id)
+    if row["runtime_id"] is not None or row["execution_runtime"] != axis:
+        return row["cleanup"]
+    if row["cleanup"] == "complete":
+        if _unstarted_room_left(store, attempt_id):
+            _removed_unstarted_room(store, attempt_id, recorded_complete=True)
+        return row["cleanup"]
+    if row["cleanup"] != "pending":
+        return row["cleanup"]
+    removed = list(_removed_unstarted_room(store, attempt_id))
+    operation_id = UNSTARTED_CLEANUP_KIND + ":" + settlement.split(":", 1)[1]
+    signature = manager_signature(UNSTARTED_CLEANUP_KIND, {"attempt_id": attempt_id, "settlement": settlement})
+
+    def act(connection):
+        connection.execute("UPDATE attempts SET cleanup='complete' WHERE runtime_attempt_id=? AND execution_runtime=? "
+                           "AND runtime_id IS NULL AND cleanup='pending'", (attempt_id, axis))
+        return {"attempt_id": attempt_id, "settlement": settlement, "removed": removed,
+                "cleanup": _attempt_of(connection, attempt_id)["cleanup"]}
+    return store.transact(operation_id, UNSTARTED_CLEANUP_KIND, signature, act)["cleanup"]
+
+
+def _unstarted_room_left(store, attempt_id):
+    """0F6: whether a prepared root of ATTEMPT_ID may still be on disk, for an attempt whose cleanup an earlier build
+    already recorded `complete`. False only when the store never recorded a workspace storage or a root is positively
+    absent; storage that cannot be read, or a root that cannot be looked at, answers True, so the removal is asked and
+    its refusal is reported rather than the record trusted."""
+    from . import workspaces as _workspaces
+    if not _workspaces._storage_recorded(store):
+        return False
+    try:
+        home = os.path.join(_workspaces.configured_workspace_storage(store).place, attempt_id)
+    except ContractRefusal:
+        return True
+    for name in _workspaces.ROOT_NAMES:
+        try:
+            os.lstat(os.path.join(home, name))
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+        return True
+    return False
+
+
+def _removed_unstarted_room(store, attempt_id, *, recorded_complete=False):
+    """0F6 (owner 2026-12-27): A NEVER-STARTED ATTEMPT'S CLEANUP IS ITS ROOM OFF THE DISK, then the record.
+
+    Its prepared roots (`inputs`, `workspace`: recreatable, nothing ever ran over them) are removed through the one
+    execution-roots remover (`workspaces.discard_execution_roots`: proved, held and serialized against custody holds),
+    OUTSIDE and BEFORE the transaction that records cleanup `complete`. Already removed (a replay after a removal
+    whose record never committed) answers the same. Only a store that never recorded a workspace storage prepared no
+    room; any other storage refusal is a removal that could not be done. A removal that fails commits nothing:
+    cleanup stays `pending`, which is what owes it (the cancellation pass asks again each tick). The removal is
+    reconcilable (`discard_execution_roots`): absent answers removed, any failure ends its own ownership and an
+    interrupted one is closed by the next call, so the repeated settle -- the exit every Job-store caller attaches
+    (`owner_settlement.with_ordinary_exits`) -- is always admitted and succeeds once the cause is repaired."""
+    from . import workspaces as _workspaces
+    if not _workspaces._storage_recorded(store):
+        return ()
+    try:
+        storage = _workspaces.configured_workspace_storage(store)
+        if _workspaces.standing_preparation(store, attempt_id):
+            # 0HB: its never-started settlement committed (after its pre-attach fence, or over an assignment the
+            # Authority shows ended), so no writer of a preparation window still standing can ever start it: the
+            # window is closed here, by its one owner (`release_ceased_preparation`: the instance guard, never a
+            # live act of this manager), so the room can be removed. A refusal of that close is a removal that
+            # could not be done.
+            _workspaces.release_ceased_preparation(
+                store, storage.place, attempt_id,
+                f"attempt {attempt_id} never started and its never-started settlement committed, so no "
+                f"preparation writer can start it")
+        return _workspaces.discard_execution_roots(storage.place, attempt_id, control=store)
+    except (ContractRefusal, OSError) as failure:
+        owed = ("an earlier build recorded its cleanup complete with the room left on disk, so removing it is owed"
+                if recorded_complete else "its cleanup stays owed, not complete")
+        raise ContractRefusal(
+            getattr(failure, "category", "refused"), getattr(failure, "code", "precondition"),
+            f"attempt {name_value(attempt_id)} never started and its prepared room could not be removed "
+            f"({type(failure).__name__}: {failure}); {owed}, and is asked again") from failure
 
 
 def unstarted_settlement_of(store, *, attempt_id):
@@ -4376,7 +4457,9 @@ def unstarted_settlement_of(store, *, attempt_id):
     if record["kind"] != attempts.UNSTARTED_SETTLE_KIND or record["state"] != "committed":
         raise ContractRefusal("integrity", "schema",
                               f"attempt {name_value(attempt_id)}'s never-started settlement record disagrees")
-    return store.replay(operation_id, record["signature"], kind=attempts.UNSTARTED_SETTLE_KIND)[1]
+    settled = store.replay(operation_id, record["signature"], kind=attempts.UNSTARTED_SETTLE_KIND)[1]
+    # 0F6: the cleanup as it stands now -- recorded `complete` by its own act once the room is removed.
+    return dict(settled, cleanup=_attempt_of(store._connection, attempt_id)["cleanup"])
 
 
 def _discharge_unstarted(store, port, attempt, expect):
@@ -6643,7 +6726,7 @@ def settle_ended_attempt(store, adapter, *, attempt_id, retire_stopped=False):
     root = os.path.dirname(adapter.assignment_roots["workspace"])
     proof = adapter.prove_no_writable_mount(root)
     refreshed = adapter.prove_no_writable_mount(root)
-    if proof is not None and (refreshed is None or proof["trust"] != refreshed["trust"] or proof["root_identities"] != refreshed["root_identities"] or proof["classifications"] != refreshed["classifications"]):
+    if proof is not None and (refreshed is None or proof["trust"] != refreshed["trust"] or proof["classifications"] != refreshed["classifications"]):
         raise ContractRefusal("refused", "precondition", "writer proof metadata changed before cleanup")
     if attempts._observed(adapter, row["runtime_id"])[0] != "absent":
         raise ContractRefusal("refused", "precondition", "settlement runtime reappeared before cleanup")

@@ -7,7 +7,13 @@ derivation. It takes a baseline, then polls until any of:
 
 - mail for us appears or rises (the instance's `mail.for_us`, a Job's `mail.new`);
 - a Job appears or disappears;
-- a Job's status word, phase or route changes (a detail-only change -- a PARKED Job's reason -- is not one).
+- a Job's status word, phase or route changes (a detail-only change -- a PARKED Job's reason -- is not one);
+- 0G9: a mail attention line appears (`work_views.mail_alerts`: this team AWAY, or a reply-required message of ours
+  another team has not received).
+
+0G9 (owner 2026-12-27): a wait never waits silently on mail that cannot come. While this instance's own manager is
+not running (`work_views.receiving_stopped`) nothing is received, so the baseline itself says so and the wait ends at
+once (exit 0), its line naming why; status prints the exits (start the instance, or `mail receive`).
 
 Every change is one line (`0AB: QUEUED -> IN PROGRESS`, `0AC: mail new 0 -> 1`, `for us 0 -> 2`), or with `--json`
 one document `{"changes": [...]}`. Exit codes: 0 a change, 3 the timeout passed with none, 2 a reading was
@@ -40,8 +46,9 @@ def seconds(text):
 
 
 def facts(snapshot, project=None, archive="visible", for_us=False):
-    """`({job: {name, status, phase, route, mail_new}}, for_us)` of one reading, from the TUI's own rows; `for_us`
-    keeps only the Jobs with new mail for us (`work_views.select_for_us`, as `status --for-us`)."""
+    """`({job: {name, status, phase, route, mail_new}}, for_us, alerts)` of one reading, from the TUI's own rows;
+    `for_us` keeps only the Jobs with new mail for us (`work_views.select_for_us`, as `status --for-us`); 0G9: `alerts`
+    the instance's mail attention lines (`work_views.mail_alerts`), and whether its manager receives nothing."""
     document = snapshot.document or {}
     if (document.get("work_read") or {}).get("state") == "unavailable":
         # A Job catalog not read is not an empty one: every Job would seem to disappear.
@@ -57,13 +64,38 @@ def facts(snapshot, project=None, archive="visible", for_us=False):
         _, seen, record = one
         identity = job_tui.job_identity(one)
         work = works.get(identity) or {}
+        mail = work_views.mail_of(work) or {}
+        # 0EY: a row's mail `total` and its replies `owed` too, and its current Run's stable facts -- the model's
+        # progress cell (`host/impl` -> `host` while the word stays HOST), each stage's kind and raw state, and
+        # (review r3) each host phase's name and raw state, never an observation time -- for `published`; `changes`
+        # compares only the fields it names.
+        run = seen.get("kind") != "work"
+        stages = [[stage.get("kind"), stage.get("state")] for stage in (record.get("stages") or ()) if isinstance(stage, dict)] \
+            if run else []
+        host = record.get("host") if run and isinstance(record.get("host"), dict) else {}
+        host_phases = [[one.get("phase"), one.get("state")] for one in host.get("phases") or () if isinstance(one, dict)]
         rows[identity] = dict(name=str(seen.get("work_display") or work.get("display_id") or identity),
                               status=job_tui._row_status(record, seen, spelled=False)[0], phase=work.get("phase"), route=work.get("route"),
-                              mail_new=(work_views.mail_of(work) or {}).get("new") or 0)
+                              mail_new=mail.get("new") or 0, mail_total=mail.get("total") or 0, owed=len(work_views.replies_owed(mail)),
+                              progress=seen.get("progress"), stages=stages, host_phases=host_phases)
     mail = document.get("mail")
     if mail is not None and not isinstance(mail, dict):
         raise Unreadable("the instance mail member is " + type(mail).__name__ + ", not a document")
-    return rows, (mail or {}).get("for_us")
+    return rows, (mail or {}).get("for_us"), tuple(work_views.mail_alerts(mail)), work_views.receiving_stopped(mail)
+
+
+def published(document, archive="visible"):
+    """0EY (owner 2026-12-27): THE WATCH FACTS `status --json` prints as its `watch` member, so a watcher built on the
+    public JSON alone (the shipped utility `utils/baton-watch`) reads every word this wait compares, never deriving one:
+    `{rows: [{id, name, status, phase, route, mail_new, mail_total, owed, progress, stages, host_phases}], for_us, alerts,
+    receiving_stopped}` from
+    `facts` (the Jobs-list rows in their order, each Job's model status word), or `{unreadable: why}`."""
+    try:
+        rows, for_us, alerts, stopped = facts(job_viewer.Snapshot(document, received_at=0.0), archive=archive)
+    except Unreadable as exc:
+        return dict(unreadable=str(exc))
+    return dict(rows=[dict(row, id=identity) for identity, row in rows.items()], for_us=for_us, alerts=list(alerts),
+                receiving_stopped=stopped)
 
 
 def _rose(before, after):
@@ -72,10 +104,11 @@ def _rose(before, after):
 
 def changes(before, after):
     """Every change between two `facts`, in the later reading's Job order (gone Jobs after)."""
-    (old, old_us), (new, new_us) = before, after
+    (old, old_us, old_alerts, _), (new, new_us, new_alerts, _) = before, after
     found = []
     if _rose(old_us, new_us):
         found.append(dict(job=None, what="for_us", before=old_us, after=new_us))
+    found.extend(dict(job=None, what="mail", before=None, after=one) for one in new_alerts if one not in old_alerts)
     for job, now in new.items():
         was = old.get(job)
         if was is None:
@@ -96,6 +129,8 @@ def line(change):
     what, before, after = change["what"], change["before"], change["after"]
     if what == "for_us":
         return "for us %s -> %s" % (before if before is not None else "unknown", after)
+    if what == "mail":
+        return "mail: " + after
     if what == "appeared":
         return change["job"] + ": appeared (" + str(after) + ")"
     if what == "disappeared":
@@ -124,6 +159,15 @@ def _timed_out(timeout, as_json, stream):
     return TIMEOUT
 
 
+def _said(found, as_json, stream):
+    if as_json:
+        print(json.dumps({"changes": found}, sort_keys=True), file=stream)
+    else:
+        for one in found:
+            print(line(one), file=stream)
+    return CHANGED
+
+
 def wait(source, *, timeout=None, as_json=False, project=None, archive="visible", for_us=False, stream=None,
          clock=time.monotonic, sleep=time.sleep, interval=None):
     """Block until the first change after the baseline; print it and return `CHANGED`, else `TIMEOUT` once
@@ -141,6 +185,9 @@ def wait(source, *, timeout=None, as_json=False, project=None, archive="visible"
     marking = getattr(source, "mark", None) or (lambda: None)
     mark = marking()
     held = _read(viewer, deadline, clock, **chosen)
+    if held is not None and held[3]:
+        # 0G9: nothing is received while this instance's manager is not running: say so now, never wait silently.
+        return _said([dict(job=None, what="mail", before=None, after=one) for one in held[2]], as_json, stream)
     while held is not None:
         if deadline is None:
             sleep(interval)
@@ -159,12 +206,7 @@ def wait(source, *, timeout=None, as_json=False, project=None, archive="visible"
             break
         found = changes(held, now)
         if found:
-            if as_json:
-                print(json.dumps({"changes": found}, sort_keys=True), file=stream)
-            else:
-                for one in found:
-                    print(line(one), file=stream)
-            return CHANGED
+            return _said(found, as_json, stream)
         # A mail count that fell (answered) moves the baseline, so the next rise is a change.
         held = now
     return _timed_out(timeout, as_json, stream)

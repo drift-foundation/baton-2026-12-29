@@ -220,14 +220,13 @@ def verified(control, adapter, profile, request, terminal, writer, line):
             or terminal.get("ending") != "answered" or terminal.get("disposition") != "completed"
             or terminal.get("manifest_digest") != request["manifest"]):
         refuse("recovery terminal or runtime differs from the selected answered attempt")
-    prepared = workspaces.settlement_preparation(control, attempt)
+    workspaces.settlement_preparation(control, attempt)        # its writers settled, or it refuses
     row = attempts._require_attempt(control, attempt)
     operation = attempts._start_operation_id(row)
     domain = tokens.domain_of("workspace", tokens.workspace_identity(row))
     generation = tokens.generation_of(control, domain, execution=attempt, operation=operation)
     token_state = tokens.token_of(control, domain, generation) if generation is not None else None
     if (not token_state or not token_state["returned"] or token_state["container"] != state["runtime_id"]
-            or domain != tokens.domain_of("workspace", prepared["workspace"])
             or not attempts.start_submission_returned(control, row)):
         refuse("the exact runtime launch and workspace token have not settled")
     observed, _, _ = attempts._observed(adapter, state["runtime_id"])

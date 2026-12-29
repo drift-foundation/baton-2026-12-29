@@ -1901,7 +1901,7 @@ class IntegrationRuntimePort:
 # What this class contributes is the ORDER, and the refusals that hold it.
 
 from baton_v12.job_manager.integration_capacity import (       # noqa: E402
-    admit_integration_execution, integration_capacity_of,
+    admit_integration_execution, integration_capacity_of, logical_operands,
     preparation_intent_of, record_preparation_intent)
 from baton_v12.worker_manager.attempts import (                 # noqa: E402
     activate_assignment, assignment_of)
@@ -2061,11 +2061,15 @@ def preparation_operands(*, orchestration_id, execution_work_id,
         harness_digest=harness_digest, profile_digest=profile_digest,
         input_digest=published["input_digest"],
         execution_limits=limits, commands=list(CAUSAL_COMMANDS))
-    if published["request"] != request:
+    # A WORKER RECOMPOSED SINCE PUBLICATION is the same request (0ER, DB-9
+    # rule B): the published one is compared without its profile, which is
+    # provenance, and carried forward -- its bytes are what the worker reads.
+    if logical_operands(published["request"]) != logical_operands(request):
         _refuse(f"the published input names a request this composition does "
                 f"not produce; the bundle a worker reads and the request its "
                 f"intent commits are one document",
                 category="integrity", code="schema")
+    request = published["request"]
     held = preparation_identities(orchestration_id)
     return {"orchestration_id": orchestration_id,
             "execution_work_id": execution_work_id,
@@ -2740,7 +2744,14 @@ class ManagedPreparation:
                     f"about the snapshot its intent decided, so a sweep that "
                     f"resolved a moved target is refused rather than quietly "
                     f"preparing something else")
-        return held
+        # AND THE WORKER'S CURRENT PROFILE RUNS IT (0ER, DB-9 rule B). The
+        # operands of a resumed sweep carry the plan its intent committed, whose
+        # profile is what the worker was then; after a recomposition the offer,
+        # the stage and the attempt record are the configured child's NOW, and
+        # `identity` is what its attempt is recorded under. The committed plan
+        # keeps its profile as provenance and replays
+        # (`integration_capacity._replayed_plan_signature`).
+        return dict(held, profile_digest=held["identity"]["profile_digest"])
 
     def _recovered(self, intent, held):
         """The request this orchestration ALREADY PUBLISHED, read back.

@@ -545,7 +545,7 @@ class Broker:
             if transition_path.exists():
                 transition = nr.document(protected(self.host, transition_path))
                 expected = self._partial_evidence(target, selected_task, recovery_from, predecessor)
-                if transition['evidence'] != expected or transition['recovery_from'] != recovery_from or transition['run_id'] != target or not nr.NAME.fullmatch(transition['target']):
+                if _comparable(transition['evidence']) != expected or transition['recovery_from'] != recovery_from or transition['run_id'] != target or not nr.NAME.fullmatch(transition['target']):
                     raise nr.Refusal('partial continuation evidence drift; held')
                 predecessor, target = target, transition['target']
                 continue
@@ -608,7 +608,7 @@ class Broker:
                         if label != 'operational': raise
                         self.host.owned(item, record['uid'], private=True)
                     key = label + '/' + str(item.relative_to(root))
-                    inventory[key] = [st.st_dev, st.st_ino, st.st_mode, nr.sha(nr.read(item)) if item.is_file() else None]
+                    inventory[key] = [st.st_mode, nr.sha(nr.read(item)) if item.is_file() else None]
         self.host.processes_stopped(record)
         return dict(allocation_sha256=nr.sha(nr.read(path)), reservations=reservations, files=inventory, dispatch='never-admitted')
 
@@ -622,6 +622,16 @@ class Broker:
                 result[suffix] = nr.document(protected(self.host, path))
                 result['state'] = suffix
         return result
+
+
+def _comparable(evidence):
+    """0EI slice 9: sha and mode decide; device and inode are no identity, so a
+    moved or copied tree continues. An earlier build's record stays verbatim and
+    its `[dev, ino, mode, sha]` entries are compared by their mode and sha."""
+    if not isinstance(evidence, dict) or not isinstance(evidence.get('files'), dict):
+        return evidence
+    files = {key: value[2:] if isinstance(value, list) and len(value) == 4 else value for key, value in evidence['files'].items()}
+    return dict(evidence, files=files)
 
 
 import contextlib

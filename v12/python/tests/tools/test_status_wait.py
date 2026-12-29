@@ -116,6 +116,30 @@ class UntilChange(unittest.TestCase):
         code, out, _ = waited(works_doc(), timeout=3, as_json=True)
         self.assertEqual((code, json.loads(out)), (status_wait.TIMEOUT, {"changes": [], "timeout_seconds": 3}))
 
+    def test_a_stopped_manager_ends_the_wait_at_once_and_a_new_mail_alert_wakes_it(self):
+        """0G9 (Drift 2026-12-27): while this instance's manager is not running nothing is received, so the baseline
+        says so and the wait ends at once (exit 0), never waiting silently; a declared AWAY does not end it. A mail
+        attention line that appears later (a reply-required message of ours not received) is a change."""
+        from baton_v12 import mail
+        stopped = works_doc()
+        stopped["mail"] = dict(stopped["mail"], team="ours", waiting_intake=1,
+                               away=dict(states=[mail.AWAY_STOPPED], why="this instance's manager is not running", exits=[]))
+        code, out, elapsed = waited(stopped, timeout=60, for_us=True)
+        self.assertEqual((code, elapsed), (status_wait.CHANGED, 0.0))
+        self.assertEqual(out, "mail: this team is AWAY: this instance's manager is not running; 1 message waiting in its mailbox\n")
+        code, out, _ = waited(stopped, as_json=True)
+        self.assertEqual(json.loads(out)["changes"], [dict(job=None, what="mail", before=None, after=work_views.mail_alerts(stopped["mail"])[0])])
+        declared = works_doc()
+        declared["mail"] = dict(declared["mail"], away=dict(states=[mail.AWAY_DECLARED], why="declared away", exits=[]))
+        self.assertEqual(waited(declared, timeout=5)[:2], (status_wait.TIMEOUT, "no change in 5 s\n"))
+        late = dict(message_id="m-1", team="net-tls", subject="Q", sent_at="2026-12-27T19:54:00.000Z", away="its manager is down")
+        later = works_doc()
+        later["mail"] = dict(later["mail"], unreceived=[late])
+        code, out, _ = waited(works_doc(), later)
+        self.assertEqual((code, out), (status_wait.CHANGED, "mail: " + mail.unreceived_line(late) + "\n"))
+        self.assertEqual(waited(later, later, timeout=5)[:2], (status_wait.TIMEOUT, "no change in 5 s\n"),
+                         "a standing alert is no change")
+
     def test_a_new_job_holding_new_mail_says_both(self):
         """Review r1 5: a new conversation Job with new mail, the instance's count unchanged, says both changes."""
         extra = dict(tui_tests.progress_work("work-n", name="Mail"), display_id="0NN", mail=dict(total=1, new=1, waiting=0))
@@ -359,6 +383,18 @@ class StatusCommand(unittest.TestCase):
         self.assertTrue(stack.answered(10, 10))
         self.assertFalse(stack.answered(10, 9))
         self.assertFalse(stack.answered(10, None))
+
+    def test_status_json_carries_the_watch_facts_of_the_document_it_prints(self):
+        """0EY: `status --json` adds its `watch` member (`status_wait.published`), the words a watcher utility reads
+        without deriving one; the rest of the document is unchanged."""
+        with tempfile.TemporaryDirectory() as root:
+            Path(stack.snapshot_path(root)).write_text(json.dumps(works_doc(new=1)))
+            code, out = self.run_status(root, "--json")
+        printed = json.loads(out)
+        held = printed.pop("watch")
+        self.assertEqual((code, held), (0, status_wait.published(printed)))
+        self.assertEqual({row["name"]: row["status"] for row in held["rows"]}["0RR"], word(printed, "work-r"))
+        self.assertEqual((held["for_us"], {row["name"]: row["mail_new"] for row in held["rows"]}["0AA"]), (1, 1))
 
     def test_an_infinite_timeout_is_refused_by_the_parser(self):
         with tempfile.TemporaryDirectory() as root, self.assertRaises(SystemExit) as raised, \

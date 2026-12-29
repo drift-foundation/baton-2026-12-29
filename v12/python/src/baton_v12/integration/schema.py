@@ -23,7 +23,7 @@ from ..contracts import ContractRefusal
 from ..worker_manager.boundaries import Column
 
 __all__ = ["ENTRY_COLUMNS", "ENTRY_STATES", "LEASE_COLUMNS", "LEASE_STATES",
-           "MIGRATIONS", "OPERATION_COLUMNS", "SCHEMA", "SCHEMA_VERSION",
+           "OPERATION_COLUMNS", "SCHEMA", "SCHEMA_VERSION",
            "STORE_KIND", "TABLES", "TARGET_COLUMNS", "TARGET_STATES",
            "check_authority"]
 
@@ -627,8 +627,6 @@ CREATE INDEX results_by_submission
   ON integration_results (authority_uuid, work_id, source_proposal_id);
 """ + MANAGED_RESULTS
 
-MIGRATIONS = {5: MANAGED_RESULTS}
-
 # THE JOURNAL IS EVIDENCE, SO IT IS ADOPTED LIKE ANY OTHER ROW. The review of
 # 2026-09-06T03:22 made the operation record the durable history the
 # materialized rows are proved against; a record used as evidence is persisted
@@ -699,11 +697,14 @@ RESULT_COLUMNS = {
     "integration_assignment": Column("json", members=("work_ref",
                                                       "participant",
                                                       "generation")),
-    "workspace": Column("json", members=("path", "device", "inode")),
+    # A place is the nominated path, device and inode -- the host check -- and,
+    # from Job 0EF, the portable `name` a result's identity carries; its
+    # reader (`reconciliation._place`) owns that member set.
+    "workspace": Column("json"),
     "profile_name": Column("text"), "profile_version": Column("count"),
     # -- the pinned target snapshot this result was prepared onto -------------
     "target_revision": Column("text"),
-    "target_source": Column("json", members=("path", "device", "inode")),
+    "target_source": Column("json"),
     "target_reference": Column("text"),
     # -- the prepared content --------------------------------------------------
     "state": Column("text", allowed=RESULT_STATES),

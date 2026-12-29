@@ -64,6 +64,7 @@ destination the way an installation does -- `nominated_source` and
 `workspace_storage` are named by the document you supply, and are proved to be
 real and outside the checkout by the accepted validator.
 """
+from baton_v12 import instance_paths
 from tools import command_errors
 import argparse
 import shlex
@@ -134,10 +135,11 @@ def _read(place, limit, what):
     return document
 
 
-def read_configuration(place):
-    """The `deployment.json` this instance is already serving under."""
-    return _read(place, stage_execution.MAX_CONFIG_BYTES,
-                 "an instance's deployment configuration")
+def read_configuration(place, what="an instance's deployment configuration"):
+    """THE ONE reader of an instance's `deployment.json` or `install-inputs.json` (WHAT names it in a refusal): its
+    places joined with the instance directory it lies in (rule B, DB-9, Job 0EI slice 6: `instance_paths.loaded`)."""
+    return instance_paths.loaded(_read(place, stage_execution.MAX_CONFIG_BYTES, what),
+                                 os.path.dirname(os.path.abspath(place)))
 
 
 def read_worker(place):
@@ -365,7 +367,7 @@ def rederive(destination, *, stream):
     if os.path.isfile(inputs):
         document = read_configuration(inputs)
         if "pool_generation" in document and document["pool_generation"] != minted:
-            instance.publish(inputs, dict(document, pool_generation=minted))
+            instance.publish(inputs, instance_paths.at(inputs, dict(document, pool_generation=minted)))
     print("pool      generation %s -> %d: re-derived for this runtime and model catalog; the next start "
           "activates it" % (before, minted), file=stream)
     return minted
@@ -399,7 +401,8 @@ def _would(pool, active):
 
     if active is None:
         return 1
-    if active["digest"] == digest(pool):
+    from baton_v12.job_manager import scheduler
+    if scheduler.same_pool(active, pool):
         return active["generation"]
     return active["generation"] + 1
 
@@ -1537,6 +1540,16 @@ def add_worker_words(role, selector="<instance.json>", template="<template>", **
                                       **dict({"request_id": command_line.fresh_request_id()}, **named))
 
 
+def first_worker_words(selector="<instance.json>", *, verification=True):
+    """0EQ: THE ONE `pool add-worker` of an instance's FIRST worker (`add_worker_words` plus what a first worker must
+    name: the image state, the worker network, the workspace group and the instance's default verification), for every
+    refusal that asks for it (`pool_apply`'s missing default, `catalog register-project` on an empty pool).
+    `verification=False` drops `--verification` for an instance that kept its default after its last worker went
+    (`pool_apply.keeps_default_verification`): a first worker then shares it, and naming another refuses."""
+    return [*add_worker_words("implementation", selector), "--images", "<dir>", "--network", "<network>",
+            "--workspace-group", "<group>", *(["--verification", "git diff --check"] if verification else [])]
+
+
 def named_template(name):
     """07U (owner ruling 2026-12-19): THE ONE check that a worker composition names its job template -- there is no
     default. The exact version `--template` names (`templates.version_named`), or the refusal naming the flag,
@@ -1702,18 +1715,30 @@ def _selector_of(held):
     return place if os.path.isfile(place) else None
 
 
-def swapped(words, flag, old, new):
-    """0CO: the command line `words` with `flag old` (or `flag=old`) replaced by the words `new` -- added before any
-    `--` when `old` is None or not named -- and a fresh `--request-id`."""
+def refreshed(words):
+    """The command line `words` with a fresh `--request-id` (0G8 review r1 C-d: a command whose operands differ from
+    the request it repeats is another request)."""
     from baton_v12 import command_line
-    held, at, found = [], 0, False
+    held, at = [], 0
     while at < len(words):
         word = words[at]
         if word == command_errors.REQUEST_ID and at + 1 < len(words):
             held, at = held + [word, command_line.fresh_request_id()], at + 2
         elif word.startswith(command_errors.REQUEST_ID + "="):
             held, at = held + [command_errors.REQUEST_ID + "=" + command_line.fresh_request_id()], at + 1
-        elif old is not None and not found and word == flag and at + 1 < len(words) and words[at + 1] == old:
+        else:
+            held, at = held + [word], at + 1
+    return held
+
+
+def swapped(words, flag, old, new):
+    """0CO: the command line `words` with `flag old` (or `flag=old`) replaced by the words `new` -- added before any
+    `--` when `old` is None or not named -- and a fresh `--request-id` (`refreshed`)."""
+    words = refreshed(words)
+    held, at, found = [], 0, False
+    while at < len(words):
+        word = words[at]
+        if old is not None and not found and word == flag and at + 1 < len(words) and words[at + 1] == old:
             held, at, found = held + list(new), at + 2, True
         elif old is not None and not found and word == flag + "=" + old:
             held, at, found = held + list(new), at + 1, True
@@ -1728,16 +1753,12 @@ def swapped(words, flag, old, new):
 def _template_of(worker):
     """The job template a worker was composed for: the one whose role
     declaration its manifest's role-instructions digest binds, else None."""
-    from baton_v12.contracts import digest
     from baton_v12.job_manager import research, templates
     if worker.get("role") == bootstrap.PUBLICATION_ROLE:
         return PUBLICATION_TEMPLATE  # 080: its own rule composes it for the recovery template alone
     bound = ((worker.get("deployment") or {}).get("input_manifest") or {}).get("role_instructions_digest")
     for version in [*templates.TEMPLATES, research.TEMPLATE]:
-        held = research.template() if version == research.TEMPLATE else templates.template_of(version)
-        declared = [one for one in held["roles"] if one["kind"] == worker.get("role")]
-        if len(declared) == 1 and digest({"schema": "baton.worker-role-instructions/1", "template": version,
-                                          "role": next_run_bindings._plain(declared[0])}) == bound:
+        if bound is not None and next_run_bindings.role_instructions_digest(version, worker.get("role")) == bound:
             return version
     return None
 
@@ -1782,7 +1803,7 @@ def check(place, *, stream=sys.stdout):
     """W02W: `bootstrap`'s pool-change preflight, alone and read-only."""
     try:
         document = bootstrap.held(bootstrap.without_installer_members(
-            _read(place, stage_execution.MAX_CONFIG_BYTES, "the install-inputs document")))
+            read_configuration(place, "the install-inputs document")))
         bootstrap.credential_preflight(document)
         faults = bootstrap.pool_change_faults(document) + catalog_faults(document)
     except bootstrap.BootstrapRefusal as refusal:
@@ -1917,7 +1938,8 @@ def command_line():
     # bootstrap repeat (tools/pool_apply.py); the former deployment.json-only admit is `compose-worker --admit`.
     adding = verbs.add_parser(
         VERB, help="compose one worker with this release's defaults (or take --worker DOC), add it to the "
-                   "instance's install-inputs.json and apply it with the bootstrap repeat; a stopped instance only",
+                   "instance's install-inputs.json and apply it with the bootstrap repeat; while the manager serves, it "
+                   "performs the change and activates the next pool generation, no stop needed",
         usage="%(prog)s W --instance I --request-id ID [--role implementation|review --account ACCOUNT] "
               "[--images DIR] [--network N] [--workspace-group G] [--verification CMD] [--worker DOC] ...")
     adding.add_argument("worker_id", metavar="W", help="the new worker's id, e.g. claude-acme-impl")
@@ -1961,7 +1983,8 @@ def command_line():
     resources_arguments(adding, "the worker's ")
     removing = verbs.add_parser(
         "remove-worker", help="drop one worker from the instance's install-inputs.json and apply it with the "
-                              "bootstrap repeat; refused while a live Run pins it; a stopped instance only",
+                              "bootstrap repeat; refused while a live Run pins it; while the manager serves, it "
+                              "performs the change, no stop needed",
         usage="%(prog)s W --instance I --request-id ID")
     removing.add_argument("worker_id", metavar="W")
     removing.add_argument("--instance", required=True, metavar="I", help="the instance's instance.json")
@@ -2183,7 +2206,7 @@ def main(argv=None, *, stream=None, runner=None):
         if removed:
             raise removed_choice(verb, words, removed)
         if taken.verb == "policy-identity":
-            print(worker_image_upgrade.file_identity(read_configuration(taken.deployment)), file=stream)
+            print(worker_image_upgrade.stored_identity(taken.deployment, read_configuration(taken.deployment)), file=stream)
             return 0
         if taken.verb == "refresh":
             return refresh(taken.instance, stream=stream)
@@ -2205,7 +2228,7 @@ def main(argv=None, *, stream=None, runner=None):
             else:
                 perform = lambda said: pool_apply.remove_worker(taken.instance, taken.worker_id, stream=said,
                                                                 runner=runner)
-            return pool_apply.requested(taken.instance, taken.request_id, selection, perform, stream)
+            return pool_apply.requested(taken.instance, taken.request_id, selection, perform, stream, args=taken)
         if taken.verb == "set-temp-space":
             from tools import pool_apply
             from baton_v12.worker_manager import temp_space
@@ -2325,14 +2348,26 @@ def main(argv=None, *, stream=None, runner=None):
             command, fill = template(["pool", *retry])
             exits.attach(refusal, [*exits.exits_of(refusal), exits.exit(
                 "then", command, "then the same command naming " + " ".join(swap[2]), fill)])
+        typed = sys.argv[1:] if argv is None else list(argv)
+        if getattr(refusal, "again", False):
+            # 0G8: a pool change the serving manager has not answered yet: this same command, as typed, reads it.
+            from baton_v12 import exits
+            command, fill = template(["pool", *typed])
+            exits.attach(refusal, [exits.exit("again", command, "this same command, which reads the answer", fill),
+                                   *exits.exits_of(refusal)])
+        if getattr(refusal, "fresh", False):
+            # 0G8: a request id already naming another pool change: this command under a fresh one.
+            from baton_v12 import exits
+            command, fill = template(["pool", *refreshed(typed)])
+            exits.attach(refusal, [exits.exit("fresh", command, "this command under a fresh request id", fill),
+                                   *exits.exits_of(refusal)])
         missing = getattr(refusal, "missing", None)
         if missing and not getattr(refusal, "exits", None):
             # 06D: this same command, in the owner's own spelling, naming what it lacks.
             adding = taken.verb == VERB
             flag = {"provider": ("--account", "<account>") if adding else ("--provider", "<provider>"),
                     "template": ("--template", "<template>")}
-            command, fill = template(["pool", *(sys.argv[1:] if argv is None else argv)],
-                                     [word for one in missing for word in flag[one]])
+            command, fill = template(["pool", *refreshed(typed)], [word for one in missing for word in flag[one]])
             refusal.exits = [{"label": "complete", "command": command, "fill": fill,
                               "text": "the same command naming " + " and ".join(flag[one][0] for one in missing)}]
         command_errors.diagnostic("refused: " + str(refusal), file=stream)

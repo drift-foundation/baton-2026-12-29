@@ -780,10 +780,6 @@ class PublicationExecutionCase(checkpoint1.PublicationCase):
         own stores, which is what the ordinary projection reads."""
         return self.composed()[0]
 
-    def original_identity(self):
-        found = os.stat(self.roots["workspace"], follow_symlinks=False)
-        return f"{found.st_dev}:{found.st_ino}"
-
     def original_bytes(self):
         """The ORIGINAL, measured now: the declared output directory."""
         return workspaces.directory_manifest(os.path.join(
@@ -819,6 +815,105 @@ class TheApprovalNowReachesARealAdmission(PublicationExecutionCase):
         self.assertEqual(answer["work"], {"work_id": WORK_A,
                                           "disposition": "reused",
                                           "status": "open"})
+
+    def moved(self):
+        """The base case's whole-instance move, and the producer's own
+        session reopened over the reopened Authority."""
+        super().moved()
+        self.producer_session = self.authority.session(PRODUCER)
+
+    def test_a_moved_instance_admits_the_same_decision(self):
+        """Rule B (DB-9, Job 0F2): approve, move the whole instance to new
+        inodes, and the SAME decision is admitted; nothing stored names the
+        root's device or inode."""
+        self.approved()
+        self.assertNotIn("root_identity", self.inspected()["output"])
+        self.moved()
+        self.logically_admitted()
+
+    def test_a_moved_instance_with_changed_content_is_refused(self):
+        self.approved()
+        self.moved()
+        with open(os.path.join(self.roots["workspace"],
+                               role_contract.CANDIDATE_OUTPUT,
+                               "change.patch"), "ab") as handle:
+            handle.write(b"changed\n")
+        caught = self.refusal(self.admit)
+        self.assertEqual((caught.category, caught.code), ("integrity", "digest"))
+        self.assertIn("output_tree_digest", caught.message)
+        self.assertIsNone(publication_recovery.admission_of(self.jobs, "D1"))
+
+    def logically_admitted(self):
+        """ONE ACCEPTANCE RULE FOR THE CHAIN (Job 0F2): admit, and require the
+        recovery input, the permit the Authority is newly issued and the
+        admission record to agree on one logical digest, none naming a
+        device or inode and the input naming the selection's logical digest."""
+        from unittest import mock
+        from baton_v12.job_manager import recovery_admission
+
+        logical = self.inspected()["selection_digest"]
+        with mock.patch.object(recovery_admission, "admit",
+                               wraps=recovery_admission.admit) as permit:
+            answer = self.admit()
+        self.assertEqual(answer["state"], "admitted")
+        declaration = answer["input_declaration"]
+        for document in (answer["output"], declaration):
+            self.assertNotIn("root_identity", document)
+        self.assertEqual(declaration["selection_digest"], logical)
+        self.assertEqual(answer["recovery_input_digest"],
+                         publication_recovery.recovery_input_digest(declaration))
+        self.assertEqual(
+            permit.call_args.kwargs["continuation"]["retained_input"],
+            answer["recovery_input_digest"])
+        return answer
+
+    def test_an_earlier_builds_decision_is_admitted_after_a_move(self):
+        """The one legacy reader: a decision whose digest covered the root's
+        `device:inode` is re-spelled with the value the earlier build
+        recorded, never one measured, so it is carried out after a move."""
+        shape, _compose = self.earlier_build()
+        with shape:
+            self.approved()
+        self.moved()
+        self.logically_admitted()
+
+    def test_an_earlier_builds_decision_with_another_recorded_root_is_refused(self):
+        """The near miss: the earlier record names another object than the
+        one that decision digested, so its digest is not recomputed."""
+        shape, _compose = self.earlier_build(workspace="7:3")
+        with shape:
+            self.approved()
+        caught = self.refusal(self.admit)
+        self.assertEqual((caught.category, caught.code), ("integrity", "digest"))
+        self.assertIn("selection_digest", caught.message)
+        self.assertIsNone(publication_recovery.admission_of(self.jobs, "D1"))
+
+    def test_an_earlier_builds_reservation_resumes_in_its_own_spelling(self):
+        """An admission an earlier build reserved (cut A) and never finished
+        resumes after a move: the verbatim reservation is compared by its
+        logical operands, and nothing is measured."""
+        from unittest import mock
+        from baton_v12.job_manager import recovery_admission
+
+        shape, compose = self.earlier_build()
+        with shape, compose, mock.patch.object(
+                recovery_admission, "admit",
+                side_effect=RuntimeError("the earlier build stopped")):
+            self.approved()
+            with self.assertRaises(RuntimeError):
+                self.admit()
+        reserved = publication_recovery.intent_of(self.jobs, "D1")
+        self.assertIn("root_identity", reserved["input_declaration"])
+        self.moved()
+        answer = self.logically_admitted()
+        # THE RESERVATION STAYS VERBATIM and is replayed by its logical form.
+        self.assertEqual(publication_recovery.intent_of(self.jobs, "D1"),
+                         reserved)
+        self.assertNotEqual(answer["recovery_input_digest"],
+                            reserved["recovery_input_digest"])
+        self.assertEqual(answer["recovery_input_digest"],
+                         publication_recovery._logical_reservation(
+                             self.jobs, reserved)["recovery_input_digest"])
 
     def test_the_submitted_document_is_one_publication_and_one_review(self):
         self.approve_and_admit()
@@ -1247,8 +1342,10 @@ class TheApprovedOriginalIsStagedReadOnly(PublicationExecutionCase):
             held["input_digest"],
             publication_recovery.admission_of(self.jobs, "D1")["input_digest"])
         self.assertTrue(held["cessation"]["ceased"])
-        self.assertEqual(held["original"]["root_identity"],
-                         self.original_identity())
+        # Rule B (DB-9, Job 0F2): the original is its attempt and content.
+        self.assertEqual(held["original"]["tree_digest"],
+                         self.original_digest())
+        self.assertNotIn("root_identity", held["original"])
 
     def test_the_provenance_is_separate_bounded_and_outside_the_proposal(self):
         self.ready()
@@ -1333,20 +1430,23 @@ class TheApprovedOriginalIsStagedReadOnly(PublicationExecutionCase):
         self.assertIsNone(publication_execution.staging_of(
             self.jobs, self.recovery_job_id))
 
-    def test_a_substituted_original_root_refuses_as_a_substitution(self):
-        """THE OBJECT IDENTITY IS WHAT DECIDES, not the path. The workspace is
-        moved aside and an identical tree is put at the same name, so every
-        byte matches and the `device:inode` the preparation recorded does
-        not."""
+    def test_identical_bytes_at_new_inodes_are_the_same_original(self):
+        """THE CONTENT IS WHAT DECIDES, not the object (rule B, DB-9; Job
+        0F2). The workspace is moved aside and an identical tree is put at the
+        same name: every byte matches and the `device:inode` does not, and
+        the staging publishes the approved original. Changed bytes still
+        refuse (`test_a_tampered_original_refuses_before_anything_is_staged`)."""
         import shutil
 
         self.ready()
         place = self.roots["workspace"]
+        before = self.original_identity()
         shutil.move(place, place + ".aside")
         shutil.copytree(place + ".aside", place)
-        caught = self.refusal(self.staged)
-        self.assertEqual(caught.code, "identity-mismatch")
-        self.assertIn("replaced object", caught.message)
+        self.assertNotEqual(self.original_identity(), before)
+        held = self.staged()
+        self.assertEqual(held["original"]["tree_digest"],
+                         self.original_digest())
 
     def test_a_tampered_original_refuses_before_anything_is_staged(self):
         self.ready()
@@ -3677,11 +3777,8 @@ class ARecoveryThatDoesNotPublishIsFencedSettledAndReported(
         """The publication attempt's own outstanding workspace token."""
         from baton_v12.worker_manager import tokens
 
-        place = os.path.join(self.storage, self.publication_attempt,
-                             "workspace")
-        found = os.stat(place)
-        domain = tokens.domain_of("workspace",
-                                  f"{found.st_dev}:{found.st_ino}")
+        # Rule B (DB-9): the domain is the attempt's own name.
+        domain = tokens.domain_of("workspace", self.publication_attempt)
         held = tokens.outstanding(self.control, domain)
         self.assertEqual(len(held), 1)
         return domain, held[0]["generation"]
@@ -4506,10 +4603,9 @@ class OneInstalledPublisherServesRecoveriesOnTwoWorks(_InstalledFixture):
     # -- the serving manager ---------------------------------------------------
 
     def configuration(self):
-        import pathlib
-
-        return json.loads(pathlib.Path(
-            self.places["configuration"]).read_text())
+        # Rule B (Job 0EI slice 6): read as the manager reads it, its places joined with the instance's `D`.
+        from baton_v12 import instance_paths
+        return instance_paths.load(self.places["configuration"])
 
     def serving(self):
         """`stage_execution.operations_from` over the instance's CURRENT
@@ -5866,9 +5962,11 @@ class APooledProducersFailedOutputIsReadThroughItsLine(_ComposedProducerCase):
         # there is the one this attempt's preparation completed over.
         prepared = owner.preparation_completed(self.control, self.attempt)
         self.assertEqual(prepared["workspace_layout"], "line")
-        self.assertEqual(held["identity"], prepared["workspace"])
-        self.assertEqual(held["identity"],
-                         f"{line['line_device']}:{line['line_inode']}")
+        # Rule B (DB-9, Job 0EI slice 5): the identity is the line home measured on the
+        # spot; the line row records no device or inode.
+        self.assertIsNone(line["line_device"])
+        found = os.stat(line["line_path"])
+        self.assertEqual(held["identity"], f"{found.st_dev}:{found.st_ino}")
         self.assertEqual(held["root"], os.path.join(
             line["line_path"], role_contract.CANDIDATE_OUTPUT))
         # THE DECLARED OUTPUT DIRECTORY AND NOTHING BESIDE IT: three files, no
@@ -5965,18 +6063,20 @@ class APooledProducersFailedOutputIsReadThroughItsLine(_ComposedProducerCase):
         os.unlink(proposal)
         os.rename(aside, proposal)
         self.read()
-        # THE LINE HOME ITSELF REPLACED: same path, another object.
+        # THE LINE HOME ITSELF REPLACED: same path, another object. Rule B (DB-9, Job
+        # 0EI slice 5): the line is found by its id and its position, never by a
+        # recorded device or inode, so what is judged is CONTENT -- the read reports
+        # the replacement's own (empty) measurement, not the original's.
+        original = self.read()["manifest"]
         moved = home + ".moved"
         os.rename(home, moved)
         os.mkdir(home)
         os.mkdir(proposal)
-        caught = self.refused()
-        self.assertEqual((caught.category, caught.code),
-                         ("runtime-observation", "identity-mismatch"))
+        self.assertNotEqual(self.read()["manifest"]["tree_digest"], original["tree_digest"])
         os.rmdir(proposal)
         os.rmdir(home)
         os.rename(moved, home)
-        self.read()
+        self.assertEqual(self.read()["manifest"], original)
         # AN ATTEMPT NOBODY GRANTED A LINE WRITER has no line to be read from.
         with self.assertRaises(ContractRefusal):
             self.host().output_of("attempt-" + "0" * 64,
@@ -7871,8 +7971,10 @@ class TheConnectedRecoveryFromARealPooledProducer(
 
     def test_a_replaced_or_wrong_base_source_holds_the_inspection(self):
         """OWNER SELECTION M385913, THE NEGATIVES, with the real Git
-        consumer. The base is read from the line's recorded source only while
-        that object is the recorded one; there is no fallback."""
+        consumer. The base is read from the line's recorded source only; there
+        is no fallback. Rule B (DB-9, Job 0EI slice 5): the source is named by
+        its place, and its base by its full Git object name, so a copy holding
+        the same commit (what a whole-instance move is) is the same source."""
         job_id = self.failed_at_publication()
         self.assertTrue(self.inspected(job_id)["eligible"])
         aside = self.source + ".aside"
@@ -7882,15 +7984,12 @@ class TheConnectedRecoveryFromARealPooledProducer(
         self.assertFalse(held["eligible"])
         self.assertIn("declared base cannot be read",
                       " ".join(one["message"] for one in held["holds"]))
-        # REPLACED: another repository at the recorded path, even one that
-        # holds the same commit.
+        # COPIED TO NEW INODES at the recorded path, holding the same commit:
+        # the base is read by its content.
         import shutil
 
         shutil.copytree(aside, self.source, symlinks=True)
-        held = self.inspected(job_id)
-        self.assertFalse(held["eligible"])
-        self.assertIn("the entry there now is",
-                      " ".join(one["message"] for one in held["holds"]))
+        self.assertTrue(self.inspected(job_id)["eligible"])
         shutil.rmtree(self.source)
         # A LINK TO THE REAL ONE.
         os.symlink(aside, self.source)

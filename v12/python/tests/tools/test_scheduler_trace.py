@@ -577,19 +577,20 @@ class TheEligibilityAndAliasBoundaries(TraceCase):
         is asserted against what the owner actually said.
 
         09H: any worker serves any stage (084L5), so there is no review lane of
-        its own: a free reviewer of the same profile would take the third
-        implementation. The two reviewers therefore run a distinct profile,
-        the one `job-d/review` names, so the implementation miss comes FIRST
-        and the review after it still reserves.
+        its own: a free reviewer would take the third implementation. 0EH (rule
+        B, DB-9): a profile is provenance, never matched, so the lanes are the
+        owner's explicit pins by worker id -- each implementation stage to the
+        two implementation workers, `job-d/review` to the two reviewers -- and
+        the implementation miss comes FIRST and the review after it still
+        reserves.
         """
-        reviewing = dict(profile_name="review-profile", profile_digest="sha256:" + "e" * 64)
-        workers = [dict(one, **reviewing) if one["worker_id"].startswith("review-") else one
-                   for one in scenario_workers()]
+        from tests.tools.test_binding_sets import pin   # the one rule-B owner pin of a `reference` stage
+        workers = scenario_workers()
         jobs = scenario_jobs()
         for one in jobs:
-            if one["job_id"] == "job-d":
-                one["stages"] = [dict(each, **reviewing) if each["kind"] == "review" else each
-                                 for each in one["stages"]]
+            one["stages"] = [dict(each, **pin("impl-one", "impl-two")) if each["kind"] == "implementation"
+                             else dict(each, **pin("review-one", "review-two")) if one["job_id"] == "job-d" else each
+                             for each in one["stages"]]
         trace = self.driven(["job-c/implementation", "job-d/implementation",
                              "job-a/implementation", "job-d/review"], ticks=1,
                             workers=workers, jobs=jobs)

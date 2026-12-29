@@ -378,6 +378,61 @@ class ManagedAllocation(unittest.TestCase):
         with self.assertRaisesRegex(nr.Refusal, 'evidence drift'): self.broker.recover('first', self.fixture.task('second'))
         self.assertEqual(len(list((self.install / 'state').glob('account-*'))), 2)
 
+    def continuation_intent(self, legacy=False, retained=None):
+        """A recorded continuation whose successor never prepared. RETAINED: a file the
+        interrupted preparation left, written before the evidence is recorded. LEGACY: the
+        fixture rewrites the record as an earlier build wrote it, [dev, ino, mode, sha] per node."""
+        self.partial_recovery()
+        if retained is not None:
+            retained.write_text('left by the interrupted preparation')
+            os.chmod(retained, 0o600)
+        with patch.object(self.broker, '_prepare', side_effect=OSError('after intent')):
+            with self.assertRaises(OSError): self.broker.recover('first', self.fixture.task('second'))
+        transition = self.install / 'state/second.continuation.json'
+        recorded = nr.document(transition)
+        if legacy:
+            recorded = dict(recorded, evidence=dict(recorded['evidence'], files={key: None if value is None else [1, 2, *value] for key, value in recorded['evidence']['files'].items()}))
+            transition.write_text(json.dumps(recorded))
+        return transition, recorded
+
+    def test_0EI_moved_partial_continuation_retries_without_evidence_drift(self):
+        from tests.manager.test_stopped_settlement import moved_instance
+        transition, recorded = self.continuation_intent(retained=self.storage / 'second/packet/retained')
+        self.assertTrue(all(len(value) == 2 for value in recorded['evidence']['files'].values() if value is not None))
+        moved_instance(self, str(self.storage / 'second'))
+        receipt = managed.Broker(self.install, host=self.host).recover('first', self.fixture.task('second'))
+        self.assertEqual(receipt['run_id'], recorded['target'])
+        self.assertEqual(nr.document(transition), recorded)
+
+    def test_0EI_an_earlier_builds_dev_ino_evidence_compares_by_mode_and_sha(self):
+        transition, legacy = self.continuation_intent(legacy=True, retained=self.storage / 'second/packet/retained')
+        self.assertEqual(len(legacy['evidence']['files']['operational/packet/retained']), 4)
+        receipt = managed.Broker(self.install, host=self.host).recover('first', self.fixture.task('second'))
+        self.assertEqual(receipt['run_id'], legacy['target'])
+        self.assertEqual(json.loads(transition.read_text()), legacy)
+
+    def changed_existing_file_refuses(self, legacy, change):
+        item = self.storage / 'second/packet/retained'
+        _, recorded = self.continuation_intent(legacy=legacy, retained=item)
+        self.assertIsNotNone(recorded['evidence']['files']['operational/packet/retained'][-1])
+        if change == 'content':
+            item.write_text('changed after cessation receipt')
+        else:
+            os.chmod(item, 0o400)
+        with self.assertRaisesRegex(nr.Refusal, 'evidence drift'): self.broker.recover('first', self.fixture.task('second'))
+
+    def test_0EI_an_existing_files_changed_content_refuses(self):
+        self.changed_existing_file_refuses(False, 'content')
+
+    def test_0EI_an_existing_files_changed_mode_refuses(self):
+        self.changed_existing_file_refuses(False, 'mode')
+
+    def test_0EI_an_earlier_builds_record_refuses_an_existing_files_changed_content(self):
+        self.changed_existing_file_refuses(True, 'content')
+
+    def test_0EI_an_earlier_builds_record_refuses_an_existing_files_changed_mode(self):
+        self.changed_existing_file_refuses(True, 'mode')
+
     def test_reservation_unknown_effects_are_not_resumed(self):
         self.consumed()
         original = managed.publish

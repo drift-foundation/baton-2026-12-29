@@ -2,6 +2,7 @@
 from ..contracts import ContractRefusal
 from ..provider_policy import assignment as _assignment
 from . import attempts, review_cycles, intake, manager_signature
+from .store import _schema_stamp
 
 
 def refuse(message):
@@ -179,7 +180,6 @@ def _reviewing(selection):
 
 
 def prepare(store, *, selection, profile, retention_policy_digest, recovery=None):
-    _upgrade_verdicts(store)
     kind = 'review-line.owner-start'
     operation = kind + ':' + selection['operation_id']
     signature = manager_signature(kind, selection)
@@ -310,39 +310,6 @@ def prepare(store, *, selection, profile, retention_policy_digest, recovery=None
     return store.transact(operation, kind, signature, act)
 
 
-def _upgrade_verdicts(store):
-    """Exact 19 -> 20 upgrade under the caller's exclusive instance guard.
-
-    Only the obsolete per-checkpoint UNIQUE constraint changes. Old readers
-    remain supported; this is not a general migration or a rewritten verdict.
-    Transactional DDL and the version recheck make interruption/replay atomic.
-    """
-    from .schema import SCHEMA
-    connection = store._connection
-    if connection.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != '19':
-        return
-    connection.execute('PRAGMA foreign_keys=OFF')
-    try:
-        connection.execute('BEGIN IMMEDIATE')
-        if connection.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == '19':
-            definition = SCHEMA[SCHEMA.index('CREATE TABLE checkpoint_verdicts ('):]
-            definition = definition[:definition.index(') STRICT;') + len(') STRICT;')]
-            connection.execute(definition.replace('CREATE TABLE checkpoint_verdicts (', 'CREATE TABLE checkpoint_verdicts_v20 (', 1))
-            connection.execute('INSERT INTO checkpoint_verdicts_v20 SELECT * FROM checkpoint_verdicts ORDER BY rowid')
-            connection.execute('DROP TABLE checkpoint_verdicts')
-            connection.execute('ALTER TABLE checkpoint_verdicts_v20 RENAME TO checkpoint_verdicts')
-            if connection.execute('PRAGMA foreign_key_check').fetchone() is not None:
-                refuse('verdict cardinality upgrade found inconsistent custody references')
-            connection.execute("UPDATE meta SET value='20' WHERE key='schema_version'")
-        connection.execute('COMMIT')
-    except BaseException:
-        if connection.in_transaction:
-            connection.execute('ROLLBACK')
-        raise
-    finally:
-        connection.execute('PRAGMA foreign_keys=ON')
-
-
 def discharge_review_gate(store, authority, selection, route, retention_policy_digest, port_for):
     """Finish a negative review's stopped-runtime handoff, not its verdict.
 
@@ -441,4 +408,4 @@ def withdrawal_inventory(store, *, selection, attempt_ids):
                 adoption_digest=digest(retained) if adoption is not None else None, adopted_checkpoint=adopted_checkpoint,
                 adoption_base_checkpoint=retained['checkpoint_id'] if adoption is not None else None,
                 preparation=prepared, runtimes=runtimes,
-                schema_version=store._connection.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0])
+                schema_version=_schema_stamp(store._connection))

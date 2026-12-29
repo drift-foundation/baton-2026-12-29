@@ -29,8 +29,9 @@ already has one is refused, as is a candidate that is not the Job's accepted,
 retained and importable candidate, or a commit whose tree is not that candidate's.
 
 0A8 (Drift 00K, 2026-12-24): a successful record-integration then closes the Job
-satisfying on that recorded integration and archives it -- the one `job finish J`
-closure, in the same command. stdout stays the receipt alone (byte-identical on
+satisfying on that recorded integration -- the one `job finish J` closure, in the
+same command. 0G0 (owner ruling 2026-12-27): it never archives; the closed Job
+stays visible until the owner's separate `job archive J`. stdout stays the receipt alone (byte-identical on
 replay); the closure is said on stderr, and a replay answers the closed Job.
 When the closure cannot be composed (a Run still not terminal, or any refusal)
 the integration stays recorded and stderr names `job finish J` as the exact
@@ -115,15 +116,24 @@ def main(argv, *, clock=None, stream=None, job=None):
                                              operations=_ReadOnly(control), control=control)
     print(json.dumps(answer, sort_keys=True), file=stream or sys.stdout)
     if args.command == "record-integration":
-        # 0A8 (Drift 00K): the recorded integration closes the Job and archives it -- THE `job finish` closure, once the
+        # 0A8 (Drift 00K): the recorded integration closes the Job (0G0: never archives it) -- THE `job finish` closure, once the
         # stores above are closed. The receipt above stays the byte-identical replay; the closure is said on stderr, and
         # when it cannot be composed the record stands and `job finish J` is the next step.
         from tools import job_finish
         done = job_finish.after_integration(args.instance, args.job, answer.get("operation_id"), clock, job=job)
         if "reason" in done:
-            command_errors.diagnostic("recorded; Job " + str(done["job"] or "<J>") + (" is closed but not archived: " if done["closed"]
+            command_errors.diagnostic("recorded; Job " + str(done["job"] or "<J>") + (" is closed, but " if done["closed"]
                                       else " is not closed yet: ") + done["reason"], file=sys.stderr)
         else:
-            command_errors.diagnostic(job_finish._human(done), file=sys.stderr)
+            command_errors.diagnostic(job_finish._human({key: value for key, value in done.items() if not key.startswith("trailers")}),
+                                      file=sys.stderr)
+        # 0F4: the Run's trailer block and its note, one stderr line each (an installed diagnostic is one line) -- from the
+        # finish when it composed them, else (a blocked closure, a replay) from this receipt.
+        if not any(key.startswith("trailers") for key in done):
+            done = dict(done, commit=done.get("commit") or (answer.get("target") or {}).get("revision") or (answer.get("target") or {}).get("commit"),
+                        **job_finish.receipt_trailers(selector, done["job"] or job or args.job, args.job, answer, clock))
+        for one in job_finish._attribution_text(done).splitlines():
+            if one:
+                command_errors.diagnostic(one, file=sys.stderr)
         command_errors.print_exits(attach(command_errors.CommandRefusal(""), done["exits"]))
     return 0

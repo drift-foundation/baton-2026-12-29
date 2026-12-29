@@ -130,6 +130,9 @@ __all__ = ["RECOVERY_SELECTION", "RECOVERY_DECISION", "RECOVERY_TEMPLATE",
            "HOST_OUTPUT", "SOURCE_CORRESPONDENCE", "ADMISSION_OWNERS",
            "SOURCE_REFUSALS",
            "READ_SCHEMA", "SELECTION_MEMBERS", "selection_digest",
+           "LEGACY_ROOT_IDENTITY", "legacy_spelling",
+           "DECISION_BINDING_KIND", "DECISION_BINDING_MEMBERS",
+           "decision_binding_of",
            "PRODUCER_RESULT", "PRODUCER_VERIFICATION", "producer_entries",
            "COMPLETION_ENVELOPE",
            "inspect", "expected_facts",
@@ -889,8 +892,10 @@ def _shape(output, *, declaration, holds):
               f"and the selected declaration allows "
               f"{constraints['max_entries']}; the entry ceiling, the media "
               f"types and the link policy are unchanged by this recovery")
-    return {"root_identity": output["identity"],
-            "tree_digest": manifest["tree_digest"],
+    # Rule B (DB-9, Job 0F2): the original is named by its attempt (the
+    # selector) and its content digest; the root's device and inode are the
+    # host owner's same-read fact and are never bound, digested or stored.
+    return {"tree_digest": manifest["tree_digest"],
             "entry_count": manifest["entry_count"],
             "total_bytes": manifest["total_bytes"],
             "paths": sorted(paths),
@@ -1247,6 +1252,68 @@ def selection_digest(selection):
     return digest({one: selection[one] for one in SELECTION_MEMBERS})
 
 
+# THE ONE LEGACY READER (Job 0F2; DB-9 rule B, item 7). Builds before 12.14.14
+# put the original output root's `device:inode` into the selection's
+# `output` as `root_identity`, so a decision, a reservation and its recovery
+# input taken then digested or signed that physical fact. Those records are
+# kept verbatim; this is the one place that knows how they were spelled.
+LEGACY_ROOT_IDENTITY = "root_identity"
+# The logical reference recorded once beside such a decision (`_decision_binds`).
+DECISION_BINDING_KIND = "publication.decision-binding"
+DECISION_BINDING_MEMBERS = ("decision_id", "recorded_digest",
+                            "selection_digest")
+
+
+def legacy_spelling(output, root_identity):
+    """An `output` (or recovery input) document as an earlier build spelled
+    it: the same logical members plus the root's `device:inode`."""
+    return {**output, LEGACY_ROOT_IDENTITY: root_identity}
+
+
+def _decision_binds(jobs, control, decision_id, bound, selection):
+    """Whether decision DECISION_ID's `selection_digest` BOUND binds THIS
+    selection.
+
+    THE CURRENT SPELLING FIRST, and it carries no physical fact, so a decision
+    taken by this build survives a move or a copy of the instance.
+
+    A DECISION AN EARLIER BUILD RECORDED digested the root's `device:inode`
+    beside the content, and is kept verbatim. Its LOGICAL reference is
+    recorded beside it ONCE (DB-9 item 7): the first act that reads it -- the
+    owner's own `publication-decide` repeated, or an admission -- recomputes
+    the earlier spelling with the value that build recorded in the attempt's
+    completed preparation (`workspaces.earlier_preparation`; nothing is
+    measured), and on agreement journals `{recorded_digest, selection_digest}`
+    under the decision's id. Every later use compares that logical digest and
+    nothing physical.
+    """
+    current = selection["selection_digest"]
+    if bound == current:
+        return True
+    taken = decision_of(jobs, decision_id)
+    if taken is None or taken["expected"]["selection_digest"] != bound:
+        return False
+    beside = decision_binding_of(jobs, decision_id)
+    if beside is None:
+        from ..worker_manager.workspaces import earlier_preparation
+
+        earlier = earlier_preparation(control, taken["attempt_id"])
+        root = None if earlier is None else earlier.get("workspace")
+        if type(root) is not str or bound != selection_digest(
+                dict(selection, output=legacy_spelling(selection["output"],
+                                                       root))):
+            return False
+        logical = {"decision_id": decision_id, "recorded_digest": bound,
+                   "selection_digest": current}
+        beside = jobs.transact(
+            _operation_id(DECISION_BINDING_KIND, decision_id),
+            DECISION_BINDING_KIND,
+            job_signature(DECISION_BINDING_KIND, logical),
+            lambda _connection: dict(logical))
+    return beside["recorded_digest"] == bound \
+        and beside["selection_digest"] == current
+
+
 def _admitted_task(jobs, job_id, *, holds):
     """The Job owner's own task document, READ-ONLY, parsed once.
 
@@ -1594,6 +1661,14 @@ def decision_of(store, decision_id):
                       named="decision_id", value=decision_id)
 
 
+def decision_binding_of(store, decision_id):
+    """The logical reference recorded beside an earlier build's decision."""
+    return _committed(store, DECISION_BINDING_KIND,
+                      _operation_id(DECISION_BINDING_KIND, decision_id),
+                      DECISION_BINDING_MEMBERS, named="decision_id",
+                      value=decision_id)
+
+
 def decisions_of(store):
     return _records_of(store, DECISION_KIND, DECISION_MEMBERS)
 
@@ -1806,10 +1881,11 @@ def publication_stage_id(decision_id):
 # IT CARRIES NO PATH, NO LOCATOR AND NO BYTES. A locator would make an
 # operator-supplied directory an operand of the trust root, which is the one
 # thing REC-9 refuses outright; the only door to the original is the host
-# owner's own `output_of`, resolved from the attempt.
+# owner's own `output_of`, resolved from the attempt. Nor a device or inode
+# (rule B, DB-9; Job 0F2): the original is its attempt and its tree digest.
 RECOVERY_INPUT_SCHEMA = "baton.v12.output-publication-input/1"
 RECOVERY_INPUT_MEMBERS = ("schema", "decision_id", "attempt_id", "job_id",
-                          "stage_id", "episode", "root_identity",
+                          "stage_id", "episode",
                           "tree_digest", "total_bytes", "entry_count",
                           "candidate", "producer", "selection_digest",
                           "declaration", "provenance", "delivery")
@@ -1830,7 +1906,6 @@ def recovery_input(decision, selection):
             "attempt_id": decision["attempt_id"],
             "job_id": decision["job_id"], "stage_id": decision["stage_id"],
             "episode": decision["episode"],
-            "root_identity": selection["output"]["root_identity"],
             "tree_digest": expected["output_tree_digest"],
             "total_bytes": expected["output_total_bytes"],
             "entry_count": selection["output"]["entry_count"],
@@ -1850,7 +1925,11 @@ def recovery_input(decision, selection):
                              "attempt_id": selection["producer"]["model_attribution"]["attempt_id"],
                              "binding_digest": digest(selection["producer"]["model_attribution"])}}
                             if "model_attribution" in selection["producer"] else {})},
-            "selection_digest": expected["selection_digest"],
+            # THE LOGICAL DIGEST (Job 0F2): the selection's own, which the
+            # admission proved the decision binds (`_decision_binds`); for a
+            # decision an earlier build recorded it differs from the digest
+            # kept verbatim on that decision.
+            "selection_digest": selection["selection_digest"],
             "declaration": decision["declaration_digest"],
             "provenance": dict(decision["provenance"]),
             # HOW IT IS DELIVERED, in the document the Job is admitted on, so
@@ -1865,7 +1944,10 @@ def recovery_input_digest(document):
         _refuse(f"a recovery input declaration carries "
                 f"{', '.join(RECOVERY_INPUT_MEMBERS)}; this one has no "
                 f"{', '.join(missing)}", category="integrity", code="schema")
-    return digest({one: document[one] for one in RECOVERY_INPUT_MEMBERS})
+    # An earlier build's spelling (`legacy_spelling`) digests its member too.
+    members = RECOVERY_INPUT_MEMBERS + tuple(
+        one for one in (LEGACY_ROOT_IDENTITY,) if one in document)
+    return digest({one: document[one] for one in members})
 
 
 # -- 9. the owner decision ---------------------------------------------------
@@ -1946,7 +2028,9 @@ def decide(jobs, control, *, job_id, stage_id, episode, decision_id,
                 category=first["category"], code=first["code"])
     wanted = expected_facts(selection)
     for member in EXPECTED_MEMBERS:
-        if taken[member] != wanted[member]:
+        if taken[member] != wanted[member] and not (
+                member == "selection_digest" and _decision_binds(
+                    jobs, control, decision_id, taken[member], selection)):
             _refuse(f"this decision expects {member} "
                     f"{name_value(json.dumps(taken[member]))} and the "
                     f"inspection of Job {name_value(job_id)} now reports "
@@ -1966,6 +2050,18 @@ def decide(jobs, control, *, job_id, stage_id, episode, decision_id,
                                      "a publication recovery decision about "
                                      "it", now=decided_at)
 
+    # AN EARLIER BUILD'S DECISION REPLAYS BY ITS LOGICAL OPERANDS (Job 0F2,
+    # DB-9 item 7): a request naming the logical digest the reference beside
+    # it records is that decision, so the request takes the recorded spelling
+    # and the journal replays the verbatim record.
+    recorded = decision_of(jobs, decision_id)
+    if recorded is not None \
+            and taken["selection_digest"] == selection["selection_digest"] \
+            and recorded["expected"]["selection_digest"] \
+            != taken["selection_digest"] and _decision_binds(
+                jobs, control, decision_id,
+                recorded["expected"]["selection_digest"], selection):
+        taken["selection_digest"] = recorded["expected"]["selection_digest"]
     record = {"job_id": job_id, "stage_id": stage_id, "episode": episode,
               "attempt_id": failed["attempt_id"], "decision_id": decision_id,
               "disposition": disposition, "owner": owner,
@@ -2547,13 +2643,42 @@ def _reserved(jobs, operands, record, *, document, prior_job_id):
                 f"assignment was touched")
         return record
 
-    operands_for_signature = {name: record[name] for name in INTENT_MEMBERS
-                              if name not in ("state", "bounds",
-                                              "intended_at")}
     return jobs.transact(intent_operation_id(operands["decision_id"]),
                          INTENT_KIND,
-                         job_signature(INTENT_KIND, operands_for_signature),
+                         job_signature(INTENT_KIND, _intent_operands(record)),
                          act)
+
+
+def _intent_operands(record):
+    """A reservation's replay identity: its members but the clock and state."""
+    return {name: record[name] for name in INTENT_MEMBERS
+            if name not in ("state", "bounds", "intended_at")}
+
+
+def _logical_reservation(jobs, reservation):
+    """RESERVATION in its logical spelling (Job 0F2; DB-9 item 7).
+
+    One an earlier build took carries the root's `device:inode` in its
+    output and recovery input, and its decision's verbatim selection digest;
+    the logical form drops the first, names the second by the logical
+    reference recorded beside that decision (`_decision_binds`), and
+    recomputes the input's digest. The stored record itself stays verbatim.
+    This build's reservations are already logical and come back unchanged.
+    """
+    if LEGACY_ROOT_IDENTITY not in reservation["output"]:
+        return reservation
+    beside = decision_binding_of(jobs, reservation["decision_id"]) or {}
+    declaration = {one: value for one, value
+                   in reservation["input_declaration"].items()
+                   if one != LEGACY_ROOT_IDENTITY}
+    if declaration["selection_digest"] == beside.get("recorded_digest"):
+        declaration["selection_digest"] = beside["selection_digest"]
+    return dict(reservation,
+                output={one: value for one, value
+                        in reservation["output"].items()
+                        if one != LEGACY_ROOT_IDENTITY},
+                input_declaration=declaration,
+                recovery_input_digest=recovery_input_digest(declaration))
 
 
 def _expected_assignment(failed):
@@ -3040,7 +3165,10 @@ def admit_publication(jobs, control, *, decision_id, exclusion, authorization,
                 category=first["category"], code=first["code"])
     wanted = expected_facts(selection)
     for member in EXPECTED_MEMBERS:
-        if decision["expected"][member] != wanted[member]:
+        if decision["expected"][member] != wanted[member] and not (
+                member == "selection_digest" and _decision_binds(
+                    jobs, control, decision_id,
+                    decision["expected"][member], selection)):
             _refuse(f"owner decision {name_value(decision_id)} bound "
                     f"{member} "
                     f"{name_value(json.dumps(decision['expected'][member]))} "
@@ -3156,13 +3284,29 @@ def admit_publication(jobs, control, *, decision_id, exclusion, authorization,
         "recovery_input_digest": recovery_input_digest(declaration),
         "worker": dict(worker), "bounds": bounds,
         "intended_at": recorded_at}
+    # A RESERVATION AN EARLIER BUILD TOOK stays VERBATIM and is replayed by
+    # its LOGICAL operands (`_logical_reservation`): equal ones are the same
+    # act, anything else collides. What this admission writes -- the permit's
+    # retained input and the admission record -- is `record`'s logical form.
+    earlier = intent_of(jobs, decision_id)
 
     with ownership.held(), ownership.invocation(job_id):
         # -- CUT A.
-        reservation = _reserved(jobs, operands, record, document=document,
-                                prior_job_id=decision["job_id"])
-        if reservation["recovery_input_digest"] \
-                != record["recovery_input_digest"]:
+        if earlier is not None and LEGACY_ROOT_IDENTITY in earlier["output"]:
+            if _intent_operands(_logical_reservation(jobs, earlier)) \
+                    != _intent_operands(record):
+                _refuse(f"operation "
+                        f"{name_value(intent_operation_id(decision_id))} is "
+                        f"already recorded with different logical operands; "
+                        f"reusing an id with different operands changes "
+                        f"nothing", code="operation-collision")
+            reservation = earlier
+        else:
+            reservation = _reserved(jobs, operands, record,
+                                    document=document,
+                                    prior_job_id=decision["job_id"])
+        if _logical_reservation(jobs, reservation)["recovery_input_digest"] \
+                != _logical_reservation(jobs, record)["recovery_input_digest"]:
             _refuse(f"this store's reservation for {name_value(job_id)} was "
                     f"taken against recovery input "
                     f"{name_value(reservation['recovery_input_digest'])} and "
@@ -3178,7 +3322,7 @@ def admit_publication(jobs, control, *, decision_id, exclusion, authorization,
             prior_job_id=decision["job_id"], document=document, work_id=decision["work_id"],
             continuation=dict(kind="REC-9", decision_id=decision_id, decision_digest=digest(decision),
                               predecessor=dict(job_id=decision["job_id"], attempt_id=decision["attempt_id"]),
-                              retained_input=reservation["recovery_input_digest"]))
+                              retained_input=record["recovery_input_digest"]))
         # -- CUT B.
         released = _ended_prior(jobs, ending, decision=decision,
                                 failed=failed, evidence=evidence,
@@ -3202,7 +3346,10 @@ def admit_publication(jobs, control, *, decision_id, exclusion, authorization,
             raise _incomplete(f"the submission for this recovery was refused: "
                               f"{refusal.message}",
                               reserved=job_id) from refusal
-        return _completed(jobs, operands, record=reservation,
+        return _completed(jobs, operands, record=dict(
+                              reservation, **{one: record[one] for one in (
+                                  "output", "input_declaration",
+                                  "recovery_input_digest")}),
                           recorded=recorded, work=reused, bound=bound,
                           ending=released, evidence=evidence,
                           now=recorded_at)
@@ -3248,7 +3395,7 @@ def _held_admission(jobs, operands, *, decision, selection, owed, work,
         "prerequisites": owed,
         "owners": {"instance": (ownership.instance() or {}).get("root"),
                    "work": dict(work),
-                   "host_output": selection["output"]["root_identity"],
+                   "host_output": selection["selector"]["attempt_id"],
                    "exclusion": selection["exclusion"],
                    "source": selection["correspondence"]["owner"]},
         "candidate": {"base": selection["producer"]["base"],

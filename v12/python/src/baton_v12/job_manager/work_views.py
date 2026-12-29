@@ -238,9 +238,56 @@ def mail_member(document, mailbox=None):
     rows = [one for one in rows if one]
     if not rows and not held and not mailbox:
         return None
+    # 0G9 (review r1 #4): each AWAY team (`teams_away`) our reply-required messages wait on, received or not.
+    waiting_on = {}
+    for one in rows:
+        for name, count in (one.get('waiting_on') or {}).items() if isinstance(one.get('waiting_on'), dict) else ():
+            waiting_on[name] = waiting_on.get(name, 0) + (count if isinstance(count, int) else 0)
+    away = (mailbox or {}).get('teams_away') if isinstance((mailbox or {}).get('teams_away'), dict) else {}
+    waiting_away = [dict(team=name, away=away[name], waiting=waiting_on[name]) for name in sorted(waiting_on) if name in away]
     return dict(mailbox or {}, for_us=sum(one.get('new') or 0 for one in rows), jobs=sum(1 for one in rows if one.get('new')),
                 waiting=sum(one.get('waiting') or 0 for one in rows), held_unhandled=held,
-                **({'owed': owed} if (owed := sum(len(replies_owed(one)) for one in rows)) else {}))
+                **({'owed': owed} if (owed := sum(len(replies_owed(one)) for one in rows)) else {}),
+                **({'waiting_away': waiting_away} if waiting_away else {}))
+
+
+def mail_alerts(member):
+    """0G9 (owner 2026-12-27): THE ATTENTION LINES of an instance `mail` member (`mail_member`), what nobody may wait
+    on silently: this team AWAY (`away`: its manager not running, so nothing waiting is received; and/or declared),
+    each AWAY team our reply-required messages wait on (`waiting_away`), then each reply-required message of ours
+    another team has not received (`unreceived`, `mail.unreceived_line`). Status prints them under its mail line with
+    the exits (`away_lines`), the TUI too, and `status --until-change` wakes on a new one."""
+    from .. import mail
+    held = member if isinstance(member, dict) else {}
+    away = held.get('away')
+    lines = []
+    if isinstance(away, dict):
+        waiting = held.get('waiting_intake') if isinstance(held.get('waiting_intake'), int) else 0
+        lines.append('this team is AWAY: ' + str(away.get('why'))
+                     + ('; %d message%s waiting in its mailbox' % (waiting, '' if waiting == 1 else 's') if waiting else ''))
+    lines += ['waiting for team %s, which is AWAY: %s (%d reply-required message%s of ours unanswered)'
+              % (one.get('team'), one.get('away'), one.get('waiting') or 0, '' if one.get('waiting') == 1 else 's')
+              for one in held.get('waiting_away') or () if isinstance(one, dict)]
+    lines += [mail.unreceived_line(one) for one in held.get('unreceived') or () if isinstance(one, dict)]
+    return lines
+
+
+def away_lines(member):
+    """0G9 (review r1 #1): THE PRINTED LINES of an instance `mail` member's attention, every surface the same (status
+    and the TUI's Jobs list): each `mail_alerts` line, then this team's AWAY exits whole (`exits.lines`: start the
+    instance, or `mail receive`; `mail away --clear`)."""
+    from .. import exits
+    away = member.get('away') if isinstance(member, dict) else None
+    return mail_alerts(member) + exits.lines(exits.shaped(away.get('exits')) if isinstance(away, dict) else [])
+
+
+def receiving_stopped(member):
+    """0G9: whether an instance `mail` member says this instance's own manager is not running (`away` naming
+    `mail.AWAY_STOPPED` among its states, whatever else holds): nothing is received, so a wait for mail would wait
+    forever."""
+    from .. import mail
+    away = member.get('away') if isinstance(member, dict) else None
+    return isinstance(away, dict) and mail.AWAY_STOPPED in (away.get('states') or ())
 
 
 def mail_unknown(document):

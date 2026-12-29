@@ -48,6 +48,9 @@ from tests.manager.disk_roots import disk_backed_root
 from tests.tools import test_provider_selection as selection
 from tests.tools import test_stage_execution as composed
 from tests.tools import test_design_approval as design
+from tests.tools import test_connected_creation as connected
+from tests.tools import test_native_handoffs as native
+from baton_v12.job_manager import role_contract
 
 SESSION = "11111111-2222-4333-8444-555555555555"
 OTHER = "99999999-2222-4333-8444-555555555555"
@@ -2675,14 +2678,18 @@ class OwnerContinueRunsFresh(ClaudeScript, owner.OwnerPhaseStart, selection.Sele
 
     RETAINED = "print('retained checkpoint')\n"
 
-    def owner_started(self, disposition, findings=None, attachments=None, edits=None, body="Resubmit unchanged."):
+    def owner_started(self, disposition, findings=None, attachments=None, edits=None, body="Resubmit unchanged.",
+                      between=None):
         """A settled `disposition` review, then the owner's implementation Start driven through its turn
         (`continued`); answers `(verdict, held, selected, roots, found)`: the review's verdict, the earlier and the
-        started attempt, the started turn's roots and what it found on the line before it wrote."""
+        started attempt, the started turn's roots and what it found on the line before it wrote. `between` (0GZ),
+        when given, is called with the earlier attempt after the review settled and before the Start."""
         from baton_v12.job_manager import episodes, sweep
         from tests.job_manager import fixtures
         verdict = self.completed_review(disposition, findings, attachments)
         held = episodes.episodes_of(self.job, "job-a/implementation")[0]["attempt_id"]
+        if between is not None:
+            between(held)
         seen = []
         self.continued("continue-1", body, edits or {"harness.py": "print('continued')\n"},
                        before=lambda roots: seen.append((roots, Path(roots["workspace"], "harness.py").read_text())))
@@ -2808,6 +2815,157 @@ class OwnerContinueRunsFresh(ClaudeScript, owner.OwnerPhaseStart, selection.Sele
 for _name in dir(selection.SelectedHandoffCase) + dir(owner.OwnerPhaseStart):
     if _name.startswith("test") and _name not in OwnerContinueRunsFresh.__dict__:
         setattr(OwnerContinueRunsFresh, _name, None)
+
+
+class ClaudeCorrectionAfterPoolSetResources(ClaudeScript, selection.SelectedBase, native.HandoffJobCase,
+                                            connected.ConnectedCreationCase):
+    """Job 0GZ (split from 0EIS4 item 8; B6, DB-9 item 1, sticky sessions): a sticky Run, the real `pool set-resources`
+    on its implementation worker, and the correction resumes the first turn's session on that same worker.
+
+    The instance is INSTALLED BY THE REAL INSTALLER (`ConnectedCreationCase.installed`, repositories cloned from this
+    case's git source), so the command's repeat of `instance bootstrap` reads the complete install document a real
+    install keeps (0EIS4 r5 e6 was refused because a hand-written instance kept only its workers). Its two workers are
+    first recomposed by the same command (`--cpus 4`), so the Run is served by product-composed `/3` workers, never
+    the stage fixture's placeholder digests (which no composer reproduces). The Run: an implementation turn, a
+    changes-requested review held for its owner (native-handoff/1 allows no automatic round), then -- nothing
+    holding a worker -- `pool set-resources --cpus 3` on the implementation worker (a new profile, the same
+    worker), and the owner's `run start-phase` (the installed spelling `OwnerPhaseStart.select` runs). The correction is reserved on the same worker under the new
+    profile, resumes the first turn's session through the real `claude_agent` and settles `resumed`.
+    SIMULATED: the engine and the provider process (`ClaudeScript`); the installer, the pool command, the owner
+    command, the stores, the scheduler, the worker and the continuity owner are the real ones."""
+
+    def document(self, **members):
+        # `ConnectedCreationCase.document` is the install input; the stage composition reads the stage fixture's.
+        return composed.StageCase.document(self, **members)
+
+    def setUp(self):
+        super().setUp()
+        from tools import next_run_bindings, pool
+        # `ConnectedCreationCase.setUp` wrote the private fixture credential file this registry names.
+        registry, source = Path(self.root, "fixture-credential-sources.json"), Path(self.root, "fixture-credential")
+        registry.write_text(json.dumps({"schema": "baton.user-credential-sources/1", "sources": [
+            {"provider": "fixture", "reference": "fixture/one", "path": str(source)}]}))
+        registry.chmod(0o600)
+        stage_worker = self.worker
+
+        def composed_for_handoff(role, **members):
+            # As a pool-composed worker records it: the credential registry its login is read from and the `/3` role
+            # declaration its manifest binds (`pool._template_of`), so `pool set-resources` keeps its template.
+            value = stage_worker(role, **members)
+            value["deployment"]["credential_sources"] = str(registry)
+            if role in ("implementation", "review"):
+                manifest = value["deployment"]["input_manifest"]
+                manifest["role_instructions_digest"] = next_run_bindings.role_instructions_digest(
+                    role_contract.HANDOFF_TEMPLATE, role)
+                manifest.pop("manifest_digest")
+                manifest["manifest_digest"] = digest(manifest)
+            return value
+        self.enterContext(mock.patch.object(self, "worker", side_effect=composed_for_handoff))
+        # The repository record the workers are bound to, in the checkout each rebuild names (`--checkout`).
+        self.record_checkout = Path(self.root, "record-checkout")
+        record = self.record_checkout / pool.recorded_composition(self.worker("implementation"))["record_path"]
+        record.mkdir(parents=True)
+        (record / "FINDING.md").write_text("# Finding\n")
+        (record / "PLAN.md").write_text("# Plan\n")
+
+    def set_resources(self, worker_id, cpus):
+        """The real `pool set-resources WORKER --cpus CPUS`; answers the worker's configured deployment."""
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from tools import instance, stack_command, worker_image_upgrade
+        said = io.StringIO()
+        with redirect_stdout(said), redirect_stderr(said):
+            code = stack_command.main(["pool", "set-resources", worker_id, "--cpus", str(cpus), "--checkout",
+                                       str(self.record_checkout), "--instance", instance.layout(self.state)["instance"]])
+        self.assertEqual(code, 0, said.getvalue())
+        return worker_image_upgrade.worker_in(self.configuration(), worker_id)["deployment"]
+
+    def install(self):
+        """Install the stage fixture's workers (storage inside the instance) and this Run's binding, then recompose
+        both workers with the instance's own command; the submission names what they were composed with."""
+        from baton_v12.contracts.manifest import job_input_identity
+        from tools import bootstrap
+        document = self.composed_document(line_declared_base=self.base)
+        state = os.path.join(self.state, "state")
+        inputs = {name: document[name] for name in (
+            "checkpoint_profile", "integration_profile", "retention_policy_digest", "retention_disposition",
+            "pool_generation", "policy_generation", "receipt_participants")}
+        inputs.update(schema=bootstrap.SCHEMA, owner_participant=native.OWNER, native_handoff_routing=dict(self.ROUTING),
+                      jobs=[{"job_id": self.JOB_ID, "work_id": self.work, "line_declared_base": self.base,
+                             "canonical_target_id": document["canonical_target_id"],
+                             "source_worker_id": "implementation-worker"}],
+                      workers=[dict(one, participant=one["deployment"]["participant"], deployment=dict(
+                          {name: value for name, value in one["deployment"].items() if name != "nominated_source"},
+                          workspace_storage=os.path.join(state, "workspaces"),
+                          **({"provider_home_root": os.path.join(state, "job-work")}
+                             if "provider_home_root" in one["deployment"] else {})))
+                          for one in document["workers"]])
+        with mock.patch.object(self, "document", lambda **members: dict(inputs, **members)):
+            connected.ConnectedCreationCase.installed(self, repository_source=self.source)
+        self.served = {one: self.set_resources(one, 4) for one in ("implementation-worker", "review-worker")}
+        own = self.served["implementation-worker"]
+        self.config.update({name: own[name] for name in ("workspace_storage", "provider_home_root", "input_manifest")})
+        job = self.submission["jobs"][0]
+        job.update(input_digest=job_input_identity(own["input_manifest"]), policy_digest=own["policy_digest"])
+        job["stages"] = [one for one in job["stages"] if one["kind"] != "integration"]
+        for stage in job["stages"]:
+            served = self.served[stage["kind"] + "-worker"]
+            stage.update(profile_name=served["profile_name"], profile_digest=served["profile_digest"])
+        self.authority_path, self.job_path, self.control_path = (
+            self.owned[name] for name in ("authority_store", "job_store", "control_store"))
+        self.engine = self.quiescing()
+
+    def served_document(self):
+        return self.configuration()
+
+    def turn(self, control, role, attempt_id, roots, **operands):
+        # Each recomposed worker has its own launch home and provider contract.
+        served = self.served[role + "-worker"]
+        with mock.patch.dict(self.config, {name: served[name] for name in (
+                "launch_home", "launch_contract", "credential_home", "provider_home_root", "provider_contract")}):
+            return super().turn(control, role, attempt_id, roots, **operands)
+
+    # The owner's flow and its proofs, shared (not copied): `OwnerPhaseStart`'s review, Start and continue over this
+    # case's stores (`self.job`, `self.control`, `self.ops`, `self.places`), and `OwnerContinueRunsFresh`'s.
+    select = owner.OwnerPhaseStart.select
+    reconnect = owner.OwnerPhaseStart.reconnect
+    seamed_settlement = owner.OwnerPhaseStart.seamed_settlement
+    completed_review = owner.OwnerPhaseStart.completed_review
+    finish_review = owner.OwnerPhaseStart.finish_review
+    continued = owner.OwnerPhaseStart.continued
+    RETAINED = OwnerContinueRunsFresh.RETAINED
+    owner_started = OwnerContinueRunsFresh.owner_started
+    assert_resumed = OwnerContinueRunsFresh.assert_resumed
+
+    def test_a_correction_after_pool_set_resources_resumes_the_same_session(self):
+        from baton_v12.job_manager import scheduler
+        from tests.job_manager.fixtures import admitted_submit as submit
+        from tools import instance
+        self.install()
+        self.places = instance.layout(self.state)
+        self.job, self.control = self.stores("set-resources")
+        self.reconnect()
+        submit(self.job, self.submission)
+        self.template_job(self.job)
+        self.seamed_settlement()
+        changed = {}
+
+        def set_resources(first):
+            # The review settled and held for its owner: nothing holds a worker, and the Run's worker is recomposed.
+            self.assertEqual(scheduler.live_allocations(self.job), [])
+            worker_id = scheduler.allocation_of(self.job, first)["worker_id"]
+            before = self.served[worker_id]
+            after = self.served[worker_id] = self.set_resources(worker_id, 3)
+            self.assertNotEqual(after["profile_digest"], before["profile_digest"])
+            changed.update(worker_id=worker_id, profile=after["profile_digest"])
+        _verdict, first, selected, _roots, found = self.owner_started(
+            "changes-requested", CITING, ATTACHED, body="Address the review findings.", between=set_resources)
+        self.assertEqual(found, self.RETAINED, "the line is at the reviewed checkpoint")
+        reserved = scheduler.allocation_of(self.job, selected)
+        self.assertEqual((reserved["worker_id"], reserved["worker_profile_digest"]),
+                         (changed["worker_id"], changed["profile"]))
+        self.assert_resumed(first, selected)
+        self.assertIn(FINDINGS + CITING, self.turn_log[-1][1])
 
 
 class DesignResumes(ClaudeScript, design.NineWorkerCase):

@@ -22,8 +22,8 @@ be offered, and there are four:
      AGAIN through the host owner, under positive writer cessation, and copied
      into a recovery-owned private input root by the one no-follow
      copy-and-measure pass this build has. The staged manifest binds the
-     original root identity, the original attempt, the measured digest and
-     the owner decision; the copy's measured tree digest is held against the
+     original attempt, the measured digest and the owner decision (no device
+     or inode: rule B, DB-9); the copy's measured tree digest is held against the
      digest the decision bound, and a mismatch REFUSES. The root is then
      frozen read-only, which is how the new execution is delivered bytes it
      cannot write.
@@ -63,9 +63,9 @@ WHAT IT REFUSES, every one a ruling rather than a preference:
 
   * THE ORIGINAL IS STILL THE TRUST ROOT, AND IT IS RE-READ. Staging does not
     trust the admission's recorded digest: it asks the host owner for the
-    original again, under a completed preparation, proved object identity and
-    settled writers, and compares. A missing, replaced or unreadable original
-    HOLDS. The approved selection is what the staged bytes are compared with
+    original again, under a completed preparation, the attempt's own position
+    and settled writers, and compares its content. A missing, changed or
+    unreadable original HOLDS. The approved selection is what the staged bytes are compared with
     BEFORE anything launches.
   * THE ORIGINAL IS NEVER WRITABLE AND NEVER MUTATED. The copy is out of the
     original into a private root; the original's own `output.json` is not
@@ -928,10 +928,10 @@ def _original(seam, held, *, what, read=()):
 
     IT DOES NOT TRUST THE ADMISSION'S RECORDED DIGEST, and that is the point
     of asking again: the host owner proves a completed preparation, positive
-    writer cessation, no-link entries and the DURABLE OBJECT IDENTITY of the
-    root against the one the preparation recorded, and only then measures.
-    An original that was replaced, moved aside or re-pointed since the
-    decision is a SUBSTITUTED original and the owner says so.
+    writer cessation and no-link entries at the attempt's own position, and
+    only then measures. An original whose CONTENT changed since the decision
+    is a substituted original and the owner says so; identical bytes moved or
+    copied to new inodes are the same original (rule B, DB-9).
     """
     attempt_id = held["candidate"]["attempt_id"]
     output = seam["host"].output_of(
@@ -955,12 +955,9 @@ def _original(seam, held, *, what, read=()):
                 f"{name_value(attempt_id)}",
                 category="integrity", code="schema")
     recorded = held["output"]
-    if taken["identity"] != recorded["root_identity"]:
-        _refuse(f"the original output root is object "
-                f"{name_value(taken['identity'])} and the owner decided "
-                f"about {name_value(recorded['root_identity'])}; a replaced "
-                f"object is not the original this recovery was approved for",
-                category="runtime-observation", code="identity-mismatch")
+    # Rule B (DB-9, Job 0F2): the original is its attempt and its content; a
+    # device or inode the admission recorded (an earlier build did) is never
+    # compared, so a moved or copied instance publishes the same bytes.
     if taken["manifest"]["tree_digest"] != recorded["tree_digest"]:
         _refuse(f"the original output now measures "
                 f"{name_value(taken['manifest']['tree_digest'])} and this "
@@ -1093,7 +1090,7 @@ def _stage_input(store, seam, *, decision_id, now=None):
         stage and may not happen before its durable start;
       POSITIVE CESSATION of the original writer;
       the ORIGINAL ITSELF, re-read through the host owner and held to the
-        object identity and tree digest the decision bound;
+        tree digest the decision bound;
       ONE no-follow copy-and-measure pass into the private root, bounded by
         the selected declaration's own ceilings;
       the measured copy held against the approved digest -- a mismatch
@@ -1180,7 +1177,6 @@ def _stage_input(store, seam, *, decision_id, now=None):
         "prior_job_id": held["prior_job_id"],
         "attempt_id": assignment["attempt_id"],
         "original": {"attempt_id": held["candidate"]["attempt_id"],
-                     "root_identity": output["identity"],
                      "tree_digest": output["manifest"]["tree_digest"],
                      "entry_count": output["manifest"]["entry_count"],
                      "total_bytes": output["manifest"]["total_bytes"],
@@ -1953,15 +1949,9 @@ def _workspace_of(seam, attempt_id):
     custody_owner._no_link(home, what="the publication attempt's home")
     place = os.path.join(home, "workspace")
     custody_owner._no_link(place, what="the publication attempt's workspace")
+    # Rule B (DB-9): the attempt's own position, proved here; no recorded device or
+    # inode is compared.
     found = os.stat(place, follow_symlinks=False)
-    identity = f"{found.st_dev}:{found.st_ino}"
-    if identity != prepared.get("workspace"):
-        _refuse(f"publication attempt {name_value(attempt_id)}'s workspace "
-                f"root was {name_value(prepared.get('workspace'))} when its "
-                f"preparation completed and the entry there now is "
-                f"{name_value(identity)}; a replaced object is not the output "
-                f"this attempt wrote",
-                category="runtime-observation", code="identity-mismatch")
     if not stat.S_ISDIR(found.st_mode):                   # pragma: no cover
         _refuse(f"{name_value(place)} is not a directory",
                 category="integrity", code="path")

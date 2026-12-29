@@ -1,6 +1,6 @@
 # Finish and archive a change
 
-After review accepts a candidate, integrate it into the target repository and record the published commit against that candidate; recording it closes the Job and archives it:
+After review accepts a candidate, integrate it into the target repository and record the published commit against that candidate; recording it closes the Job. Closing never archives: the closed Job stays visible (status, `job list`, TUI) until you archive it yourself with `job archive J`, for example when you certify a release (below).
 
 ```sh
 baton-v12-stack job record-integration J --instance I --candidate <accepted head commit> \
@@ -9,11 +9,11 @@ baton-v12-stack job record-integration J --instance I --candidate <accepted head
 
 `--candidate` is the accepted candidate's head commit, `--commit` the commit you published and `--repository` the repository it is in; add `--reference refs/heads/<branch>` when the target advanced past the candidate's base. A reviewer accepting the change and the target repository containing it are two separate facts.
 
-Once the integration is recorded, the same command closes the Job `satisfying` on it (the recorded receipt is its acceptance) and archives it, exactly as `job finish J` does. Its standard output is the integration receipt alone, one JSON line that a rerun prints byte for byte again; the closure is reported on standard error (for example `0AB: finished: integrated at 1a2b3c4d (accepted candidate), archived`), and a rerun reports the closed Job there without archiving it again. If the Job cannot be closed yet -- another of its Runs is not terminal, say -- the integration still stays recorded and standard error names the commands that make the other Runs terminal, then the exact next step, `job finish J`.
+Once the integration is recorded, the same command closes the Job `satisfying` on it (the recorded receipt is its acceptance), exactly as `job finish J` does. That integration is the Run's DONE, so Jobs waiting on this one as a prerequisite are released with no `job mark-done`. Its standard output is the integration receipt alone, one JSON line that a rerun prints byte for byte again; the closure is reported on standard error (for example `0AB: finished: integrated at 1a2b3c4d (accepted candidate)`), and a rerun reports the closed Job there. If the Job cannot be closed yet -- another of its Runs is not terminal, say -- the integration still stays recorded and standard error names the commands that make the other Runs terminal, then the exact next step, `job finish J`.
 
 ## Worked sequence: two Jobs from one base
 
-The order is always: write the candidate's diff, commit it (one commit per Job), record that commit with `job record-integration`, which closes and archives the Job. `job decisions J` names the same steps for a Job whose Run is at INTEGRATE. Below, Jobs `0AB` and `0AC` were both created on the same base commit, the project checkout is `/srv/project` on `main`, and `I` is the instance's `instance.json`.
+The order is always: write the candidate's diff, commit it (one commit per Job), record that commit with `job record-integration`, which closes the Job. `job decisions J` names the same steps for a Job whose Run is at INTEGRATE. Below, Jobs `0AB` and `0AC` were both created on the same base commit, the project checkout is `/srv/project` on `main`, and `I` is the instance's `instance.json`.
 
 First Job. Write its diff; the command prints the candidate's `head` and `tree`:
 
@@ -41,9 +41,19 @@ baton-v12-stack job record-integration 0AC --instance I --candidate <0AC head> \
   --commit <the new main commit> --repository /srv/project --reference refs/heads/main
 ```
 
-Each `job record-integration` above closed its Job `satisfying` and archived it; `job finish J` on it answers "already finished and archived". A Job an earlier release left open after its integration was recorded (or that an earlier finish archived while leaving it open) is closed the same way by `job finish J`, with no other operand.
+Each `job record-integration` above closed its Job `satisfying`; `job finish J` on it answers "already closed" ("already finished and archived" once archived). A Job an earlier release left open after its integration was recorded (or that an earlier release archived while leaving it open) is closed the same way by `job finish J`, with no other operand.
+
+What a finish does to the Jobs waiting on this one follows from the outcome it records:
+
+- A commit on main that proves the Run's accepted candidate: `job finish J` (or `--commit C`) records that integration and closes the Job `satisfying` on it, which releases its dependents exactly as `job record-integration` does.
+- A commit on main with other bytes than the accepted candidate (an owner merge, an edited batch): nothing is closed yet. The refusal names `job complete-run J --run R --message <text>` first; once the Run is COMPLETED, `job finish J --commit C --repository P` closes the Job `satisfied-elsewhere`.
+- Every Run already terminal (completed, cancelled, failed), a host fix, or `--message TEXT`: the Job closes `satisfied-elsewhere`.
+
+A `satisfied-elsewhere` closure satisfies no prerequisite, so its dependents keep waiting, and the finish names the step that releases them: `job mark-done J --run R` for a Job with a scheduled Run, or, for a Job whose only Runs are MANUAL host Runs (nothing to mark DONE), removing each dependent's edge with `job prerequisite remove D --edge E`.
 
 Keep each Job's candidate in its own commit, exactly as written. An edit of your own (a fix-up, a rename, a merge resolution) is a separate commit after it, so each recorded commit still carries its Job's candidate.
+
+A recorded Job stays visible with its release: replace its `accepted` label with `merged`, and archive it once the release is certified ([Standard labels](../EFFECTIVE-BATON.md#standard-labels)).
 
 Then bring the new commits into the instance, so the next Jobs start from them:
 
@@ -61,7 +71,7 @@ If an owner completes a Job through manual recovery, record a successful owner d
 baton-v12-stack job mark-done J --instance I --request-id K --reason 'Fixed by hand in commit <commit>; tests/verify.sh passes.'
 ```
 
-To take the completed Job, with all of its Runs, out of the default view (Runs are never archived on their own; `--request-id K2` is another fresh UUID, never the one an earlier command used):
+Archiving is always this separate, deliberate step; no close, finish or integration does it. To take a closed or completed Job, with all of its Runs, out of the default view (Runs are never archived on their own; `--request-id K2` is another fresh UUID, never the one an earlier command used):
 
 ```sh
 baton-v12-stack job archive J --instance I --request-id K2

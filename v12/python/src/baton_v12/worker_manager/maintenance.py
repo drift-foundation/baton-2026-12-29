@@ -785,25 +785,22 @@ def _operation_identity(operation, assignment_id, which):
     return f"maintenance-{operation}:{assignment_id}:{which}"
 
 
-def _resource_identity(place, name):
+def _resource_identity(store, assignment_id, place, name):
     """The PRE-ALLOCATION identity of the object this act establishes.
 
-    `<device>:<inode>/<name>`, and both halves are load-bearing:
+    `<domain identity>/<name>`, and both halves are load-bearing:
 
-      * `<device>:<inode>` is the CONTAINING object, which is exactly
-        `tokens.workspace_identity`'s answer for an attempt whose pinned
-        workspace is this root. So the domain a preparation contends for is the
-        domain a task start contends for -- the G1 conflict identity, retained
-        rather than replaced.
-      * `/<name>` names the object that does NOT EXIST YET. It is stable before
-        the establishment and derivable after it, which is what a pre-allocation
-        identity has to be, and it is the mapping the host validates afterwards
-        by requiring the established object's parent to be that same
-        `device:inode`.
+      * the domain identity is `tokens.workspace_identity_of`'s answer -- the attempt id
+        for every attempt this build records (rule B, DB-9), a legacy row's recorded name
+        through the one legacy reader, the attempt id when no row exists yet -- so the
+        domain a preparation contends for is the domain a task start contends for
+        (the G1 conflict identity), the same after a rebuild or a move;
+      * `/<name>` names the object that does NOT EXIST YET: stable before the
+        establishment and derivable after it.
 
-    A path is NOT an identity here: the device and inode come from an `lstat`
-    of the root this act re-opened from durable state, so nothing a caller holds
-    selects it.
+    Answers `(governed, pre_allocation, measured)`: `measured` is the containing
+    root's `(st_dev, st_ino)`, taken ON THE SPOT by this act and compared only within
+    it (the established object's parent must still be that root); it is never stored.
     """
     held = os.lstat(place)
     if not stat.S_ISDIR(held.st_mode) or stat.S_ISLNK(held.st_mode):
@@ -811,7 +808,8 @@ def _resource_identity(place, name):
             "policy", "denied",
             f"{name_value(place)} is not a directory this manager allocated, "
             f"so the resource a preparation would contend for cannot be named")
-    return f"{held.st_dev}:{held.st_ino}", f"{held.st_dev}:{held.st_ino}/{name}"
+    governed = tokens.workspace_identity_of(store, assignment_id) or assignment_id
+    return governed, f"{governed}/{name}", (held.st_dev, held.st_ino)
 
 
 class MaintenanceAnswer:
@@ -1202,17 +1200,6 @@ def _mismatch(document, place_name, gid):
     return None
 
 
-def _established_identity(source, place_name):
-    """The object identity of what was established, for the durable receipt.
-
-    Recorded so a later reader can compare the prepared object against the
-    resource it was prepared inside -- the pre-allocation identity's promise,
-    kept as a fact rather than as an argument.
-    """
-    held = os.lstat(os.path.join(source, place_name))
-    return f"{held.st_dev}:{held.st_ino}"
-
-
 def prepare(engine, run, *, image_digest, store, assignment_id, operation,
             which="workspace", seconds=None):
     """ONE SCOPED MAINTENANCE PREPARATION, performed under a shared token.
@@ -1250,7 +1237,7 @@ def prepare(engine, run, *, image_digest, store, assignment_id, operation,
     name = _maintenance_identity(recorded, assignment_id, which, operation)
     # THE DOMAIN, AND ITS PRE-ALLOCATION IDENTITY, both read from the object
     # this act re-opened -- outside every transaction.
-    governed, pre_allocation = _resource_identity(source, place_name)
+    governed, pre_allocation, measured = _resource_identity(store, assignment_id, source, place_name)
     domain = tokens.domain_of(MAINTENANCE_KIND, governed)
     # WHAT THIS OPERATION ALREADY DID, READ BEFORE ANY ENGINE CALL.
     #
@@ -1585,8 +1572,7 @@ def prepare(engine, run, *, image_digest, store, assignment_id, operation,
         held = None
     if held is None or stat.S_ISLNK(held.st_mode) \
             or not stat.S_ISDIR(held.st_mode) \
-            or f"{os.lstat(source).st_dev}:{os.lstat(source).st_ino}" \
-            != pre_allocation.rsplit("/", 1)[0]:
+            or (os.lstat(source).st_dev, os.lstat(source).st_ino) != measured:
         _ceased(engine, port, name=name, container=container)
         return _answered(
             operation, generation, container, printed["status"], document,
@@ -1615,7 +1601,6 @@ def prepare(engine, run, *, image_digest, store, assignment_id, operation,
               "pre_allocation": pre_allocation,
               "established": minted.answer["established"],
               "mode": minted.answer["mode"], "exit_status": exit_status,
-              "object_identity": _established_identity(source, place_name),
               "running_as": list(minted.answer["running_as"]),
               "cessation": "the engine's own absence sentence named this "
                            "container after its removal"})

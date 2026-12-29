@@ -47,6 +47,27 @@ def owners(table, row):
     return found
 
 
+def atoms(row):
+    """0H9: every string a record (a row as a dict) names at any depth -- a member of JSON text parsed, nested
+    members included -- for a record no ownership names (`owners`): the warm whole read (`reading.WarmReads`)
+    attributes a change of it to the Runs whose identities it names. Owner ruling 2026-12-28 (J15G item 3; 0J1's
+    rule): never inside a list -- a deployment-wide act that LISTS Runs (a lock's `live_stages` and `running`, a
+    pause) names none of them; it is read again only by the Runs whose view selected it (`WarmReads._selected`)."""
+    found, pending = set(), list(row.values())
+    while pending:
+        one = pending.pop()
+        if isinstance(one, str):
+            found.add(one)
+            if one[:1] == "{":
+                try:
+                    pending.append(json.loads(one))
+                except ValueError:
+                    pass
+        elif isinstance(one, dict):
+            pending.extend(one.values())
+    return found
+
+
 def where(connection, table, scope):
     """`(clause, operands)` that filters `table` by `scope`; `('', ())` for the whole table."""
     if scope is None:

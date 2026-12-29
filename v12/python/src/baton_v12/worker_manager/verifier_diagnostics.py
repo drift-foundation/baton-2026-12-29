@@ -98,6 +98,12 @@ def _report(control, wanted):
     phases = ("prepare", "command") if seen["command_started"] or command_streams is not None else ("prepare",)
     for phase in phases:
         locators = _storage(control, wanted, phase + "-stream-locators") or {}
+        # Rule B (Job 0EI slice 6, C10): a locator is kept relative to the instance; joined with the serving one, one an
+        # earlier build kept absolutely used as recorded (`workspaces._storage_place`).
+        from .workspaces import _storage_place
+        locators = {key: dict(one, locator=_storage_place(control, one["locator"]))
+                    if isinstance(one, dict) and type(one.get("locator")) is str else one
+                    for key, one in locators.items()}
         streams = _storage(control, wanted, phase + "-streams") or {}
         for stream in ("stdout", "stderr"):
             name = "verifier:" + identity["operation"] + ":" + phase + "-" + stream

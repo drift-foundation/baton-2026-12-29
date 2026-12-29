@@ -14,7 +14,7 @@ step is rerun to continue; and the converted store is the source's rows, rowids,
 receipts and dependency answers, plus reconciled admission lineage.
 
 09E (2026-12-22): RETIRED WITH SCHEMA 19. Job 084L (DESIGN SCH-1c, owner 2026-12-21) moved this build's Job store to
-schema 20 with no converter from 19; the upgrade is `job export` / `job load` (DEP-3a), and DEP-3 keeps historical
+schema 20 with no converter from 19; an instance moves by export, convert and import (DEP-3a), and DEP-3 keeps historical
 converters as release records. This converter derives its target shape from this build's SCHEMA, so on this build
 convert, verify and cutover (also of a record an earlier build verified) refuse at the format check (`_shapes`,
 naming the move as exits). The cases that converted, verified or cut over a store, or refused past that check, pinned
@@ -410,21 +410,18 @@ class TheConverterIsBoundToTheFormatsItWasWrittenFor(unittest.TestCase):
 
 
     def test_under_a_later_format_the_refusal_names_the_move_as_exits(self):
-        # 084L2 (DEP-3a): the export, fresh install and load as exits; the export runs the instance's own command.
+        # Job 0DY S5 (DEP-3a): the move -- export, convert, import -- as exits, on the instance the document names.
         with mock.patch.object(conversion.schema, "SCHEMA_VERSION", 20):
             with self.assertRaises(conversion.ConversionRefusal) as raised:
                 conversion._shapes({"destination": "/srv/old/instance"})
         self.assertIn("wrong converter for this build", str(raised.exception))
         from baton_v12 import exits
         carried = exits.exits_of(raised.exception)
-        self.assertEqual([one["label"] for one in carried], ["export", "install", "load"])
-        self.assertEqual(carried[0]["command"], ["/srv/old/instance/distro/baton-v12-stack", "job", "export", "--output",
-                                                 "<jobs.json>", "--instance", "/srv/old/instance/instance.json"])
-        # The load runs on the FRESH instance with that instance's own command (`job_export.load_argv`, review r1 #3).
-        self.assertEqual(carried[2]["command"], ["NEW_INSTANCE_DIR/distro/baton-v12-stack", "job", "load", "--input",
-                                                 "<jobs.json>", "--request-id", "NEW_UUID", "--instance",
-                                                 "NEW_INSTANCE_DIR/instance.json"])
-        self.assertEqual(carried[2]["fill"], ["NEW_INSTANCE_DIR", "NEW_UUID", "<jobs.json>"])
+        self.assertEqual([one["label"] for one in carried], ["1. Export", "2. Convert", "3. Import"])
+        self.assertEqual(carried[0]["command"][1:], ["instance", "export", "--instance", "/srv/old/instance/instance.json",
+                                                     "--output", "<dump>"])
+        self.assertEqual(carried[2]["command"][1:], ["instance", "import", "--input", "<converted>"])
+        self.assertEqual(carried[2]["fill"], ["<converted>"])
 
 
 class AnEarlierBuildsVerifiedRecordIsNotCutOver(Fixture):
@@ -442,8 +439,8 @@ class AnEarlierBuildsVerifiedRecordIsNotCutOver(Fixture):
 
 class AnAuthorityConvertWithoutTheRunStoreConverterChangesNothing(unittest.TestCase):
     """084L2 (review r2 EDGE): on a build whose Job store format this converter does not carry, the Authority
-    `convert` (which converts the Run store with it) refuses before any lock, WAL fold or record, and names the export,
-    fresh install and load as exits."""
+    `convert` (which converts the Run store with it) refuses before any lock, WAL fold or record, and names the move
+    (export, convert, import; Job 0DY S5) as exits."""
 
     def test_it_refuses_before_any_effect_naming_the_move(self):
         from baton_v12 import exits
@@ -455,7 +452,7 @@ class AnAuthorityConvertWithoutTheRunStoreConverterChangesNothing(unittest.TestC
                 authority_conversion.convert("/srv/old/instance/instance.json", "/srv/settled.json", stream=io.StringIO())
         admission.assert_not_called()
         self.assertIn("Nothing was changed", str(raised.exception))
-        self.assertEqual([one["label"] for one in exits.exits_of(raised.exception)], ["export", "install", "load"])
+        self.assertEqual([one["label"] for one in exits.exits_of(raised.exception)], ["1. Export", "2. Convert", "3. Import"])
 
 
 class NoLongLivedPathReadsAStoreFileDirectly(unittest.TestCase):
@@ -636,5 +633,5 @@ class AuthorityCutover(Fixture):
             result, output = self.command("convert")
             self.assertEqual(result, 2)
             self.assertIn("wrong converter for this build", output)
-            self.assertIn("job load", output)
+            self.assertIn("instance import", output)
 

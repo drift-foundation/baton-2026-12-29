@@ -63,6 +63,7 @@ from .attempts import (AXES, TRANSITIONS, activate_assignment,
                        attempt_activity_of,
                        attempt_preparation_failure_of, attempt_runtime_of,
                        attempt_start_failure_of,
+                       fence_cancellation,
                        finalize_quiescent_assignment, label_context,
                        observe, observe_activity, pin_boundary_identity,
                        reconcile_runtime, boundary_identity_of,
@@ -242,5 +243,6 @@ __all__ = ["CUSTODY", "KEEPS_MATERIAL", "LANE_PARTS", "abandon_attempt",
            # must not; it is deliberately not filed under the failed-start
            # record, which is `intake`'s authority to remove a container.
            "refuse_runtime_preparation",
+           "fence_cancellation",
            "request_cancellation", "request_runtime_start", "revive_refusal",
            "seal_refusal", "settle_claim", "submit_claim"]

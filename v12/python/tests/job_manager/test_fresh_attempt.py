@@ -129,7 +129,7 @@ class FakeAuthorization:
 
     def recovery_association(self, *, project_uuid, source_commit):
         return dict(project_uuid=project_uuid, revision=source_commit, source=self.instance()["root"],
-                    authority_uuid=UUID, instance_id=self.instance()["root"])
+                    authority_uuid=UUID, instance_id=UUID)   # rule B (DB-9 item 6): the instance by its Authority UUID
 
     def admission_permit(self, **operands):
         # Deterministic authorization boundary; real transactional coverage is
@@ -1240,9 +1240,9 @@ class TheConnectedRetry(ValidFixture):
             authority.register_team(self.recovery_owner, TEAM, "Fixture", operation_id="recovery-team")
             authority.register_project(self.recovery_owner, PROJECT, "Fixture", TEAM, self.source, operation_id="recovery-project")
         authorization.recovery_association = lambda **kw: dict(project_uuid=kw["project_uuid"], revision=kw["source_commit"],
-            source=self.source, authority_uuid=self.uuid, instance_id=self.state)
+            source=self.source, authority_uuid=self.uuid, instance_id=self.uuid)  # rule B (DB-9 item 6)
         def permit(**operands):
-            return drain.recovery_permit(authority._core, owner=self.recovery_owner, instance_id=self.state,
+            return drain.recovery_permit(authority._core, owner=self.recovery_owner, instance_id=self.uuid,
                 work_creation=dict(route="baton.impl", contract="v12-assignment-1", operation_id=fresh_attempt.work_operation_id(operands["job_id"])), **operands)
         authorization.admission_permit = permit
         return authorization

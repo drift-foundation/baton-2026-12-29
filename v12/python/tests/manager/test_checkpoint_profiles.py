@@ -1244,3 +1244,38 @@ class GitArtifactsAreData(unittest.TestCase):
                      "fatal: adding files failed\n",
                      said.replace("\n", "\n\n", 1), "\n" + said, said.rstrip("\n")):
             self.assertIsNone(_unstorable(near), near)
+
+
+class IntegrationTrailersAreMatchedPerJob(unittest.TestCase):
+    """0F4: a batch commit carries one block per Job; each Job's lines are checked against ITS OWN block (from its
+    Baton-Job line to the next), so two Jobs can never satisfy each other's attribution."""
+
+    A_IMPL = {"model": "gpt-6-sol", "vendor": "openai", "level": "high"}
+    B_IMPL = {"model": "claude-opus-5-5", "vendor": "anthropic", "level": "max"}
+
+    def blocks(self):
+        from baton_v12.checkpoint_profiles import integration_trailers
+        return (integration_trailers("0AA", "run-a", [self.A_IMPL], [self.B_IMPL]),
+                integration_trailers("0BB", "run-b", [self.B_IMPL], [self.A_IMPL]))
+
+    def test_each_job_of_a_batch_finds_its_own_block(self):
+        from baton_v12.checkpoint_profiles import trailers_lacking
+        a, b = self.blocks()
+        self.assertEqual(a[2:], ["Co-Authored-By: gpt-6-sol (openai), level high", "Reviewed-By-Model: claude-opus-5-5 (anthropic), level max"])
+        for one in (a, b):
+            self.assertEqual(trailers_lacking(one, a + b), [])
+
+    def test_exchanged_model_lines_lack_from_both_jobs(self):
+        from baton_v12.checkpoint_profiles import trailers_lacking
+        a, b = self.blocks()
+        exchanged = a[:2] + b[2:] + b[:2] + a[2:]
+        self.assertEqual(trailers_lacking(a, exchanged), a[2:])
+        self.assertEqual(trailers_lacking(b, exchanged), b[2:])
+
+    def test_a_missing_job_or_run_lacks_its_whole_block(self):
+        from baton_v12.checkpoint_profiles import trailers_lacking
+        a, b = self.blocks()
+        self.assertEqual(trailers_lacking(b, a), b)
+        other_run = [a[0], "Baton-Run: run-other"] + a[2:]
+        self.assertEqual(trailers_lacking(a, other_run), a)
+        self.assertEqual(trailers_lacking(a, other_run + a), [])

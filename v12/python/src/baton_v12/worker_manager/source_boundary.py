@@ -106,7 +106,7 @@ __all__ = ["SOURCE_NAME", "SOURCE_TARGET", "WORKSPACE_TARGET",
            "adopt_source_boundary", "boundary_mounts", "check_disk_backed",
            "compose_runtime_storage_boundary", "compose_source_boundary",
            "declared_profile", "filesystem_of",
-           "nominate_source", "source_consumption", "source_mountpoint",
+           "nominate_source", "nominated_spelling", "source_consumption", "source_mountpoint",
            "workspace_capacity"]
 
 # THE WORKER'S FIXED PATHS, as constants of the contract rather than operands.
@@ -421,6 +421,28 @@ class NominatedSource:
         return hash(("NominatedSource", self.place, self.device, self.inode))
 
 
+def nominated_spelling(place):
+    """`nominate_source`'s CONTENT checks alone, asking this host nothing: one text, an absolute path, canonical
+    (no `..`, no redundant or trailing separator), no colon. A dump's deployment is checked with these on any host
+    (DESIGN DEP-3a; `single_worker._held(host=False)`); `nominate_source` runs them first, then its host checks."""
+    boundaries.text(place, "a nominated source directory")
+    if not os.path.isabs(place):
+        _refuse(f"a nominated source is an absolute path; "
+                f"{name_value(place)} is not")
+    if ".." in place.split("/"):
+        _refuse(f"a nominated source is canonical; {name_value(place)} "
+                f"traverses with `..`, which asks this manager to compute a "
+                f"path rather than name one")
+    if ":" in place:
+        _refuse(f"a nominated source carries a colon, which is the engine's "
+                f"own separator; {name_value(place)} is a mount argument "
+                f"rather than a path")
+    if os.path.normpath(place) != place:
+        _refuse(f"a nominated source is a canonical path with no redundant "
+                f"separator and no trailing one; {name_value(place)} is not")
+    return place
+
+
 def nominate_source(place):
     """Prove one source directory WITHOUT READING IT, and pin its identity.
 
@@ -446,21 +468,7 @@ def nominate_source(place):
     carrying one is a mount argument that means something else by the time the
     engine has parsed it.
     """
-    boundaries.text(place, "a nominated source directory")
-    if not os.path.isabs(place):
-        _refuse(f"a nominated source is an absolute path; "
-                f"{name_value(place)} is not")
-    if ".." in place.split("/"):
-        _refuse(f"a nominated source is canonical; {name_value(place)} "
-                f"traverses with `..`, which asks this manager to compute a "
-                f"path rather than name one")
-    if ":" in place:
-        _refuse(f"a nominated source carries a colon, which is the engine's "
-                f"own separator; {name_value(place)} is a mount argument "
-                f"rather than a path")
-    if os.path.normpath(place) != place:
-        _refuse(f"a nominated source is a canonical path with no redundant "
-                f"separator and no trailing one; {name_value(place)} is not")
+    nominated_spelling(place)
     try:
         held = os.lstat(place)
     except OSError as failure:

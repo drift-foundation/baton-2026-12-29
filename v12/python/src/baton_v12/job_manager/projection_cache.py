@@ -85,6 +85,8 @@ QUIET_RUNTIME = ("quiescent", "destroyed", "absent", "not-started", "ended")
 _SNAPSHOT = "_projection_snapshot_cache"
 
 
+import sqlite3
+
 from ..records import connection_watermark, store_watermark  # 0E3: one definition, shared with `watermark_memo`
 
 
@@ -257,7 +259,8 @@ def _settled_integration(observed):
 
 class ObservationCache:
     """Per-attempt canonical observations, keyed by the control store's
-    watermark.
+    watermark (0HI r3: its facts mark and the quiet attempts' activity,
+    `_observing`).
 
     CARRIED BY THE SERVING COMPOSITION and discovered by name
     (`operations.observation_cache`), so a surface that composes none -- the
@@ -268,7 +271,7 @@ class ObservationCache:
 
     def __init__(self, control):
         self._control = control
-        self._mark = None
+        self._moved = self._observing_key = None   # 0HI r3: `_observing`'s key and the watermark it was derived at
         self._observed = {}
         self._attached = None
         # 0DR: how many acquired observations were NOT cacheable (a live
@@ -276,26 +279,42 @@ class ObservationCache:
         # tick whenever a sweep moved it, since no store mark covers them.
         self.uncached = 0
         # 0G2: those of them a container's state cannot answer for -- an
-        # integration stage, an unreadable observation. The rest are uncached
-        # only because a runtime may still write files, which no process does
-        # while the engine shows every container of this instance stopped
-        # (`tools.job_manager._sweep_gate`, `none_running`).
+        # integration stage, an unreadable observation; 0HI: or an exchange
+        # with no runtime recorded. The rest are uncached only because a live
+        # runtime may still write files, which the serving gate marks instead
+        # (`tools.job_manager._sweep_gate`, `attempts._live_attempts_mark`).
         self.uncached_beyond_engine = 0
 
     def _current(self):
-        mark = connection_watermark(getattr(self._control, "_connection",
-                                            None))
-        if mark is None:
+        """The attach bookkeeping's mark (0HI r3: the kept observations are `_observing`'s)."""
+        return connection_watermark(getattr(self._control, "_connection", None))
+
+    def _observing(self):
+        """0HI r3: the key the kept observations hold for: the control store's facts mark (`records.facts_mark`,
+        unmoved by a live attempt's heartbeat, its activity row and its lease renewals) with the quiet attempts'
+        activity (`attempts._quiet_activity`, which a kept observation can carry), derived again only once the
+        connection watermark moved; the watermark itself where the facts mark cannot be read."""
+        moved = connection_watermark(getattr(self._control, "_connection", None))
+        if moved is None:
             return None
-        if mark != self._mark:
-            self._mark = mark
-            self._observed = {}
-        return mark
+        if moved != self._moved:
+            self._moved = moved
+            from ..records import facts_mark
+            from ..worker_manager import attempts
+            key = facts_mark(self._control)
+            try:
+                key = moved if key is None else (key, attempts._quiet_activity(self._control._connection))
+            except sqlite3.Error:
+                key = moved
+            if key != self._observing_key:
+                self._observing_key = key
+                self._observed = {}
+        return self._observing_key
 
     def observed(self, stage, acquire):
         """One stage's bound observation, reused only while quiescent and
         only until the control store changes."""
-        mark = self._current()
+        mark = self._observing()
         if mark is None:
             return acquire()
         key = (stage.get("stage_id"), stage.get("episode"),
@@ -313,7 +332,8 @@ class ObservationCache:
             self._observed[key] = observed
         elif not _settled_integration(observed):
             self.uncached += 1
-            if stage.get("kind") == "integration" or type(observed) is not dict or observed.get("integration") is not None:
+            if stage.get("kind") == "integration" or type(observed) is not dict or observed.get("integration") is not None \
+                    or observed.get("runtime") is None:
                 self.uncached_beyond_engine += 1
         return observed
 

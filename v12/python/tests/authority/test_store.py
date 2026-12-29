@@ -881,3 +881,25 @@ class AWriterFoldsItsWalOnClose(StoreCase):
             self.assertEqual(alone.execute("SELECT count(*) FROM work WHERE work_id = '0000000a-W98'").fetchone()[0], 1)
         finally:
             alone.close()
+
+    def test_a_writer_that_wrote_nothing_moves_no_readers_mark(self):
+        """0EE: a writable open that writes nothing (the manager's mail intake, `mail receive`) leaves an empty
+        WAL alone: no reader's `data_version` moves and the `-wal` keeps its mtime, so the publisher reads
+        nothing again. A writer that did write still folds (above)."""
+        from baton_v12.records import connection_watermark
+        with Authority.create(self.path, authority_uuid=UUID):
+            pass
+        reader = Store.open_readonly(self.path, expected_authority_uuid=UUID)
+        self.addCleanup(reader.close)
+        mark = lambda: connection_watermark(reader._db)[0]
+        wal = self.path + "-wal"
+        before = (mark(), os.stat(wal).st_mtime_ns)
+        for _ in range(3):
+            with Authority.open(self.path, expected_authority_uuid=UUID):
+                pass
+        self.assertEqual((mark(), os.stat(wal).st_mtime_ns), before)
+        with Authority.open(self.path, expected_authority_uuid=UUID) as writer:   # and a real write is seen
+            writer.create_work("0000000a-W99", "impl", operation_id="wal-mark")
+        self.assertNotEqual(mark(), before[0])
+        self.assertEqual(os.path.getsize(wal), 0, "a writer that wrote still folds its frames")
+

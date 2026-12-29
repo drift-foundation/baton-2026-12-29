@@ -15,6 +15,9 @@ retains its original intent even when the request was refused.
 from ..status_words import DEPS, DEPS_CLASSES, prerequisites_of  # 04O: the one classification
 from ..records import read_rows
 import json
+import os
+
+from .. import instance_paths
 
 from ..contracts import ContractRefusal, canonical_text, digest
 from ..contracts.errors import refuse as _refuse
@@ -87,6 +90,27 @@ def _place(place):
     return held
 
 
+def logical_place(place, authority_uuid):
+    """PLACE (a live `{"instance", "authority", "route"}`) as a record keeps it (rule B, DB-9 item 6, Job 0EI slice 6):
+    the instance by its AUTHORITY_UUID, its Authority store relative to it, the route as given. It does not change
+    when the instance moves, so a retried request compares equal wherever the instance now lies."""
+    return {"instance": authority_uuid, "authority": instance_paths.relative(place["instance"], place["authority"]),
+            "route": place.get("route")}
+
+
+def _same_place(recorded, place):
+    """Whether the place a row RECORDED is PLACE (Rule B, DB-9 item 7, Job 0EI slice 6): the row lives in this
+    instance's own store, so the instance root and Authority store it names are this instance's wherever it now lies
+    (on-the-spot facts, never compared later); the Work route is the request's own operand."""
+    return recorded.get("route") == place.get("route")
+
+
+def _same_source(store, recorded, source):
+    """Whether a frozen source RECORDED (an earlier build's names a place inside the instance absolutely) is SOURCE
+    (rule B, DB-9 item 7; `instance_paths.same`)."""
+    return instance_paths.same(instance_paths.instance_of(store), recorded, source, "project_source")
+
+
 def record(store, request, place, *, source=None):
     """Record what was asked, or find it. Answers the request's snapshot.
 
@@ -99,6 +123,12 @@ def record(store, request, place, *, source=None):
     """
     intent = creation.intent_of(request)
     place = _place(place)
+    if os.path.isabs(place["instance"]):
+        # Rule B (DB-9 item 6, Job 0EI slice 6): a live place, from any caller, is recorded logically.
+        place = logical_place(place, store.authority_uuid)
+    if type(source) is dict:
+        # Rule B (DB-9): a frozen source is recorded relative to the instance (`instance_paths.written_member`).
+        source = instance_paths.written_member(instance_paths.instance_of(store), "project_source", source)
     if "work_route" in intent["request"] and intent["request"]["work_route"] != place["route"]:
         _refuse("the requested Work route differs from the creation's instance operands")
     named = request_id(intent["job_id"], intent["request_digest"])
@@ -107,7 +137,7 @@ def record(store, request, place, *, source=None):
         _refuse(f"Job {name_value(intent['job_id'])} already has a recorded creation request for a DIFFERENT intent "
                 f"({name_value(held['request_digest'])}; this one is {name_value(intent['request_digest'])}). Nothing was "
                 f"recorded. Create the changed intent under another Job identity")
-    if held is not None and source is not None and held.get("source") is not None and held["source"] != source:
+    if held is not None and source is not None and held.get("source") is not None and not _same_source(store, held["source"], source):
         _refuse("the request has a different frozen source; repeat the original operands")
     if held is not None and held["state"] != "refused":
         if source is not None and held.get("source") is None and "source_base" in intent["request"]:
@@ -125,7 +155,7 @@ def record(store, request, place, *, source=None):
             _refuse("identity is reserved by an explicit Run replacement")
         now = store._now()
         row = _row(connection, intent["job_id"])
-        if row is not None and json.loads(row["document"])["place"] != place:
+        if row is not None and not _same_place(json.loads(row["document"])["place"], place):
             _refuse("the UUID has different recorded instance operands or Work route; repeat the original operands")
         # Direct creations and incomplete reservations bind the UUID too.
         # Recheck inside this transaction before recording a queued request.
@@ -137,7 +167,7 @@ def record(store, request, place, *, source=None):
                     f"another Job identity")
         if row is not None and json.loads(row["document"]).get("source") is not None:
             retained_source = json.loads(row["document"])["source"]
-            if source is not None and source != retained_source:
+            if source is not None and not _same_source(store, retained_source, source):
                 _refuse("the request has a different frozen source")
         if attempt == 1 and row is None:
             connection.execute("INSERT INTO creation_requests (request_id, job_id, request_digest, document, state, attempts, recorded_at) "
@@ -179,7 +209,7 @@ def attempt_status(store, job_id, named, attempt, *, place=None):
     """Read this submission attempt even if a retry has replaced its row."""
     row = _row(store._connection, job_id)
     if row is not None and (row["request_id"], row["attempts"]) == (named, attempt):
-        if place is not None and json.loads(row["document"])["place"] != place:
+        if place is not None and not _same_place(json.loads(row["document"])["place"], place):
             _refuse(f"creation request {name_value(named)} is pending with different instance operands or Work route; "
                     "repeat the recorded command")
         return _current(store, row)

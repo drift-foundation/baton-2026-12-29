@@ -269,12 +269,12 @@ class HomeMount:
         return str(place / "home"), TARGET, True
 
 
-    def initialize_credential(self, credential_path, initialize, *, refresh=None):
+    def initialize_credential(self, credential_path, initialize, *, refresh=None, import_id=None):
         """Only the current holder may initialize; the receipt is not mounted."""
         home, unused, writable = self.boundary()
         return initialize_credential(home, str(location(self.root, self.identity)),
                                      credential_path, initialize, validate=self.boundary,
-                                     refresh=refresh)
+                                     refresh=refresh, import_id=import_id)
 
 
 def _refreshed(home, credential_path, refresh):
@@ -293,7 +293,8 @@ def _refreshed(home, credential_path, refresh):
     return result
 
 
-def initialize_credential(home, state_directory, credential_path, initialize, *, validate=lambda: None, refresh=None):
+def initialize_credential(home, state_directory, credential_path, initialize, *, validate=lambda: None, refresh=None,
+                          import_id=None):
     """Run a seed callback once, under durable intent; return None on restart.
 
     The caller owns the private state directory outside the mounted home and
@@ -305,6 +306,14 @@ def initialize_credential(home, state_directory, credential_path, initialize, *,
     initialization evidence is complete and the retained credential is ready:
     it delivers the current credential over only the credential leaf. It never
     substitutes for recovery of incomplete or disagreeing evidence.
+
+    `import_id` is the instance's (`workspaces.import_id`; DB-9 item 2, Job 0EI
+    slice 4). A receipt is stamped with the import id it was written under (an
+    earlier build's carries none). One stamped otherwise arrived by an import,
+    and the credential leaf never travels (DEP-3a Q1): when the home's
+    credential reads `empty`, the receipt and its home snapshot (devices and
+    inodes of the old host) describe nothing here, so the credential is
+    initialized afresh, as for a home that never had one.
     """
     from ..provider_policy.home import credential_state
     with _directory(state_directory) as fd:
@@ -312,11 +321,11 @@ def initialize_credential(home, state_directory, credential_path, initialize, *,
         fcntl.flock(fd, fcntl.LOCK_EX)
         validate()
         record = _read(fd, "credential.json")
-        legacy = {"schema": "baton.home-credential/1", "path": credential_path, "state": "ready"}
-        if record == legacy:
-            if credential_state(home, credential_path) != "ready":
-                raise HomeRefusal("credential recovery required: retained initialization evidence disagrees")
-            return None if refresh is None else _refreshed(home, credential_path, refresh)
+        if (type(record) is dict and record.get("import_id") != import_id
+                and credential_state(home, credential_path) == "empty"):
+            record = None
+        # One receipt form (Job 0DY S5, review r2 #8): a move never carries a credential or its receipt
+        # (instance_export, Q1), so no earlier receipt form is read here; any other form needs recovery.
         if record is not None:
             _credential_receipt(record, credential_path)
             if record["state"] == "ready" and credential_state(home, credential_path) == "ready":
@@ -330,6 +339,8 @@ def initialize_credential(home, state_directory, credential_path, initialize, *,
         receipt = {"schema": "baton.home-credential/2", "path": credential_path,
                    "state": "initializing", "receipt_id": uuid.uuid4().hex,
                    "home_snapshot": _home_snapshot(home)}
+        if import_id is not None:
+            receipt["import_id"] = import_id
         if record is not None:
             receipt["authorization"] = record["authorization"]
             receipt["previous_receipt"] = record["receipt_id"]
@@ -343,7 +354,8 @@ def initialize_credential(home, state_directory, credential_path, initialize, *,
 
 def _credential_receipt(record, path):
     required = {"schema", "path", "state", "receipt_id", "home_snapshot"}
-    if (type(record) is not dict or not required <= set(record) <= required | {"authorization", "previous_receipt", "decision_id"}
+    if (type(record) is not dict or not required <= set(record) <= required | {"authorization", "previous_receipt", "decision_id", "import_id"}
+            or type(record.get("import_id", "")) is not str
             or record["schema"] != "baton.home-credential/2" or record["path"] != path
             or record["state"] not in ("initializing", "ready", "withdrawn", "authorized")
             or type(record["receipt_id"]) is not str or len(record["receipt_id"]) != 32
@@ -353,11 +365,14 @@ def _credential_receipt(record, path):
         raise HomeRefusal("credential recovery required: receipt is incomplete or unsupported")
 
 
-def recovery_evidence_of(root, bound, credential_path):
+def recovery_evidence_of(root, bound, credential_path, *, import_id=None):
     """Observe initialization metadata only, without locking or entering home/.
 
     Atomic record replacement permits a complete, possibly stale observation.
     This is neither a custody proof nor permission to withdraw or initialize.
+    A receipt stamped with an import id other than the instance's `import_id`
+    describes the installation it was exported from (`initialize_credential`),
+    so it is no evidence here.
     """
     try:
         if not root or type(credential_path) is not str or not credential_path:
@@ -366,6 +381,9 @@ def recovery_evidence_of(root, bound, credential_path):
             _private(fd)
             record = _read(fd, "credential.json")
         _credential_receipt(record, credential_path)
+        if record.get("import_id") != import_id:
+            return dict(availability="unavailable", reason="credential receipt belongs to the installation the "
+                        "instance was imported from; it says nothing about this host's home")
         identities = {key: record[key] for key in ("decision_id", "authorization", "previous_receipt") if key in record}
         if any(type(value) is not str or not 1 <= len(value) <= 128 for value in identities.values()):
             raise HomeRefusal("credential recovery identities unavailable")
@@ -504,6 +522,25 @@ def status_of(root, bound):
     except (OSError, HomeRefusal):
         pass
     return answer
+
+
+def status_identity(root, bound):
+    """0J1 r2: what `status_of` answers from, as a key a kept answer is checked against: the home directory's and
+    its record's stamp with mode and owner (`durable._marked`), held through the same no-follow walk, or the
+    kind of fault that made it "unknown". Any write, chmod, replacement or removal of either moves it."""
+    def held(state):
+        return tuple(durable._marked(state, access=True))
+    if root is None:
+        return ("no-root",)
+    try:
+        with _directory(location(root, bound)) as fd:
+            try:
+                record = os.stat("record.json", dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                record = None
+            return ("home", held(os.fstat(fd)), None if record is None else held(record))
+    except (OSError, HomeRefusal) as fault:
+        return ("unknown", type(fault).__name__, getattr(fault, "errno", None))
 
 
 

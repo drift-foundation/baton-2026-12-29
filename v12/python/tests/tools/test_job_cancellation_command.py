@@ -20,7 +20,8 @@ from baton_v12.job_manager import JobStore, cancellation, sweep
 from tests.job_manager.fixtures import admitted_submit as submit
 from baton_v12.worker_manager import ControlStore, attempts, oci
 from baton_v12.worker_manager.failure_cause import attempt_cessation_outcome_of
-from tools import instance, job_manager, stack_command
+from tools import instance, job_manager, manual_job, stack_command
+from tests import another_account
 from tools import job_cancellation as command
 from tests.job_manager import fixtures
 from tests.tools import test_stage_execution as composed_tests
@@ -221,6 +222,7 @@ class TheRequestWhileServing(InstalledCancellation):
         self.assertNotIn("container", item["holds"])
         self.assertIn("capacity", item["holds"])
         self.assertEqual([one["label"] for one in exits], ["clean-up"])
+        self.held_attempt_is_classified(item)
         self.run_printed(exits)
         done = self.report()
         self.assertEqual((done["shutdown"], done["cleanup"]), ("complete", {"state": "done"}), done)
@@ -270,8 +272,6 @@ class TheRequestWhileServing(InstalledCancellation):
         self.assertEqual(admission_drain.outstanding_bindings(self.jobs, "implementation-worker", operations=observed), [])
         self.assertEqual(admission_drain.live_allocations(self.jobs, "implementation-worker", operations=observed), [])
         workers = [dict(row, eligible_kinds=json.loads(row["eligible_kinds"])) for row in scheduler.pool_workers(self.jobs)]
-        recomposed = [dict(one, profile_digest="sha256:" + "f" * 64) if one["worker_id"] == "implementation-worker" else one for one in workers]
-        self.assertEqual(admission_drain.recomposed_pins(self.jobs, {"workers": recomposed}, observed), [])
         kept = [one for one in workers if one["worker_id"] != "implementation-worker"]
         given = {"workers": [dict(worker_id=one["worker_id"], role=one["eligible_kinds"][0]) for one in kept],
                  "job_bindings": [{"job_id": self.RUN_UUID, "source_worker_id": "implementation-worker"}]}
@@ -400,6 +400,8 @@ class TheRequestWhileServing(InstalledCancellation):
         # bound, never cessation.
         self.assertEqual(self.report(at=SOON)["targets"][0]["state"],
                          "pending")
+        # 0EC: a PENDING cleanup's held attempt (nothing served yet) is classified on every view all the same.
+        self.assertEqual(self.shown_everywhere(self.attempt_id())["records_only"], False)
         self.assertEqual(self.report(at=MUCH_LATER)["shutdown"], "unresolved")
         self.assertEqual(self.stops(), [])
         # A later serving process picks the committed request up (and, 06A,
@@ -666,6 +668,38 @@ class TheRequestWhileServing(InstalledCancellation):
                 self.assertIn(one["command"], owed)
         return status, exits
 
+    def held_attempt_is_classified(self, item):
+        """0EC (Drift 0E4): the held attempt of a cancelled Run is classified from its runtime owner's records -- runtime
+        id, execution, cleanup, preparation and workspace identity recorded or not, and THE deploy classifier's answer
+        (`owner_settlement.records_only`) -- on every view (`shown_everywhere`)."""
+        from baton_v12.job_manager import owner_settlement
+        from tools import job_observation
+        axes, attempt = self.axes(), item["attempt_id"]
+        facts = self.shown_everywhere(attempt)
+        self.assertEqual(facts, {"runtime_record": True, "runtime_id": None, "execution": axes["execution_runtime"],
+                                 "cleanup": axes["cleanup"], "preparation_recorded": False, "workspace_identity": None,
+                                 "records_only": owner_settlement.records_only(self.control, attempt)}, facts)
+        self.assertTrue(facts["records_only"], facts)    # a fenced never-started claim holds only records
+        self.assertEqual(job_observation.held_attempt_text(facts),
+                         "runtime id none, execution " + axes["execution_runtime"] + ", cleanup " + axes["cleanup"]
+                         + ", host preparation not recorded, workspace identity not recorded; deploy classifier records_only: yes")
+        # A pinned workspace and a negative classifier answer, said as they are (never a predicted deploy outcome).
+        self.assertEqual(job_observation.held_attempt_text(dict(facts, runtime_id="c0ffee", preparation_recorded=True, workspace_identity="64:7",
+                                                                records_only=False)),
+                         "runtime id c0ffee, execution " + axes["execution_runtime"] + ", cleanup " + axes["cleanup"]
+                         + ", host preparation recorded, workspace identity recorded 64:7; deploy classifier records_only: no")
+        self.assertEqual(job_observation.held_attempt_text(dict(facts, runtime_record=False)).partition(",")[0], "no runtime record")
+
+    def shown_everywhere(self, attempt):
+        """0EC: ATTEMPT classified on every view (`held_attempt_views.shown`) over the scoped status read `job status J`
+        reads, and `cancel-status` (the same `job_status.run_words`) says it too. Answers its facts."""
+        from tests.tools import held_attempt_views
+        from tools import job_status
+        document = job_status.read(instance.settings(instance.read(self.places["instance"])), job_ids=[self.RUN_UUID])
+        facts = held_attempt_views.shown(self, document, self.RUN_UUID, attempt)
+        self.assertIn(job_status.run_words(document, [self.RUN_UUID])[self.RUN_UUID][1], self.call("cancel-status")["run"]["reason"])
+        return facts
+
     def finished_by_the_printed_commands(self):
         from baton_v12.job_manager import scheduler
         _status, exits = self.needs_attention()
@@ -895,6 +929,38 @@ class TheOneCleanupGuard(InstalledCancellation):
         self.assertEqual(self.report()["shutdown"], "complete")
         cancellation.require_cleaned(self.jobs, self.RUN_UUID, self.control)
 
+    def test_a_moved_instance_settles_an_ended_attempt_owing_its_token_at_its_first_start(self):
+        """Job 0DY S4b (review r2 item 7): an ended attempt of a cancelled Run whose cleanup owes only its workspace
+        token holds records alone. The import's selection (`runtime_upgrade.records_only_attempts`, read from the
+        stores) carries it, and the first start's one pass (`settle_carried`) settles it with the owner's settlement,
+        the act the guard's `run settle-attempt` exit runs: the token comes back and the guard passes. A second pass
+        replays. SIMULATED as `run_printed` is: the installed verb's settlement runs over this case's composition."""
+        from baton_v12.job_manager import owner_settlement
+        from tools import runtime_upgrade
+        self.token_held()
+        attempt, document = self.attempt_id(), instance.read(self.places["instance"])
+        moved = runtime_upgrade.records_only_attempts(document)
+        self.assertEqual(moved, [dict(job_id=self.RUN_UUID, stage_id=self.stage_id, phase="implementation", attempt_id=attempt)])
+        runtime_upgrade.journal(Path(self.root, runtime_upgrade.IMPORT_JOURNAL), moved, by="instance import")
+
+        def performed(selector, operands, *, clock):
+            self.assertEqual(selector, self.places["instance"])
+            return owner_settlement.settle(self.jobs, self.control, self.composed, operands, {"participant": "baton.slaw"},
+                                           {"runtime_digest": "sha256:" + "0" * 64})
+        said = io.StringIO()
+        with mock.patch("tools.owner_settlement._perform", performed):
+            first = runtime_upgrade.settle_carried({"state_root": document["state"]}, self.jobs, self.control,
+                                                   clock=lambda: fixtures.NOW, stream=said)
+            again = runtime_upgrade.settle_carried({"state_root": document["state"]}, self.jobs, self.control,
+                                                   clock=lambda: fixtures.NOW, stream=io.StringIO())
+        self.assertEqual(first, [(attempt, "settled")], said.getvalue())
+        self.assertIn("settled    carried attempt " + attempt + " of Run " + self.RUN_UUID, said.getvalue())
+        self.assertEqual(again, [(attempt, "replayed")])
+        self.assertEqual(self.report()["shutdown"], "complete")
+        cancellation.require_cleaned(self.jobs, self.RUN_UUID, self.control)
+        # Near miss: once settled, nothing is owed, so a later move carries nothing.
+        self.assertEqual(runtime_upgrade.records_only_attempts(document), [])
+
     def test_07w_an_admitted_replacement_supersedes_its_predecessor_only_once_the_cleanup_is_done(self):
         """07W (3): the superseded disposition is a terminal record. Through the UNCHANGED serving entry point
         (`scheduler.resume_replacements`), an admitted replacement of a Run whose cleanup is outstanding records
@@ -1101,7 +1167,7 @@ class ManualOperatorCommands(InstalledCancellation):
                 "authority_uuid": self.config["authority_uuid"], "participant": "baton.slaw",
                 "principal": "principal:installed-owner", "uid": os.getuid()})
         with mock.patch.object(JobStore, "open") as opened:
-            with mock.patch("tools.manual_job.os.getuid", return_value=os.getuid() + 1):
+            with another_account(manual_job):
                 with self.assertRaisesRegex(ContractRefusal, "owner"):
                     stack_command.main(argv)
             inputs.write_text("{}")

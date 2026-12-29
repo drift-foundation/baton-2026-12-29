@@ -26,7 +26,7 @@ sys.path.insert(0, str(_DISTRIBUTION))
 sys.path.insert(1, str(_DISTRIBUTION / "src"))
 from tools import broker_contract, build_stamp, instance, release, release_label, source_identity, stack_command  # noqa: E402
 from tools import installed_worker, worker_image_context, worker_image_install  # noqa: E402
-from tests.tools import release_fixture  # noqa: E402
+from tests.tools import justfile_dump, release_fixture  # noqa: E402
 
 # 061 (review r2, R3): a printed source recipe names this checkout's v12 justfile by absolute path.
 JUST = "just --justfile " + str(_DISTRIBUTION.parent / "justfile") + " "
@@ -234,12 +234,7 @@ class TheBuildShipsWorkerImages(Fixture):
     def test_a_staged_build_without_a_context_is_rebuilt_before_a_release(self):
         """A staged build from before 04T has no worker-context; a release cannot ship it."""
         target = self.build()
-        record = json.loads((target / "BUILD.json").read_text())
-        del record["worker_context"]
-        (target / "BUILD.json").write_text(json.dumps(record))
-        # Its sums are rewritten as a pre-04T build's would be.
-        names = ["BUILD.json", "build.log", release.INSTALL]
-        (target / "SHA256SUMS").write_text("".join("%s  %s\n" % (source_identity.digest_file(target / n), n) for n in names))
+        self.predate(target, "worker_context")
         import datetime
         self.release(now=lambda: datetime.datetime(2026, 12, 16, tzinfo=datetime.timezone.utc))
         self.assertEqual(len(release.staged_builds(self.base)), 2)
@@ -346,7 +341,7 @@ class OneReleaseCommand(Fixture):
         target = self.release()
         archive = "baton-" + V + "-linux-x86_64.tar.gz"
         self.assertEqual(sorted(p.name for p in target.iterdir()),
-                         sorted([archive, "MANIFEST.json", "SHA256SUMS", "evidence.json"]))
+                         sorted([archive, "MANIFEST.json", "SHA256SUMS", "evidence.json", "utils"]))
         self.assertEqual(sorted(release.verify_sums(target)), sorted([archive, "MANIFEST.json", "evidence.json"]))
         manifest = json.loads((target / "MANIFEST.json").read_text())
         self.assertEqual((manifest["version"], manifest["commit"], manifest["tree"]),
@@ -366,7 +361,10 @@ class OneReleaseCommand(Fixture):
         with tarfile.open(target / archive) as held:
             members = held.getmembers()
             names = [m.name for m in members]
-            self.assertEqual({n.split("/")[0] for n in names}, {"distro", "worker-context", "INSTALL.md", "docs"})
+            self.assertEqual({n.split("/")[0] for n in names}, {"distro", "worker-context", "INSTALL.md", "docs", "utils"})
+            # 0EZ: the commit's utilities, byte for byte.
+            utility = release.UTILS_SOURCE + "/content_refusal_fallback.py"
+            self.assertEqual(held.extractfile("utils/content_refusal_fallback.py").read(), (self.repository / utility).read_bytes())
             self.assertEqual(names, sorted(names))
             context = held.extractfile("worker-context/CONTEXT.json").read()
             self.assertEqual(manifest["worker_context"], {"context_sha256": hashlib.sha256(context).hexdigest(),
@@ -644,6 +642,119 @@ class OneReleaseCommand(Fixture):
         self.assertIn("tag -a v" + V + " " + self.commit, stream.getvalue())
 
 
+class TheReleaseShipsTheHostUtilities(Fixture):
+    """0I7 (Drift owner 2026-12-28): v12/utils/ ships in the archive and unpacked, read-only and still
+    executable, in releases/<version>/utils/, so a host's cron names releases/current/utils/<file>."""
+
+    CLEANER = release.UTILS + "/tmp-ttl-clean.sh"
+
+    def test_the_cleaner_is_in_the_archive_and_unpacked_beside_it_behind_current(self):
+        target = self.release()
+        source = self.repository / release.UTILS_SOURCE / "tmp-ttl-clean.sh"
+        placed = target / self.CLEANER
+        self.assertEqual(placed.read_bytes(), source.read_bytes())
+        self.assertEqual(placed.stat().st_mode & 0o777, 0o555)
+        self.assertEqual((target / release.UTILS / "README.md").stat().st_mode & 0o777, 0o444)
+        self.assertEqual((target / release.UTILS).stat().st_mode & 0o777, 0o555)
+        self.assertEqual((self.base / "releases" / "current" / self.CLEANER).read_bytes(), source.read_bytes())
+        manifest = json.loads((target / "MANIFEST.json").read_text())
+        self.assertEqual(manifest["utils"][self.CLEANER], {"sha256": source_identity.digest_file(source),
+                                                           "executable": True})
+        self.assertEqual(manifest["utils"][release.UTILS + "/README.md"]["executable"], False)
+        with tarfile.open(target / ("baton-" + V + "-linux-x86_64.tar.gz")) as held:
+            member = held.getmember(self.CLEANER)
+            self.assertEqual(member.mode, 0o755)
+            self.assertEqual(held.extractfile(member).read(), source.read_bytes())
+        # Owner ruling 2026-12-28: every utility of the tree ships this one way -- 0EY's watch and 0EZ's fallback
+        # too -- byte for byte in the archive and unpacked, its digest recorded, its executable bit kept.
+        with tarfile.open(target / ("baton-" + V + "-linux-x86_64.tar.gz")) as held:
+            for name in ("baton-watch", "content_refusal_fallback.py"):
+                source = self.repository / release.UTILS_SOURCE / name
+                place = release.UTILS + "/" + name
+                self.assertEqual(held.extractfile(place).read(), source.read_bytes(), name)
+                self.assertEqual((target / place).read_bytes(), source.read_bytes(), name)
+                self.assertEqual(manifest["utils"][place], {"sha256": source_identity.digest_file(source),
+                                                            "executable": bool(source.stat().st_mode & 0o111)}, name)
+        self.assertEqual((target / release.UTILS / "baton-watch").stat().st_mode & 0o777, 0o555)
+        # The README names the stable cron path, through `current`, never a versioned folder.
+        self.assertIn("<release root>/releases/current/utils/tmp-ttl-clean.sh",
+                      (target / release.UTILS / "README.md").read_text())
+
+    def test_a_staged_utility_changed_after_the_build_is_refused(self):
+        staged = self.build()
+        place = staged / self.CLEANER
+        os.chmod(place, 0o755)
+        place.write_text("#!/bin/sh\nrm -rf /\n")
+        with self.assertRaises(release.ReleaseRefusal) as refused:
+            release.verify_staged(staged)
+        self.assertIn(str(place) + " is not the file BUILD.json records", str(refused.exception))
+
+    def test_a_file_or_link_in_the_staged_utils_that_the_build_did_not_record_refuses_the_release(self):
+        """J15D review r1/r2 C-b (0EY's rule): the archive and the unpacked utils/ carry exactly the recorded utilities:
+        a staged build whose utils/ holds an added file, or a link (to a directory too), refuses the release naming it
+        -- never replaced by a silent rebuild -- and nothing is released."""
+        staged = self.build()
+        for name, make in (("linked", lambda place: place.symlink_to(staged / release.DOCS, target_is_directory=True)),
+                           ("extra", lambda place: place.write_text("#!/bin/sh\n"))):
+            with self.subTest(name=name):
+                place = staged / release.UTILS / name
+                make(place)
+                with self.assertRaises(release.ReleaseRefusal) as refused:
+                    release.verify_staged(staged)
+                self.assertIn(str(place) + " is not the file BUILD.json records", str(refused.exception))
+                with self.assertRaises(release.ReleaseRefusal) as refused:
+                    self.release()
+                said = str(refused.exception)
+                self.assertIn(release.UTILS + "/" + name + ", which BUILD.json does not record; rebuild commit " + self.commit, said)
+                self.assertEqual(len(release.staged_builds(self.base)), 1)       # no silent rebuild
+                self.assertFalse(list((self.base / "releases").glob("*/*.tar.gz")))
+                place.unlink()
+
+    def test_a_commit_whose_utils_is_a_link_is_refused_at_build(self):
+        """J15D review r2 EDGE (0EZ's rule): `ship_utils` never follows a linked v12/utils out of the checkout."""
+        import tempfile
+        checkout, into, outside = (Path(tempfile.mkdtemp(dir=self.top)) for _ in range(3))
+        (outside / "secret").write_text("not Baton's\n")
+        (checkout / "v12").mkdir()
+        (checkout / release.UTILS_SOURCE).symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(release.ReleaseRefusal) as refused:
+            release.ship_utils(checkout, into)
+        self.assertIn(release.UTILS_SOURCE + " in the commit is a link", str(refused.exception))
+        self.assertFalse((into / release.UTILS).exists())
+
+    def test_a_staged_utility_that_lost_its_executable_bit_is_refused_and_never_released(self):
+        staged = self.build()
+        place = staged / self.CLEANER
+        os.chmod(place, 0o644)                                  # same bytes, no longer executable
+        with self.assertRaises(release.ReleaseRefusal) as refused:
+            release.verify_staged(staged)
+        self.assertIn(str(place) + " is not the file BUILD.json records", str(refused.exception))
+        import datetime                                         # the damaged build is not reused: a fresh one is
+        target = self.release(now=lambda: datetime.datetime(2026, 12, 16, tzinfo=datetime.timezone.utc))
+        self.assertNotEqual(json.loads((target / "MANIFEST.json").read_text())["staged_build"], staged.name)
+        self.assertEqual((target / self.CLEANER).stat().st_mode & 0o777, 0o555)
+
+    def test_repeating_a_release_whose_unpacked_utility_is_gone_refuses(self):
+        target = self.release()
+        release_fixture.unlock(target)
+        (target / self.CLEANER).unlink()
+        with self.assertRaises(release.ReleaseRefusal) as refused:
+            self.release()
+        said = str(refused.exception)
+        self.assertIn(str(target / self.CLEANER) + " is not the file MANIFEST.json records; the release is damaged", said)
+        self.assertIn("BATON_RELEASE_ROOT=<fresh root> " + JUST + "release with main at " + self.commit, said)
+        self.assertNotIn("released " + V + " already", self.stream.getvalue())
+
+    def test_a_staged_build_from_before_the_utilities_is_rebuilt_before_a_release(self):
+        target = self.build()
+        self.predate(target, "utils")
+        import datetime
+        released = self.release(now=lambda: datetime.datetime(2026, 12, 16, tzinfo=datetime.timezone.utc))
+        self.assertNotIn("reusing  staged build " + target.name, self.stream.getvalue())
+        self.assertNotEqual(json.loads((released / "MANIFEST.json").read_text())["staged_build"], target.name)
+        self.assertTrue((released / self.CLEANER).is_file())
+
+
 class TheReleaseIsSelfContained(Fixture):
     """Job 04Z: a team using a release never needs, or is pointed at, Baton's
     source tree. The archive carries the user documentation (`SHIPPED_DOCS`)
@@ -674,6 +785,9 @@ class TheReleaseIsSelfContained(Fixture):
         self.assertIn("docs/EFFECTIVE-BATON.md", shipped)
         self.assertIn("docs/V12-WORKER-INSTRUCTIONS.md", shipped)
         self.assertIn("docs/README.md", shipped)
+        self.assertIn("docs/COPILOT.md", shipped)
+        self.assertIn("docs/MAIL.md", shipped)
+        self.assertLessEqual(len((into / "docs/COPILOT.md").read_text().splitlines()), 250)   # 0EL: one short page
         # Every relative link resolves inside the archive, and no page names the source tree.
         self.assertEqual(release.check_docs(into), [])
         links = [(page, link) for page in found for link in release.LINK.findall((into / page).read_text())]
@@ -684,16 +798,23 @@ class TheReleaseIsSelfContained(Fixture):
         # The worker instructions ship byte for byte: every adapter embeds them.
         self.assertEqual((into / "docs/V12-WORKER-INSTRUCTIONS.md").read_bytes(),
                          (self.repository / "docs/V12-WORKER-INSTRUCTIONS.md").read_bytes())
+        # 0EY/0EZ (owner ruling 2026-12-28): the guides' links to a utility resolve to it in 0I7's shipped utils/.
+        self.assertIn("](../utils/baton-watch)", (into / "docs/COPILOT.md").read_text())
 
     def test_install_lists_the_copilot_guide_first(self):
         into = self.unpacked(self.release())
         text = (into / release.INSTALL).read_text()
         section = text.split("## Documentation in this release", 1)[1].split("\n## ", 1)[0]
         listed = [link for _, link, _ in release.LINK.findall(section)]
-        self.assertEqual(listed[0], "docs/EFFECTIVE-BATON.md")
+        # 0EL: the one page a joining team's copilot is handed comes first, then the method guide.
+        self.assertEqual(listed[:2], ["docs/COPILOT.md", "docs/EFFECTIVE-BATON.md"])
         self.assertIn("copilot", section.split("\n- ")[1])
-        self.assertEqual(sorted(listed), ["docs/BROKER-ACCOUNTS.md", "docs/EFFECTIVE-BATON.md", "docs/README.md",
-                                          "docs/V12-WORKER-INSTRUCTIONS.md", "docs/effective_baton/README.md"])
+        self.assertEqual(sorted(listed), ["docs/BROKER-ACCOUNTS.md", "docs/COPILOT.md", "docs/EFFECTIVE-BATON.md",
+                                          "docs/MAIL.md", "docs/README.md", "docs/V12-WORKER-INSTRUCTIONS.md",
+                                          "docs/effective_baton/README.md"])
+        # The operator README links the copilot page first too.
+        readme = [link for _, link, _ in release.LINK.findall((into / "docs/README.md").read_text())]
+        self.assertEqual(readme[0], "COPILOT.md")
         # And every shipped page is reachable from INSTALL.md by links (06C: a linked non-page file, the Job
         # export's JSON Schema, is reached by its link and read no further).
         reached, todo = set(), [release.INSTALL]
@@ -708,7 +829,12 @@ class TheReleaseIsSelfContained(Fixture):
                     todo.append(target[0])
                 elif target is not None:
                     reached.add(target[0])
-        self.assertEqual(sorted(reached), sorted(place for _, place in release.SHIPPED_DOCS))
+        # Every shipped page, and (0EY/0EZ) each utility a page links to, which ships in 0I7's utils/ tree.
+        linked = sorted(one for one in reached if one.startswith(release.UTILS + "/"))
+        self.assertIn(release.UTILS + "/baton-watch", linked)
+        for one in linked:
+            self.assertTrue((into / one).is_file(), one)
+        self.assertEqual(sorted(reached), sorted([place for _, place in release.SHIPPED_DOCS] + linked))
 
     def test_a_broken_link_refuses_naming_the_page_and_link(self):
         self.change("v12/docs/EFFECTIVE-BATON.md", "\nSee [the stack](STACK.md).\n")
@@ -734,7 +860,18 @@ class TheReleaseIsSelfContained(Fixture):
                            ("git clone https://example.invalid/baton.git", "a clone of Baton"),
                            ("Start from a clone of Baton.", "a clone of Baton"),
                            ("run python3 v12/python/tools/provider_checks.py", "a path into Baton's source tree"),
-                           ("then `just build <sha>`", "a source-only recipe")):
+                           ("then `just build <sha>`", "a source-only recipe"),
+                           ("See work/records/2026/09/notes.", "Baton's development records"),
+                           ("Kept in `records/YYYY/MM/<name>/`.", "Baton's development records"),
+                           ("Ruled in finding-v12-normative-design.", "Baton's development records"),
+                           ("Its finding-shared-liveness/ folder says so.", "Baton's development records"),
+                           ("See findings/finding-routine-startup-prerequisites-plan.", "Baton's development records"),
+                           ("Ruled in finding-routine-startup-prerequisites-plan.", "Baton's development records"),
+                           ("Kept in records/finding-<name>/.", "Baton's development records"),
+                           ("A finding-<name>/ folder.", "Baton's development records"),
+                           ("An empty finding- prefix.", "Baton's development records"),
+                           ("The upgrade path (DESIGN DEP-3a).", "Baton's design document"),
+                           ("because DESIGN's no-default-template rule", "Baton's design document")):
             with self.subTest(line=line):
                 root = self.top / ("check-" + str(abs(hash(line))))
                 (root / "docs").mkdir(parents=True)
@@ -742,6 +879,36 @@ class TheReleaseIsSelfContained(Fixture):
                 problems = release.check_docs(root)
                 self.assertEqual(len(problems), 1, problems)
                 self.assertIn("INSTALL.md:2: names " + what, problems[0])
+
+    def test_a_plain_text_name_of_an_unshipped_page_refuses(self):
+        # 0FG (copilot ruling 2026-12-27): no exemptions. A page names in plain text only pages the release ships,
+        # wherever the name appears; a page that must speak generically names no file.
+        root = self.top / "check-unshipped"
+        (root / "docs").mkdir(parents=True)
+        (root / "docs" / "JOB-EXPORT.md").write_text("# Export\nSee INSTALL.md:21 and docs/JOB-EXPORT.md:5.\n")
+        (root / "docs" / "job-export.schema.json").write_text('{"description": "See STACK.md."}\n')
+        (root / release.INSTALL).write_text(
+            "# Guide\nReport a conflict with your project's design document; use your project's test guide.\n"
+            "See JOB-EXPORT.md and [the design](DESIGN.md).\n"
+            "The rule is in DESIGN.md.\nPaste it into your AGENTS.md.\n"
+            "Written as <code>DESIGN.md</code>.\nRetention: <repo>/docs/instance-retention.md.\n"
+            "The earlier ruling (RULINGS.md:1189).\nSee findings/finding-x/FINDING.md.\n"
+            "Kept in <work/records/2026/11/notes>.\nThe finding-request-recovery/FINDING.md folder.\n")
+        unshipped = ", a page the release does not ship; state its rule in one line here, or link a shipped page"
+        records = ": names Baton's development records ("
+        self.assertEqual(release.check_docs(root), [
+            "INSTALL.md:3: the link (DESIGN.md) does not resolve to a file inside the release",
+            "INSTALL.md:4: names DESIGN.md" + unshipped,
+            "INSTALL.md:5: names AGENTS.md" + unshipped,
+            "INSTALL.md:6: names DESIGN.md" + unshipped,
+            "INSTALL.md:7: names /docs/instance-retention.md" + unshipped,
+            "INSTALL.md:8: names RULINGS.md" + unshipped,
+            "INSTALL.md:9: names findings/finding-x/FINDING.md" + unshipped,
+            "INSTALL.md:9" + records + "'findings/'); a release user never needs Baton's source tree",
+            "INSTALL.md:10" + records + "'work/records'); a release user never needs Baton's source tree",
+            "INSTALL.md:11: names finding-request-recovery/FINDING.md" + unshipped,
+            "INSTALL.md:11" + records + "'finding-'); a release user never needs Baton's source tree",
+            "docs/job-export.schema.json:1: names STACK.md" + unshipped])
 
     def test_the_worker_instructions_are_checked_like_every_page(self):
         # Job 051: no exemption; shipped verbatim still means checked.
@@ -756,10 +923,9 @@ class TheReleaseIsSelfContained(Fixture):
 class TheWorkerInstructionsAreProjectNeutral(unittest.TestCase):
     """Job 051: every worker adapter embeds these bytes, for any project (a
     pushcoin trial as much as Baton itself). A worker verifies with its Job's
-    declared gate and acceptance; Baton-product guidance is only conditional."""
+    declared gate and acceptance; Baton-product guidance names no Baton file (0FG)."""
 
-    BATON_ONLY = re.compile(r"TESTING\.md|DESIGN\.md|\bjust [a-z]|\bv12/|baton_v12|PYTHONPATH|-m tools\.")
-    CONDITION = "For Baton product changes (only when the project is Baton itself)"
+    BATON_ONLY = re.compile(r"TESTING\.md|DESIGN\.md|AGENTS\.md|\bjust [a-z]|\bv12/|baton_v12|PYTHONPATH|-m tools\.")
 
     def text(self):
         canonical = (Path(__file__).resolve().parents[4] / "docs/V12-WORKER-INSTRUCTIONS.md").read_bytes()
@@ -772,11 +938,14 @@ class TheWorkerInstructionsAreProjectNeutral(unittest.TestCase):
         for number, line in enumerate(text.splitlines(), 1):
             for what, pattern in release.HOST_PATHS:
                 self.assertIsNone(pattern.search(line), "line " + str(number) + " names " + what)
-        sentences = re.split(r"(?<=[.;])\s+", " ".join(text.split()))
-        named = [sentence for sentence in sentences if self.BATON_ONLY.search(sentence)]
-        self.assertGreater(len(named), 1)
-        for sentence in named:
-            self.assertIn(self.CONDITION.lower(), sentence.lower(), sentence)
+        # 0FG (copilot ruling 2026-12-27): the rules are stated inline, naming no Baton file; a worker reads its
+        # own project's design document and test guide, whatever the project.
+        self.assertIsNone(self.BATON_ONLY.search(text))
+        flat = " ".join(text.split())
+        self.assertIn("Where the project keeps a normative specification (your project's design document), report a "
+                      "conflict with it rather than weakening it to match code.", flat)
+        self.assertIn("Where your project's test guide names focused recipes, a prepared interpreter, registries or "
+                      "logical test groups, use them.", flat)
 
     def test_verification_is_the_jobs_declared_gate_and_acceptance(self):
         text = " ".join(self.text().split())
@@ -1066,12 +1235,7 @@ class TheRecipesPassOperandsAsWords(unittest.TestCase):
             self.recorded.unlink()
         return calls
 
-    @classmethod
-    def recipes(cls, justfile):
-        import subprocess
-        dumped = json.loads(subprocess.run([shutil.which("just") or "just", "--justfile", str(justfile), "--dump", "--dump-format",
-                                            "json"], capture_output=True, text=True, check=True, timeout=60).stdout)
-        return dumped
+    recipes = staticmethod(justfile_dump)
 
     # Every recipe that takes an operand, each operand given the hostile word (or a word the recipe must see first).
     HOSTILE = {
@@ -1088,10 +1252,10 @@ class TheRecipesPassOperandsAsWords(unittest.TestCase):
     # nested `just` it hands the value to.
     OVERRIDES = {TOP: {}, PYTHON: {"PY": {"version", "test", "build", "parallel-test", "parallel-gate"}}}
     # These stop at a stand-in's empty answer or at a refusal, after the operand has been handed on.
-    MAY_FAIL = {"provider-checks", "broker-accounts", "parallel-gate", "deploy", "instance", "channel", "bootstrap",
+    MAY_FAIL = {"broker-accounts", "parallel-gate", "deploy", "instance", "channel", "bootstrap",
                 "start", "stop", "status", "monitor", "promote"}
-    # The retired recipes take *ARGS and use none of them.
-    UNUSED = {"provider-checks", "broker-accounts", "promote"}
+    # The retired recipes take *ARGS and use none of them (0H8: provider-checks runs its tool again).
+    UNUSED = {"broker-accounts", "promote"}
 
     @staticmethod
     def text(recipe):
@@ -1141,6 +1305,9 @@ class TheRecipesPassOperandsAsWords(unittest.TestCase):
 
     def test_build_release_and_evidence_hand_on_exactly_the_typed_words(self):
         python, where = str(_DISTRIBUTION), str(self.typed)
+        # 0H8: provider-checks runs its tool where the command was typed, so a relative --config is the operator's file.
+        self.assertEqual(self.run_recipe("provider-checks", "--config", self.EVIL),
+                         [[where, "python3", str(_DISTRIBUTION / "tools" / "provider_checks.py"), "--config", self.EVIL]])
         self.assertEqual(self.run_recipe("build", self.EVIL)[-1],
                          [python, "pyinstaller", "--noconfirm", "--clean", "--distpath", str(self.typed / self.EVIL / "out"),
                           "--workpath", str(self.typed / self.EVIL / "work"), "packaging/stack.spec"])

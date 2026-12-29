@@ -832,6 +832,13 @@ class RestoredCorrectionBoundary(ServingContextCase):
                          claude_agent._prompt(task, self.FINDINGS))
         self.assertEqual(context.context_prompt(task),
                          claude_agent._prompt(task))
+        # 0EK: the correction turn quotes the worker instructions' paragraph
+        # saying a correction may discard earlier rounds and the method is the worker's.
+        from baton_v12.provider_policy import correction_outcome
+        outcome = correction_outcome()
+        self.assertTrue(outcome.startswith("A correction may ask you to discard all or part of earlier rounds"), outcome)
+        self.assertIn(outcome, context.context_prompt(task, self.FINDINGS))
+        self.assertNotIn(outcome, context.context_prompt(task))
         # Job 05H: the attachment listing and answer instruction are twins too.
         listed = [{"name": "attachments/review.md", "path": "/input/correction-attachment-000.bin",
                    "digest": "sha256:" + "1" * 64, "bytes": 7}]
@@ -1102,6 +1109,35 @@ class CandidateQualificationFlow(RestoredCorrectionBoundary):
         Path(report["provider_results"][0]["path"]).unlink()
         with self.assertRaisesRegex(ContractRefusal, "unavailable"):
             context.certify_production_profile(held.control, production, evidence)
+
+    def test_production_admission_keys_on_its_own_session_never_the_qualification_one(self):
+        """Job 0GY (review 0EIS4 r5 item 7; 0GY r1): after a real qualification run is certified, the production gate
+        (`provider_context._qualified`, which every admission and the launch boundary run) keys the grant on the
+        qualification run's worker, the provider and the PRODUCTION session -- the one the production identity
+        derives, never a context the caller names -- whose worker its recorded opening admission fixes. The
+        qualification session never serves; a restore with no recorded opening, another named session and another
+        worker refuse. GATE-LEVEL: an actual second (production) Job cannot run in this composed deployment, which
+        carries one line (`test_stage_execution.test_why_the_joined_proof_is_composed_outside_this_deployment`)."""
+        held, evidence, report = self.completed_qualification()
+        context.retire_context(held.control, evidence["context_id"])
+        production = dict(self.context_profile, qualification="production")
+        context.certify_production_profile(held.control, production, evidence)
+        opening = next(one for one in context._history(held.control, evidence["context_id"]) if one["action"] == "admit")["payload"]
+        qualified = {"writer_id": opening["writer_id"], "identity": opening["identity"]}
+        facts = dict(qualified, identity=dict(opening["identity"], job_id="job-production"))
+        session = context._id("context", facts["identity"])
+        self.assertIsNone(context._qualified(held.control, None, facts, production, 0, session))
+        with self.assertRaisesRegex(ContractRefusal, "production restore has no recorded opening admission"):
+            context._qualified(held.control, None, facts, production, 1, session)
+        with self.assertRaisesRegex(ContractRefusal, "production admission names another session than its identity's"):
+            context._qualified(held.control, None, facts, production, 0, context._id("context", dict(facts["identity"], job_id="job-elsewhere")))
+        with self.assertRaisesRegex(ContractRefusal, "a qualification session never serves production"):
+            context._qualified(held.control, None, qualified, production, 2, evidence["context_id"])
+        real = context.review_cycles.writer_of
+        other = lambda control, writer_id: dict(real(control, opening["writer_id"]), worker_id="other-worker") if writer_id == "other-writer" else real(control, writer_id)
+        with mock.patch.object(context.review_cycles, "writer_of", other):
+            with self.assertRaisesRegex(ContractRefusal, "production certification belongs to another worker, provider or session"):
+                context._qualified(held.control, None, dict(facts, writer_id="other-writer"), production, 0, session)
 
     def test_certification_rejects_damaged_generation_receipt_report_and_provider_result(self):
         held, evidence, report = self.completed_qualification()

@@ -29,7 +29,7 @@ class ProjectAdmission:
     def bind(self, operands):
         with Authority.open(self.path) as authority:
             return authority.create_project_work(self.owner, project_uuid=operands["project_uuid"],
-                instance_id=self.source,
+                instance_id=self.owner.authority_uuid,   # rule B (DB-9 item 6)
                 source=self.source, job_id=operands["job_id"], work_id=operands["work_id"],
                 request_digest=operands["request_digest"], route="impl", contract="v12-assignment-1",
                 labels=operands.get("labels") or (),

@@ -2,18 +2,12 @@
 
 THREE THINGS ARE PROVED HERE and they are separate on purpose.
 
-  THE EXPLICIT UPGRADE. A coordinator at schema 5 is not migrated by opening
-  it. `open` refuses and names the act; `upgrade_store` performs it, once, in
-  one transaction, after the SAME ownership decision an ordinary adoption
-  makes -- so a store this build cannot describe entirely is left exactly as
-  it was found. What the step preserves it preserves by not touching: it
-  creates a relation and alters nothing, so records and live leases are where
-  they were.
+  NO EARLIER SCHEMA. Job 0DY S5 (DEP-3a, Q7) retired the explicit 5 -> 6
+  `upgrade_store` and the read-only reading of schema 5: every opener refuses
+  a coordinator at another schema, untouched, naming the move (export,
+  convert, import).
 
-  READ-ONLY COMPATIBILITY. A status reader understands both shapes and writes
-  neither. Asking a schema-5 coordinator for managed results is answered --
-  it has none and never had any -- rather than raising `no such table` from
-  inside a query.
+  A READ-ONLY HANDLE performs no act.
 
   THE SHARED KEY. One submission has one result per target snapshot, in
   EITHER representation. SQLite enforces a UNIQUE per table; this key spans
@@ -37,9 +31,7 @@ from baton_v12.integration.reconciliation import (_claim_result_key,
                                                   managed_result_of,
                                                   record_managed_result,
                                                   result_identity, result_of)
-from baton_v12.integration.store import (IntegrationStore, READABLE_VERSIONS,
-                                         integration_signature, shape_for,
-                                         upgrade_store)
+from baton_v12.integration.store import IntegrationStore, integration_signature
 from baton_v12.integration import schema
 from baton_v12.job_manager import execution_limits
 
@@ -270,150 +262,23 @@ class ManagedStorageCase(fixtures.CoordinatorCase):
             beside.close()
 
 
-class TheUpgradeIsAnActSomebodyChooses(ManagedStorageCase):
+class AnEarlierSchemaIsRefusedByEveryOpener(ManagedStorageCase):
 
-    def test_an_older_store_is_refused_by_open_and_left_alone(self):
-        """Opening is not consent to change somebody's coordinator. A writing
-        process that migrated silently would upgrade a live deployment at
-        whatever moment a command happened to run."""
+    def test_a_schema_five_coordinator_is_refused_by_both_openers_and_left_alone(self):
+        """Job 0DY S5 (DEP-3a, Q7): no opener reads schema 5 or upgrades it;
+        each refuses naming the move, and the file is as it was."""
         self.demoted(self.coordinator())
-        before = os.stat(self.path).st_size
-        with self.assertRaises(ContractRefusal) as caught:
-            IntegrationStore.open(self.path, incarnation="c-2",
-                                  clock=self.clock)
-        self.assertIn("only through an explicit `upgrade_store`",
-                      str(caught.exception))
-        self.assertIn("Nothing was changed", str(caught.exception))
-        self.assertEqual(os.stat(self.path).st_size, before)
-        self.assertEqual(self.recorded_version(), "5")
-
-    def test_the_upgrade_carries_it_forward_once(self):
-        self.demoted(self.coordinator())
-        answer = upgrade_store(self.path, incarnation="c-2", clock=self.clock)
-        self.assertEqual(answer["from_version"], 5)
-        self.assertEqual(answer["to_version"], schema.SCHEMA_VERSION)
-        self.assertIs(answer["upgraded"], True)
-        self.assertEqual(self.recorded_version(), str(schema.SCHEMA_VERSION))
-        store = self.store(incarnation="c-3")
-        self.assertEqual(store.schema_version, schema.SCHEMA_VERSION)
-        self.assertTrue(store.managed_results_available())
-
-    def test_upgrading_a_current_store_is_an_ordinary_answer(self):
-        """Two operators doing the same sensible thing is not an error."""
-        self.coordinator().close()
-        answer = upgrade_store(self.path, incarnation="c-2", clock=self.clock)
-        self.assertIs(answer["upgraded"], False)
-        self.assertEqual(answer["from_version"], schema.SCHEMA_VERSION)
-
-    def owned_shape(self, names):
-        beside = sqlite3.connect(self.path, isolation_level=None)
-        try:
-            return {row[0]: row[1] for row in beside.execute(
-                "SELECT name, sql FROM sqlite_master WHERE name IN "
-                "(" + ", ".join("?" for _ in names) + ")", names)}
-        finally:
-            beside.close()
-
-    def test_the_step_preserves_the_records_and_leases_it_found(self):
-        """WHAT IT PRESERVES IT PRESERVES BY NOT TOUCHING -- and this compares
-        the ROWS, not the definitions. A live lease held across the upgrade is
-        the same lease afterwards, the entry mid-import is where it was, and
-        the journal that records how they got there is byte-identical."""
-        store, entry, lease = self.populated(managed=False)
-        kept = ("targets", "entries", "leases", "integration_results",
-                "operations")
-        before = self.contents(kept)
-        definitions = self.owned_shape(kept)
-        self.assertTrue(before["leases"])
-        self.assertTrue(before["entries"])
-        self.assertTrue(before["operations"])
-        # AND NOTHING MANAGED IS IN IT, which is what makes this an old store
-        # rather than a new one with its tables removed.
-        self.assertEqual(
-            [row[0] for row in store._connection.execute(
-                "SELECT operation_id FROM operations WHERE kind = ?",
-                ("result.managed",))], [])
-        self.demoted(store)
-        upgrade_store(self.path, incarnation="c-2", clock=self.clock)
-        self.assertEqual(self.contents(kept), before)
-        self.assertEqual(self.owned_shape(kept), definitions)
-        # AND THE LIVE LEASE IS STILL LIVE TO ITS PUBLIC READER, not merely
-        # still present as bytes.
-        reopened = self.store(incarnation="c-3")
-        held = lease_of(reopened, "lease-1")
-        self.assertEqual(held["state"], "live")
-        self.assertEqual(held["entry_id"], "entry-1")
-        self.assertEqual(
-            [one["entry_id"] for one in entries_of(reopened, fixtures.TARGET)],
-            ["entry-1"])
-        self.assertEqual(target_of(reopened, fixtures.TARGET)["state"], "open")
-        self.assertIsNotNone(entry)
-        self.assertIsNotNone(lease)
-
-    def test_a_concurrent_shape_change_is_caught_under_the_lock(self):
-        """[P2] Review 2026-09-13T18:51:48Z: the preflight ran BEFORE the lock
-        and only the VERSION was re-read inside it.
-
-        A second connection dropping an index after `_adopt` returned and
-        before `BEGIN IMMEDIATE` passed unnoticed: the upgrade reported
-        success, stamped schema 6, and the next ordinary open refused the
-        store it had just created. The version had not changed, so a version
-        check could not see it.
-
-        The interleaving is injected deterministically by patching the
-        transaction boundary -- it is not a claim that ordinary recording
-        drops indexes.
-        """
-        store, _entry, _lease = self.populated()
-        self.demoted(store)
-        original = IntegrationStore._adopt
-        dropped = []
-
-        def interleave(connection, path, accept=(schema.SCHEMA_VERSION,)):
-            answer = original(connection, path, accept)
-            if not dropped:
-                # RIGHT AFTER THE PREFLIGHT RETURNS AND BEFORE THE LOCK IS
-                # TAKEN, on a connection of its own -- which is exactly the
-                # window the finding named. Measured, step 75: `sqlite3`'s
-                # connection type is immutable, so the interleave is injected
-                # at this boundary rather than at `execute`.
-                dropped.append(True)
-                beside = sqlite3.connect(self.path, isolation_level=None)
-                try:
-                    beside.execute("DROP INDEX results_by_submission")
-                finally:
-                    beside.close()
-            return answer
-
-        with mock.patch.object(IntegrationStore, "_adopt",
-                               staticmethod(interleave)):
+        before = pathlib.Path(self.path).read_bytes()
+        for opening in (IntegrationStore.open, IntegrationStore.open_readonly):
             with self.assertRaises(ContractRefusal) as caught:
-                upgrade_store(self.path, incarnation="c-2", clock=self.clock)
-        self.assertTrue(dropped)
-        self.assertIn("results_by_submission", str(caught.exception))
-        # AND NOTHING WAS STAMPED. The version is still 5 and the relation the
-        # DDL would have created is absent, so the store is exactly the one
-        # the interleaving left rather than a half-upgraded one.
-        self.assertEqual(self.recorded_version(), "5")
-        self.assertNotIn("managed_integration_results",
-                         self.owned_shape(("managed_integration_results",)))
-
-    def test_a_malformed_older_store_is_refused_before_any_mutation(self):
-        """The ownership decision runs FIRST and in full. A store missing one
-        of the objects schema 5 does have is not a schema-5 store, and this
-        build does not carry it forward on the strength of its version stamp.
-        """
-        store = self.coordinator()
-        self.demoted(store)
-        beside = sqlite3.connect(self.path, isolation_level=None)
-        try:
-            beside.execute("DROP INDEX results_by_submission")
-        finally:
-            beside.close()
-        with self.assertRaises(ContractRefusal) as caught:
-            upgrade_store(self.path, incarnation="c-2", clock=self.clock)
-        self.assertIn("results_by_submission", str(caught.exception))
-        self.assertIn("Nothing was changed", str(caught.exception))
+                opening(self.path, incarnation="c-2", clock=self.clock)
+            self.assertIn("is schema '5'", str(caught.exception))
+            self.assertIn("`instance export`, `instance convert` and `instance import`", str(caught.exception))
+            self.assertIn("Nothing was changed", str(caught.exception))
+            # Review r2 #10: the move travels as the one set of structured exits.
+            from baton_v12 import command_line, exits
+            self.assertEqual(exits.exits_of(caught.exception), command_line.move_exits())
+        self.assertEqual(pathlib.Path(self.path).read_bytes(), before)
         self.assertEqual(self.recorded_version(), "5")
 
     def test_an_unknown_version_is_refused_by_both_openers(self):
@@ -421,61 +286,20 @@ class TheUpgradeIsAnActSomebodyChooses(ManagedStorageCase):
         store.close()
         beside = sqlite3.connect(self.path, isolation_level=None)
         try:
-            beside.execute("UPDATE meta SET value = '4' WHERE key = ?",
+            beside.execute("UPDATE meta SET value = '7' WHERE key = ?",
                            ("schema_version",))
         finally:
             beside.close()
-        with self.assertRaises(ContractRefusal):
-            IntegrationStore.open(self.path, incarnation="c-2",
-                                  clock=self.clock)
-        with self.assertRaises(ContractRefusal) as caught:
-            IntegrationStore.open_readonly(self.path, incarnation="c-2",
-                                           clock=self.clock)
-        self.assertIn("this build reads", str(caught.exception))
-
-    def test_the_older_shape_is_derived_not_restated(self):
-        """`shape_for(5)` is this build's own script minus exactly what the
-        5 -> 6 step creates. A hand-written second expectation would be a
-        second owner of the shape and would drift the first time either
-        changed."""
-        current, older = shape_for(schema.SCHEMA_VERSION), shape_for(5)
-        self.assertEqual(sorted(key for key in current if key not in older),
-                         [("index", "managed_results_by_orchestration"),
-                          ("table", "managed_integration_phases"),
-                          ("table", "managed_integration_results"),
-                          ("table", "managed_publications")])
-        self.assertEqual(READABLE_VERSIONS, (5, schema.SCHEMA_VERSION))
-
-
-class AReadOnlyOpenUnderstandsBothShapes(ManagedStorageCase):
-
-    def test_a_schema_five_coordinator_reads_and_is_not_upgraded(self):
-        self.demoted(self.coordinator())
-        reader = IntegrationStore.open_readonly(self.path, incarnation="c-2",
-                                                clock=self.clock)
-        self.addCleanup(reader.close)
-        self.assertEqual(reader.schema_version, 5)
-        self.assertFalse(reader.managed_results_available())
-        self.assertEqual(self.recorded_version(), "5")
-
-    def test_asking_an_older_store_for_managed_results_is_answered(self):
-        """Absence is an ANSWER. A reader that discovered it as `no such
-        table` mid-query would be reporting a fault instead."""
-        self.demoted(self.coordinator())
-        reader = IntegrationStore.open_readonly(self.path, incarnation="c-2",
-                                                clock=self.clock)
-        self.addCleanup(reader.close)
-        with self.assertRaises(ContractRefusal) as caught:
-            managed_result_of(reader, ORCHESTRATION)
-        self.assertIn("holds no managed results", str(caught.exception))
+        for opening in (IntegrationStore.open, IntegrationStore.open_readonly):
+            with self.assertRaises(ContractRefusal):
+                opening(self.path, incarnation="c-2", clock=self.clock)
 
     def test_a_current_coordinator_reads_as_current(self):
+        """The near miss: this build's own schema opens read-only."""
         self.coordinator().close()
         reader = IntegrationStore.open_readonly(self.path, incarnation="c-2",
                                                 clock=self.clock)
-        self.addCleanup(reader.close)
-        self.assertEqual(reader.schema_version, schema.SCHEMA_VERSION)
-        self.assertTrue(reader.managed_results_available())
+        reader.close()
 
     def test_a_read_only_handle_records_nothing(self):
         store = self.coordinator()
@@ -1020,72 +844,15 @@ class TheRowsAreBoundToTheJournalThatMadeThem(ManagedStorageCase):
         self.assertEqual(held["state"], "preparing")
 
 
-class TheUpgradeCarriesAGenuineLegacyResult(ResultCase):
-    """[P2] Review 2026-09-13T19:07:44Z: the preservation fixture was not one.
-
-    It recorded a MANAGED result and then demoted the store by dropping the
-    managed tables while leaving that result's `result.managed` acts in an
-    alleged schema-5 journal -- a store no version ever produced --  and
-    `integration_results` was empty throughout. So the case compared an entry,
-    a lease and table definitions, and proved nothing about carrying a real
-    legacy result and its history across the step.
-
-    THIS ONE DRIVES THE ACTUAL WRITER. `ResultCase` is `test_reconciliation`'s
+class TheLegacyWriterMeetsTheManagedSide(ResultCase):
+    """THIS ONE DRIVES THE ACTUAL WRITER. `ResultCase` is `test_reconciliation`'s
     own fixture: real repositories, the real profile, the real submission
-    owners. `prepare_result` produces a genuine `integration_results` row with
-    its committed intent and outcome, and the case reads it back THROUGH
-    `result_of` -- the public reader whose chain proof asks the journal for
-    every act the row's state passed through -- on both sides of the upgrade.
-    """
+    owners. (Its schema 5 -> 6 upgrade case retired with `upgrade_store`, Job
+    0DY S5.)"""
 
     @property
     def path(self):
         return os.path.join(self.root, "coordinator.sqlite3")
-
-    def demoted(self):
-        beside = sqlite3.connect(self.path, isolation_level=None)
-        try:
-            beside.execute("DROP INDEX managed_results_by_orchestration")
-            beside.execute("DROP TABLE managed_publications")
-            beside.execute("DROP TABLE managed_integration_phases")
-            beside.execute("DROP TABLE managed_integration_results")
-            beside.execute("UPDATE meta SET value = '5' WHERE key = ?",
-                           ("schema_version",))
-        finally:
-            beside.close()
-
-    def contents(self, tables):
-        beside = sqlite3.connect(self.path, isolation_level=None)
-        try:
-            return {table: [tuple(row) for row in
-                            beside.execute(f"SELECT * FROM {table}")]
-                    for table in tables}
-        finally:
-            beside.close()
-
-    def test_a_real_result_and_its_history_survive_the_upgrade(self):
-        held = self.prepare()
-        self.assertEqual(held["state"], "prepared")
-        before = result_of(self.store, held["result_id"])
-        kept = ("targets", "entries", "leases", "integration_results",
-                "operations")
-        rows = self.contents(kept)
-        self.assertTrue(rows["integration_results"])
-        self.assertTrue(rows["operations"])
-        self.store.close()
-        self.demoted()
-        answer = upgrade_store(self.path, incarnation="c-2",
-                               clock=lambda: fixtures.NOW)
-        self.assertEqual(answer["from_version"], 5)
-        self.assertIs(answer["upgraded"], True)
-        # EVERY BYTE OF THE OLD SIDE, and the public reader's own verdict.
-        self.assertEqual(self.contents(kept), rows)
-        reopened = IntegrationStore.open(self.path, incarnation="c-3",
-                                         clock=lambda: fixtures.NOW)
-        self.addCleanup(reopened.close)
-        self.assertEqual(result_of(reopened, held["result_id"]), before)
-        self.assertEqual(reopened.schema_version, schema.SCHEMA_VERSION)
-        self.assertTrue(reopened.managed_results_available())
 
     def test_the_legacy_writer_refuses_a_key_the_managed_side_holds(self):
         """THE REVERSE WRITE ORDER, through `prepare_result` itself rather

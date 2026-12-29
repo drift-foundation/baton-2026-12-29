@@ -203,10 +203,11 @@ def option(flag, value, *, attached=False):
 
 def given_start_words(job_id, kind, selector, *, request, body=None, candidate=None, verification=None, evidence=(),
                       provider=None, fresh_session=False):
-    """THE ONE spelling of an owner Start's words from its operands (`start_words`' template, and 0CC: the operator's
-    own Start again with `--candidate <candidate.json>`, the FILE form, when it was given inline JSON). Each option
-    value is spelled by the one rule (`option`), so `--body=-check` stays a body. Here (0H7 review r3) so the status
-    model's pending-Start retry names the same words (`baton_v12.job_manager.owner_phase_start` re-exports it)."""
+    """THE ONE spelling of an owner Start's words from its operands (`owner_phase_start.start_words`' template, every
+    status exit that starts a phase (0FB), and 0CC: the operator's own Start again with `--candidate
+    <candidate.json>`, the FILE form, when it was given inline JSON). Each option value is spelled by the one rule
+    (`option`), so `--body=-check` stays a body. Here (0FB; 0H7 review r3) so the status model's pending-Start retry
+    names the same words (`baton_v12.job_manager.owner_phase_start` re-exports it)."""
     given = [("--instance", selector), ("--phase", kind), ("--request-id", request), ("--candidate", candidate),
              ("--verification", verification), *(("--evidence", one) for one in evidence), ("--body", body),
              ("--provider", provider)]
@@ -289,3 +290,24 @@ def placeholder(word):
     """Does `word` hold a `<placeholder>` a template names for the operator to replace (`<new-uuid>`,
     `<release>/worker-context`) -- never a value to run with?"""
     return type(word) is str and _PLACEHOLDER.search(word) is not None
+
+
+def move_exits(command=None, selector=None):
+    """DEP-3a (Job 0DY S5; owner rules: no dead ends, commands as data): THE ONE set of exits that moves an instance
+    to another release, each command run with COMMAND (a release's executable; default this one's) on the instance
+    SELECTOR (default this invocation's): export it whole, convert the dump only when a schema changed, import it.
+    Every refusal that names the move carries these, a store opener's included (review r2 #10), so it lives here,
+    below every owner."""
+    from . import exits
+
+    def run(words):
+        return argv(words) if command is None else [str(command), *words]
+    export = run(["instance", "export", "--instance", instance(selector), "--output", "<dump>"])
+    convert = run(["instance", "convert", "--input", "<dump>", "--output", "<converted>"])
+    imported = run(["instance", "import", "--input", "<converted>"])
+    return [exits.exit("1. Export", export, "export the stopped instance whole into a new dump directory",
+                       fill_of(export)),
+            exits.exit("2. Convert", convert, "only when a schema changed: convert the dump to the target release's "
+                       "schema versions (otherwise import the dump itself)", fill_of(convert)),
+            exits.exit("3. Import", imported, "with the target release, once the old instance is moved aside (the "
+                       "import names that move): recreate the instance from the dump", fill_of(imported))]

@@ -32,6 +32,7 @@ from unittest import mock
 _DISTRIBUTION = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_DISTRIBUTION))
 sys.path.insert(1, str(_DISTRIBUTION / "src"))
+from baton_v12 import instance_paths
 from tools import bootstrap
 from tools import pool
 from tools import single_worker
@@ -63,7 +64,8 @@ class PoolCase(_bootstrap_case.ValidFixture if _bootstrap_case
             self.installed = bootstrap.prepare(document, stream=quiet)
         self.place = self.installed["places"]["configuration"]
         self.before = Path(self.place).read_bytes()
-        self.held = json.loads(self.before)
+        # Rule B (Job 0EI slice 6): read as the manager reads it, its places joined with the instance's `D`.
+        self.held = instance_paths.loaded(json.loads(self.before), os.path.dirname(self.place))
 
     # -- the worker under test ------------------------------------------------
 
@@ -97,7 +99,7 @@ class PoolCase(_bootstrap_case.ValidFixture if _bootstrap_case
         self.assertEqual(Path(self.place).read_bytes(), self.before)
 
     def written(self):
-        return json.loads(Path(self.place).read_bytes())
+        return instance_paths.load(self.place)
 
 
 class AValidWorkerIsAdmitted(PoolCase):
@@ -278,8 +280,8 @@ class NothingElseInTheConfigurationChanges(PoolCase):
     """
 
     def republished(self, document):
-        """The same bytes `bootstrap._publish` would write for a document."""
-        return (json.dumps(document, indent=2, sort_keys=True)
+        """The same bytes `bootstrap._publish` would write for a document (its places relative to `D`, rule B)."""
+        return (json.dumps(instance_paths.at(self.place, document), indent=2, sort_keys=True)
                 + "\n").encode("utf-8")
 
     def test_removing_the_admitted_worker_reproduces_the_original_bytes(self):
@@ -1709,7 +1711,7 @@ class ARepeatedBootstrapDerivesThePoolGeneration(ThePoolGenerationIsTheScheduler
     def test_a_changed_pool_is_written_with_the_generation_start_will_answer(self):
         store = self.activated()
         prepared = self.repeated(pool_generation=1)
-        configured = json.loads(Path(self.place).read_bytes())
+        configured = instance_paths.load(self.place)
         self.assertEqual(configured["pool_generation"], 2)
         self.assertEqual(prepared.get("pool_generation"), 2)
         stage_execution._pool_generation(store, stage_execution.held_configuration(configured), None)
@@ -1863,3 +1865,36 @@ class ExplicitProviderPolicy(ComposingCase):
             provider_policy.validate_execution(bound, "implementation")
         with self.assertRaises(pool.PoolRefusal):
             self.composing(role="research", provider_selection=None)
+
+
+class ConfigurationIdentityIsWhereFree(unittest.TestCase):
+    """Rule B (Job 0EI slice 6): `pool policy-identity`, and every intent and receipt of the configuration upgrades
+    (`transition-policy`, `upgrade-image`, `upgrade-runtime --worker-images`), identify a configuration document as it
+    is written -- its places relative to the instance directory -- so the identity is the same after a move, and an
+    outside place still counts."""
+
+    def test_the_identity_is_the_written_document_and_survives_a_move(self):
+        import tempfile
+        from tools import worker_image_upgrade
+        root = tempfile.mkdtemp(prefix="v12-identity-")
+        self.addCleanup(__import__("shutil").rmtree, root, ignore_errors=True)
+        identities = []
+        for name in ("a", "b"):
+            place = Path(root, name, "instance", "deployment.json")
+            place.parent.mkdir(parents=True)
+            place.write_text(json.dumps({"job_store": "db/jobs.sqlite3", "workers": [
+                {"deployment": {"launch_home": "state/launch/w", "task_document": "/srv/outside/task.json"}}]}))
+            out = io.StringIO()
+            self.assertEqual(pool.main(["policy-identity", "--deployment", str(place)], stream=out), 0)
+            said = out.getvalue().strip()
+            self.assertEqual(said, worker_image_upgrade.file_identity(json.loads(place.read_bytes())))
+            joined = pool.read_configuration(str(place))
+            self.assertEqual(joined["job_store"], str(Path(place.parent, "db", "jobs.sqlite3")))
+            self.assertEqual(worker_image_upgrade.stored_identity(place, joined), said)
+            identities.append(said)
+        self.assertEqual(identities[0], identities[1])
+        # Near miss: the same document naming another OUTSIDE place is another configuration.
+        moved = pool.read_configuration(str(Path(root, "a", "instance", "deployment.json")))
+        moved["workers"][0]["deployment"]["task_document"] = "/srv/elsewhere/task.json"
+        self.assertNotEqual(worker_image_upgrade.stored_identity(Path(root, "a", "instance", "deployment.json"), moved),
+                            identities[0])

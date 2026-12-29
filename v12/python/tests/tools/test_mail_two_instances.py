@@ -7,7 +7,7 @@ shared registry and both mailboxes are too, as for two teams on one host.
 REAL here:
   * `Exchange` and `Move`: two really installed fixture instances (`test_mail_send.MailCase`'s installer), each with
     its own Authority, Job and Control stores, its own `mail setup`, `mail send`, `mail receive` and `mail list`,
-    and the real `job export` / `job load` into a third installation for the move;
+    and the real `instance export` / `instance import` of one at its own destination for the move;
   * `UrgentReplacement`: the sender is an installed instance as above. The receiver is the installed, serving
     instance of `test_parked_work_nomination.JoinedNomination`, with its own `mail setup` and `mail receive` and the
     installed `job cancel` and `job replace-run` commands;
@@ -28,6 +28,8 @@ status or publisher of its own; its delivery tags are pinned by `test_mail_runni
 
 Transition receipts (plan 5, M5) are deferred (owner ruling D4).
 """
+import contextlib
+import io
 import json
 import os
 import unittest
@@ -40,8 +42,8 @@ from baton_v12.authority import Authority
 from baton_v12.authority.identity import derived
 from baton_v12.job_manager import mail_delivery, native_handoffs, work_views
 from baton_v12.provider_policy import conversation
-from tools import instance, job_tui, mail_command, mail_intake
-from tests.tools import test_job_tui, test_mail_intake, test_mail_running_job as running, test_mail_send, test_terminal_job_archive
+from tools import instance, instance_import, job_tui, mail_command, mail_intake
+from tests.tools import instance_dump_fixture, test_job_tui, test_mail_intake, test_mail_running_job as running, test_mail_send, test_terminal_job_archive
 from tests.tools import test_native_handoffs as composed_fixture
 
 AT = "2026-12-24T10:00:00.000Z"
@@ -105,7 +107,11 @@ class Display:
         self.text = self.status()
         self.document = json.loads(self.status("--json"))
         settings = instance.settings(instance.read(selector))
-        place = os.path.join(instance.layout(instance.read(selector)["destination"])["state"], "published-" + str(uuid4()) + ".json")
+        # The publisher's own place (`stack.snapshot_path`), so a whole-instance export classifies it (DERIVED).
+        from tools import stack
+        state = instance.layout(instance.read(selector)["destination"])["state"]
+        os.makedirs(state, exist_ok=True)  # as the stack does when it starts: an imported instance has carried none
+        place = str(stack.snapshot_path(state))
         self.published, self.session = test_mail_intake.published_session(case, settings, place)
 
     def status(self, *argv):
@@ -244,16 +250,11 @@ class Instances(test_mail_send.MailCase):
     def display(self, team):
         return Display(self, team.selector)
 
-    def export_and_load(self, old, folder):
-        """THE MOVE (INSTALL "Move to a later release"): export OLD, install fresh, load with --template, then the new
-        instance's `mail setup` for the same team and mailbox. The new Team."""
-        exported = os.path.join(self.root, folder + ".json")
-        self.stack("job", "export", "--instance", old.selector, "--output", exported)
-        selector = self.install(folder)
-        self.stack("job", "load", "--instance", selector, "--input", exported, "--project", self.creation_project,
-                   "--request-id", str(uuid4()), "--template", "implementation-review/4")
-        run_mail(selector, "setup", "--team", old.name, "--project", self.creation_project)
-        return Team(old.name, selector, dict(self.owned), old.mailbox), json.loads(Path(exported).read_text())
+    def moved(self, old, folder):
+        """THE MOVE (INSTALL.md, "Move to a later release"; Job 0DY S5): OLD exported, moved aside and imported at its
+        own destination (`instance_dump_fixture.moved`), its mail setup with it. The Team, at the same selector."""
+        instance_dump_fixture.moved(self, old.selector, os.path.join(self.root, folder))
+        return Team(old.name, old.selector, old.owned, old.mailbox)
 
 
 class Exchange(Instances):
@@ -270,7 +271,7 @@ class Exchange(Instances):
         self.assertEqual(sorted(mail.entries(self.alpha.mailbox, mail.SENT)), sorted(questions))
         # M4 DISPLAY: alpha's Job waits on five answers; beta's mailbox holds five not yet received and no Job.
         seen = self.display(self.alpha)
-        self.assertEqual((seen.member, seen.mail_of(ours)), (member("alpha", waiting=5), dict(total=5, new=0, waiting=5)))
+        self.assertEqual((seen.member, seen.mail_of(ours)), (member("alpha", waiting=5), dict(total=5, new=0, waiting=5, waiting_on={"beta": 5})))
         self.assertEqual(seen.line(), "team alpha; 0 for us in 0 Jobs; 5 waiting for other teams")
         self.assertIn("  Mail: 5 messages, 5 waiting for the other team\n", seen.text)
         self.assertEqual(seen.rows(), {"Five questions": "5/0"})
@@ -357,7 +358,7 @@ class Exchange(Instances):
         self.assertEqual(sum("from beta to alpha · mail" in line and "Message " + reply + " · thread " + thread in line and "Mark: REPLY mail #" in line
                              for line in shown), 1)
         seen = self.display(self.beta)
-        self.assertEqual((seen.member, seen.mail_of(theirs)), (member("beta", waiting=1), dict(total=6, new=0, waiting=1)))
+        self.assertEqual((seen.member, seen.mail_of(theirs)), (member("beta", waiting=1), dict(total=6, new=0, waiting=1, waiting_on={"alpha": 1})))
         self.assertEqual(seen.line(), "team beta; 0 for us in 0 Jobs; 1 waiting for other teams")
         self.assertIn("  Mail: 6 messages, 1 waiting for the other team\n", seen.text)
         self.assertEqual(seen.rows(), {"Five questions": "6/0"})
@@ -429,7 +430,7 @@ class Exchange(Instances):
         tip_job, ours = named["A tip"], named["Which format"]
         seen = self.display(self.alpha)
         self.assertEqual((seen.member, seen.mail_of(tip_job), seen.mail_of(ours)),
-                         (member("alpha", waiting=1), dict(total=1, new=0, waiting=0), dict(total=1, new=0, waiting=1)))
+                         (member("alpha", waiting=1), dict(total=1, new=0, waiting=0), dict(total=1, new=0, waiting=1, waiting_on={"beta": 1})))
         before = status_wait.facts(job_viewer.Snapshot(self.display(self.beta).published, received_at=0.0))
         said = self.beta.receive()
         self.assertIn(tip + "  recorded  from alpha on new parked Job", said)
@@ -477,7 +478,7 @@ class Exchange(Instances):
         self.assertNotIn("--reply-required", command)
         self.assertNotIn("replies_owed", self.decisions(self.beta, jobs["A tip"]))
         seen = self.display(self.alpha)
-        self.assertEqual((seen.mail_of(tip_job), seen.mail_of(ours)), (dict(total=1, new=0, waiting=0), dict(total=1, new=0, waiting=1)))
+        self.assertEqual((seen.mail_of(tip_job), seen.mail_of(ours)), (dict(total=1, new=0, waiting=0), dict(total=1, new=0, waiting=1, waiting_on={"beta": 1})))
         # BETA ANSWERS IT (an FYI reply on that message): nothing is owed any more; alpha waits until it receives it.
         _, answer, _ = self.beta.send("alpha", "Which format", "JSON.", "--job", theirs, "--reply-to", question, at="2026-12-24T11:00:00.000Z")
         seen = self.display(self.beta)
@@ -485,7 +486,7 @@ class Exchange(Instances):
                          (member("beta"), dict(total=2, new=0, waiting=0), {"A tip": "1/0", "Which format": "2/0"}))
         self.assertNotIn("reply owed", seen.text)
         self.assertNotIn("replies_owed", self.decisions(self.beta, theirs))
-        self.assertEqual(self.display(self.alpha).mail_of(ours), dict(total=1, new=0, waiting=1))
+        self.assertEqual(self.display(self.alpha).mail_of(ours), dict(total=1, new=0, waiting=1, waiting_on={"beta": 1}))
         self.assertIn(answer + "  recorded  from beta on Job ", self.alpha.receive())
         seen = self.display(self.alpha)
         self.assertEqual((seen.member, seen.mail_of(ours)), (member("alpha", for_us=1, jobs=1), dict(total=2, new=1, waiting=0)))
@@ -507,7 +508,7 @@ class Exchange(Instances):
                          ("2026-12-25T08:00:00.000Z", self.beta.selector, self.beta.mailbox))
         self.assertEqual(after["alpha"], before["alpha"])
         listed = self.alpha.mail("list")
-        self.assertIn("  beta  mailbox " + self.beta.mailbox + "  instance " + self.beta.selector
+        self.assertIn("  beta  last read never  mailbox " + self.beta.mailbox + "  instance " + self.beta.selector
                       + "  seen 2026-12-25T08:00:00.000Z", listed)
         # M4 DISPLAY of the idle team: its mail line, no count of any Job.
         seen = self.display(self.beta)
@@ -619,27 +620,19 @@ class Move(Instances):
         seen = self.display(self.beta)
         self.assertEqual((seen.member, seen.mail_of(before)), (member("beta", waiting_intake=3, for_us=1, jobs=1), dict(total=1, new=1, waiting=0)))
         self.assertEqual(seen.rows(), {"Recorded": "1/1"})
-        # THE MOVE: export, fresh install, load (the parked conversation Job needs --template), `mail setup` there.
-        moved, exported = self.export_and_load(self.beta, "beta-moved")
-        (carried,) = [job for job in exported["jobs"] if job["job_id"] == before]
-        self.assertEqual((carried["template"], carried["state"], carried["labels"]), (None, "open", ["later", "mail"]))
-        self.assertEqual([mail.post_record(one["thread"], one["body"])["message_id"] for one in carried["messages"]],
-                         [recorded])
-        # The old instance no longer owns beta's mail: it reads nothing, naming the new one.
-        with self.assertRaises(Exception) as refused:
-            self.beta.receive()
-        self.assertIn("taken over", str(refused.exception))
+        # THE MOVE (Job 0DY S5): export, move aside, import at its own destination; its mail setup travels with it.
+        moved = self.moved(self.beta, "beta-moved")
+        (carried,) = moved.holders(threads[recorded])
+        self.assertEqual(carried, before)
+        self.assertEqual([row["message_id"] for row in moved.records(before, threads[recorded])], [recorded])
+        # The old instance, moved aside, is never served again. Rule B (Job 0EI slice 6): its selector names the
+        # instance where it lies, so the guard is ownership -- the team name names the imported instance, the aside
+        # one owns none of the team's mail, and its intake reads nothing (every message stays for the live one).
+        aside = instance.layout(instance.read(moved.selector)["destination"] + instance_import.ASIDE)
+        self.assertIsNotNone(mail_command.owner_notice(instance.read(aside["instance"]), mail_command.configured(aside["destination"])))
+        with self.assertRaisesRegex(mail_command.command_errors.CommandRefusal, "this instance does not own team beta's mail now"):
+            test_mail_intake.manager_receive(aside["instance"], AT)
         self.assertEqual(sorted(mail.entries(self.beta.mailbox, mail.NEW)), sorted(sent))
-        # M4 DISPLAY: the old instance reads no mailbox and shows no count, naming why; the new one counts its loaded
-        # Job's mail and the three messages still waiting intake.
-        seen = self.display(self.beta)
-        self.assertEqual(set(seen.member), {"team", "unavailable"})
-        self.assertTrue(seen.member["unavailable"].startswith("mailbox not read here: "), seen.member)
-        self.assertEqual(seen.line(), "team beta; " + seen.member["unavailable"])
-        self.assertIn("· mail unknown |", seen.head())
-        # No instance-level count; its Job keeps its own, read from its records.
-        self.assertEqual((seen.mail_of(before), seen.rows()), (dict(total=1, new=1, waiting=0), {"Recorded": "1/1"}))
-        self.assertIn("  Mail: 1 message, 1 new for us\n", seen.text)
         seen = self.display(moved)
         self.assertEqual((seen.member, seen.mail_of(before)), (member("beta", waiting_intake=3, for_us=1, jobs=1), dict(total=1, new=1, waiting=0)))
         self.assertEqual(seen.rows(), {"Recorded": "1/1"})
@@ -692,6 +685,308 @@ def sending_instance(case):
     held.setUp()
     case.addCleanup(held.doCleanups)
     return held, Instances.team(held, "alpha")
+
+
+class StoppedReceiver(Instances):
+    """0G9 (Drift 2026-12-27): beta's manager is not running (the real process records: none for beta) while alpha's
+    runs (this process's own record), and alpha's question waits in beta's new/. Each side's status, TUI and `mail`
+    commands say so -- beta AWAY with its exits, alpha's message sent but not received by beta, beta AWAY -- until
+    beta's `mail receive` takes it."""
+
+    def test_a_message_waiting_on_a_stopped_manager_is_said_on_both_sides_until_mail_receive(self):
+        from tools import stack
+        self.managers_serve = False
+        root = instance.layout(instance.read(self.alpha.selector)["destination"])["state"]
+        os.makedirs(root, exist_ok=True)
+        stack.write_record(root, stack.MANAGER, {"schema": stack.SCHEMA, "pid": os.getpid(), "started_at": stack.started_at(os.getpid())})
+        self.addCleanup(stack.clear_record, root, stack.MANAGER)
+        away = mail_command.MANAGER_STOPPED
+        _, asked, said = self.alpha.send("beta", "Which format?", "Q1", "--reply-required")
+        self.assertIn("team beta is AWAY: " + away, said)
+        # THE RECEIVER: AWAY, the message waiting in its mailbox, and the exits.
+        seen = self.display(self.beta)
+        self.assertEqual((seen.member["away"]["states"], seen.member["waiting_intake"]), ([mail.AWAY_STOPPED], 1))
+        self.assertIn("this team is AWAY: " + away + "; other teams see this team AWAY", seen.text)
+        self.assertIn("mail receive --instance " + self.beta.selector, seen.text)
+        self.assertIn("· AWAY: not receiving · 1 waiting intake |", seen.head())
+        # THE SENDER: sent, not received by beta, beta AWAY -- in status, its TUI header, `mail list` and `mail show`.
+        seen = self.display(self.alpha)
+        self.assertNotIn("away", seen.member)
+        self.assertEqual(seen.member["unreceived"], [dict(message_id=asked, team="beta", subject="Which format?", sent_at=AT, away=away)])
+        self.assertIn("           not received by beta (AWAY: " + away + "): Which format? (REPLY NEEDED, message " + asked, seen.text)
+        self.assertIn("· 1 not received", seen.head())
+        listed = self.alpha.mail("list")
+        self.assertIn("\n  beta  AWAY: " + away + "  last read never  mailbox ", listed)
+        self.assertIn("  " + asked + "  sent, not received yet (team beta is AWAY: " + away + ")  to beta", listed)
+        self.assertEqual(json.loads(self.alpha.mail("show", asked))["receipt"], "not received yet (team beta is AWAY: " + away + ")")
+        # BETA RECEIVES BY HAND: nothing waits; alpha's message is received, named nowhere.
+        self.assertIn("  recorded  from alpha", self.beta.mail("receive"))
+        seen = self.display(self.beta)
+        self.assertEqual((seen.member["away"]["states"], seen.member["waiting_intake"]), ([mail.AWAY_STOPPED], 0))
+        seen = self.display(self.alpha)
+        self.assertNotIn("unreceived", seen.member)
+        self.assertNotIn("not received", seen.head())
+        # Review r1 #4: received, still unanswered: alpha's question still waits on beta, which is still AWAY.
+        self.assertEqual(seen.member["waiting_away"], [dict(team="beta", away=away, waiting=1)])
+        self.assertIn("waiting for team beta, which is AWAY: " + away + " (1 reply-required message of ours unanswered)", seen.text)
+        self.assertIn("  " + asked + "  sent, received  to beta", self.alpha.mail("list"))
+
+    def test_a_team_going_down_sets_away_and_every_sender_sees_it_and_its_last_read(self):
+        """0F8 (owner 2026-12-27): beta's real `mail away` and its reads, alpha's real `mail send` and `mail list`:
+        alpha sees beta's notice verbatim with its ages and when beta last read its mail ('never' first); the
+        message is delivered all the same; beta's `mail receive` moves its last read; `mail away --clear` ends it."""
+        _, _, said = self.alpha.send("beta", "Hello", "b")
+        self.assertIn("team beta last read never\n", said)
+        self.assertIn("  recorded  from alpha", self.beta.mail("receive", at="2026-12-24T09:00:00.000Z"))
+        text = "Down for the 14.15 move.\nAsk team alpha's human meanwhile."
+        self.beta.mail("away", "--message", text, "--until", "2026-12-24T12:00Z", at="2026-12-24T09:30:00.000Z")
+        _, asked, said = self.alpha.send("beta", "Which format?", "Q1", "--reply-required")
+        self.assertIn("team beta is AWAY: away since 2026-12-24T09:30:00.000Z (30m00s ago), until 2026-12-24T12:00:00.000Z "
+                      "(in 2h00m): " + text + "; the message waits in its mailbox until it is received\n"
+                      "team beta last read 2026-12-24T09:00:00.000Z (1h00m ago)\n", said)
+        self.assertIn("  beta  AWAY: away since 2026-12-24T09:30:00.000Z (30m00s ago), until 2026-12-24T12:00:00.000Z (in "
+                      "2h00m): " + text + "  last read 2026-12-24T09:00:00.000Z (1h00m ago)  mailbox", self.alpha.mail("list"))
+        self.assertIn(asked, mail.entries(mail_command.configured(instance.read(self.beta.selector)["destination"])["mailbox"], mail.NEW))
+        self.beta.mail("receive", at="2026-12-24T09:50:00.000Z")
+        self.beta.mail("away", "--clear")
+        _, _, said = self.alpha.send("beta", "Back?", "b")
+        self.assertNotIn("AWAY", said)
+        self.assertIn("team beta last read 2026-12-24T09:50:00.000Z (10m00s ago)\n", said)
+
+
+class Broadcast(Instances):
+    """089 (owner 2026-12-20, 2026-12-25, 2026-12-27): `mail send --to-all` sends the same message to every other team
+    in the shared registry. Three installed instances (alpha, beta, gamma), each with its own `mail setup`, real
+    `mail send` and intake; replies through the real `mail send --reply-to`."""
+
+    def setUp(self):
+        super().setUp()
+        self.gamma = self.install("gamma-deployment", "gamma")
+
+    def broadcast(self, request, *argv, at=AT, sender=None):
+        """Alpha's (or SENDER's) `mail send --to-all` under REQUEST: (exit code, output, the refusal or None)."""
+        out = io.StringIO()
+        try:
+            code = mail_command.main(["send", "--instance", (sender or self.alpha).selector, "--to-all", "--subject", "New policy",
+                                      "--body", "Run the release gate before every merge.", *argv,
+                                      "--request-id", request], stream=out, clock=lambda: at)
+        except Exception as refusal:
+            return None, out.getvalue(), refusal
+        return code, out.getvalue(), None
+
+    def copies(self, request):
+        """{team: (message id, thread id)} of broadcast REQUEST's copies."""
+        return {team: mail.broadcast_ids(request, team) for team in ("beta", "gamma")}
+
+    def test_every_team_gets_its_own_copy_on_its_own_job_and_replies_come_back_to_its_thread(self):
+        request = str(uuid4())
+        code, said, refusal = self.broadcast(request, "--reply-required")
+        self.assertEqual((code, refusal), (0, None), said)
+        copies = self.copies(request)
+        # THE SENDER: ONE conversation Job, one thread per receiving team, never one to itself.
+        (ours,) = self.alpha.mail_jobs()
+        with Authority.open_readonly(self.alpha.store) as authority:
+            threads = sorted(one["thread"] for one in authority.work_discussion(ours)["threads"])
+            capture = authority.work_capture(ours)
+        self.assertEqual(threads, sorted(mail.thread_name(thread) for _, thread in copies.values()))
+        self.assertEqual((capture["display_name"], capture["labels"]), ("New policy", ["later", "mail"]))
+        self.assertIn("From alpha to " + mail.TO_ALL, capture["objective"])
+        for team, (message, thread) in copies.items():
+            self.assertEqual([(one["message_id"], one["dir"], one["team"]) for one in self.alpha.records(ours, thread)],
+                             [(message, "out", team)])
+            envelope = self.alpha.envelope(mail.SENT, message)
+            self.assertEqual((envelope["to"], envelope["from"], envelope["thread_id"], envelope.get(mail.KIND)),
+                             ({"team": team}, {"team": "alpha", "job": ours}, thread, True))
+            self.assertIn("delivered message " + message + " to " + team + " in thread " + thread + " (team " + team
+                          + " last read never)\n", said)
+        self.assertIn("2 delivered, recorded on Job ", said)
+        self.assertIn("REPLY NEEDED: a reply from each team is asked", said)
+        self.assertEqual(mail.entries(self.alpha.mailbox, mail.NEW), [])
+        # THE SAME REQUEST ID AGAIN: nothing new anywhere, and the same receipt.
+        self.assertEqual(self.broadcast(request, "--reply-required"), (0, said, None))
+        self.assertEqual(self.alpha.mail_jobs(), [ours])
+        self.assertEqual(sorted(mail.entries(self.alpha.mailbox, mail.SENT)), sorted(one for one, _ in copies.values()))
+        for team in (self.beta, self.gamma):
+            self.assertEqual(mail.entries(team.mailbox, mail.NEW), [copies[team.name][0]])
+        # The same id with other operands is another request: refused, nothing sent.
+        code, _, refusal = self.broadcast(request)
+        self.assertIsNone(code)
+        self.assertIn(request, str(refusal))
+        # `mail list` and `mail show` name the broadcast and each team's delivery.
+        listed = self.alpha.mail("list")
+        self.assertIn("Broadcasts sent:\n  " + derived(request, "broadcast") + "  New policy  on Job " + ours + "  " + AT
+                      + "  REPLY NEEDED  to 2 teams\n", listed)
+        for team, (message, _) in copies.items():
+            # 0G9: sent, and not received yet: no team has received its copy.
+            self.assertIn("\n    " + team + "  " + message + "  sent, not received yet\n", listed + "\n")
+        shown = json.loads(self.alpha.mail("show", copies["beta"][0]))
+        self.assertEqual(shown["broadcast"]["teams"], [dict(team=team, message_id=copies[team][0], thread_id=copies[team][1],
+                                                            state="sent", receipt="not received yet") for team in ("beta", "gamma")])
+        self.assertEqual((shown["broadcast"]["request_id"], shown["broadcast"]["job"]), (request, ours))
+        # EACH RECEIVER: one message on one conversation Job of its own.
+        received = {}
+        for team in (self.beta, self.gamma):
+            self.assertIn("  recorded  from alpha on new parked Job", team.receive())
+            (theirs,) = team.mail_jobs()
+            message, thread = copies[team.name]
+            self.assertEqual([(one["message_id"], one["dir"], one["team"]) for one in team.records(theirs, thread)],
+                             [(message, "in", "alpha")])
+            self.assertEqual(self.display(team).mail_of(theirs), dict(total=1, new=1, waiting=0, owed=1))
+            received[team.name] = theirs
+        # A REPLY FROM BETA lands on alpha's broadcast Job, in beta's thread, and answers beta's copy alone.
+        _, reply, _ = self.beta.send("alpha", "Re: New policy", "Done.", "--job", received["beta"], "--reply-to",
+                                     copies["beta"][0], at="2026-12-24T11:00:00.000Z")
+        self.assertIn(reply + "  recorded  from beta on Job ", self.alpha.receive())
+        self.assertEqual(self.alpha.mail_jobs(), [ours])
+        self.assertEqual([one["message_id"] for one in self.alpha.records(ours, copies["beta"][1])], [copies["beta"][0], reply])
+        self.assertEqual([one["message_id"] for one in self.alpha.records(ours, copies["gamma"][1])], [copies["gamma"][0]])
+        self.assertEqual(self.display(self.alpha).mail_of(ours), dict(total=3, new=1, waiting=1, waiting_on={"gamma": 1}))
+
+    def test_a_refusing_mailbox_is_named_with_its_exit_and_every_other_team_is_delivered(self):
+        request = str(uuid4())
+        new = os.path.join(self.gamma.mailbox, mail.NEW)
+        os.chmod(new, 0o755)
+        code, said, refusal = self.broadcast(request)
+        copies = self.copies(request)
+        self.assertIsNone(code)
+        self.assertIn("1 of 2 team(s) are not confirmed delivered: team gamma: team gamma's registered mailbox is not usable", str(refusal))
+        self.assertIn("delivered message " + copies["beta"][0] + " to beta", said)
+        self.assertNotIn(" to gamma ", said)
+        self.assertEqual(mail.entries(self.beta.mailbox, mail.NEW), [copies["beta"][0]])
+        (exit_one,) = refusal.exits
+        self.assertIn("team gamma", exit_one["text"])
+        self.assertEqual(exit_one["command"][-2:], ["--request-id", request])
+        self.assertIn("--to-all", exit_one["command"])
+        self.assertNotIn("--to", exit_one["command"])
+        (ours,) = self.alpha.mail_jobs()
+        with Authority.open_readonly(self.alpha.store) as authority:
+            self.assertEqual([one["thread"] for one in authority.work_discussion(ours)["threads"]],
+                             [mail.thread_name(copies["beta"][1])])
+        self.assertEqual(mail.entries(self.alpha.mailbox, mail.OUTGOING), [])
+        # The record names the whole roster: `mail list` and `mail show` say gamma was not delivered.
+        listed = self.alpha.mail("list")
+        self.assertIn("  New policy  on Job " + ours + "  " + AT + "  FYI  to 2 teams\n    beta  " + copies["beta"][0]
+                      + "  sent, not received yet\n    gamma  " + copies["gamma"][0] + "  not delivered\n", listed)
+        shown = json.loads(self.alpha.mail("show", copies["beta"][0]))
+        self.assertEqual([(one["team"], one["state"]) for one in shown["broadcast"]["teams"]],
+                         [("beta", "sent"), ("gamma", "not delivered")])
+        # REPAIRED, THE EXIT DELIVERS TO GAMMA ALONE: beta gets nothing new.
+        os.chmod(new, 0o700)
+        code, again, refusal = self.broadcast(request)
+        self.assertEqual((code, refusal), (0, None), again)
+        self.assertIn("delivered message " + copies["gamma"][0] + " to gamma", again)
+        self.assertIn("delivered message " + copies["beta"][0] + " to beta", again)
+        self.assertEqual(mail.entries(self.beta.mailbox, mail.NEW), [copies["beta"][0]])
+        self.assertEqual(mail.entries(self.gamma.mailbox, mail.NEW), [copies["gamma"][0]])
+        self.assertEqual(self.alpha.mail_jobs(), [ours])
+        self.assertIn("FYI: no reply is asked", again)
+        self.assertNotIn(mail.KIND, self.alpha.envelope(mail.SENT, copies["gamma"][0]))
+        # A BINDING LOST TO A MOVE (the binding does not travel; the record and the copies do): the exact rerun
+        # replays the same receipt and sends nothing new.
+        from tools import owner_request
+        with mock.patch.object(owner_request, "matched", lambda *args, **kwargs: None):
+            self.assertEqual(self.broadcast(request), (0, again, None))
+        self.assertEqual(mail.entries(self.beta.mailbox, mail.NEW), [copies["beta"][0]])
+        self.assertEqual(self.alpha.mail_jobs(), [ours])
+
+    def test_a_closed_broadcast_job_takes_no_more_copies(self):
+        request = str(uuid4())
+        new = os.path.join(self.gamma.mailbox, mail.NEW)
+        os.chmod(new, 0o755)
+        self.broadcast(request)
+        os.chmod(new, 0o700)
+        copies = self.copies(request)
+        row = Authority.project_work
+        with mock.patch.object(Authority, "project_work", lambda self, w: dict(row(self, w), status="closed")):
+            code, said, refusal = self.broadcast(request)
+        self.assertIsNone(code)
+        self.assertIn("delivered message " + copies["beta"][0] + " to beta", said)
+        self.assertIn("team gamma: the broadcast's Job", str(refusal))
+        (alone,) = refusal.exits
+        self.assertEqual(alone["label"], "to-gamma")
+        self.assertEqual(alone["command"][alone["command"].index("--to") + 1], "gamma")
+        self.assertNotIn("--to-all", alone["command"])
+        self.assertEqual(alone["fill"], ["<new-uuid>"])
+        self.assertEqual((mail.entries(self.alpha.mailbox, mail.OUTGOING), mail.entries(self.gamma.mailbox, mail.NEW)), ([], []))
+
+    def test_a_value_starting_with_a_dash_stays_its_options_value_in_an_exit(self):
+        """Review r1 (8): `--subject=-policy`, never `--subject -policy`, which the parser refuses."""
+        request = str(uuid4())
+        words = mail.send_words("I", to_all=True, subject="-policy", body="-", request_id=request)
+        self.assertEqual(words[words.index("--to-all") + 1:], ["--subject=-policy", "--body=-", "--request-id", request])
+        parsed = mail_command.parser().parse_args(words[1:])
+        self.assertEqual((parsed.subject, parsed.body, parsed.to_all), ("-policy", "-", True))
+
+    def test_a_broadcast_no_team_took_before_a_move_is_delivered_from_its_job_after_it(self):
+        """Review r2 (7): every mailbox refused before a move (Job 0DY S5: `instance export`, `instance import`; before
+        it `job export`/`job load`); the rerun on the imported instance finds the record's Job (the move keeps its id)
+        and captures nothing again."""
+        request = str(uuid4())
+        for team in (self.beta, self.gamma):
+            os.chmod(os.path.join(team.mailbox, mail.NEW), 0o755)
+        code, said, refusal = self.broadcast(request)
+        self.assertIsNone(code)
+        self.assertIn("2 of 2 team(s) are not confirmed delivered", str(refusal))
+        (ours,) = self.alpha.mail_jobs()
+        moved = self.moved(self.alpha, "alpha-moved")
+        self.assertEqual(moved.mail_jobs(), [ours])
+        for team in (self.beta, self.gamma):
+            os.chmod(os.path.join(team.mailbox, mail.NEW), 0o700)
+        code, said, refusal = self.broadcast(request, sender=moved)
+        self.assertEqual((code, refusal), (0, None), said)
+        self.assertEqual(moved.mail_jobs(), [ours])
+        for team, (message, thread) in self.copies(request).items():
+            self.assertEqual([one["message_id"] for one in moved.records(ours, thread)], [message])
+            self.assertEqual(mail.entries(getattr(self, team).mailbox, mail.NEW), [message])
+        self.assertIn(" (" + ours + ") labelled mail, later.", said)
+
+    def test_a_missing_record_under_a_binding_sends_nothing_more(self):
+        """Review r2 EDGE (security): a mailbox restored without its record never recomposes the roster."""
+        request = str(uuid4())
+        self.assertEqual(self.broadcast(request)[0], 0)
+        os.unlink(os.path.join(self.alpha.mailbox, mail.BROADCASTS, mail.broadcast_file(derived(request, "broadcast"))))
+        self.install("delta-deployment", "delta")
+        code, _, refusal = self.broadcast(request)
+        self.assertIsNone(code)
+        self.assertIn("record of it is missing", str(refusal))
+        self.assertEqual([one["label"] for one in refusal.exits], ["list", "again"])
+        self.assertEqual(mail.entries(os.path.join(self.config_root, "mail", "mailboxes", "delta"), mail.NEW), [])
+
+    def test_more_teams_than_one_record_names_is_refused_before_anything(self):
+        """Copilot ruling 2026-12-27: a roster over the canonical record bound refuses plainly, naming the count, the
+        bound and the exit (each team with --to); nothing is kept, captured or sent. The small roster of the other
+        cases succeeds."""
+        from baton_v12.contracts.canonical import MAX_MEMBERS
+        registry = os.path.join(self.config_root, "mail", "registry")
+        for number in range(MAX_MEMBERS + 1 - 2):
+            team = "extra-" + str(number)
+            mail.write_document(os.path.join(registry, team + ".json"), mail.registry_entry(
+                team=team, mailbox="/elsewhere/" + team, instance="/elsewhere/" + team + "/instance.json",
+                seen_at=AT, team_name=mail_command._team_name))
+        code, _, refusal = self.broadcast(str(uuid4()))
+        self.assertIsNone(code)
+        self.assertIn(str(MAX_MEMBERS + 1) + " other teams are registered", str(refusal))
+        self.assertIn("more than the " + str(MAX_MEMBERS), str(refusal))
+        to = refusal.exits[0]["command"]
+        self.assertEqual((to[to.index("--to") + 1], "--to-all" in to), ("<team>", False))
+        self.assertEqual(self.alpha.mail_jobs(), [])
+        self.assertFalse(os.path.exists(os.path.join(self.alpha.mailbox, mail.BROADCASTS)))
+        self.assertEqual(mail.entries(self.beta.mailbox, mail.NEW), [])
+
+    def test_a_broadcast_continues_nothing_and_needs_another_team(self):
+        code, _, refusal = self.broadcast(str(uuid4()), "--job", "X-W1")
+        self.assertIsNone(code)
+        self.assertIn("drop --job", str(refusal))
+        self.assertNotIn("--job", refusal.exits[0]["command"])
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            mail_command.parser().parse_args(["send", "--to", "beta", "--to-all", "--subject", "s", "--body", "b",
+                                              "--request-id", str(uuid4())])
+        for team in ("beta", "gamma"):
+            os.unlink(os.path.join(self.config_root, "mail", "registry", team + ".json"))
+        code, _, refusal = self.broadcast(str(uuid4()))
+        self.assertIsNone(code)
+        self.assertIn("no other team is registered", str(refusal))
+        self.assertEqual(self.alpha.mail_jobs(), [])
 
 
 class HeldAndMidTurn(running.Posting, composed_fixture.HandoffJobCase):

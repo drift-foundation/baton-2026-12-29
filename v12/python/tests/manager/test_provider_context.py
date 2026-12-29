@@ -18,7 +18,7 @@ from baton_v12.job_manager import episodes, submission
 from baton_v12.worker_manager import (AuthorityPort, ControlStore, accept_offer, activate_assignment, certify_profile, create_line, grant_writer, issue_offer, record_attempt, submit_claim)
 from baton_v12.worker_manager import provider_context as context
 from baton_v12.worker_manager import context_delivery as delivery
-from baton_v12.worker_manager import review_cycles
+from baton_v12.worker_manager import review_cycles, workspaces
 from baton_v12.worker_manager.store import manager_signature
 from baton_v12.worker_manager.source_boundary import nominate_source
 from baton_v12.worker_manager.workspaces import configure_workspace_storage
@@ -51,25 +51,38 @@ class ContextSession(FakeSession):
 
 
 class ContextCase(unittest.TestCase):
+    # Job 0EI slice 4: laid out as an instance `D` is -- its stores and its workspace storage under one directory --
+    # so `D` (`workspaces._instance_anchor`) is this fixture's own root, where an import id lives. ROOT and PLACES
+    # name them; `ExportedContext` puts each at an installed instance's place.
+    ROOT = "."
+    PLACES = {"control": "control.sqlite3", "jobs": "jobs.sqlite3", "workspaces": "workspaces", "source": "source", "contexts": "contexts"}
+
+    def place(self, name):
+        return self.root / self.PLACES[name]
+
+    def instance_root(self):
+        """`D`: the directory every place is under."""
+        return pathlib.Path(disk_backed_under(self), self.ROOT)
+
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory(prefix="v12-context-")
-        self.addCleanup(self.temporary.cleanup)
-        self.root = pathlib.Path(self.temporary.name)
-        self.path = str(self.root / "control.sqlite3")
+        self.root = self.instance_root()
+        for name in self.PLACES:
+            self.place(name).parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        self.path = str(self.place("control"))
         self.control = ControlStore.open(self.path, incarnation="context-1", clock=lambda: NOW)
-        self.addCleanup(self.control.close)
+        self.addCleanup(lambda: self.control.close())
         self.store = self.control
-        self.storage = pathlib.Path(disk_backed_under(self)) / "workspaces"
+        self.storage = self.place("workspaces")
         self.storage.mkdir(mode=0o700)
         configure_workspace_storage(self.control, str(self.storage))
         input_roots.configured_group(self.control)
-        self.source = self.root / "source"
+        self.source = self.place("source")
         self.source.mkdir(mode=0o700)
-        self.private = self.root / "contexts"
+        self.private = self.place("contexts")
         self.private.mkdir(mode=0o700)
         self.custody = delivery.configure_context_storage(self.control, str(self.private), excluded_roots=[str(self.source), str(self.storage)], runtime_uid=os.getuid())
-        self.jobs = JobStore.open(str(self.root / "jobs.sqlite3"), authority_uuid=UUID, incarnation="jobs-1", clock=lambda: NOW)
-        self.addCleanup(self.jobs.close)
+        self.jobs = JobStore.open(str(self.place("jobs")), authority_uuid=UUID, incarnation="jobs-1", clock=lambda: NOW)
+        self.addCleanup(lambda: self.jobs.close())
         submit(self.jobs, {"schema": "baton.v12.job-submission/1", "submission_id": "context-submission", "jobs": [job("context-job", stages=[stage("implementation", WORK), stage("review", WORK, depends_on=[{"job_id": "context-job", "kind": "implementation"}])])]})
         self.stage = submission.stages_of(self.jobs, "context-job")[0]
         self.attempt_id = episodes.live_of(self.jobs, self.stage["stage_id"])["attempt_id"]
@@ -95,20 +108,38 @@ class ContextCase(unittest.TestCase):
         self.input_digest = retain_manifest(self.control, given, "inputManifest")["digest"]
         self.activate()
 
-    def activate(self, *, generation=1, based=None, review=False):
+    def activate(self, *, generation=1, based=None, review=False, runtime=("reference", PROFILE), worker="implementation-worker"):
+        """RUNTIME: the certified runtime profile (name, digest) this attempt runs under (a recomposition such as
+        `pool set-resources` gives the same worker another one); WORKER: the implementation writer's worker id."""
+        profile_name, runtime_profile = runtime
         attempt = self.attempt_id
         offer = "context-offer-" + attempt
         self.generation = generation
-        issue_offer(self.control, self.port, offer_id=offer, work_id=WORK, runtime_attempt_id=attempt, input_digest=self.input_digest, policy_digest="sha256:" + "2" * 64, profile_digest=PROFILE, profile_name="reference", mint_bearer=lambda: "context-bearer")
+        issue_offer(self.control, self.port, offer_id=offer, work_id=WORK, runtime_attempt_id=attempt, input_digest=self.input_digest, policy_digest="sha256:" + "2" * 64, profile_digest=runtime_profile, profile_name=profile_name, mint_bearer=lambda: "context-bearer")
         accept_offer(self.control, self.port, offer_id=offer, decision="accept", bearer="context-bearer", now=NOW, runtime_attempt_id=attempt, work_ref={"authority_uuid": UUID, "work_id": WORK})
-        record_attempt(self.control, attempt_id=attempt, adapter_name="deterministic", adapter_digest="sha256:" + "d" * 64, image_digest=profile()["image_digest"], profile_digest=PROFILE, input_digest=self.input_digest, policy_digest="sha256:" + "2" * 64)
+        record_attempt(self.control, attempt_id=attempt, adapter_name="deterministic", adapter_digest="sha256:" + "d" * 64, image_digest=profile()["image_digest"], profile_digest=runtime_profile, input_digest=self.input_digest, policy_digest="sha256:" + "2" * 64)
         submit_claim(self.control, self.port, offer_id=offer)
         activate_assignment(self.control, self.port, attempt_id=attempt, expect=self.session.live_assignment)
         if review:
             from baton_v12.worker_manager import attach_review
             self.attachment = attach_review(self.control, checkpoint_id=based, attempt_id=attempt, generation=generation, reviewer_worker_id="independent-reviewer", profile=self.profile)
         else:
-            self.writer = grant_writer(self.control, line_id=self.line["line_id"], attempt_id=attempt, generation=generation, worker_id="implementation-worker", profile=self.profile, based_checkpoint_id=based)
+            self.writer = grant_writer(self.control, line_id=self.line["line_id"], attempt_id=attempt, generation=generation, worker_id=worker, profile=self.profile, based_checkpoint_id=based)
+
+    def swap_line(self):
+        """The line repository replaced by a byte-identical copy at its own path: a local swap on this instance."""
+        import shutil
+        line = pathlib.Path(review_cycles.line_of(self.control, self.line["line_id"])["line_path"])
+        line.rename(line.with_name("swapped-line"))
+        shutil.copytree(line.with_name("swapped-line"), line, symlinks=True)
+
+    def opening(self, facts=None, **extra):
+        """(context id, payload) of an opening admission as an earlier build committed it, without a request: FACTS
+        (this attempt's own by default) and EXTRA payload members."""
+        import uuid
+        facts = facts or context._facts(self.control, self.jobs, self.port, self.attempt_id, self.writer["writer_id"], self.profile_digest, live=True)
+        owner = context._id("context", facts["identity"])
+        return owner, dict(facts, generation=0, mode="open", predecessor=None, conversation_id=str(uuid.uuid5(uuid.NAMESPACE_OID, owner)), **extra)
 
     def admit(self, control=None, **changed):
         arguments = dict(attempt_id=self.attempt_id, writer_id=self.writer["writer_id"], profile_digest=self.profile_digest)
@@ -206,7 +237,7 @@ class ContextCase(unittest.TestCase):
         self.session.claim_answer = {"assignment": copy.deepcopy(self.session.live_assignment), "claim_event": generation, "decision": decision(participant=participant, principal=principal)}
         self.port = AuthorityPort(self.session, fake_claim_signature)
 
-    def correction(self, *, finalize=True, next_principal="principal:org-a"):
+    def correction(self, *, finalize=True, next_principal="principal:org-a", runtime=("reference", PROFILE), worker="implementation-worker"):
         first, state = self.state()
         self.end_runtime(first)
         if finalize:
@@ -236,7 +267,7 @@ class ContextCase(unittest.TestCase):
         self.attempt_id = corrected["implementation"]["attempt_id"]
         self.as_participant(WHO, 3, next_principal)
         self.given, self.input_digest = self.first_given, self.first_input_digest
-        self.activate(generation=3, based=self.checkpoint["checkpoint_id"])
+        self.activate(generation=3, based=self.checkpoint["checkpoint_id"], runtime=runtime, worker=worker)
         return first, first_attempt
 
 
@@ -257,20 +288,32 @@ class Admission(ContextCase):
         self.assertEqual(context._history(self.control), {})
 
     def test_changed_profile_cannot_reinterpret_an_admitted_use(self):
-        self.admit()
+        """Rule B (DB-9 item 1): the profile digest is provenance, never compared on replay -- a retry naming another
+        profile replays the admitted use exactly as recorded, its own profile kept, and mints nothing."""
+        first = self.admit()
+        history = context._history(self.control)
         changed = context.certify_context_profile(self.control, profile(model="other-model"))["profile_digest"]
-        with self.assertRaises(ContractRefusal):
-            self.admit(profile_digest=changed)
+        self.assertEqual(first, self.admit(profile_digest=changed))
+        self.assertEqual(history, context._history(self.control))
+        admits = [row for chain in history.values() for row in chain if row["action"] == "admit"]
+        self.assertEqual([self.profile_digest], [row["payload"]["profile_digest"] for row in admits])
 
     def test_wrong_writer_refuses(self):
         with self.assertRaises(ContractRefusal):
             self.admit(writer_id="other-writer")
 
-    def test_replaced_repository_refuses_before_admission(self):
+    def test_missing_or_linked_repository_refuses_before_admission(self):
+        """Job 0EI slice 5 (rule B, DB-9): the line row records no device or inode, so
+        admission proves the repository ON THE SPOT -- its whole ancestry opened with
+        no link -- and a missing or linked one refuses; what it holds is content,
+        checked by the acts that read it."""
         from baton_v12.worker_manager import line_of
         line = pathlib.Path(line_of(self.control, self.line["line_id"])["line_path"])
-        line.rename(line.with_name(line.name + "-old"))
-        line.mkdir(mode=0o700)
+        aside = line.with_name(line.name + "-old")
+        line.rename(aside)
+        with self.assertRaises(ContractRefusal):
+            self.admit()
+        line.symlink_to(aside)
         with self.assertRaises(ContractRefusal):
             self.admit()
 
@@ -545,7 +588,7 @@ class RemainingBoundaries(ContextCase):
 
     def test_actual_image_drift_refuses_before_admission(self):
         changed = context.certify_context_profile(self.control, profile(image_digest="sha256:" + "f" * 64))["profile_digest"]
-        with self.assertRaisesRegex(ContractRefusal, "runtime profile or adapter"):
+        with self.assertRaisesRegex(ContractRefusal, "runtime image or adapter"):
             self.admit(profile_digest=changed)
 
 
@@ -1334,10 +1377,7 @@ class QualificationAdmissionRegression(ContextCase):
         context.authorize_qualification_run(self.control, run_id="qualification-regression", profile_digest=self.profile_digest, storage_path=str(self.private), authority_uuid=UUID, job_id="context-job", note="deterministic regression")
 
     def test_historical_admission_survives_restart_without_rewriting(self):
-        facts = context._facts(self.control, self.jobs, self.port, self.attempt_id, self.writer["writer_id"], self.profile_digest, live=True)
-        owner = context._id("context", facts["identity"])
-        import uuid
-        payload = dict(facts, generation=0, mode="open", predecessor=None, conversation_id=str(uuid.uuid5(uuid.NAMESPACE_OID, owner)))
+        owner, payload = self.opening()
         use = context._id("context-use", [owner, self.attempt_id, 0])
         context._transition(self.control, action="admit", context_id=owner, use_id=use, expected_revision=0, payload=payload)
         operation = context._operation("admit", owner, use, 0)
@@ -1379,15 +1419,17 @@ class QualificationAdmissionRegression(ContextCase):
         self.assertIsNotNone(context._grant_consumer(reopened, "qualification-regression"))
 
     def test_authority_and_workspace_object_are_bound(self):
+        """Job 0EI slice 4 (rule B, DB-9): the grant names the deployment logically -- the Authority and both
+        storages `D`-relative, no device or inode -- and the workspace storage object stays bound as its same-host
+        hint, so one recreated under the same import id still refuses."""
         self.candidate()
         grant = context.qualification_grant_of(self.control, "qualification-regression")
-        self.assertEqual(grant["deployment"]["authority_uuid"], UUID)
-        self.assertEqual(grant["deployment"]["workspace_path"], str(self.storage))
+        self.assertEqual(grant["deployment"], {"authority_uuid": UUID, "context_path": "contexts", "workspace_path": "workspaces"})
         facts = context._facts(self.control, self.jobs, self.port, self.attempt_id, self.writer["writer_id"], self.profile_digest, live=True)
         moved = self.storage.with_name("original-workspaces")
         self.storage.rename(moved)
         self.storage.mkdir(mode=0o700)
-        with self.assertRaisesRegex(ContractRefusal, "no live qualification grant"):
+        with self.assertRaisesRegex(ContractRefusal, "qualification workspace storage object changed"):
             context._qualified(self.control, self.jobs, facts, context.context_profile_of(self.control, self.profile_digest), 0, context._id("context", facts["identity"]))
 
     def test_wrong_authority_grant_cannot_be_spent(self):
@@ -1402,10 +1444,8 @@ class QualificationAdmissionRegression(ContextCase):
         other = copy.deepcopy(facts)
         other["identity"]["line_id"] = "independent-second-line"
         other["attempt_id"] = other["assignment"]["runtime_attempt_id"] = "independent-second-attempt"
-        other["writer_id"] = "independent-second-writer"
-        owner = context._id("context", other["identity"])
-        import uuid
-        payload = dict(other, generation=0, mode="open", predecessor=None, conversation_id=str(uuid.uuid5(uuid.NAMESPACE_OID, owner)), qualification_run="qualification-regression")
+        # Its writer is a real one (a grant's key names the worker of the writer that spent it, `_grant_key`).
+        owner, payload = self.opening(other, qualification_run="qualification-regression")
         use = context._id("context-use", [owner, other["attempt_id"], 0])
         original_transition, original_facts = context._transition, context._facts
         def facts_at_boundary(control, jobs, authority, attempt, writer, profile_digest, *, live):
@@ -1428,3 +1468,326 @@ class QualificationAdmissionRegression(ContextCase):
         with self.assertRaisesRegex(ContractRefusal, "no live qualification grant"):
             self.admit(reopened)
         self.assertEqual(len(context._history(reopened)), 1)
+
+
+class MovedInstance(ContextCase):
+    """Job 0EI slice 4 (rule B, DB-9 items 2 and 7): context custody survives a move. The WHOLE instance is copied to
+    new inodes and put back at its own path (`moved_instance`, no location reader patched) and, as `instance import`
+    does, given a new import id (`workspaces.new_import_id`, the importer's own writer's bytes); its records are kept
+    verbatim. Under the same import id a replaced object -- byte identical included -- still refuses.
+    SIMULATED import: the move and the id are what an import gives the instance's own files. The same continuation
+    through a real `instance export` and `instance import` of an installed instance:
+    `test_instance_import.ImportedContext`."""
+
+    def move(self, *, imported=True):
+        from tests.manager.test_stopped_settlement import moved_instance
+        self.control.close()
+        self.jobs.close()
+        moved_instance(self, str(self.root))
+        if imported:
+            (self.root / workspaces.IMPORT_ID).write_bytes(workspaces.new_import_id())
+        self.control = self.store = ControlStore.open(self.path, incarnation="context-moved", clock=lambda: NOW)
+        self.jobs = JobStore.open(str(self.place("jobs")), authority_uuid=UUID, incarnation="jobs-moved", clock=lambda: NOW)
+
+    def records(self, kind):
+        """Each journal row of KIND, whole, by operation id."""
+        return {one: self.control.operation_record(one) for one in self.control.operation_ids(kind)}
+
+    def hints(self):
+        """Every recorded hint, as (subject, import id): the signed operands; the pins are their result."""
+        return {(one["subject"], one["import_id"]) for one in records_of(self.control, delivery.HINT_KIND).values()}
+
+    def test_a_moved_instance_adopts_its_delivered_use_and_finalizes_it(self):
+        first, state = self.state()
+        transitions = self.records(context.TRANSITION_KIND)
+        self.move()
+        self.custody = delivery.configured_context_storage(self.control)
+        self.assertEqual(delivery.adopt_context_use(self.control, self.custody, attempt_id=self.attempt_id), first)
+        self.assertEqual(self.records(context.TRANSITION_KIND), transitions, "a move rewrites no record")
+        current = workspaces.import_id(self.control)
+        self.assertIn(("storage", current), self.hints(), "re-measured under the new import id")
+        for operation, held in records_of(self.control, delivery.HINT_KIND).items():
+            self.assertEqual(self.control.operation_record(operation)["signature"],
+                             manager_signature(delivery.HINT_KIND, {"subject": held["subject"], "import_id": held["import_id"]}),
+                             "a hint signs its logical operands, never its pins")
+        self.end_runtime(first)
+        self.assertEqual(self.finalize()["status"], "ready")
+        self.assertEqual(context.context_use_of(self.control, self.attempt_id)["status"], "ready")
+
+    def test_a_moved_instance_restores_its_context_in_the_correction_round(self):
+        first, first_attempt = self.correction()
+        self.move()
+        self.custody = delivery.configured_context_storage(self.control)
+        restored = self.admit()
+        self.assertEqual(restored["generation"], 1)
+        delivered = delivery.materialize_context_use(self.control, self.custody, attempt_id=self.attempt_id)
+        self.assertEqual(delivery.adopt_context_use(self.control, self.custody, attempt_id=self.attempt_id), delivered)
+        source = self.private / first.context_id / "generations/1/state" / profile()["state_paths"][0]
+        self.assertEqual((pathlib.Path(delivered.home) / profile()["state_paths"][0]).read_bytes(), source.read_bytes())
+        self.assertEqual(context._use(self.control, first_attempt)[1]["payload"]["conversation_id"], context._use(self.control, self.attempt_id)[1]["payload"]["conversation_id"])
+
+    def test_a_swap_under_the_same_import_id_still_refuses(self):
+        import shutil
+        first = self.delivered()
+        self.move()
+        self.custody = delivery.configured_context_storage(self.control)
+        self.assertEqual(delivery.adopt_context_use(self.control, self.custody, attempt_id=self.attempt_id), first)
+        home = pathlib.Path(first.home)
+        home.rename(home.with_name("moved-home"))
+        shutil.copytree(home.with_name("moved-home"), home)
+        with self.assertRaisesRegex(ContractRefusal, "original use roots were replaced"):
+            delivery.adopt_context_use(self.control, self.custody, attempt_id=self.attempt_id)
+        self.private.rename(self.private.with_name("moved-contexts"))
+        shutil.copytree(self.private.with_name("moved-contexts"), self.private, symlinks=True)
+        with self.assertRaisesRegex(ContractRefusal, "protected storage object changed"):
+            delivery.configured_context_storage(self.control)
+
+    def test_a_move_with_no_new_import_id_is_a_replacement(self):
+        """The near miss: the same copy, but the instance's import id unchanged, is a local swap."""
+        self.delivered()
+        self.move(imported=False)
+        with self.assertRaisesRegex(ContractRefusal, "protected storage object changed"):
+            delivery.configured_context_storage(self.control)
+
+    def test_a_finalized_generation_survives_a_move_and_a_replaced_one_does_not(self):
+        import shutil
+        first, state = self.state()
+        self.end_runtime(first)
+        self.finalize()
+        self.move()
+        self.custody = delivery.configured_context_storage(self.control)
+        self.assertEqual(self.finalize()["status"], "ready")
+        path = self.private / first.context_id / "generations/1"
+        path.rename(path.with_name("moved-generation"))
+        shutil.copytree(path.with_name("moved-generation"), path)
+        with self.assertRaisesRegex(ContractRefusal, "committed generation objects were replaced"):
+            self.finalize()
+
+    def test_an_earlier_builds_pinned_storage_record_is_kept_verbatim(self):
+        """DB-9 item 7: a storage record an earlier build signed (absolute places, devices and inodes) is never
+        rewritten; its logical reference is recorded beside it once, naming it by id, and its pins, current on an
+        instance never imported, are recorded once as that instance's hint; after an import they are not current and
+        the storage is measured afresh. Configuring the same storage again is the same act. The record is written in
+        that build's exact shape: no build of this release can produce one."""
+        # That build's own instance: its stores, workspace storage and context storage under one `D`.
+        instance = self.root / "legacy"
+        storage, private = instance / "workspaces", instance / "contexts"
+        for place in (instance, storage, private):
+            place.mkdir(mode=0o700)
+        database = str(instance / "control.sqlite3")
+        legacy = ControlStore.open(database, incarnation="legacy", clock=lambda: NOW)
+        self.addCleanup(lambda: legacy.close())
+        configure_workspace_storage(legacy, str(storage))
+        def pins(place):
+            fd, found = delivery._open_absolute(str(place))
+            os.close(fd)
+            return found
+        held = {"path": str(private), "pins": pins(private), "runtime_uid": os.getuid(),
+                "excluded": [{"path": str(one), "pins": pins(one)} for one in (self.source, storage)]}
+        legacy.transact(delivery.STORAGE_ID, delivery.STORAGE_KIND, manager_signature(delivery.STORAGE_KIND, held), lambda connection: held)
+        before = legacy.operation_record(delivery.STORAGE_ID)
+        self.assertEqual(delivery.configured_context_storage(legacy).path, str(private))
+        [logical] = records_of(legacy, delivery.LOGICAL_KIND).values()
+        self.assertEqual(logical, {"original": delivery.STORAGE_ID, "logical": {
+            "path": "contexts", "runtime_uid": os.getuid(), "excluded": [{"path": str(self.source)}, {"path": "workspaces"}]}})
+        [hint] = records_of(legacy, delivery.HINT_KIND).values()
+        self.assertEqual(hint, {"subject": "storage", "import_id": None, "pins": held["pins"]}, "the legacy pins, recorded once")
+        private.rename(private.with_name("replaced-contexts"))
+        private.mkdir(mode=0o700)
+        with self.assertRaisesRegex(ContractRefusal, "protected storage object changed"):
+            delivery.configured_context_storage(legacy)
+        private.rmdir()
+        private.with_name("replaced-contexts").rename(private)
+        legacy.close()
+        self.move(imported=False)
+        (instance / workspaces.IMPORT_ID).write_bytes(workspaces.new_import_id())
+        legacy = ControlStore.open(database, incarnation="legacy-moved", clock=lambda: NOW)
+        self.addCleanup(lambda: legacy.close())
+        self.assertEqual(delivery.configured_context_storage(legacy).path, str(private))
+        delivery.configure_context_storage(legacy, str(private), excluded_roots=[str(self.source)], runtime_uid=os.getuid())
+        self.assertEqual(legacy.operation_record(delivery.STORAGE_ID), before)
+        self.assertEqual(len(records_of(legacy, delivery.LOGICAL_KIND)), 1, "recorded beside it once")
+        self.assertEqual(sorted(one["import_id"] is None for one in records_of(legacy, delivery.HINT_KIND).values()),
+                         [False, True], "re-measured once under the new import id")
+
+    def test_a_line_swapped_under_the_same_import_id_refuses_its_correction(self):
+        """Item 4 (DB-9 item 2): the context's line repository is bound by its same-host hint, recorded at the first
+        admission. A byte-identical copy put in its place on this instance refuses the correction's admission; after
+        a move under a new import id the correction is admitted (`test_a_moved_instance_restores_...`)."""
+        self.correction()
+        self.swap_line()
+        with self.assertRaisesRegex(ContractRefusal, "context line or source object changed"):
+            self.admit()
+
+    def test_an_admission_replay_still_checks_the_line(self):
+        """Review r2 item 4: the line is checked on every admission path. An exact retry of a committed admission
+        (its request replayed) refuses once the line is replaced under the same import id; it replays while the line
+        is in place (near miss)."""
+        self.admit()
+        self.assertEqual(self.admit()["status"], "admitted")
+        self.swap_line()
+        with self.assertRaisesRegex(ContractRefusal, "context line or source object changed"):
+            self.admit()
+
+    def test_an_admission_without_a_request_still_checks_the_line(self):
+        """Review r2 item 4, its other replay path: an admission an earlier build committed without a request (as
+        `test_historical_admission_survives_restart_without_rewriting` records it) replays only while its line is in
+        place."""
+        owner, payload = self.opening()
+        context._transition(self.control, action="admit", context_id=owner, use_id=context._id("context-use", [owner, self.attempt_id, 0]), expected_revision=0, payload=payload)
+        self.assertEqual(self.admit()["status"], "admitted")
+        self.swap_line()
+        with self.assertRaisesRegex(ContractRefusal, "context line or source object changed"):
+            self.admit()
+
+    def legacy_request(self, pins):
+        """A pending admission request as an earlier build recorded it, with its line's pins signed into the payload
+        (`repo_pin` / `source_pin`) and no transition yet: the crash between request and transition."""
+        with mock.patch.object(context, "_line_hinted"):  # an earlier build recorded no hint
+            owner, payload = self.opening(qualification_run=None, repo_pin=pins[0], source_pin=pins[1])
+        held = {"context_id": owner, "use_id": context._id("context-use", [owner, self.attempt_id, 0]), "revision": 0, "payload": payload}
+        operands = {"attempt_id": self.attempt_id, "writer_id": self.writer["writer_id"], "profile_digest": self.profile_digest}
+        kind = context.ADMISSION_REQUEST_KIND
+        self.control.transact(context._id("context-admission-request", self.attempt_id), kind, manager_signature(kind, operands), lambda connection: held)
+        return owner
+
+    def test_a_legacy_pending_request_signs_no_pins_into_its_transition(self):
+        """Review r2 items 4 and 9: an earlier build's pending request's pins are the line's legacy hint, recorded once
+        under no import id, and never signed into the admission this build commits for it."""
+        line = review_cycles.line_of(self.control, self.line["line_id"])
+        pins = context._line_ancestry(line)
+        owner = self.legacy_request(pins)
+        self.assertEqual(self.admit()["status"], "admitted")
+        [admitted] = [one for one in context._history(self.control, owner) if one["action"] == "admit"]
+        self.assertFalse({"repo_pin", "source_pin"} & set(admitted["payload"]))
+        [hint] = [one for one in records_of(self.control, delivery.HINT_KIND).values() if one["subject"] == "line:" + self.line["line_id"]]
+        self.assertEqual((hint["import_id"], hint["pins"]), (None, pins))
+        self.assertEqual(self.admit()["status"], "admitted", "the committed transition replays")
+
+    def test_a_legacy_pending_request_naming_another_line_object_refuses(self):
+        """Near miss of the above: the request's pins name another object than the line in place now, on an instance
+        never imported, so its admission refuses."""
+        line = review_cycles.line_of(self.control, self.line["line_id"])
+        pins = context._line_ancestry(line)
+        pins[0][-1] = [pins[0][-1][0], pins[0][-1][1] + 1]
+        self.legacy_request(pins)
+        with self.assertRaisesRegex(ContractRefusal, "context line or source object changed"):
+            self.admit()
+
+    def test_a_writable_generation_establishes_no_hint(self):
+        """Review r2 C-c: a published generation left writable refuses before its objects establish a hint."""
+        first, state = self.state()
+        self.end_runtime(first)
+        self.finalize()
+        self.move()
+        self.custody = delivery.configured_context_storage(self.control)
+        generation = self.private / first.context_id / "generations/1"
+        generation.chmod(0o700)
+        expected = context._history(self.control, first.context_id)[-1]["payload"]
+        with self.assertRaisesRegex(ContractRefusal, "published generation directory is writable"):
+            delivery.validate_generation(self.control, self.custody, first.context_id, expected)
+        subject = delivery._generation_subject(first.context_id, 1)
+        self.assertNotIn((subject, workspaces.import_id(self.control)), self.hints())
+        generation.chmod(0o500)
+        delivery.validate_generation(self.control, self.custody, first.context_id, expected)
+        self.assertIn((subject, workspaces.import_id(self.control)), self.hints())
+
+    def legacy_grant(self, run_id, workspace_pins):
+        """A qualification grant as an earlier build recorded it: absolute places, the directory pins, no provider."""
+        candidate = context.certify_context_profile(self.control, profile(qualification="candidate"))["profile_digest"]
+        storage = delivery.configured_context_storage(self.control)
+        deployment = {"authority_uuid": UUID, "context_path": storage.path, "context_pins": [list(one) for one in storage.pins],
+                      "workspace_path": str(self.storage), "workspace_pins": workspace_pins}
+        operands = {"run_id": run_id, "profile_digest": candidate, "storage_path": storage.path, "job_id": "context-job", "deployment": deployment, "note": "earlier build"}
+        self.control.transact(context._id("context-qualification", run_id), context.QUALIFICATION_KIND, manager_signature(context.QUALIFICATION_KIND, operands), lambda connection: dict(operands))
+
+    def test_disagreeing_legacy_grants_refuse_only_on_their_own_installation(self):
+        """Review r2 C-b (DB-9 item 2): two earlier grants that measured the workspace storage differently cannot both
+        describe it on the installation that recorded them, so that refuses; after an import they describe another
+        host and the storage is measured afresh."""
+        fd, pins = delivery._open_absolute(str(self.storage))
+        os.close(fd)
+        self.legacy_grant("legacy-one", pins)
+        self.legacy_grant("legacy-two", pins[:-1] + [[pins[-1][0], pins[-1][1] + 1]])
+        with self.assertRaisesRegex(ContractRefusal, "qualification workspace storage object changed"):
+            context.qualification_deployment(self.control, UUID)
+        self.move()
+        self.assertEqual(context.qualification_deployment(self.control, UUID), {"authority_uuid": UUID, "context_path": "contexts", "workspace_path": "workspaces"})
+
+    def test_a_damaged_generation_establishes_no_hint_after_a_move(self):
+        """C-c: an imported generation is measured afresh only once its content is proved; a damaged one records no
+        hint, so restoring it intact is not then refused as a replacement."""
+        first, state = self.state()
+        self.end_runtime(first)
+        finalized = self.finalize()
+        self.move()
+        self.custody = delivery.configured_context_storage(self.control)
+        target = self.private / first.context_id / "generations/1/state" / profile()["state_paths"][0]
+        intact = target.read_bytes()
+        target.chmod(0o600)
+        target.write_bytes(b"damaged")
+        target.chmod(0o400)
+        expected = context._history(self.control, first.context_id)[-1]["payload"]
+        with self.assertRaisesRegex(ContractRefusal, "committed generation is damaged"):
+            delivery.validate_generation(self.control, self.custody, first.context_id, expected)
+        subject = delivery._generation_subject(first.context_id, 1)
+        current = workspaces.import_id(self.control)
+        self.assertNotIn((subject, current), self.hints())
+        target.chmod(0o600)
+        target.write_bytes(intact)
+        target.chmod(0o400)
+        delivery.validate_generation(self.control, self.custody, first.context_id, expected)
+        self.assertIn((subject, current), self.hints())
+
+
+def records_of(control, kind):
+    """Each committed record of KIND (`ControlStore.operation_ids`), by operation id, as its result document."""
+    return {one: json.loads(control.operation_record(one)["result"]) for one in control.operation_ids(kind)}
+
+
+class RecomposedWorker(ContextCase):
+    """Job 0EI slice 4 (B6; DB-9 item 1): `pool set-resources` recomposes a worker, so its next attempt runs under
+    another runtime profile digest with the same image and adapter, and its context profile names that digest. Both
+    are provenance: a grant and a context are identified exactly by (worker id, provider, session record)
+    (`provider_context._grant_key`), so the correction round restores the same context -- the same conversation --
+    and the grant serves and replays under the recomposed profile. Its near miss, another worker with an otherwise
+    matching profile, never continues the context. These drive the context owner directly with recorded profiles;
+    no test here runs the `pool set-resources` command itself."""
+
+    RECOMPOSED = "sha256:" + "c" * 64
+
+    def test_the_correction_round_after_set_resources_resumes_the_same_conversation(self):
+        certify_profile(self.control, "runtime", "reference-recomposed", self.RECOMPOSED)
+        first, first_attempt = self.correction(runtime=("reference-recomposed", self.RECOMPOSED))
+        self.assertEqual(context.attempts._require_attempt(self.control, self.attempt_id)["profile_digest"], self.RECOMPOSED)
+        recomposed = context.certify_context_profile(self.control, profile(runtime_profile_digest=self.RECOMPOSED))["profile_digest"]
+        self.assertNotEqual(recomposed, self.profile_digest)
+        restored = self.admit(profile_digest=recomposed)
+        self.assertEqual((restored["status"], restored["generation"]), ("admitted", 1))
+        delivered = delivery.materialize_context_use(self.control, self.custody, attempt_id=self.attempt_id)
+        self.assertTrue((pathlib.Path(delivered.home) / profile()["state_paths"][0]).is_file())
+        self.assertEqual(context._use(self.control, first_attempt)[1]["payload"]["conversation_id"], context._use(self.control, self.attempt_id)[1]["payload"]["conversation_id"])
+
+    def test_another_worker_with_a_matching_profile_never_continues_the_context(self):
+        """The near miss: the correction's writer is another worker, its profile the context's own."""
+        self.correction(worker="other-worker")
+        with self.assertRaisesRegex(ContractRefusal, "context identity or pinned profile changed"):
+            self.admit()
+
+    def test_a_qualification_grant_serves_and_replays_for_the_recomposed_profile(self):
+        """Review r3 item 7: a grant's identity is exactly (worker, provider, session) (`_grant_key`); the profile
+        digest it was asked with is stored and never compared. Asking again for the same run under a recomposed --
+        or any -- candidate profile replays, and the recomposed worker's opening admission spends it, fixing its key
+        to that writer's worker and that context."""
+        candidate = context.certify_context_profile(self.control, profile(qualification="candidate"))["profile_digest"]
+        recomposed = context.certify_context_profile(self.control, profile(qualification="candidate", runtime_profile_digest=self.RECOMPOSED))["profile_digest"]
+        ask = dict(run_id="recomposed-run", storage_path=str(self.private), authority_uuid=UUID, job_id="context-job", note="recomposition")
+        grant = context.authorize_qualification_run(self.control, profile_digest=candidate, **ask)
+        self.assertEqual((grant["provider"], grant["profile_digest"]), (context.CONTEXT_PROVIDER, candidate))
+        self.assertEqual(context._spent_key(self.control, grant), context._grant_key(None, context.CONTEXT_PROVIDER, None))
+        self.assertEqual(context.authorize_qualification_run(self.control, profile_digest=recomposed, **ask), grant)
+        self.assertEqual(self.admit(profile_digest=recomposed)["status"], "admitted")
+        owner = context._use(self.control, self.attempt_id)[1]["context_id"]
+        self.assertEqual(context._spent_key(self.control, grant), context._grant_key("implementation-worker", context.CONTEXT_PROVIDER, owner))
+        with self.assertRaises(ContractRefusal):
+            context.authorize_qualification_run(self.control, profile_digest=recomposed, **dict(ask, job_id="another-job"))

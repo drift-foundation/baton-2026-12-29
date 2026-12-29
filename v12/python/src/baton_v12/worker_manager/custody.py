@@ -64,6 +64,7 @@ from types import MappingProxyType
 from ..contracts import ContractRefusal
 from ..contracts.errors import name_value
 from . import boundaries
+from ..records import read_rows
 
 # W36540 review [P0], round nine: `CustodyRoot` and `attempt_custody_root` are
 # GONE from the surface rather than hardened again. Both were path-bearing
@@ -265,7 +266,16 @@ def _settled(port, argv, *, seconds, what):
                 f"cannot settle")
 
 
-def _custody_identity(store_place, assignment_id, which, operation):
+def _authority_of(store, assignment_id):
+    """The Authority UUID the attempt ASSIGNMENT_ID works for (its `attempts` row), or None before one is recorded:
+    with the store's instance-relative place it makes a helper identity unique to a deployment (rule B, DB-9 item 6;
+    Job 0EI slice 6 C10) -- two instances with one layout and one attempt id derive different names."""
+    row = read_rows(store._connection, "attempts", columns=("authority_uuid",),
+                    equal=(("runtime_attempt_id", assignment_id),)).fetchone()
+    return None if row is None else row[0]
+
+
+def _custody_identity(store_place, assignment_id, which, operation, authority_uuid=None):
     """The ONE name this act's helper can have, DERIVED and never chosen.
 
     W43974. `name` was a caller operand for eleven rounds, so a manager that
@@ -275,10 +285,12 @@ def _custody_identity(store_place, assignment_id, which, operation):
 
     WHAT IS IN THE DIGEST, and each part earns its place:
 
-      * the configured workspace STORE, because the identity has to be unique
-        to a DEPLOYMENT and not merely to an attempt -- two managers on one
-        host with different stores may hold the same attempt name. It is a
-        digest input and reaches no name, answer or diagnostic;
+      * the DEPLOYMENT, because the identity has to be unique to one and not
+        merely to an attempt -- two managers on one host may hold the same
+        attempt name: the Authority UUID the attempt works for and the
+        configured workspace STORE relative to its instance (rule B, Job 0EI
+        slice 6: never an absolute path, so a moved instance derives the same
+        name). Digest inputs that reach no name, answer or diagnostic;
       * the ATTEMPT, the ROOT KIND and the VERB, because those are what make
         one act different from another over the same tree.
 
@@ -293,7 +305,7 @@ def _custody_identity(store_place, assignment_id, which, operation):
     from ..contracts.canonical import digest
 
     found = (CUSTODY_NAME + "-"
-             + digest({"store": store_place, "assignment_id": assignment_id,
+             + digest({"store": store_place, "authority_uuid": authority_uuid, "assignment_id": assignment_id,
                        "which": which, "operation": operation})
              [len("sha256:"):][:_IDENTITY_HEX])
     if not _NAME.fullmatch(found):
@@ -1082,7 +1094,8 @@ def _custody_vector(engine, *, image_digest, store, assignment_id,
     # that had survived nine rounds of removing them -- and a name a caller
     # chose is a name a restarted manager cannot re-derive, which made the
     # reclamation this Work owes impossible rather than merely unwritten.
-    name = _custody_identity(recorded, assignment_id, which, operation)
+    name = _custody_identity(_logical_store(store, recorded), assignment_id, which, operation,
+                             _authority_of(store, assignment_id))
     # W194457: THE CUSTODIAN RUNS AS WHOEVER THE WORKER RAN AS, which is the
     # whole mechanism and is why this follows the execution identity rather
     # than a constant. Under the shared identity that is the manager's own
@@ -1436,7 +1449,7 @@ def surviving_helpers(engine, run, store, assignment_id, *, image_digest):
                                      "absence is not established"})
             continue
         for operation in CUSTODY_OPERATIONS:
-            name = _custody_identity(place, assignment_id, which, operation)
+            name = _custody_identity(place, assignment_id, which, operation, _authority_of(store, assignment_id))
             answering = _reconciled(engine, port, name=name,
                                     image_digest=image_digest)
             if answering is not None:
@@ -2391,8 +2404,16 @@ def _recorded_store(store, prepared=None):
                              recorded_storage_place)
 
     if prepared is not None:
-        return recorded_storage_place(store, prepared)
-    return configured_workspace_storage(store).place
+        return _logical_store(store, recorded_storage_place(store, prepared))
+    return _logical_store(store, configured_workspace_storage(store).place)
+
+
+def _logical_store(store, place):
+    """The workspace storage PLACE as a signature and a helper identity name it (rule B, DB-9, Job 0EI slice 6):
+    relative to the instance the store belongs to (`workspaces._storage_named`), so a moved instance signs and
+    derives the same; outside an instance layout, as it is."""
+    from .workspaces import _storage_named
+    return _storage_named(store, place)
 
 
 def _custody_operation_id(assignment_id, which):
@@ -2513,7 +2534,7 @@ def custody_act(engine, run, *, image_digest, store, assignment_id,
     operation = check_custody_operation(operation)
     check_custody_root(which)
     name = _custody_identity(_recorded_store(store), assignment_id, which,
-                             operation)
+                             operation, _authority_of(store, assignment_id))
     episode, submission = _claim_episode(store, assignment_id, which,
                                          operation, image_digest, name)
     argv, composed = _custody_vector(engine, image_digest=image_digest,

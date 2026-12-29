@@ -9,13 +9,13 @@ A brief longer than 32 KiB, or one you want reviewed and versioned next to the c
 The worker sees only the Job's source commit. Commit the brief first, bring that commit into the instance, then create and schedule the Job on it:
 
 ```sh
-git add docs/briefs/search-filter.md && git commit -m 'Brief: search filter'
+git add docs/briefs/search-filter.txt && git commit -m 'Brief: search filter'
 baton-v12-stack instance repository update --instance I
 baton-v12-stack job create --instance I --request-id K --title 'Search filter' \
-  --objective 'Next and previous match visit only visible rows. Brief: docs/briefs/search-filter.md.'
+  --objective 'Next and previous match visit only visible rows. Brief: docs/briefs/search-filter.txt.'
 baton-v12-stack job schedule J --instance I --template implementation-review/4 --task 'Search filter' \
   --source-commit C --job-scope src/search --test-scope tests/search \
-  --acceptance 'Meets the acceptance in docs/briefs/search-filter.md.' \
+  --acceptance 'Meets the acceptance in docs/briefs/search-filter.txt.' \
   --acceptance 'After filtering to one project, next and previous match visit only visible rows.' \
   --request-file search-request.json
 ```

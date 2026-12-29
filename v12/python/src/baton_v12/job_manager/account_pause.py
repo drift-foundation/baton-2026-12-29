@@ -68,6 +68,7 @@ import json
 import os
 import re
 
+from .. import command_line
 from ..contracts import ContractRefusal, digest
 from ..contracts.errors import refuse as _refuse
 from ..contracts.errors import MESSAGE_LIMIT, name_value
@@ -82,6 +83,7 @@ IDENTITIES_KIND = "account.pause-identities"
 ADMISSION_KIND = "account.pause-admission"
 WAIT_KIND = "account.pause-wait"
 CAPACITY = "Waiting for worker capacity"
+UNAVAILABLE = "worker-unavailable"  # Job 0ET: the cause of a worker that lacks its credential
 # Every kind a read of the pause needs whole, whatever Job the read is scoped to.
 KINDS = (KIND, IDENTITIES_KIND)
 
@@ -134,22 +136,34 @@ def identities(store):
     return held
 
 
-def record_identities(store, mapping, *, source):
+def record_identities(store, mapping, *, source, images=False):
     """Freeze the mappings that differ from what is recorded; an unchanged mapping writes nothing.
 
     A worker with no credential mapping and no record is left to its pool
-    identity (nothing to freeze). Returns the journalled record or None."""
+    identity (nothing to freeze). Returns the journalled record or None.
+
+    Job 0G3 (DESIGN DEP-3a): a `missing` entry with an `image` member says the engine lacks the worker's image
+    (`tools.account_identities.judge_images` through `record_images`, the only freeze with `images` true, whose
+    entries are then the truth);
+    every other freeze judges credentials only, so it keeps each worker's frozen image entries."""
     current = identities(store)
+    if not images:
+        mapping = {worker_id: dict(one, missing=[entry for entry in one.get("missing") or () if not entry.get("image")]
+                                   + [entry for entry in (current.get(worker_id) or {}).get("missing") or () if entry.get("image")])
+                   for worker_id, one in mapping.items()}
     # Owner ruling 2026-12-24: and each broker login's full source identity, when the resolver names it (`logins`).
     changed = {worker_id: dict(accounts=sorted(one["accounts"]), unresolved=list(one["unresolved"]),
                                **({"logins": sorted(list(login) for login in one["logins"])} if one.get("logins") else {}),
+                               # Job 0ET: each credential the worker lacks (`missing`), which makes it unavailable.
+                               **({"missing": [dict(entry) for entry in one["missing"]]} if one.get("missing") else {}),
                                # 0CO: a pool worker's rebuild basis {template, repository} (`tools.pool.rebuild_basis`),
                                # frozen by the deployment; a freeze that names none (an `account` verb's) keeps it.
                                **({"rebuild": dict(one.get("rebuild") or (current.get(worker_id) or {})["rebuild"])}
                                   if one.get("rebuild") or (current.get(worker_id) or {}).get("rebuild") else {}))
                for worker_id, one in sorted(mapping.items())}
     changed = {worker_id: one for worker_id, one in changed.items()
-               if current.get(worker_id) != one and (worker_id in current or one["accounts"] or one["unresolved"])}
+               if current.get(worker_id) != one and (worker_id in current or one["accounts"] or one["unresolved"]
+                                                     or one.get("missing"))}
     if not changed:
         return None
     operands = dict(workers=changed, after=len(_records(store, IDENTITIES_KIND)))
@@ -164,6 +178,16 @@ def record_identities(store, mapping, *, source):
         if refusal.code != "operation-collision":
             raise
         return None  # a concurrent publisher froze another change first; the next publication reconciles
+
+
+def record_images(store, judged, *, source):
+    """Job 0G3: freeze each judged worker's image entries ({worker_id: [entries]}, [] when its image is there) beside
+    its frozen credential judgment, read now -- after the engine was asked -- so a credential freeze made meanwhile
+    stands."""
+    current = identities(store)
+    return record_identities(store, {worker_id: dict(current.get(worker_id) or dict(accounts=[], unresolved=[]), missing=[
+        entry for entry in (current.get(worker_id) or {}).get("missing") or () if not entry.get("image")] + entries)
+        for worker_id, entries in judged.items()}, source=source, images=True)
 
 
 def _delivered(worker, mapping):
@@ -185,6 +209,36 @@ def unresolved(store):
     """{worker_id: [unresolved mappings]} over the active pool."""
     mapping = identities(store)
     return {worker["worker_id"]: found for worker in _pool_workers(store) for found in [_delivered(worker, mapping)[1]] if found}
+
+
+def unavailable(store):
+    """Job 0ET (owner ruling 2026-12-27: workers are optional capacity): {worker_id: [missing credentials]} over the
+    active pool, as frozen (`record_identities`; each `{reference, why, exits}`). Such a worker takes no new work;
+    the Jobs that need it wait naming its exits, and the freeze that finds the credential makes it available again
+    (`account add` / `account login` re-freeze, so no restart is needed)."""
+    mapping = identities(store)
+    return {worker["worker_id"]: list(held["missing"]) for worker in _pool_workers(store)
+            for held in [mapping.get(worker["worker_id"]) or {}] if held.get("missing")}
+
+
+def publish_unavailable(report, store):
+    """Job 0ET: the status document's worker entries (`admission_drain.report`'s `workers`), each worker that lacks
+    its credential carrying `no_credential`: its frozen `[{reference, why, exits}]`."""
+    missing = unavailable(store)
+    for worker in report.get("workers") or ():
+        if worker.get("worker_id") in missing:
+            worker["no_credential"] = missing[worker["worker_id"]]
+    return report
+
+
+def unavailable_causes(missing):
+    """THE causes of workers that lack a credential ({worker_id: [missing]}), each with its exits as data."""
+    from .. import exits
+    return [dict(kind=UNAVAILABLE, worker=worker_id, reason="worker " + worker_id + (" lacks its image" if entry.get("image")
+                                                                                  else " has no credential"),
+                 detail="worker " + worker_id + " is unavailable: " + entry["why"],
+                 fix=None, exits=exits.shaped(entry.get("exits")))
+            for worker_id, entries in sorted(missing.items()) for entry in entries]
 
 
 def applying(store, paused=None):
@@ -244,7 +298,7 @@ def _distinct(records):
     return [found[account] for account in sorted(found)]
 
 
-def causes(records, unknown, selector):
+def causes(records, unknown, selector, missing=None):
     """THE LIST OF CAUSES a reader is shown, each with its own remedy.
 
     One entry per paused account (`fix` is its exact `account resume`, or
@@ -264,13 +318,16 @@ def causes(records, unknown, selector):
                                       + ("" if entry.get("fix") else "; no supported command resolves it: "
                                          + (entry.get("advice") or "recompose the worker on a registered account"))),
                               fix=entry.get("fix")))
-    return found
+    return found + unavailable_causes(missing or {})
 
 
 def _sentence(found):
     said = []
     for cause in found:
-        if cause["kind"] == "account-paused":
+        if cause["kind"] == UNAVAILABLE:
+            said.append(cause["detail"] + "".join("; " + one["label"] + ": " + (command_line.named(one["command"])
+                                                  if one.get("command") else str(one.get("text"))) for one in cause["exits"]))
+        elif cause["kind"] == "account-paused":
             said.append(cause["detail"] + "; resume it with " + ("`" + cause["fix"] + "`" if cause["fix"] else
                         "`account resume " + cause["pause"]["account"] + "` (" + worker_lock.NO_SELECTOR + ")"))
         else:
@@ -278,20 +335,24 @@ def _sentence(found):
     return "; ".join(said)
 
 
-def waiting(worker_ids, holding, unknown, selector, *, busy=(), attempt=None):
+def waiting(worker_ids, holding, unknown, selector, *, busy=(), attempt=None, missing=None):
     """The WAITING observation of work a pause holds: its causes, each with its own fix.
 
     `busy` (round 3) names the unpaused candidates that are all occupied: the
     wait is then for capacity AND names each paused account with its resume,
     because either frees it. `attempt` (round 3) marks the wait of one
     execution that takes no pool reservation (`{attempt_id, role, worker_id}`),
-    which a reader shows whatever the phase's own state is."""
+    which a reader shows whatever the phase's own state is. Job 0ET: `missing` ({worker_id: [missing]}) names the
+    held workers that lack their credential, each a cause with its own exits."""
+    missing = missing or {}
     found = causes([record for worker_id in worker_ids for record in holding.get(worker_id, ())],
-                   {worker_id: unknown[worker_id] for worker_id in worker_ids if worker_id in unknown}, selector)
+                   {worker_id: unknown[worker_id] for worker_id in worker_ids if worker_id in unknown},
+                   selector, {worker_id: missing[worker_id] for worker_id in worker_ids if worker_id in missing})
     paused = [cause for cause in found if cause["kind"] == "account-paused"]
     lead = f"{attempt['role']} on worker {attempt['worker_id']}: " if attempt else ""
-    said = [dict(kind=cause["kind"], reason=cause["reason"], detail=lead + cause["detail"], fix=cause["fix"]) for cause in found]
-    reason = "; ".join(cause["reason"] for cause in paused)
+    said = [dict(kind=cause["kind"], reason=cause["reason"], detail=lead + cause["detail"], fix=cause["fix"],
+                 **({"exits": cause["exits"]} if cause.get("exits") else {})) for cause in found]
+    reason = "; ".join(cause["reason"] for cause in found if cause["kind"] in ("account-paused", UNAVAILABLE))
     if busy:
         said.insert(0, dict(kind="capacity", reason=CAPACITY, fix=None,
                             detail="every worker that could take it now and is not paused is busy (" + ", ".join(sorted(busy)) + ")"))
@@ -343,25 +404,39 @@ def admissible(store, stage, eligible, *, rebind=False, selector=None):
     worker open to a first assignment). Otherwise the caller's unchanged
     rules decide over the workers left, and may legitimately wait. Runs
     inside the reservation transaction: it reads this store only, and
-    `selector` was resolved by `selector_before` outside it."""
-    holding = applying(store)
-    if not holding or not any(worker["worker_id"] in holding for worker in eligible):
+    `selector` was resolved by `selector_before` outside it.
+
+    Job 0ET: a worker that lacks its credential (`unavailable`) is held out
+    the same way: only such workers (and paused ones) left is a WAIT naming
+    each worker's exits, never a refusal for good."""
+    holding, missing = applying(store), unavailable(store)
+    if not any(worker["worker_id"] in holding or worker["worker_id"] in missing for worker in eligible):
         return eligible
     candidates = _candidates(store, stage, eligible, rebind)
-    held = [worker["worker_id"] for worker in candidates or () if worker["worker_id"] in holding]
+    held = [worker["worker_id"] for worker in candidates or ()
+            if worker["worker_id"] in holding or worker["worker_id"] in missing]
     if held and len(held) == len(candidates):
         unknown = unresolved(store)
-        found = causes([record for worker_id in held for record in holding[worker_id]],
-                       {worker_id: unknown[worker_id] for worker_id in held if worker_id in unknown}, selector)
-        _refuse(f"stage {name_value(stage['stage_id'])} is waiting, not refused for good: every worker that could "
-                "take it now delivers a paused account: " + _sentence(found))
-    return [worker for worker in eligible if worker["worker_id"] not in holding]
+        found = causes([record for worker_id in held for record in holding.get(worker_id, ())],
+                       {worker_id: unknown[worker_id] for worker_id in held if worker_id in unknown and worker_id in holding},
+                       selector, {worker_id: missing[worker_id] for worker_id in held if worker_id in missing})
+        # Job 0G3: and each kind of entry it lacks, its credential or its image.
+        lacks = {"image" if entry.get("image") else "credential" for worker_id in held for entry in missing.get(worker_id) or ()}
+        why = " or ".join(["delivers a paused account"] * any(worker_id in holding for worker_id in held)
+                          + ["lacks its " + kind for kind in ("credential", "image") if kind in lacks])
+        # The exits travel as the refusal's own member (every one, a commandless restore too: review r2), which also
+        # bounds its sentence however many workers are held.
+        raise ContractRefusal("refused", "precondition", f"stage {name_value(stage['stage_id'])} is waiting, not refused "
+                              "for good: every worker that could take it now " + why + ": " + _sentence(found),
+                              exits=[one for cause in found for one in cause.get("exits") or ()])
+    return [worker for worker in eligible if worker["worker_id"] not in holding and worker["worker_id"] not in missing]
 
 
 def unpaused(store, workers):
-    """`workers` without those a pause holds (the ordinary capacity read's candidates)."""
-    holding = applying(store)
-    return [worker for worker in workers if worker["worker_id"] not in holding] if holding else workers
+    """`workers` without those a pause holds or that lack their credential (Job 0ET; the ordinary capacity read's
+    candidates)."""
+    held = {**applying(store), **unavailable(store)}
+    return [worker for worker in workers if worker["worker_id"] not in held] if held else workers
 
 
 def _underway(store, job_id):
@@ -391,8 +466,8 @@ def observed(store, stage, excluded=None, *, passed=None):
     and the drain's own rule (a stopped instance admits nothing and a drain
     holds only a Job that never dispatched, so an underway Run still waits on
     its pause and says so)."""
-    paused = state(store)
-    if not paused:
+    paused, missing = state(store), unavailable(store)
+    if not paused and not missing:
         return None
     from . import admission_drain, scheduler
     if admission_drain.execution_state(store)["open"]:
@@ -407,14 +482,18 @@ def observed(store, stage, excluded=None, *, passed=None):
     _, _, eligible, _, tiering = passed["pass"]
     candidates = _candidates(store, stage, eligible, bool((tiering or {}).get("rebind")))
     holding = applying(store, paused)
-    held = [worker["worker_id"] for worker in candidates or () if worker["worker_id"] in holding]
+    held = [worker["worker_id"] for worker in candidates or ()
+            if worker["worker_id"] in holding or worker["worker_id"] in missing]
     if not held:
         return None
-    free = [worker for worker in candidates if worker["worker_id"] not in holding]
+    free = [worker for worker in candidates if worker["worker_id"] not in held]
     if free and not _all_busy(store, free):
         return None  # an unpaused candidate can take it now (or its capacity needs recovery): no pause holds this stage
-    return waiting(held, holding, unresolved(store), worker_lock.selector_of(store),
-                   busy=[worker["worker_id"] for worker in free])
+    # An unresolved mapping is a cause only where a pause holds the worker (FAIL CLOSED); a worker that only lacks its
+    # credential is said once, as unavailable (Job 0ET).
+    unknown = {worker_id: found for worker_id, found in unresolved(store).items() if worker_id in holding}
+    return waiting(held, holding, unknown, worker_lock.selector_of(store),
+                   busy=[worker["worker_id"] for worker in free], missing=missing)
 
 
 # -- the gate of every delivery --------------------------------------------------

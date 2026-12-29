@@ -9,7 +9,7 @@ from baton_v12.contracts import ContractRefusal
 from baton_v12.job_manager import JobStore, episodes, manual_takeover, projection, scheduler, submission, sweep
 from tests.job_manager import fixtures
 from tests.tools import test_owner_phase_start as start_fixture
-from tools import job_manager, manual_takeover as command
+from tools import instance, job_manager, manual_takeover as command
 
 
 class ManualTakeover(unittest.TestCase):
@@ -83,6 +83,107 @@ class ManualTakeover(unittest.TestCase):
         c.drive(c.job, c.ops, 'review', 'waiting')
         self.assertEqual(c.only_attempt(c.ops, 'review'), selected['attempt_id'])
         self.assertEqual(episodes.episodes_of(c.job, 'job-a/implementation'), old)
+
+    def test_0ew_offline_takeover_writes_the_latest_checkpoint_to_continue_by_hand(self):
+        """0EW: a worker checkpoints, then no worker can run (the engine is unreachable): the owner takes the Run over
+        and writes its latest retained checkpoint (not accepted) as a working copy or a diff with one read-only command
+        naming the Run, edits it, and the same request answers the same without touching the owner's edits."""
+        import shutil
+        import tempfile
+        from pathlib import Path
+        from baton_v12.job_manager import failure_analysis
+        from tests.tools.release_fixture import git
+        from tests.tools.test_terminal_job_archive import installed_command
+        c = self.case
+        c.reconnect()
+        c.drive(c.job, c.ops, 'implementation', 'waiting')
+        attempt = c.only_attempt(c.ops, 'implementation')
+        mounted = c.mounted(c.ops, 'implementation', attempt)
+        self.assertEqual(c.turn(c.control, 'implementation', attempt, mounted, edits={'harness.py': "print('by the worker')\n"}), 0)
+        c.drive(c.job, c.ops, 'implementation', 'completed')
+        starts = len(c.engine.starts)
+        with mock.patch.object(type(c.engine), '__call__', side_effect=OSError('the engine is unreachable')):
+            self.take()
+            for _ in range(3):
+                sweep(c.job, c.ops, now=fixtures.NOW)
+            c.ops.close()
+            owner = Path(tempfile.mkdtemp(prefix='baton-0ew-'))
+            self.addCleanup(shutil.rmtree, owner, True)
+            job = ['job', 'candidate', c.work, '--instance', c.places['instance'], '--run', c.JOB_ID, '--latest']
+            checkout = [*job, '--checkout', str(owner / 'wc') + '/', '--request-id', 'export-wc', '--json']
+            code, out, err = installed_command(*checkout)
+            self.assertEqual(code, 0, err)
+            answer = json.loads(out)
+            head = failure_analysis.retained_head(c.control, attempt)
+            self.assertEqual((answer['run'], answer['head'], answer['base'], answer['accepted'], answer['importable'], answer['paths']),
+                             (c.JOB_ID, head, c.base, False, False, ['harness.py']))
+            self.assertTrue(answer['label'].startswith('LATEST -- NOT ACCEPTED'), answer['label'])
+            self.assertNotIn('integration_trailers', answer)      # 0F4: a checkpoint not accepted carries no block
+            self.assertEqual((answer['checkout'], answer['request_id']), (str(owner / 'wc'), 'export-wc'))
+            self.assertEqual((owner / 'wc' / 'harness.py').read_text(), "print('by the worker')\n")
+            self.assertEqual((git(owner / 'wc', 'rev-parse', 'HEAD'), git(owner / 'wc', 'rev-parse', 'baton-base'), git(owner / 'wc', 'remote')),
+                             (head, c.base, ''))
+            # A new request id is simply a new export: the diff form writes the same change base..head.
+            code, out, err = installed_command(*job, '--diff', str(owner / 'latest.diff'), '--json')
+            self.assertEqual(code, 0, err)
+            self.assertIn("+print('by the worker')", (owner / 'latest.diff').read_text())
+            self.assertEqual(json.loads(out)['sha256'], answer['sha256'])
+            # The owner edits and commits; the same request answers the same and leaves the edit alone, another refuses.
+            (owner / 'wc' / 'harness.py').write_text("print('by the owner')\n")
+            git(owner / 'wc', 'commit', '-qam', 'owner edit on the plane')
+            code, out, err = installed_command(*checkout)
+            # A replayed --json answer is the original document alone; the replay note is on stderr.
+            self.assertEqual((code, json.loads(out)), (0, answer), err)
+            self.assertIn('replayed request export-wc; nothing was changed', err)
+            # One request id is one write: the same id naming another place refuses naming the earlier act and writes
+            # nothing; another id cannot overwrite the copy.
+            code, out, err = installed_command(*job, '--checkout', str(owner / 'wc2'), '--request-id', 'export-wc', '--json')
+            self.assertEqual(code, 2, out)
+            self.assertIn("request 'export-wc' already names", err)
+            self.assertFalse((owner / 'wc2').exists())
+            code, out, err = installed_command(*job, '--checkout', str(owner / 'wc'), '--request-id', 'another')
+            self.assertEqual(code, 2)
+            self.assertIn('already exists; choose a new', err)
+            self.assertEqual((owner / 'wc' / 'harness.py').read_text(), "print('by the owner')\n")
+            self.assertIn('harness.py', git(owner / 'wc', 'diff', '--stat', 'baton-base'))
+            # Nothing was recorded or started; a Run that is not this Job's is refused.
+            for run in ('not-a-run', ''):
+                code, out, err = installed_command(*job[:5], '--run', run, '--diff', str(owner / 'other.diff'))
+                self.assertEqual(code, 2, out)
+                self.assertFalse((owner / 'other.diff').exists())
+        self.assertEqual(len(c.engine.starts), starts)
+        self.assertEqual(failure_analysis.retained_head(c.control, attempt), head)
+        # Finishing without a review is `job complete-run` then `job finish` on the held Run, as today
+        # (tests.tools.test_terminal_job_archive: a held Run completed by its printed command, then finish).
+
+    def test_0f4_latest_of_an_accepted_importable_checkpoint_carries_the_candidates_trailer_block(self):
+        """J15D review r1 10: `job candidate J --latest` on the Run's accepted, importable checkpoint (a real Run: the
+        worker's turn and an accepted review) prints the same ready trailer block (`job_finish.run_trailers`) as
+        `job candidate J --diff`."""
+        import shutil
+        import tempfile
+        from pathlib import Path
+        from tests.tools.test_terminal_job_archive import installed_command
+        c = self.case
+        c.reconnect()
+        c.drive(c.job, c.ops, 'implementation', 'waiting')
+        attempt = c.only_attempt(c.ops, 'implementation')
+        self.assertEqual(c.turn(c.control, 'implementation', attempt, c.mounted(c.ops, 'implementation', attempt),
+                                edits={'harness.py': "print('by the worker')\n"}), 0)
+        c.drive(c.job, c.ops, 'review', 'waiting')
+        c.finish_review(c.only_attempt(c.ops, 'review'), 'accepted')
+        c.ops.close()
+        owner = Path(tempfile.mkdtemp(prefix='baton-0f4-'))
+        self.addCleanup(shutil.rmtree, owner, True)
+        job = ['job', 'candidate', c.work, '--instance', c.places['instance']]
+        code, out, err = installed_command(*job, '--run', c.JOB_ID, '--latest', '--diff', str(owner / 'latest.diff'), '--json')
+        self.assertEqual(code, 0, err)
+        latest = json.loads(out)
+        self.assertEqual((latest['accepted'], latest['importable']), (True, True), latest['label'])
+        code, out, err = installed_command(*job, '--diff', str(owner / 'accepted.diff'), '--json')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(latest['integration_trailers'], json.loads(out)['integration_trailers'])
+        self.assertEqual(latest['integration_trailers'][1], 'Baton-Run: ' + c.JOB_ID)
 
     def test_stale_dispatch_and_reservation_refuse_after_acknowledgment(self):
         c = self.case
@@ -483,3 +584,118 @@ class ManualDirection(unittest.TestCase):
                 evidence=[], clock=lambda: fixtures.NOW)
         self.assertEqual(owner_phase_start.pending(c.job, 'job-a'), [])
         self.assertIsNone(manual_takeover.receipt_of(c.job, 'job-a'))
+
+
+HANDOVER_RUN = '5d3c8f0e-6a1b-4c2d-9e8f-7a6b5c4d3e2f'
+
+
+class OfflineHandover(unittest.TestCase):
+    """0EW (owner rescope 2026-12-27): a Run taken over by hand is continued as the owner's own second Job, then
+    integrated; the original Job finishes naming it. Real stores and CLI, simulated engine and provider."""
+
+    def setUp(self):
+        self.c = start_fixture.OwnerPhaseStart()
+        self.c.JOB_ID = HANDOVER_RUN
+        self.addCleanup(self.c.doCleanups)
+        self.c.setUp()
+        import uuid
+        from tools import project_catalog
+        owner = project_catalog._authenticate(instance.read(self.c.places['instance']), self.c.places['instance'])
+        team = str(uuid.uuid4())
+        with Authority.open(self.c.authority_path, expected_authority_uuid=self.c.config['authority_uuid']) as authority:
+            authority.grant_capability('baton.slaw', 'close', scope=authority.project_work(self.c.work)['scope'])
+            # The installed source's project, which `job create` files the owner's second Job under.
+            authority.register_team(owner, team, 'Baton', operation_id=str(uuid.uuid4()))
+            authority.register_project(owner, str(uuid.uuid4()), 'Baton-v12', team, owner.sources[0], operation_id=str(uuid.uuid4()))
+
+    def run_exit(self, exits, label, **fill):
+        """Run the printed exit LABEL through the installed dispatcher, its `<placeholder>`s filled from FILL."""
+        from tests.tools.test_terminal_job_archive import installed_command
+        [one] = [one for one in exits if one['label'] == label]
+        import re
+        argv = [re.sub(r'<[a-z-]+>', lambda blank: fill.get(blank.group(0), blank.group(0)), word) for word in one['command'][1:]]
+        self.assertFalse([word for word in argv if re.search(r'<[a-z-]+>', word)], argv)
+        return installed_command(*argv)
+
+    def test_worker_checkpoint_takeover_export_second_job_host_run_edit_integrate_and_finish_naming_it(self):
+        import shutil
+        import tempfile
+        import uuid
+        from pathlib import Path
+        from baton_v12.authority import satisfied_elsewhere
+        from tests.tools.release_fixture import git
+        from tests.tools.test_terminal_job_archive import installed_command
+        c = self.c
+        c.reconnect()
+        c.drive(c.job, c.ops, 'implementation', 'waiting')
+        attempt = c.only_attempt(c.ops, 'implementation')
+        self.assertEqual(c.turn(c.control, 'implementation', attempt, c.mounted(c.ops, 'implementation', attempt),
+                                edits={'harness.py': "print('by the worker')\n"}), 0)
+        c.drive(c.job, c.ops, 'implementation', 'completed')
+        c.ops.close()
+        starts = len(c.engine.starts)
+        instance = ['--instance', c.places['instance']]
+        with mock.patch.object(type(c.engine), '__call__', side_effect=OSError('the engine is unreachable')):
+            code, out, err = installed_command('job', 'take-manual-control', c.work, *instance, '--request-id', str(uuid.uuid4()))
+            self.assertEqual(code, 0, err)
+            owner = Path(tempfile.mkdtemp(prefix='baton-0ew-'))
+            self.addCleanup(shutil.rmtree, owner, True)
+            code, out, err = installed_command('job', 'candidate', c.work, *instance, '--run', HANDOVER_RUN, '--latest',
+                                               '--checkout', str(owner / 'wc'), '--request-id', 'export', '--json')
+            self.assertEqual(code, 0, err)
+            answer = json.loads(out)
+            self.assertEqual([one['label'] for one in answer['next']], ['create', 'host-run', 'integrate', 'complete', 'finish'])
+            # J15C review r1 item 8: the request's receipt is part of the instance and travels with it: the export
+            # classifies every entry the request left (none unknown) and the converter accepts the part's version.
+            import os
+            from tools import instance_convert, instance_dump, instance_export, job_finish
+            receipts = 'config/' + job_finish.CANDIDATE_RECEIPTS
+            from tools import instance as selectors
+            destination = selectors.read(c.places['instance'])['destination']
+            self.assertTrue(os.path.isdir(os.path.join(destination, receipts)))
+            found = dict(instance_export.classify(destination))
+            self.assertEqual(found[receipts].rule, instance_export.TREE)
+            self.assertEqual([name for name, row in found.items() if row is None and name.startswith('config/')], [])
+            self.assertTrue(instance_convert.accepts(instance_convert.row_of(instance_convert.acceptance_table(), receipts)[1],
+                                                     instance_dump.UNSTAMPED))
+            # The printed create names the original Job's project; this fixture's bootstrap Job records none, so the
+            # instance's one project is used. The builder spells a recorded one.
+            with Authority.open_readonly(c.authority_path, expected_authority_uuid=c.config['authority_uuid']) as authority:
+                self.assertIsNone(authority.work_project(c.work))
+            self.assertNotIn('--project', answer['next'][0]['command'])
+            from baton_v12.job_manager import job_words
+            spelled = job_words.handover_exits('000', HANDOVER_RUN, c.places['instance'], head=answer['head'], place='DIR', project='p-1')
+            self.assertEqual(spelled[0]['command'][spelled[0]['command'].index('--project') + 1], 'p-1')
+            # The second Job: the owner's, naming the original.
+            code, out, err = self.run_exit(answer['next'], 'create', **{'<new-uuid>': str(uuid.uuid4())})
+            self.assertEqual(code, 0, err)
+            import re
+            display, new = re.match(r"created parked Job (\S+) \((\S+)\)", out).groups()
+            with Authority.open_readonly(c.authority_path, expected_authority_uuid=c.config['authority_uuid']) as authority:
+                origin = authority.work_display_id(c.work)
+                history, creation = json.dumps(authority.work_objective_history(new)), authority.work_creation(new)
+            # Attribution: the second Job is the owner's, and its objective names the original Job and the exported head.
+            self.assertIn('supersedes ' + origin, history)
+            self.assertIn(answer['head'], history)
+            # the installed owner's own creation act (no worker or participant claim made it)
+            self.assertEqual(creation['kind'], 'trusted-bootstrap', creation)
+            code, out, err = self.run_exit(answer['next'], 'host-run', **{'<new-job>': display, '<new-uuid>': str(uuid.uuid4())})
+            self.assertEqual(code, 0, err)
+            # Edit by hand and commit: the change is the owner's.
+            (owner / 'wc' / 'harness.py').write_text("print('by the owner')\n")
+            git(owner / 'wc', 'commit', '-qam', 'Continue by hand (' + new + ')')
+            commit = git(owner / 'wc', 'rev-parse', 'HEAD')
+            git(owner / 'wc', 'branch', '-f', 'main', commit)
+            code, out, err = self.run_exit(answer['next'], 'integrate', **{'<new-job>': display, '<commit>': commit, '<repository>': str(owner / 'wc')})
+            self.assertEqual(code, 0, err + out)
+            # The original Job: its held Run completed, then finished naming the second Job.
+            code, out, err = self.run_exit(answer['next'], 'complete', **{'<message>': 'Continued by hand in ' + display})
+            self.assertEqual(code, 0, err)
+            code, out, err = self.run_exit(answer['next'], 'finish', **{'<new-job>': display})
+            self.assertEqual(code, 0, err)
+        with Authority.open_readonly(c.authority_path, expected_authority_uuid=c.config['authority_uuid']) as authority:
+            original, second = authority.project_work(c.work), authority.project_work(new)
+        self.assertEqual((original['status'], second['status']), ('closed', 'closed'), (original, second))
+        self.assertIn('Superseded by ' + display, json.dumps(original))
+        self.assertIn(commit, json.dumps(second))
+        self.assertEqual(len(c.engine.starts), starts)

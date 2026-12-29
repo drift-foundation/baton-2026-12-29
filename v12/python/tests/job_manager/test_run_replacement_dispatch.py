@@ -4,6 +4,7 @@ The installed fixture simulates deployment/provider boundaries. No provider or
 engine is invoked. Interpositions order real owner commits, not forged receipts.
 """
 import io
+import os
 from unittest import TestCase, mock
 from uuid import uuid4
 
@@ -309,9 +310,9 @@ class JoinedDispatch(TestCase):
         successor = str(uuid4())
         request['task'] = dict(request['task'], job_id=successor, submission_id='replacement-' + successor)
         resolved = templates.resolve(request, configuration=templates._configuration_of(original))
-        drain = admission_drain.drain_admissions(held['jobs'], case.owner, operation_id='s3-drain', instance_id=case.owned['root'], reason='Hold first dispatch') if draining else None
+        drain = admission_drain.drain_admissions(held['jobs'], case.owner, operation_id='s3-drain', instance_id=case.owner.authority_uuid, reason='Hold first dispatch') if draining else None
         binding = run_replacement.replace_run(held['jobs'], held['composed'].authority, case.owner,
-            operation_id=str(uuid4()), instance_id=case.owned['root'], work_id=first['work_id'], expect_run=case.job,
+            operation_id=str(uuid4()), instance_id=case.owner.authority_uuid, work_id=first['work_id'], expect_run=case.job,
             expect_revision=1, reason='Fresh execution of unchanged objective', resolution=resolved,
             source=creation.project_source_of(held['jobs'], case.job), retained=carried)
         case.ticked(held, rounds=2)
@@ -322,7 +323,7 @@ class JoinedDispatch(TestCase):
             case.ticked(held, rounds=3)
             self.assertEqual(len(case.engine.starts), previous_starts)
             self.assertFalse(any(one['stage_id'].startswith(successor) for one in scheduler.allocation_rows(held['jobs'])))
-            admission_drain.resume_admissions(held['jobs'], case.owner, operation_id='s3-resume', instance_id=case.owned['root'], epoch=drain['epoch'])
+            admission_drain.resume_admissions(held['jobs'], case.owner, operation_id='s3-resume', instance_id=case.owner.authority_uuid, epoch=drain['epoch'])
         new = case.driven(held, successor)
         self.assertEqual(len(case.engine.starts), previous_starts + 1)
         self.assertEqual(held['composed'].authority.job_runs(first['work_id'])['acting_job_id'], successor)
@@ -370,7 +371,7 @@ class JoinedDispatch(TestCase):
             resolved = templates.resolve(request, configuration=templates._configuration_of(original))
             def replace_again():
                 return run_replacement.replace_run(held['jobs'], held['composed'].authority, case.owner,
-                    operation_id=str(uuid4()), instance_id=case.owned['root'], work_id=first['work_id'], expect_run=successor,
+                    operation_id=str(uuid4()), instance_id=case.owner.authority_uuid, work_id=first['work_id'], expect_run=successor,
                     expect_revision=2, reason='Another fresh execution', resolution=resolved,
                     source=creation.project_source_of(held['jobs'], successor))
             def integrate():
@@ -396,6 +397,31 @@ class JoinedDispatch(TestCase):
                 with self.assertRaisesRegex((ContractRefusal, Refusal), 'final owner disposition|completed Job'):
                     replace_again()
                 self.assertEqual(integrate(), integrated)
+
+
+def manager_serving(held, served=None):
+    """SIMULATED: the serving manager's ownership (the command's own attempt refuses `ManagerActive`, as a held
+    instance refuses it) and its pass (`owner_settlement.answer_requests`), run where `run settle-attempt` waits;
+    SERVED, when given, counts its passes. Answers the patches as one context."""
+    import contextlib
+    from baton_v12.worker_manager import workspaces
+    from tests.tools.test_connected_startup import fixtures
+    from tools import owner_settlement
+    perform = owner_settlement._perform
+
+    def serving_owns(selector_path, operands, *, clock, expected_actor=None):
+        if expected_actor is None:
+            raise workspaces.ManagerActive('refused', 'precondition', 'a manager is serving this instance')
+        return perform(selector_path, operands, clock=clock, expected_actor=expected_actor)
+
+    def serving(_seconds):
+        if served is not None:
+            served.append(True)
+        owner_settlement.answer_requests(held['jobs'], held['control'], clock=lambda: fixtures.NOW)
+    patches = contextlib.ExitStack()
+    patches.enter_context(mock.patch.object(owner_settlement, '_perform', serving_owns))
+    patches.enter_context(mock.patch.object(owner_settlement.time, 'sleep', serving))
+    return patches
 
 
 def revised_and_replaced(test, case, held, first, objective):
@@ -469,7 +495,7 @@ class PrelaunchCancellation(TestCase):
         request['task'] = dict(request['task'], job_id=successor, submission_id='replacement-' + successor)
         resolved = templates.resolve(request, configuration=templates._configuration_of(original))
         run_replacement.replace_run(held['jobs'], held['composed'].authority, case.owner,
-            operation_id=str(uuid4()), instance_id=case.owned['root'], work_id=first['work_id'], expect_run=case.job,
+            operation_id=str(uuid4()), instance_id=case.owner.authority_uuid, work_id=first['work_id'], expect_run=case.job,
             expect_revision=1, reason='New Run after the cancelled pre-launch failure', resolution=resolved,
             source=creation.project_source_of(held['jobs'], case.job))
         new = case.driven(held, successor)
@@ -753,7 +779,7 @@ class PublicationBarrier(TestCase):
         resolved = templates.resolve(request, configuration=templates._configuration_of(original))
         source = dict(creation.project_source_of(case.jobs, case.job_id), revision=self.head)
         return run_replacement.replace_run(case.jobs, self.authority, case.project_admission.owner,
-            operation_id=str(uuid4()), instance_id=case.project_admission.source, work_id=original['task']['work_id'],
+            operation_id=str(uuid4()), instance_id=case.jobs.authority_uuid, work_id=original['task']['work_id'],
             expect_run=case.job_id, expect_revision=1, reason='New Run', resolution=resolved, source=source)
 
     def test_old_publication_holds_successor_and_settles_without_operator_cancellation(self):
@@ -890,8 +916,8 @@ class ReplaceRunCommand(TestCase):
     command (`replace-run` is not a manager verb there).
     """
 
-    def failed_run(self, reviewed=False):
-        """An implementation whose worker declared `unable`: a FAILED Run.
+    def failed_run(self, reviewed=False, state='exceptional'):
+        """An implementation whose worker declared `unable`: a FAILED Run (0JJ: its implementation reads STATE).
 
         `reviewed` first freezes a checkpoint that a review returned with
         changes requested, so the failed correction leaves retained commits.
@@ -928,7 +954,7 @@ class ReplaceRunCommand(TestCase):
         self.assertEqual(case.turn(held, 'implementation', old['attempt_id'], case.job), 0)
         case.ticked(held, rounds=3)
         case.producing_agent = producing
-        self.assertEqual(case.states(held, case.job)['implementation'], 'exceptional')
+        self.assertEqual(case.states(held, case.job)['implementation'], state)
         return case, held, first, old['attempt_id']
 
     def cancelled_run(self):
@@ -1439,6 +1465,39 @@ class ReplaceRunCommand(TestCase):
             stack_command.main(['manager', 'withdraw-replacement', '--instance', case.selector, '--job', work,
                                 '--expect-run', answer['run_id'], '--reason', 'Abandon it'])
 
+    def test_a_reclaimed_attempt_cancelled_then_replaced_ends_its_lease(self):
+        """Job 0FE: a running attempt whose container disappeared (a force stop, a reboot; SIMULATED: the fake engine
+        no longer lists it) is settled by the manager's reclaim pass once its token's lifetime has passed; the
+        cancellation then orders no stop to the ceased attempt, and its cleanup fences the still-live Authority
+        assignment (`attempts.fence_cancellation`) and carries the gate by the proven absence, so `job replace-run`
+        admits a new Run. Before, the assignment stayed live and replace-run refused forever."""
+        from types import SimpleNamespace
+        from baton_v12.job_manager import cancellation
+        from baton_v12.worker_manager import attempts
+        from tests.tools import test_owner_phase_start as owner_phase_start
+        from tests.tools.test_parked_work_nomination import JoinedNomination
+        from tools import replace_run
+        case = JoinedNomination('runTest')
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        held = case.deployment()
+        case.capture_pair()
+        first = case.start()
+        case.adopted(held)
+        attempt = case.driven(held, case.job)['attempt_id']
+        case.engine.__dict__.setdefault('gone', set()).add(attempts.attempt_runtime_of(held['control'], attempt)['runtime_id'])
+        case.ticked(held, rounds=2)
+        owner_phase_start.reclaimed_after_expiry(self, SimpleNamespace(engine=case.engine, control=held['control'],
+                                                                       job=held['jobs'], ops=held['composed']), attempt)
+        self.assertEqual(held['composed'].authority.assignment_of(first['work_id'])['generation'], 1)
+        cancellation.request(held['jobs'], job_id=case.job, reason='Owner cancels after the container vanished')
+        case.ticked(held, rounds=3)
+        self.assertIsNone(held['composed'].authority.assignment_of(first['work_id']))
+        self.assertIsNone(replace_run.live_reason(held['jobs'], held['control'], held['composed'].authority,
+                                                  work_id=first['work_id'], run=case.job))
+        answer = self.command(case, job=held['composed'].authority.work_display_id(first['work_id']))
+        self.launched(case, held, first, answer, attempt)
+
     def test_replace_after_cancel_admits_launches_and_acts(self):
         case, held, first, failed = self.cancelled_run()
         answer = self.command(case, job=held['composed'].authority.work_display_id(first['work_id']))
@@ -1754,6 +1813,53 @@ class ReplaceRunCommand(TestCase):
         self.assertEqual(code, 0)
         return json.loads(out.getvalue())
 
+    def recomposed(self, case, held):
+        """LABELLED SIMULATION of `pool set-resources` / `pool upgrade-image` on both of the Run's workers: their
+        effect on the deployment document -- each worker gets a new runtime profile (name and digest, its manifest
+        naming it) and the pool generation advances -- written directly, because this harness's fixture workers carry no composition inputs to rebuild
+        (no Docker runs here). The restart's activation of the recomposed pool is the real one. Answers the role ->
+        worker id map and `{worker id: (before, after) profile digest}`."""
+        import json
+        from baton_v12.contracts import digest
+        path = case.owned.get('configuration') or os.path.join(case.state, 'deployment.json')
+        with open(path) as reading:
+            document = json.loads(reading.read())
+        moved = {}
+        for at, one in enumerate(document['workers']):
+            before = one['deployment']['profile_digest']
+            one['deployment']['profile_digest'] = 'sha256:' + format(at + 10, 'x') * 64
+            one['deployment']['profile_name'] = 'recomposed-' + one['worker_id']
+            manifest = dict(one['deployment']['input_manifest'], runtime_profile_digest=one['deployment']['profile_digest'])
+            manifest.pop('manifest_digest', None)
+            one['deployment']['input_manifest'] = dict(manifest, manifest_digest=digest(manifest))
+            moved[one['worker_id']] = (before, one['deployment']['profile_digest'])
+        document['pool_generation'] += 1
+        with open(path, 'w') as writing:
+            writing.write(json.dumps(document))
+        case.adopted(held)
+        roles = {one['role']: one['worker_id'] for one in held['configured']['workers']}
+        return roles, moved
+
+    def test_0EH_an_ended_run_whose_workers_were_recomposed_is_revised_and_replaced_on_them(self):
+        """Rule B (DB-9 item 1, Drift 034): a Run ends; `pool set-resources` and `pool upgrade-image` recompose its
+        workers under new runtime profiles (simulated, see `recomposed`); `job revise` and `job replace-run` succeed
+        and the successor is bound to the SAME workers, each reserved under its CURRENT profile -- no profile is matched, so nothing strands it."""
+        from baton_v12.job_manager import scheduler
+        case, held, first, failed = self.cancelled_run()
+        roles, moved = self.recomposed(case, held)
+        answer = revised_and_replaced(self, case, held, first, 'Revised after recomposition')
+        new = case.driven(held, answer['run_id'])
+        allocation = scheduler.allocation_of(held['jobs'], new['attempt_id'])
+        self.assertEqual((allocation['worker_id'], allocation['worker_profile_name'], allocation['worker_profile_digest']),
+                         (roles['implementation'], 'recomposed-' + roles['implementation'], moved[roles['implementation']][1]))
+        # And the successor's review is RESERVED on the recomposed reviewer under its current profile (review r2 item
+        # 10): the implementation's turn completes, the review dispatches, and its allocation is read back.
+        self.assertEqual(case.turn(held, 'implementation', new['attempt_id'], answer['run_id']), 0)
+        review = case.driven(held, answer['run_id'], kind='review')
+        reserved = scheduler.allocation_of(held['jobs'], review['attempt_id'])
+        self.assertEqual((reserved['worker_id'], reserved['worker_profile_digest']),
+                         (roles['review'], moved[roles['review']][1]))
+
     def test_0B6_cancel_then_revise_then_replace_run_executes_the_new_revision(self):
         """0B6 (owner 2026-12-25, PushCoin 01S): once the Job's Run is cancelled, `job revise` is allowed, and the
         next Run (`job replace-run`) executes revision 2 and launches; the cancelled Run keeps the revision it ran."""
@@ -1914,6 +2020,38 @@ class UpgradeOverAFencedNeverStartedAttempt(TestCase):
         self.assertTrue(attempts.execution_inert(held['control'], failed))
 
 
+class UnstartedRoomOwedOnTheTick(TestCase):
+    """Job 0F6: the cancellation tick settles a fenced never-started attempt whose room cannot be removed: the tick's
+    settle-unstarted report is a refusal carrying the attempt's ordinary settlement as its exit (the same one the
+    owner's settle-attempt carries, `owner_settlement.with_ordinary_exits`), and cleanup stays pending (owed). The
+    removal's refusal is SIMULATED at the room-removal step; the settlement, tick and owners are real."""
+
+    def test_the_tick_reports_the_owed_room_with_its_settle(self):
+        from baton_v12.job_manager import cancellation, manager
+        from baton_v12.worker_manager import attempts, intake
+        case, held, first, failed = PrelaunchCancellation.prelaunch_refused(self)
+        reports, real = [], manager._cancel
+
+        def kept(*arguments, **keywords):
+            acted = real(*arguments, **keywords)
+            reports.extend(acted)
+            return acted
+        refused = ContractRefusal('refused', 'precondition', 'fixture: its prepared room could not be removed')
+        with mock.patch.object(intake, '_removed_unstarted_room', side_effect=refused), \
+                mock.patch.object(manager, '_cancel', side_effect=kept):
+            cancellation.request(held['jobs'], job_id=case.job, reason='Owner cancels the pre-launch failure')
+            case.ticked(held, rounds=3)
+        settles = [one for one in reports if one.get('effect') == cancellation.SETTLE_UNSTARTED and one.get('attempt_id') == failed]
+        self.assertTrue(settles, reports)
+        detail = settles[-1]['detail']
+        self.assertEqual((settles[-1]['outcome'], detail['message']), ('deferred', 'fixture: its prepared room could not be removed'))
+        [settle] = detail['exits']
+        self.assertEqual(settle['label'], 'settle')
+        self.assertEqual(settle['command'][1:8], ['run', 'settle-attempt', case.job, '--phase', 'implementation', '--attempt', failed])
+        self.assertIn('--instance', settle['command'])
+        self.assertEqual(attempts.attempt_runtime_of(held['control'], failed)['cleanup'], 'pending')
+
+
 class ContainedReplacementAdmission(TestCase):
     """03F: one refused replacement admission never stops the serving tick.
 
@@ -1939,7 +2077,7 @@ class ContainedReplacementAdmission(TestCase):
         request = templates._request_of(original)
         request['task'] = dict(request['task'], job_id=str(uuid4()), submission_id='replacement-' + str(uuid4()))
         resolution = templates.resolve(request, configuration=templates._configuration_of(original))
-        return dict(operation_id=str(uuid4()), instance_id=self.case.fixture.owned['root'], work_id=work, expect_run=prior,
+        return dict(operation_id=str(uuid4()), instance_id=self.case.owner.authority_uuid, work_id=work, expect_run=prior,
                     expect_revision=1, reason='Retry unchanged acceptance', resolution=resolution,
                     source=creation.project_source_of(self.store, prior), retained=None)
 
@@ -2667,7 +2805,8 @@ class CancelledCorrectionRoundAfterAnOlderRuntime(TestCase):
     (the fixture's), the launch's death (a kill inside `StageExecution.launch`), and that runtime's settlement lacking
     the never-started classifier (it answers no)."""
 
-    def drift_034(self):
+    def drift_034(self, placed=None):
+        """PLACED (Job 0DY S4b), when given, is called with the set-up case before its deployment is composed."""
         from baton_v12.job_manager import owner_settlement, scheduler
         from baton_v12.worker_manager import attempts, intake, review_cycles
         from tests.tools.test_connected_startup import fixtures, reconcile, sweep
@@ -2676,6 +2815,8 @@ class CancelledCorrectionRoundAfterAnOlderRuntime(TestCase):
         case = JoinedNomination('runTest')
         self.addCleanup(case.doCleanups)
         case.setUp()
+        if placed is not None:
+            placed(case)
         held = case.deployment()
         case.capture_pair()
         first = case.start()
@@ -2766,7 +2907,8 @@ class CancelledCorrectionRoundAfterAnOlderRuntime(TestCase):
         self.assertTrue(runtime_upgrade.unresolved(found), 'without the rule this deploy refused')
         self.assertEqual(runtime_upgrade.unresolved(found, carried=reader), [])
         self.assertEqual([one['attempt_id'] for one in runtime_upgrade.carry(document, found, by='upgrade-runtime', reader=reader)], [correction])
-        configuration = json.loads(Path(document['deployment']).read_text())
+        from baton_v12 import instance_paths
+        configuration = instance_paths.load(document['deployment'])     # Rule B: as the manager reads it
         out = io.StringIO()
         with self.composing(case):
             settled = runtime_upgrade.settle_carried(configuration, held['jobs'], held['control'], clock=lambda: fixtures.NOW, stream=out)
@@ -2823,21 +2965,9 @@ class CancelledCorrectionRoundAfterAnOlderRuntime(TestCase):
         ownership (the command's own attempt refuses `ManagerActive`, as a held instance refuses it) and its pass,
         run where the command waits."""
         from baton_v12.job_manager import scheduler
-        from baton_v12.worker_manager import workspaces
-        from tests.tools.test_connected_startup import fixtures
-        from tools import owner_settlement
         case, held, first, correction = self.drift_034()
-        perform, served = owner_settlement._perform, []
-
-        def serving_owns(selector_path, operands, *, clock, expected_actor=None):
-            if expected_actor is None:
-                raise workspaces.ManagerActive('refused', 'precondition', 'a manager is serving this instance')
-            return perform(selector_path, operands, clock=clock, expected_actor=expected_actor)
-
-        def serving(_seconds):
-            served.append(True)
-            owner_settlement.answer_requests(held['jobs'], held['control'], clock=lambda: fixtures.NOW)
-        with mock.patch.object(owner_settlement, '_perform', serving_owns), mock.patch.object(owner_settlement.time, 'sleep', serving):
+        served = []
+        with manager_serving(held, served):
             code, out, err = self.settle(case, correction, 'served-settle')
         self.assertEqual(code, 0, out + err)
         self.assertEqual(served, [True])
@@ -2920,3 +3050,269 @@ class CancelledRunWhoseEndingNeverEndedItsAssignment(TestCase):
         with mock.patch.object(review_driver, 'end_implementation', refused):
             case.ticked(held, rounds=4)
         revised_and_replaced(self, case, held, first, 'Revised after the stuck Run')
+
+
+
+class SettleAttemptNeverSilent(TestCase):
+    """0JJ (Drift 01D, 2026-12-29: `run settle-attempt` printed nothing): a settlement whose owner answers no receipt
+    is refused naming the repeat of that exact request, as data, with no manager serving and through one. SIMULATED:
+    the owner settlement's empty answer (`owner_settlement.settle`), the serving manager's ownership and its pass
+    (`manager_serving`); the provider and engine are the fixture's."""
+
+    settle = CancelledCorrectionRoundAfterAnOlderRuntime.settle
+    composing = CancelledCorrectionRoundAfterAnOlderRuntime.composing
+
+    def test_0JJ_a_settlement_with_no_receipt_is_refused_with_its_exit(self):
+        import contextlib
+        from baton_v12.job_manager import owner_settlement as owner
+        case, held, first, failed = ReplaceRunCommand.failed_run(self)
+        for served in (False, True):
+            request = 'empty-' + str(served)
+            with self.subTest(served=served), mock.patch.object(owner, 'settle', return_value=None), \
+                    (manager_serving(held) if served else contextlib.nullcontext()):
+                code, out, err = self.settle(case, failed, request)
+                self.assertEqual((code, out), (1, ''), err)
+                self.assertIn('answered no receipt', err)
+                self.assertIn('run settle-attempt ' + case.job + ' --phase implementation --attempt ' + failed, err)
+                self.assertIn('--request-id ' + request, err)
+
+
+class CancelledUnableImplementation(TestCase):
+    """0JJ (Drift 01D, 2026-12-29): an implementation of a captured Job ended `unable` with its model attribution
+    held (Drift: its provider out on its login), its ending held for the owner; the owner cancels the Run, whose
+    fence installs `runtime-quiescence` while its cleanup waits on the held-unable retirement (03U), and settles the
+    attempt with `run settle-attempt` (the ordinary settlement removes the runtime and retains its custody); the
+    retirement then concludes and the cleanup carries the gate, so the installed `job revise` and `job replace-run`
+    succeed. Real owners and commands. SIMULATED (this fixture's scripted agent selects no provider and its
+    checkpoint profile runs no VCS; the provider-CLI shape is `tests.tools.test_held_unable_retirement`'s): the
+    provider and engine (the fixture's); the missing model attribution, read as held at its owner's readers
+    (`assess`, `assessment_of`) and at the observation the retirement predicate reads
+    (`cancellation.pending_unable_retirement`); the profile double's line head and its capture of a turn that
+    changed nothing (the head its last materialize or freeze left); the retirement's writer release refusing until
+    the owner's settle-attempt (Drift's order); and, where named, the serving manager (`manager_serving`), the
+    Authority's answer to the gate's discharge and the engine's container digest."""
+
+    settle = CancelledCorrectionRoundAfterAnOlderRuntime.settle
+    composing = CancelledCorrectionRoundAfterAnOlderRuntime.composing
+    holds = RejectedReviewCancellation.holds
+    report = RejectedReviewCancellation.report
+    REFUSED = ContractRefusal('unavailable', 'transport', 'fixture: the Authority did not answer')
+    OBJECTIVE = 'Revised after the cancelled unable implementation'
+
+    def held_unable(self):
+        from baton_v12.job_manager import cancellation, review_driver
+        from baton_v12.worker_manager import attempts, frozen_output_of, model_attribution
+        from tests.job_manager.test_review_driver import Profile
+        assessment_of, assess = model_attribution.assessment_of, model_attribution.assess
+        materialize, freeze = Profile.materialize, Profile.freeze
+        pending, release = cancellation.pending_unable_retirement, review_driver.review_cycles.release_writer
+
+        def missing(control, attempt, account):
+            frozen = frozen_output_of(control, attempt)
+            if account is not None or frozen is None or frozen.get('disposition') != 'unable':
+                return account
+            return dict(attempt_id=attempt, outcome='held', cause='model-attribution-missing',
+                        result_id=frozen['result_id'], manifest_digest=frozen['manifest_digest'])
+
+        def headed(act):
+            def recorded(profile, source_or_repository, *args, **kwargs):
+                answer = act(profile, source_or_repository, *args, **kwargs)
+                repository = args[0] if act is materialize else source_or_repository
+                profile.__dict__.setdefault('heads', {})[repository] = answer['head']
+                return answer
+            return recorded
+
+        def released(*args, **kwargs):
+            if not self.reached:
+                raise ContractRefusal('unavailable', 'transport', 'fixture: the retirement is not reached yet')
+            return release(*args, **kwargs)
+        self.reached = False
+        for owner, name, value in ((model_attribution, 'assessment_of', lambda control, attempt: missing(control, attempt, assessment_of(control, attempt))),
+                                   (model_attribution, 'assess', lambda control, attempt, frozen=None: missing(control, attempt, assess(control, attempt, frozen))),
+                                   (cancellation, 'pending_unable_retirement', lambda entry, observed: pending(entry, dict(
+                                       observed, runtime=dict(observed.get('runtime') or {}, model_attribution_hold='model-attribution-missing')))),
+                                   (Profile, 'materialize', headed(materialize)), (Profile, 'freeze', headed(freeze)),
+                                   (Profile, 'head_of', lambda profile, workspace: profile.heads[workspace]),
+                                   (Profile, 'capture', lambda profile, workspace, *, message=None, turn=None: profile.heads[workspace]),
+                                   (review_driver.review_cycles, 'release_writer', released)):
+            self.enterContext(mock.patch.object(owner, name, value, create=True))
+        case, held, first, failed = ReplaceRunCommand.failed_run(self, state='answering')   # held for the owner, as Drift's
+        cancellation.request(held['jobs'], job_id=case.job, reason='Fable out on its login; rerun on tier 2')
+        self.sweeps(held, 3)
+        # Drift's state: the cleanup waits on 03U, the fence's gate holds the Run.
+        self.assertEqual(model_attribution.assessment_of(held['control'], failed)['outcome'], 'held')
+        self.assertEqual(attempts.attempt_runtime_of(held['control'], failed)['cleanup'], 'pending')
+        self.assertEqual(self.gate(held, first), 'runtime-quiescence:1')
+        self.assertIn(('held by gate', 'runtime-quiescence:1'), [(one['kind'], one['identity']) for one in self.holds(held, first, case)])
+        return case, held, first, failed
+
+    def sweeps(self, held, rounds):
+        """The serving manager's passes (`sweep`)."""
+        from baton_v12.job_manager import sweep
+        from tests.tools.test_connected_startup import fixtures
+        for _ in range(rounds):
+            sweep(held['jobs'], held['composed'], now=fixtures.NOW)
+
+    def gate(self, held, first):
+        return (held['composed'].authority.project_work(first['work_id'])['gate'] or {}).get('token')
+
+    def assert_discharged(self, case, held, first, failed):
+        from baton_v12.job_manager import cancellation
+        from baton_v12.worker_manager import attempts, intake
+        work = held['composed'].authority.project_work(first['work_id'])
+        self.assertEqual((work['status'], work['phase'], work['gate']), ('open', 'queued', None))
+        runtime = attempts.attempt_runtime_of(held['control'], failed)
+        self.assertEqual(runtime['execution_runtime'], 'destroyed')
+        # Through THE ONE crossing (`_carry_absence`), from the owner settlement's own committed record.
+        carried = held['control'].operation_record(intake.SETTLED_KIND + ':' + failed + ':discharge')
+        self.assertEqual((carried['state'], carried['kind']), ('committed', intake.SETTLED_KIND + '.discharge'))
+        self.assertEqual(self.report(held, case)['shutdown'], 'complete')
+        self.assertIsNotNone(cancellation.cleaned_of(held['jobs'], failed))
+        self.assertEqual(self.holds(held, first, case), [])
+
+    def owner_settled(self, case, held, failed):
+        """Drift's order: the owner's `run settle-attempt` while the cleanup waits (the ordinary settlement removes the
+        runtime and retains its custody), after which the retirement is reached."""
+        self.assertIn('authority_ending', self.settled(case, held, failed, 'owner-settle-1'))
+        self.reached = True
+
+    def settled(self, case, held, failed, request):
+        import json
+        code, out, err = self.settle(case, failed, request)
+        self.assertEqual(code, 0, out + err)
+        return json.loads(out)
+
+    def test_0JJ_cancel_then_settle_attempt_discharges_the_gate_then_revise_and_replace_run_succeed(self):
+        case, held, first, failed = self.held_unable()
+        self.owner_settled(case, held, failed)
+        self.sweeps(held, 2)
+        self.assert_discharged(case, held, first, failed)
+        # Idempotent: further passes and a later settle-attempt (through the serving manager) change nothing.
+        self.sweeps(held, 2)
+        with manager_serving(held):
+            self.assertEqual(self.settled(case, held, failed, 'owner-settle-2')['cancelled_cleanup'], 'done')
+        self.assert_discharged(case, held, first, failed)
+        revised_and_replaced(self, case, held, first, self.OBJECTIVE)
+
+    def test_0JJ_settle_attempt_refuses_while_the_gate_holds_and_its_printed_repeat_carries_it(self):
+        """While the gate's discharge is refused, `run settle-attempt` refuses naming the gate and the repeat of THIS
+        request (its own request id: a refusal records no receipt) -- never a receipt saying its cleanup is done; that
+        printed command, run as printed once the Authority answers, carries the gate."""
+        from baton_v12.worker_manager import intake
+        case, held, first, failed = self.held_unable()
+        token = self.gate(held, first)
+        self.owner_settled(case, held, failed)
+        with mock.patch.object(intake, 'discharge_ended_quiescence_gate', side_effect=self.REFUSED):
+            self.sweeps(held, 2)
+            code, out, err = self.settle(case, failed, 'owner-settle-2')
+        self.assertEqual((code, out), (1, ''), err)
+        self.assertIn('its gate ' + token + ' still holds the Run', err)
+        self.assertIn('the Authority did not answer', err)
+        self.assertEqual(self.gate(held, first), token)
+        self.repeated(case, held, first, failed, err, 'owner-settle-2')
+
+    def test_0JJ_settle_attempt_refuses_while_docker_does_not_answer_after_retention(self):
+        """The owner's settlement retained the custody, then Docker does not answer the cleanup's enumeration
+        (SIMULATED: the engine's listing), whose answer is pending with no gate named: `run settle-attempt` refuses
+        saying its cleanup is pending, never `done`; its printed repeat, once Docker answers, carries the gate."""
+        from baton_v12.worker_manager import attempts
+        case, held, first, failed = self.held_unable()
+        self.owner_settled(case, held, failed)
+        with self.docker_unanswered(lambda: True):
+            self.sweeps(held, 2)
+            code, out, err = self.settle(case, failed, 'owner-settle-2')
+        self.assertEqual((code, out), (1, ''), err)
+        self.assertIn('its cleanup is pending', err)
+        self.assertIn('Docker did not answer', err)
+        self.assertEqual(attempts.attempt_runtime_of(held['control'], failed)['cleanup'], 'retained')
+        self.assertEqual(self.gate(held, first), 'runtime-quiescence:1')
+        self.repeated(case, held, first, failed, err, 'owner-settle-2')
+
+    def docker_unanswered(self, now):
+        """SIMULATED: Docker not answering the cleanup's enumeration of the attempt's containers while NOW() is true
+        (the engine's listing, through the worker's own adapter)."""
+        from tools import single_worker
+        naming = single_worker._SingleWorker._naming
+
+        def unanswered(worker, attempt_id):
+            adapter = naming(worker, attempt_id)
+
+            class Unanswered:
+                def __getattr__(self, name):
+                    return getattr(adapter, name)
+
+                def list(self, query):
+                    if now():
+                        raise OSError('fixture: Docker did not answer')
+                    return adapter.list(query)
+            return None if adapter is None else Unanswered()
+        return mock.patch.object(single_worker._SingleWorker, '_naming', unanswered)
+
+    def repeated(self, case, held, first, failed, err, request):
+        """The refusal ERR's printed repeat is THIS request (REQUEST: a refusal records no receipt to replay); run as
+        printed, it settles with its cleanup done and the gate carried, then revise and replace-run succeed."""
+        import json
+        import shlex
+        [printed] = [line.split('Run exactly as shown: ', 1)[1] for line in err.splitlines() if 'Run exactly as shown: ' in line]
+        argv = shlex.split(printed)
+        self.assertEqual(argv[1:3] + [argv[argv.index('--request-id') + 1]], ['run', 'settle-attempt', request], printed)
+        with self.composing(case):
+            code, out, err = case.router(argv[1:])
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(json.loads(out)['cancelled_cleanup'], 'done')
+        self.assert_discharged(case, held, first, failed)
+        revised_and_replaced(self, case, held, first, self.OBJECTIVE)
+
+    def test_0JJ_an_idle_serving_manager_carries_the_gate_at_its_next_tick(self):
+        """The serving loop over the real idle gate (`tools.job_manager._sweep_gate`: a 300 s backstop a 5 s tick never
+        reaches within this run), after the owner's settle-attempt: its passes conclude the held ending while the
+        cleanup cannot carry the gate -- the Authority refusing its discharge, or Docker not answering the cleanup's
+        enumeration while the engine's container digest answers unchanged -- then it goes on ticking with no mark
+        moving; that answer then comes (no mark moves for it) and the very next tick carries the gate, after which
+        the loop is idle. Without the owed cleanup's wake (`manager._owed_again`) the loop stays idle, the gate held."""
+        import contextlib
+        import types
+        from baton_v12.job_manager import manager
+        from baton_v12.worker_manager import intake
+        from tests.tools.test_connected_startup import fixtures
+        from tools import job_manager
+        for cause in ('authority', 'docker'):
+            for wakes in (True, False):
+                with self.subTest(cause=cause, wakes=wakes):
+                    case, held, first, failed = self.held_unable()
+                    token = self.gate(held, first)
+                    self.owner_settled(case, held, failed)
+                    taken = types.SimpleNamespace(idle_sweep_seconds=300, interval=5, engine='docker')
+                    seconds, tick, swept, answered = [0.0], [0], [], 8
+                    original, discharge = manager.sweep, intake.discharge_ended_quiescence_gate
+
+                    def counted(*args, **kwargs):
+                        swept.append(tick[0])
+                        return original(*args, **kwargs)
+
+                    def authority(*args, **kwargs):
+                        if tick[0] < answered:
+                            raise self.REFUSED
+                        return discharge(*args, **kwargs)
+
+                    def wait(interval):
+                        tick[0] += 1
+                        seconds[0] += interval
+                    refusing = (mock.patch.object(intake, 'discharge_ended_quiescence_gate', side_effect=authority) if cause == 'authority'
+                                else self.docker_unanswered(lambda: tick[0] < answered))
+                    with mock.patch.object(job_manager, '_engine_states', return_value=('c0 exited',)), \
+                            mock.patch.object(manager, 'sweep', side_effect=counted), refusing, \
+                            (contextlib.nullcontext() if wakes else mock.patch.object(manager, '_owed_again', return_value=False)):
+                        gate = job_manager._sweep_gate(taken, held['jobs'], held['control'], lambda: held['composed'],
+                                                       monotonic=lambda: seconds[0], clock=lambda: fixtures.NOW)
+                        manager.serve(held['jobs'], held['composed'], clock=lambda: fixtures.NOW, sleep=wait, reconcile_first=False,
+                                      should_continue=lambda: tick[0] < 20, gate=gate)
+                    self.assertLess(seconds[0], taken.idle_sweep_seconds, 'no backstop decided a sweep')
+                    if not wakes:
+                        self.assertEqual(self.gate(held, first), token, 'without the wake the idle loop leaves it: %s' % swept)
+                        self.assertLess(max(swept), answered, 'idle before the answer came: %s' % swept)
+                        continue
+                    self.assertIn(answered, swept, 'the tick the answer came at swept: %s' % swept)
+                    self.assertEqual([one for one in swept if one > answered + 2], [], 'idle again once nothing is owed: %s' % swept)
+                    self.assert_discharged(case, held, first, failed)
+                    revised_and_replaced(self, case, held, first, self.OBJECTIVE)

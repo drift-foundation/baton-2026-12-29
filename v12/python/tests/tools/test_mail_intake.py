@@ -3,7 +3,7 @@
 The fixture of `test_mail_send` (one really installed instance, its real Authority and owner authentication, HOME and
 XDG_CONFIG_HOME under the case's root). Another team's messages are envelopes composed by the one format owner
 (`mail.envelope`) and published into this team's `new/` exactly as its `mail send` would. A move is the real
-`job export` and `job load` into a second fixture instance under the case's root. No live mail between real
+`instance export` and `instance import` of the instance at its own destination (`instance_dump_fixture.moved`). No live mail between real
 instances, no provider, engine or Docker.
 """
 import contextlib
@@ -19,7 +19,7 @@ from baton_v12 import mail
 from baton_v12.authority import Authority
 from baton_v12.authority.identity import derived
 from tools import instance, job_capture_command, mail_command, mail_intake, project_catalog, stack_command
-from tests.tools import test_mail_send
+from tests.tools import instance_dump_fixture, test_mail_send
 
 
 def mail_jobs(store):
@@ -254,7 +254,7 @@ class Routing(IntakeCase):
                          (False, derived(request, "mail"), []))
         self.assertEqual(state["waiting"], [derived(request, "mail")])
         self.assertNotIn(closing, state["waiting"])
-        self.assertEqual(self.snapshot_mail()[work], dict(total=3, new=0, waiting=1))
+        self.assertEqual(self.snapshot_mail()[work], dict(total=3, new=0, waiting=1, waiting_on={"other": 1}))
 
     def test_their_closing_answer_is_new_for_us_until_read_and_waits_for_nobody(self):
         """0BG (defect 2026-12-25, PushCoin): an answer sent with `mail send --closes --reply-to` was recorded on our
@@ -266,7 +266,7 @@ class Routing(IntakeCase):
         (work,) = self.mail_jobs()
         request, _ = self.send("--body", "Which one do you need?", "--job", work, "--reply-to", first["message_id"], "--reply-required")
         ours = derived(request, "mail")
-        self.assertEqual(self.snapshot_mail()[work], dict(total=2, new=0, waiting=1))
+        self.assertEqual(self.snapshot_mail()[work], dict(total=2, new=0, waiting=1, waiting_on={"other": 1}))
         shut = self.arrive(body="Version 3; closing", thread=first["thread_id"], replies=(ours,), closes=True,
                            at="2026-12-23T11:10:00.000Z")
         self.receive()
@@ -313,6 +313,35 @@ class Routing(IntakeCase):
         self.run_mail("settle", first["message_id"], "--job", work, "--reason", "answered by phone",
                       "--request-id", str(uuid4()))
         self.assertEqual(self.snapshot_mail()[work], dict(total=2, new=0, waiting=0))
+
+    def last_read(self):
+        return mail_command.registered(mail_command.configured(self.state), "ours").get("last_read")
+
+    def test_each_read_of_the_mail_records_when_the_team_last_read_it(self):
+        """0F8 (owner 2026-12-27): automatic presence, with no action: the serving manager's intake, `mail receive`,
+        `mail show --job` and `mail show MSG` each record when this team last read its mail (its registry entry's
+        `last_read`, an absolute UTC time); a team that never read it has no record ('never'); a refused read records nothing."""
+        self.assertIsNone(self.last_read())
+        self.assertIn("  ours  last read never  mailbox", self.run_mail("list"))
+        with self.assertRaises(Exception):
+            test_mail_send.run_mail(self.selector, "show", "not-a-message", at="2026-12-23T10:30:00.000Z")
+        self.assertIsNone(self.last_read(), "a refused show reads nothing")
+        self.arrive()
+        manager_receive(self.selector, "2026-12-23T11:00:00.000Z")
+        self.assertEqual(self.last_read(), "2026-12-23T11:00:00.000Z")
+        self.assertEqual(json.loads(Path(mail_command.registry_place(mail_command.configured(self.state), "ours")).read_bytes())
+                         ["last_read"], "2026-12-23T11:00:00.000Z")
+        (work,) = self.mail_jobs()
+        test_mail_send.run_mail(self.selector, "receive", at="2026-12-23T11:10:00.000Z")
+        self.assertEqual(self.last_read(), "2026-12-23T11:10:00.000Z")
+        test_mail_send.run_mail(self.selector, "show", "--job", work, at="2026-12-23T11:20:00.000Z")
+        self.assertEqual(self.last_read(), "2026-12-23T11:20:00.000Z")
+        request, _ = self.send("--body", "b", at="2026-12-23T11:25:00.000Z")
+        self.assertEqual(self.last_read(), "2026-12-23T11:20:00.000Z", "a send is no read")
+        test_mail_send.run_mail(self.selector, "show", derived(request, "mail"), at="2026-12-23T11:30:00.000Z")
+        self.assertEqual(self.last_read(), "2026-12-23T11:30:00.000Z")
+        self.assertIn("  ours  last read 2026-12-23T11:30:00.000Z (30m00s ago)  mailbox",
+                      test_mail_send.run_mail(self.selector, "list", at="2026-12-23T12:00:00.000Z"))
 
     def read_marks(self, work, thread_id):
         """The message ids this team's read marks name on WORK's thread THREAD_ID (`mail.read_record`)."""
@@ -405,7 +434,7 @@ class Routing(IntakeCase):
         self.assertIsNone(self.snapshot_mail()[local])
         ids = [one["message_id"] for one in questions]
         self.send("--body", "Answers to 1-2", "--job", work, "--reply-to", ids[0], "--reply-to", ids[1], "--reply-required")
-        self.assertEqual(self.snapshot_mail()[work], dict(total=4, new=1, waiting=1))
+        self.assertEqual(self.snapshot_mail()[work], dict(total=4, new=1, waiting=1, waiting_on={"other": 1}))
         with Authority.open_readonly(self.owned["authority_store"]) as authority:
             from baton_v12.authority import read_snapshot
             rows = read_snapshot.load(authority)._core._store._db.tables["work_discussion"]
@@ -491,6 +520,73 @@ class Routing(IntakeCase):
         self.assertEqual(json.loads(self.status_text(as_json=True))["mail"], read["mail"])
         self.assertIn("mail       team ours; 0 for us in 0 Jobs; 0 waiting for other teams; 1 waiting intake\n", self.status_text())
         self.assertEqual(job_tui.mail_words(json.loads(json.dumps(read))), "1 waiting intake")
+
+    def test_a_stopped_manager_is_said_with_the_mail_it_leaves_waiting_and_its_exits(self):
+        """0G9 (Drift 2026-12-27): this instance's manager is not running (the real process record: none here) and a
+        message waits in new/. Status, `status --for-us`, `--json`, the TUI header and a `status --until-change` wait
+        all say so, with the exits (start the instance, or `mail receive`); `mail receive` records the message and
+        clears the waiting; a manager that runs (this process's own record) clears AWAY."""
+        from baton_v12.job_manager import work_views
+        from tools import job_tui, stack, status_wait
+        self.managers_serve = False
+        root = instance.layout(self.state)["state"]
+        self.assertTrue(stack.manager_stopped(root))
+        document = self.arrive(subject="Pending", body="not yet received")
+        read = self.shared_read()
+        away = read["mail"]["away"]
+        self.assertEqual((away["states"], [one["label"] for one in away["exits"]]), ([mail.AWAY_STOPPED], ["start", "receive"]))
+        self.assertEqual(away["exits"][1]["command"][-4:], ["mail", "receive", "--instance", self.selector])
+        self.assertIn("start", away["exits"][0]["command"])
+        said = self.status_text()
+        self.assertIn("mail       team ours; 0 for us in 0 Jobs; 0 waiting for other teams; 1 waiting intake\n"
+                      "           this team is AWAY: " + mail_command.MANAGER_STOPPED + "; other teams see this team AWAY; "
+                      "1 message waiting in its mailbox\n", said)
+        self.assertIn(" ".join(away["exits"][1]["command"]), said)
+        self.assertIn("this team is AWAY", self.status_text(for_us=True))
+        self.assertEqual(json.loads(self.status_text(as_json=True))["mail"], read["mail"])
+        self.assertEqual(job_tui.mail_words(json.loads(json.dumps(read))), "AWAY: not receiving · 1 waiting intake")
+        # Review r1 #1, r2 #1: the TUI's Jobs list gives it one bounded line; `:workers` paints the same attention
+        # lines and both exits whole.
+        from baton_v12 import command_line
+        from tests.tools import test_job_tui
+        first = "this team is AWAY: " + mail_command.MANAGER_STOPPED + "; other teams see this team AWAY; 1 message waiting in its mailbox"
+        session = job_tui.Session(lambda: json.dumps(read).encode(), clock=lambda: 0.0, wall=lambda: 0.0)
+        test_job_tui.read(session)
+        self.assertIn("Mail: " + first + " (1 mail alert, exits whole on :workers)", session.frame(40, 400).lines)
+        session.key("workers")
+        shown = session.frame(40, 400).lines
+        self.assertIn(first, shown)
+        for one in away["exits"]:
+            self.assertTrue(any(line.endswith(command_line.command_text(one["command"])) for line in shown), shown)
+        # THE WATCHER never waits silently: the baseline says it and the wait ends at once (exit 0).
+        out = io.StringIO()
+        code = status_wait.wait(lambda: json.dumps(read).encode(), stream=out, clock=lambda: 0.0,
+                                sleep=mock.Mock(side_effect=AssertionError("waited")), for_us=True)
+        self.assertEqual((code, out.getvalue()), (status_wait.CHANGED, "mail: " + work_views.mail_alerts(read["mail"])[0] + "\n"))
+        # `mail receive` by hand: recorded, nothing waits; the manager is still not running, so AWAY stays.
+        self.assertIn("recorded", self.receive(read=True))
+        self.assertEqual(len(self.where(document)), 1)
+        read = self.shared_read()
+        self.assertEqual((read["mail"]["waiting_intake"], read["mail"]["away"]["states"]), (0, [mail.AWAY_STOPPED]))
+        # Review r1 #3: declared away as well, both causes are kept and the watcher still ends at once.
+        self.run_mail("away", "--message", "migrating")
+        read = self.shared_read()
+        self.assertEqual(read["mail"]["away"]["states"], [mail.AWAY_DECLARED, mail.AWAY_STOPPED])
+        self.assertEqual([one["label"] for one in read["mail"]["away"]["exits"]], ["start", "receive", "clear"])
+        self.assertTrue(work_views.receiving_stopped(read["mail"]))
+        self.run_mail("away", "--clear")
+        self.assertNotIn("waiting in its mailbox\n", self.status_text())
+        # A manager that runs (this process's record) receives: no AWAY, and a wait does not end on it.
+        os.makedirs(root, exist_ok=True)
+        stack.write_record(root, stack.MANAGER, {"schema": stack.SCHEMA, "pid": os.getpid(), "started_at": stack.started_at(os.getpid())})
+        self.addCleanup(stack.clear_record, root, stack.MANAGER)
+        self.assertNotIn("away", self.shared_read()["mail"])
+        self.assertNotIn("AWAY", job_tui.mail_words(self.shared_read()))
+        out = io.StringIO()
+        clock = [0.0]
+        code = status_wait.wait(lambda: json.dumps(self.shared_read()).encode(), timeout=1, stream=out, clock=lambda: clock[0],
+                                sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+        self.assertEqual((code, out.getvalue()), (status_wait.TIMEOUT, "no change in 1 s\n"))
 
     def test_the_publishers_reads_carry_the_same_member_and_a_new_intake_shows_next(self):
         """Review r4 C-b: the publisher's warm reader (`job_manager status --serve-reads`, run with the argv the stack
@@ -632,7 +728,7 @@ class Recording(IntakeCase):
                 self.assertEqual(self.discussion(work)[1]["display_name"], document["subject"])
                 self.settled(document)
 
-    def test_an_interruption_across_export_and_load_gives_one_job_and_one_post(self):
+    def test_an_interruption_across_the_move_gives_one_job_and_one_post(self):
         # Recorded in its transaction, stopped before its file moved to done/.
         recorded = self.arrive(subject="Recorded before the move", message_id="00000000-0000-4000-8000-000000000001")
         real_settle = mail.settle
@@ -661,20 +757,9 @@ class Recording(IntakeCase):
         early = str(uuid4())
         with self.stopped_before_recording(), self.assertRaises(OSError):
             self.send("--body", "On the Job", "--job", work, "--thread", recorded["thread_id"], request=early)
-        # THE MOVE: export, a fresh instance of the same release, load; mail is set up there for the same team.
-        exported = os.path.join(self.root, "moved.json")
-        self.stack("job", "export", "--instance", self.selector, "--output", exported)
-        document = json.loads(Path(exported).read_text())
-        for job in document["jobs"]:
-            job["template"] = job["template"] or "implementation-review/4"
-        Path(exported).write_text(json.dumps(document, ensure_ascii=False))
-        self.state = os.path.join(self.root, "moved-deployment", "instance")
-        self.persisted_identity(self.config["authority_uuid"])
-        self.installed(jobs=[], line_declared_base="a" * 40, canonical_target_id="target-1")
-        moved = instance.layout(self.state)["instance"]
-        self.stack("job", "load", "--instance", moved, "--input", exported, "--project", self.creation_project,
-                   "--request-id", str(uuid4()))
-        test_mail_send.run_mail(moved, "setup", "--team", "ours", "--project", self.creation_project, at="x")
+        # THE MOVE (INSTALL.md, Job 0DY S5): export, move aside, import at its own destination; mail travels with it.
+        moved = self.selector
+        instance_dump_fixture.moved(self, self.selector, os.path.join(self.root, "moved-dump"))
         # Review r2 EDGE 4 (M1): the interrupted send, rerun on the new instance (no binding there), publishes the
         # kept bytes and records nothing twice.
         said = test_mail_send.run_mail(moved, "send", "--to", "other", "--subject", "Export format", "--body",
@@ -686,15 +771,16 @@ class Recording(IntakeCase):
             self.assertEqual(authority.work_of_thread(name), [sent["from"]["job"]])
             self.assertEqual(len(authority.work_discussion(sent["from"]["job"], name)["posts"]), 1)
         self.assertTrue(said.startswith("sent message " + derived(request, "mail")), said)
-        # Review 09N r1 #9 and EDGE: retried after the move WITHOUT --job and --thread, the kept copy is not this
-        # command's: refused before anything is bound, so no second holder of the thread; the exact retry replays.
+        # Review 09N r1 #9 and EDGE: retried after the move WITHOUT --job and --thread, it is not the original command:
+        # the whole-instance move carried the request id's binding, so it refuses there, naming both omitted
+        # arguments, and no second holder of the thread appears; the exact retry replays.
         def send_moved(*argv):
             return test_mail_send.run_mail(moved, "send", "--to", "other", "--subject", "Export format", "--body",
                                            "On the Job", *argv, "--request-id", early, at="2026-12-24T11:00:00.000Z")
         with self.assertRaises(Exception) as raised:
             send_moved()
-        self.assertIn("differs from it: --job (the original names Job " + work, str(raised.exception))
-        self.assertIn("Nothing was bound, captured or recorded", str(raised.exception))
+        self.assertIn("request id " + early + " is already bound to `mail send` with other arguments", str(raised.exception))
+        self.assertIn("--job (recorded '" + work + "', this command omits it)", str(raised.exception))
         self.assertIn("recorded on Job", send_moved("--job", work, "--thread", recorded["thread_id"]))
         with Authority.open_readonly(self.owned["authority_store"]) as authority:
             name = mail.thread_name(recorded["thread_id"])
@@ -969,6 +1055,36 @@ class Manager(IntakeCase):
         self.assertIn(("registry", "ours", "refreshed"), [(kind, one, state) for kind, one, state, _ in results])
         self.assertEqual(json.loads(Path(self.config_root, "mail", "registry", "ours.json").read_bytes())["seen_at"],
                          "2026-12-24T12:00:00.000Z")
+
+    def test_an_idle_intake_pass_moves_no_store_mark(self):
+        """0EE: the manager's intake while an unrecorded outgoing copy keeps `pending()` true -- it wakes the
+        serving loop every interval and opens the Authority writably (`mail_intake.run` through
+        `job_capture_command._open`), saying nothing -- records nothing, so no reader's mark of the Authority or the
+        Job store moves and no `-wal` is touched: the publisher reads nothing again."""
+        import time
+        from baton_v12.authority.store import Store
+        from baton_v12.job_manager import JobStore
+        from baton_v12.records import connection_watermark
+        deployment, places = self.deployment(), instance.layout(self.state)
+        with self.stopped_before_recording(), self.assertRaises(OSError):
+            self.send("--body", "Unrecorded", request=str(uuid4()))
+        later = time.time() + mail_intake.SETTLE_AFTER_SECONDS + 1
+        self.assertTrue(mail_intake.pending(deployment, now=later), "the copy wakes the manager every interval")
+        authority = Store.open_readonly(places["authority_store"])
+        self.addCleanup(authority.close)
+        jobs = JobStore.open_readonly(places["job_store"], authority_uuid=instance.read(self.selector)["authority_uuid"],
+                                      incarnation="watcher", clock=lambda: "2026-12-23T12:00:00.000Z")
+        self.addCleanup(jobs.close)
+
+        def marks():
+            return [connection_watermark(authority._db)[0], connection_watermark(jobs._connection)[0]] + [
+                os.stat(place + "-wal").st_mtime_ns if os.path.exists(place + "-wal") else None
+                for place in (places["authority_store"], places["job_store"])]
+        before = marks()
+        for _ in range(3):
+            with mock.patch.object(mail_intake.time, "time", lambda: later):
+                self.assertEqual(mail_intake.serving_intake(deployment, clock=lambda: "t", stream=io.StringIO()), [])
+        self.assertEqual(marks(), before)
 
     def test_the_command_and_the_manager_never_read_new_at_once(self):
         document = self.arrive()

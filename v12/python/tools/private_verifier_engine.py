@@ -138,7 +138,7 @@ class Engine:
         setting, or an invalid one, creates no exec at all; the answer is
         `arm`, which starts the poll once the exec exists."""
         from baton_v12.worker_manager import temp_space as sizing
-        prepared = self.storage._read(request, "prepared")
+        prepared = self.storage.prepared(request)
         if prepared is None:
             # NOT A NO-OP: an exec with no prepared storage has no /scratch
             # this engine provisioned and so no TMPDIR it can bound or watch.

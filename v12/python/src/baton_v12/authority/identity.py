@@ -25,6 +25,7 @@ the contract.  This is a port by obligation, not a transliteration.
 import hashlib
 import json
 import re
+from datetime import timezone
 from uuid import UUID
 
 from .errors import Refusal, label_of, name_of, type_name_of
@@ -356,6 +357,13 @@ def check_text(value, what, *, optional=False):
             f"{what} carries text that is not encodable; a durable value "
             f"round-trips or it is not one")
     return value
+
+
+def timestamp_text(moment):
+    """THE ONE SPELLING of an aware `datetime` in the frozen `timestamp` grammar (UTC, milliseconds); the default
+    clock (`core._utc_now`) and every converted instant (0F8: `mail away --until`) use it."""
+    moment = moment.astimezone(timezone.utc)
+    return f"{moment.strftime('%Y-%m-%dT%H:%M:%S')}.{moment.microsecond // 1000:03d}Z"
 
 
 def check_timestamp(value, *, what="a durable instant"):

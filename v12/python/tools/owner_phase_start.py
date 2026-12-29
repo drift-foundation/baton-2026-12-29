@@ -63,8 +63,9 @@ def _inputs(candidate, evidence, line):
         # Validate only in a disposable copy. Never apply owner content to the
         # product checkout or retained producer's line.
         with tempfile.TemporaryDirectory(prefix='baton-start-') as root:
+            from baton_v12 import host_git
             environment = {'PATH': os.defpath, 'HOME': root, 'GIT_CONFIG_NOSYSTEM': '1',
-                           'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_TERMINAL_PROMPT': '0'}
+                           'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_TERMINAL_PROMPT': '0', **host_git.temp_dir()}
             def git(*args, input=None):
                 done = subprocess.run(['git', '-c', 'core.hooksPath=' + os.devnull, *args], input=input, capture_output=True, timeout=30, env=environment)
                 if done.returncode:
@@ -503,12 +504,13 @@ def answer_requests(jobs, control, *, clock):
     """Called by the sole serving manager between sweeps, borrowing its guard."""
     from baton_v12.contracts import ContractRefusal
     for request in owner.queued(jobs):
+        selector = instance.queued_selector(jobs, request)
         try:
-            selected = instance.read(request['instance'])
+            selected = instance.read(selector)
             if (Path(selected['job_store']).resolve() != Path(jobs.database).resolve()
                     or Path(selected['control_store']).resolve() != Path(control.database).resolve()):
                 owner.refuse('Start request names another serving instance')
-            result = _start(request['instance'], **request['operands'], clock=clock)
+            result = _start(selector, **request['operands'], clock=clock)
         except ContractRefusal as error:
             from tools.job_manager import refusal_answer
             answer = {'refusal': refusal_answer(error)}  # its exits travel as data, beside the prose

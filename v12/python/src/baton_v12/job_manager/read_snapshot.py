@@ -16,14 +16,38 @@ TABLES = ('meta', 'operations', 'submissions', 'jobs', 'job_execution_limits',
           'assignment_history')
 
 
-def load(store, job_ids=None, holders=()):
+def load(store, job_ids=None, holders=(), rows=None):
     """The status read's Job-owned records; scoped to the Runs JOB_IDS when given. 095: HOLDERS are Runs loaded
     beside them and never rendered -- each the Run whose attempt holds the worker a rendered Run's ready phase waits
-    for (`projection.unloaded_holders`), so a scoped read observes that attempt canonically."""
+    for (`projection.unloaded_holders`), so a scoped read observes that attempt canonically. 0H9 r3: `rows`, a
+    whole snapshot's tables a warm reader proved are this committed version's (`reading.WarmReads.rows_of`), are
+    taken instead of read."""
     if isinstance(store._connection, Records):
         return store
     tables = {}
     errors = {}
+    scope = rendered = None
+    if rows is not None and job_ids is None:
+        tables = dict(rows)
+    else:
+        scope, rendered = _read_tables(store, job_ids, holders, tables, errors)
+    result = copy(store)
+    result._connection = Records(tables, errors=errors)
+    # IDLE-LEAK: `copy` also copied the live store's retained projection
+    # snapshot (02T), whose detached store held the one before it: every cache
+    # miss chained another whole-store snapshot, an unbounded heap. A detached
+    # copy carries no cache of the store it was read from.
+    from .projection_cache import _JOURNAL, _SNAPSHOT
+    result.__dict__.pop(_SNAPSHOT, None)
+    result.__dict__.pop(_JOURNAL, None)  # 047: the live store's journal memo is not the snapshot's
+    result._status_all_jobs = job_ids is None
+    result._status_scope = scope
+    result._status_selected_jobs = None if job_ids is None else rendered
+    return result
+
+
+def _read_tables(store, job_ids, holders, tables, errors):
+    """`load`'s read of every table into `tables` (`errors` its failures); `(scope, rendered)`."""
     with store.read_snapshot():
         connection = store._connection
         # 07F (R2): ONE LOADER. The scoped read (`job status J`) loads every table exactly as the whole read
@@ -51,19 +75,7 @@ def load(store, job_ids=None, holders=()):
         except (ContractRefusal, sqlite3.DatabaseError) as failed:  # reported by the reader of the table
             errors[temp_space_ledger.SNAPSHOT_LIVE] = errors[temp_space_ledger.SNAPSHOT_FAILED] = failed
             errors[temp_space_ledger.SNAPSHOT_ENFORCED] = errors[temp_space_ledger.SNAPSHOT_UNSTARTED] = errors[temp_space_ledger.SNAPSHOT_VERIFIER] = failed
-    result = copy(store)
-    result._connection = Records(tables, errors=errors)
-    # IDLE-LEAK: `copy` also copied the live store's retained projection
-    # snapshot (02T), whose detached store held the one before it: every cache
-    # miss chained another whole-store snapshot, an unbounded heap. A detached
-    # copy carries no cache of the store it was read from.
-    from .projection_cache import _JOURNAL, _SNAPSHOT
-    result.__dict__.pop(_SNAPSHOT, None)
-    result.__dict__.pop(_JOURNAL, None)  # 047: the live store's journal memo is not the snapshot's
-    result._status_all_jobs = job_ids is None
-    result._status_scope = scope
-    result._status_selected_jobs = None if job_ids is None else rendered
-    return result
+    return scope, rendered
 
 
 def _scope(connection, rendered):

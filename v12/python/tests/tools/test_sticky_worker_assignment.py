@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from baton_v12.contracts import ContractRefusal
-from baton_v12.job_manager import JobStore, scheduler, submission
+from baton_v12.job_manager import JobStore, profile_choices, scheduler, submission
 from tests.job_manager import fixtures, test_scheduling as scheduling, test_worker_lock as locks
 from tests.tools import test_creation_while_serving as serving
 from tests.tools import test_stage_execution as lifecycle
@@ -146,9 +146,9 @@ class Allocation(scheduling.PoolCase):
 
 
 class AliasOfTheSoleReviewer(locks.Locking, scheduling.PoolCase):
-    """084L4 (review r4 item 2, the reviewer's repro): sole reviewer A (review-a, the only worker on the review's
-    profile), its alias A' (impl-a: A's principal, producer B's profile) and producer B (impl-b). Creation's frozen
-    profiles admit A' and B alike for the implementation; reservation keeps WORKER-level feasibility
+    """084L4 (review r4 item 2, the reviewer's repro): sole reviewer A (review-a, the only worker the review's pin
+    names, rule B), its alias A' (impl-a: A's principal, producer B's profile) and producer B (impl-b). The
+    implementation is unpinned and admits A' and B alike; reservation keeps WORKER-level feasibility
     (`cost_tier.binding_sets` via `cost_tier.narrow`), so A' never produces -- with or without a tier map."""
 
     def prepare(self, tier_map):
@@ -162,7 +162,9 @@ class AliasOfTheSoleReviewer(locks.Locking, scheduling.PoolCase):
             document['catalog'] = model_catalog.frozen(model_catalog.load(), '/inst', tier_map)
         self.activate(document, scheduling.principals(document, {'baton.impl-a': 'principal:review-a'}))
         admitted_document(self.jobs, fixtures.submission(jobs=[fixtures.job('one', stages=[
-            fixtures.stage('implementation', 'work:one'), fixtures.stage('review', 'work:one', profile_name='solo')])]))
+            fixtures.stage('implementation', 'work:one'),
+            dict(fixtures.stage('review', 'work:one', profile_name='solo'), eligible_profiles=[dict(
+                profile_name='solo', profile_digest=fixtures.PROFILE, worker_ids=['review-a'])])])]))
         return self.attempting(self.jobs, 'one/implementation')
 
     def check(self, tier_map):
@@ -228,7 +230,7 @@ class Admission(serving.ServingCase):
             task_document=template['task_document'], record_path='work/records/2026/08/finding-v12-work-tags/findings/finding-v12-work-label-protocol-cli',
             checkout=self.checkout, verifier_layout=template['verifier_layout'],
             provider_selection=dict(provider='codex', requested_model='gpt-6-astra', reported_identity='gpt-6-astra', cli_build='0.169.0', reasoning_level='medium'))['worker']
-        inputs = json.loads(Path(self.state, 'install-inputs.json').read_text())
+        inputs = pool.read_configuration(str(Path(self.state, 'install-inputs.json')))  # Rule B: joined, as given to install
         inputs['workers'].append(candidate)
         self.bootstrapped(inputs)
         return [w['deployment']['profile_name'] for w in self.configuration()['workers'] if w['role'] == 'review']
@@ -236,16 +238,17 @@ class Admission(serving.ServingCase):
     def options(self, profiles):
         return ['--implementation-worker', 'impl-a', '--review-profile', profiles[0], '--review-profile', profiles[1], '--provider-diversity', 'preferred']
 
-    def test_default_creation_freezes_all_distinct_eligible_profiles(self):
+    def test_default_creation_freezes_no_profile_list(self):
         profiles = self.mixed_pool()
         result = self.command('Pool profiles', 'Use the qualified project pool')
         self.assertEqual(result.code, 0, result.err)
         jobs, _ = self.rows()
         review = next(s for s in submission.stages_of(jobs, result.said['job_id']) if s['kind'] == 'review')
-        # 084L3 (owner Round 12): every configured worker's profile -- an implementation worker may review too.
-        every = {w['deployment']['profile_name'] for w in self.configuration()['workers'] if w['role'] not in ('integration', 'publication', 'research')}
-        self.assertTrue(set(profiles) <= every)
-        self.assertEqual({p['profile_name'] for p in review['eligible_profiles']}, every)
+        # 084L3 (owner Round 12): an implementation worker may review too; rule B (DB-9 item 1): an unpinned stage
+        # freezes no profile list, its eligibility is its requirements only.
+        self.assertEqual(len(profiles), 2)
+        self.assertNotIn('eligible_profiles', review)
+        self.assertEqual(profile_choices.eligibility(jobs, review), {})
         self.assertEqual(self.command('Pool profiles', 'Use the qualified project pool').said, result.said)
 
     def test_direct_mixed_creation_exact_replay_and_frozen_profiles(self):
@@ -258,6 +261,9 @@ class Admission(serving.ServingCase):
         stages = submission.stages_of(store, result.said['job_id'])
         review = next(s for s in stages if s['kind'] == 'review')
         self.assertEqual({p['profile_name'] for p in review['eligible_profiles']}, set(profiles))
+        # Rule B (DB-9 item 1): the explicit pin is frozen as the WORKERS carrying those profiles at creation.
+        named = sorted(w['worker_id'] for w in self.configuration()['workers'] if w['deployment']['profile_name'] in profiles)
+        self.assertEqual(profile_choices.eligibility(store, review), {'workers': named})
         self.assertEqual(review['provider_diversity'], 'preferred')
         self.assertEqual(len(submission.job_rows(store)), 1)
         denied = self.command('Mixed', 'Changed intent', *self.options(profiles))
@@ -344,7 +350,7 @@ class Admission(serving.ServingCase):
 
     def test_shared_subscription_allows_concurrent_distinct_workers(self):
         self.pool(two_codex=True)
-        inputs = json.loads(Path(self.state, 'install-inputs.json').read_text())
+        inputs = pool.read_configuration(str(Path(self.state, 'install-inputs.json')))  # Rule B: joined, as given to install
         coders = [w for w in inputs['workers'] if w['role'] == 'implementation']
         coders[1]['deployment']['credential_profile'] = copy.deepcopy(coders[0]['deployment']['credential_profile'])
         self.bootstrapped(inputs)
@@ -741,7 +747,7 @@ class PoolPolicyTransition(design_fixture.NineWorkerCase):
         from baton_v12.contracts import digest
         from baton_v12.job_manager import creation
         from tools import stage_execution
-        configured = stage_execution.held_configuration(json.loads(Path(self.places['deployment']).read_bytes()))
+        configured = stage_execution.held_configuration(pool.read_configuration(self.places['deployment']))
         binding = next(b for b in configured['job_bindings'] if b['job_id'] == self.job_id)
         stage = next(s for s in submission.stages_of(held.job, self.job_id) if s['kind'] == 'implementation')
         bad_job = dict(submission.job_of(held.job, self.job_id), policy_digest=digest(pool_policy.policy(7200)))

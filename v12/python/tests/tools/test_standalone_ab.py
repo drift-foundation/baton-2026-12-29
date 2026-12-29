@@ -336,7 +336,7 @@ d.documents(d.CONFIG, d.SETTINGS['images'], facts)
 first = d.admit_submission()
 assert d.admit_submission() == first
 with d.Authority.open_readonly(str(d.RUN / 'authority.sqlite3')) as authority:
-    assert len(authority.admission_permits(str(d.RUN))) == 1
+    assert len(authority.admission_permits(d.UUID)) == 1   # 0EI (rule B, DB-9 item 6): the instance by its Authority UUID
 with JobStore.open_readonly(str(d.RUN / 'jobs.sqlite3'), authority_uuid=d.UUID, incarnation='reader', clock=lambda: d.CREATED) as jobs:
     assert len(submission.job_rows(jobs)) == 2
 '''

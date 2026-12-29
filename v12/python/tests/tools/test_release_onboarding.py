@@ -20,13 +20,16 @@ through an engine is `test_connected_startup`'s (in process, simulated engine) a
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import tarfile
 import uuid
 
 from tests.manager import disk_roots
 from tests.tools import test_broker_accounts as broker_fixtures
 from tests.tools import test_packaged_worker_images as release_fixture
-from tools import instance, worker_image_install
+from baton_v12 import instance_paths
+from tools import instance, release, release_label, source_identity, worker_image_install
 
 WORKSPACE_GROUP = "4242"
 NETWORK = "baton-onboarding-net"
@@ -114,7 +117,7 @@ class FromTheReleaseTarballToAScheduledJob(release_fixture.ReleaseTarballInstall
         kept = json.loads((self.destination / "install-inputs.json").read_text())
         self.assertEqual((kept["line_declared_base"], kept["canonical_target_id"]), (head, head))
         installed = self.destination / "distro" / "baton-v12-stack"
-        self.assertEqual(json.loads(Path(self.selector).read_text())["command"], str(installed))
+        self.assertEqual(instance.read(self.selector)["command"], str(installed))  # derived places: the one reader
         # 3. The provider account: logged in through the (fake) CLI because the broker lacks it, then registered.
         done = self.ok(installed, "account", "add", "claude-team", "--instance", self.selector,
                        "--request-id", str(uuid.uuid4()))
@@ -142,7 +145,8 @@ class FromTheReleaseTarballToAScheduledJob(release_fixture.ReleaseTarballInstall
         installation = json.loads((self.images / worker_image_install.RECORD).read_text())["providers"]["claude"]
         for worker in workers.values():
             self.assertEqual(worker["deployment"]["image_digest"], installation["digest"])
-            self.assertTrue(os.path.isdir(worker["deployment"]["nominated_source"]))
+            # Rule B (DB-9, 0EI slice 6): a place inside the instance is recorded relative to it; the one reader joins it.
+            self.assertTrue(os.path.isdir(instance_paths.joined(self.destination, worker["deployment"]["nominated_source"])))
         # 5. The pool is checked and ready.
         done = self.ok(installed, "pool", "check", "--instance", self.selector)
         self.assertIn("ready to schedule", done.stdout)
@@ -152,8 +156,9 @@ class FromTheReleaseTarballToAScheduledJob(release_fixture.ReleaseTarballInstall
                 "--name", "Team B", "--request-id", "first-team")
         self.ok(installed, "catalog", "register-project", "--instance", self.selector, "--project", project,
                 "--team", team, "--name", "Project B", "--source",
-                workers["claude-team-impl"]["deployment"]["nominated_source"], "--request-id", "first-project")
-        selector = json.loads(Path(self.selector).read_text())
+                instance_paths.joined(self.destination, workers["claude-team-impl"]["deployment"]["nominated_source"]),
+                "--request-id", "first-project")
+        selector = instance.read(self.selector)
         done = self.ok(installed, "job", "create", "--schedule", "--instance", str(self.destination),
                        "--store", selector["job_store"], "--incarnation", "first-run-client",
                        "--authority-uuid", selector["authority_uuid"],
@@ -175,3 +180,69 @@ class FromTheReleaseTarballToAScheduledJob(release_fixture.ReleaseTarballInstall
         # A Run id given where a Job is expected is refused naming the Job that owns it.
         named = self.baton(installed, "job", "status", created["job_id"], "--instance", self.selector)
         self.assertIn("that Run belongs to Job " + status["display_id"], named.stderr)
+
+    def next_release(self, version):
+        """0HF: the release files of a NEXT release of this bundle, as a team downloads them -- the archive (this
+        bundle under another release label, so another runtime digest; the same worker-context and pages),
+        MANIFEST.json, evidence.json and SHA256SUMS -- and that archive unpacked where the team unpacks it."""
+        said = json.loads(self.ok(self.unpacked / "distro" / "baton-v12-stack", "identity").stdout)
+        commit = (said.get("build_stamp") or {}).get("commit")
+        stage = self.disk / "next-stage"
+        shutil.copytree(self.unpacked, stage, symlinks=True)
+        release_label.write(stage / "distro", release_label.released(version, commit))
+        files = self.disk / "next-release-files"
+        files.mkdir()
+        archive = files / ("baton-" + version + "-linux-x86_64.tar.gz")
+        release._deterministic_tar({name: stage / name for name in release.ARCHIVED}, archive, 0)
+        (files / "MANIFEST.json").write_text(json.dumps({
+            "schema": release.MANIFEST_SCHEMA, "version": version, "commit": commit,
+            "runtime": {"digest": instance.manifest(str(stage / "distro"))["digest"]}, "archive": archive.name,
+            "archive_sha256": source_identity.digest_file(archive),
+            "store_schema_versions": release.declared(Path(__file__).resolve().parents[4])[0]}) + "\n")
+        (files / "evidence.json").write_text("{}\n")
+        release._sums(files, ["MANIFEST.json", "evidence.json", archive.name])
+        shutil.rmtree(stage)
+        unpacked = self.disk / "next-release"
+        unpacked.mkdir()
+        with tarfile.open(archive, "r:gz") as held:
+            held.extractall(unpacked, filter="data")
+        return files, unpacked / "distro" / "baton-v12-stack"
+
+    def test_0HF_the_next_release_s_own_deploy_plans_a_provider_worker_in_the_frozen_bundle(self):
+        """0HF review r1 #4 / r2 P: frozen, `sys.executable` is the bundle, so the adapter probe could never run.
+        Through the REAL unpacked bundles only: an installed release instance with one provider worker, and the next
+        release's own `instance deploy --release <its files>`. It verifies the files, reads the installed runtime's
+        status, asks the coming runtime's identity and realizes the worker's adapter from the release's
+        worker-context IN THE BUNDLE; then it reads the worker's image to compare its worker code. SIMULATED, AND
+        SAID SO: the engine stand-in answers no `image inspect`, so the deploy refuses right there, before
+        anything stops -- which is how far a run without an engine goes, and past the step that failed."""
+        unpacked = self.unpacked / "distro" / "baton-v12-stack"
+        self.ok(unpacked, "pool", "install-images", "--request-id", str(uuid.uuid4()), "--state", str(self.images))
+        inputs = self.disk / "inputs.json"
+        inputs.write_text(self.ok(unpacked, "instance", "bootstrap", "--example-inputs").stdout)
+        self.ok(unpacked, "instance", "bootstrap", "--inputs", str(inputs), "--destination", str(self.instances),
+                "--project", "team-b", "--channel", "release", "--repository-source", str(self.project))
+        installed = self.destination / "distro" / "baton-v12-stack"
+        self.ok(installed, "account", "add", "claude-team", "--instance", self.selector, "--request-id", str(uuid.uuid4()))
+        # A group this process holds, so the repeat records it and the installed runtime's status can answer
+        # (`input_roots.deployment_workspace_group`: BATON_V12_WORKSPACE_GROUP, else this process's own group).
+        from tests.manager import input_roots
+        self.ok(installed, "pool", "add-worker", "claude-team-impl", "--instance", self.selector,
+                "--request-id", str(uuid.uuid4()), "--role", "implementation", "--account", "claude-team",
+                "--images", str(self.images), "--network", NETWORK,
+                "--workspace-group", str(input_roots.deployment_workspace_group()),
+                "--verification", "sh tests/verify.sh", "--template", "implementation-review/4")
+        before = Path(self.selector).read_bytes()
+        image = json.loads((self.destination / "deployment.json").read_text())["workers"][0]["deployment"]["image_digest"]
+        version = "12.0.0-rc.100"
+        files, coming = self.next_release(version)
+        done = self.baton(coming, "instance", "deploy", "--instance", self.selector, "--release", str(files))
+        said = done.stdout + done.stderr
+        self.assertEqual(done.returncode, 2, said)
+        self.assertIn("verified " + version + " runtime ", done.stdout, said)
+        self.assertIn("refused: a worker image cannot be read to compare its worker code with " + version, done.stderr)
+        self.assertIn("nothing was stopped", done.stderr)
+        for failed in ("-I", "provider policy refuses", "unrecognized", "no subcommand"):
+            self.assertNotIn(failed, said)
+        self.assertTrue(any(("image inspect " + image) in line for line in self.engine_calls()), self.engine_calls())
+        self.assertEqual(Path(self.selector).read_bytes(), before)

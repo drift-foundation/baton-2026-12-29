@@ -32,7 +32,8 @@ from unittest import mock
 from baton_v12.authority import Authority, V12
 from baton_v12.authority.labels import MAX_LABELS, MAX_LABEL_LENGTH
 
-from tools import stack_command, work_command
+from tools import manual_job, stack_command, work_command
+from tests import another_account
 
 UUID = "0123456789abcdef0123456789abcdef"
 WORK = "0123abcd-W1"
@@ -239,9 +240,11 @@ class TheCommandIsBundledAndItsVocabularyIsItsOwn(WorkCommandCase):
             # 05O: `baton_v12.contracts` only for the refusal the installed
             # owner binding gives (`manual_job._owner_actor`) under --instance,
             # and `identity` only to validate the configured owner's name.
+            # 0G0: `job_manager` only for `job list --archive`, the one archive
+            # filter and visibility reader status uses (`job_archive`).
             ["baton_v12.authority", "baton_v12.authority.errors",
              "baton_v12.authority.identity", "baton_v12.authority.labels",
-             "baton_v12.contracts"])
+             "baton_v12.contracts", "baton_v12.job_manager"])
         for forbidden in ("worker_manager", "integration", "stage_execution",
                           "docker", "oci"):
             with self.subTest(forbidden=forbidden):
@@ -1068,7 +1071,7 @@ class JobLabelOnAnInstalledInstance(unittest.TestCase):
 
     def test_naming_the_owner_explicitly_still_passes_the_os_owner_check(self):
         self.restore()
-        with mock.patch("tools.manual_job.os.getuid", return_value=os.getuid() + 1):
+        with another_account(manual_job):
             for participant in ((), ("--participant", SLAW)):
                 with self.subTest(participant=participant):
                     code, said, err = self.job("label", self.work, "--instance", self.places["instance"],

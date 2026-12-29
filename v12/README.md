@@ -2,11 +2,15 @@
 
 Baton schedules engineering work across a pool of workers and records each Job’s progress from nomination through review and integration.
 
-- [Effective Baton](docs/EFFECTIVE-BATON.md) — start here: how owners and copilots work with Baton.
-- [Using Baton effectively](docs/effective_baton/README.md) — how-to index for operators.
-- [INSTALL.md](INSTALL.md) — install a release on a new machine, from prerequisites to a first Run.
-- [Broker accounts](docs/BROKER-ACCOUNTS.md) — provider accounts, the broker root and its checks.
-- [Worker instructions](../docs/V12-WORKER-INSTRUCTIONS.md) — the instructions every worker receives with its Run.
+Read two documents, in this order:
+
+1. [Copilot guide](docs/COPILOT.md) — start here: the one page to hand your team's copilot. Its first hour
+   comes first: install, set up mail, introduce your team, keep the mail watch.
+2. [Effective Baton](docs/EFFECTIVE-BATON.md) — the working rules for owners and copilots.
+
+Both link what else you need: [INSTALL.md](INSTALL.md) (the full installation), the
+[how-to pages](docs/effective_baton/README.md), [Broker accounts](docs/BROKER-ACCOUNTS.md) and the
+[worker instructions](../docs/V12-WORKER-INSTRUCTIONS.md).
 
 ## Getting started
 
@@ -27,11 +31,13 @@ and `J`/`R` are a Job's display ID and a Run's UUID.
    [INSTALL.md](INSTALL.md#unpack-and-install-the-worker-images).
 3. **Bootstrap the instance.** `baton-v12-stack instance bootstrap --example-inputs`
    prints the minimal inputs document;
-   `baton-v12-stack instance bootstrap --inputs inputs.json --project <project> --repository-source /abs/project --channel release`
+   `baton-v12-stack instance bootstrap --inputs inputs.json --project <project> --team <team> --repository-source /abs/project --channel release`
    installs the unpacked runtime into `~/baton-instances/<project>/instance` and clones your project
    repository into the instance (`--destination <folder>` places the project's directory in another
    folder than `~/baton-instances`; it is never the instance directory itself). The instance is
-   named by its project and keeps that path for its whole life
+   named by its project (never a Baton version) and keeps that path for its whole life; `--team` is your
+   team's name, a different name from the project's: its mail and the stable link
+   `~/baton-instances/<team>` that every later command uses
    ([INSTALL.md](INSTALL.md#where-state-goes)).
 4. **Provider accounts.** With no broker yet,
    `baton-v12-stack account add claude-acme --instance I --request-id <new-uuid>` creates
@@ -60,7 +66,12 @@ and `J`/`R` are a Job's display ID and a Run's UUID.
 6. **Register the project.** `baton-v12-stack catalog register-team --instance I --team T --name 'My team' --request-id first-team`,
    then `catalog register-project` with the implementation worker's source.
    See [INSTALL.md](INSTALL.md#register-the-project-and-create-the-first-run).
-7. **Start and watch.** `baton-v12-stack instance start --instance I`, then
+7. **Start, set up mail and introduce yourself.** `baton-v12-stack instance start --instance I`, then
+   `baton-v12-stack mail setup --instance I` (it takes the team named at bootstrap and the one registered
+   project) and a first message to Baton's maintainers
+   or the team you work with, saying who your team is (team, project, owner, what you plan to run); their
+   reply confirms mail both ways. Keep the mail watch running from then on
+   ([Copilot guide](docs/COPILOT.md#the-mail-watch)). Watch the instance with
    `baton-v12-stack tui --instance I` (or `baton-v12-stack monitor --instance I`).
    Capture ideas quickly as parked Jobs, no Run and no worker needed:
    `baton-v12-stack job create --instance I --title T --objective TEXT --request-id <new-uuid>`
@@ -75,16 +86,18 @@ and `J`/`R` are a Job's display ID and a Run's UUID.
    record the integration and archive the Job
    ([Finish and archive](docs/effective_baton/finish-and-archive.md)).
 9. **Ways of working.** [Effective Baton](docs/EFFECTIVE-BATON.md) covers handoffs,
-   rulings, review rounds and evidence, and ends with a section for your AGENTS.md.
+   rulings, review rounds and evidence, and ends with a section for your project's agent instructions.
 
 ### Moving to a later release
 
-There is no in-place upgrade. The NEW release's `baton-v12-stack job export --instance <old instance.json> --output <file>`,
-run from its unpacked archive, reads the old instance read-only and writes every Job (open, parked, closed
-and archived, with its threads) to one versioned JSON file; install the new release fresh, then `baton-v12-stack job load --instance I --input <file> --request-id <new-uuid>`
-loads them (closed Jobs closed, open Jobs parked; a second load changes nothing). A file of another
-export version is converted by an importer first ([JOB-EXPORT.md](docs/JOB-EXPORT.md),
-[INSTALL.md](INSTALL.md#move-to-a-later-release)).
+A later release that serves the same store schemas upgrades an instance in place with its own command,
+`baton-v12-stack instance deploy --instance <instance.json> --release <release-directory>`, run from its unpacked archive
+([INSTALL.md](INSTALL.md#upgrade-in-place-to-a-later-release)). Across a schema change an instance moves to the other
+release whole, with the commands of the release it moves to: `baton-v12-stack instance export --instance <old instance.json> --output <dump>` reads the stopped
+instance and writes nothing there; `instance convert --input <dump> --output <converted>` only when a schema
+changed; then, with the old instance moved aside, `instance import --input <converted>` recreates it at its own
+place, checked and compared before anything is published. Going back is the same pipeline with the earlier
+release ([INSTANCE-DUMP.md](docs/INSTANCE-DUMP.md), [INSTALL.md](INSTALL.md#move-to-a-later-release)).
 
 ### A second instance on the same machine
 

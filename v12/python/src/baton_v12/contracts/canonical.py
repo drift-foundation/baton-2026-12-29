@@ -194,6 +194,18 @@ def _canonical_text(value, _depth):
         f"null and non-negative safe integers")
 
 
+def unique_members(entries, refusal=ValueError):
+    """THE duplicate-member hook (`json.loads(..., object_pairs_hook=...)`): the object of the (name, value)
+    `entries`, or `refusal` naming a member given twice. A canonical document names each member once, so a reader
+    never lets a second copy silently win (mail documents, instance dumps)."""
+    held = {}
+    for key, value in entries:
+        if key in held:
+            raise refusal("the member " + repr(key) + " appears twice")
+        held[key] = value
+    return held
+
+
 def canonical_bytes(value):
     return canonical_text(value).encode("utf-8")
 

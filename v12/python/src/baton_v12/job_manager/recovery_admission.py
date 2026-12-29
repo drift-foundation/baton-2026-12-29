@@ -90,7 +90,7 @@ def accept_association(store, authorization, *, operation_id, prior_job_id, docu
     selected = validate(project_uuid=project_uuid, source_commit=source_commit)
     if (selected["project_uuid"] != project_uuid or selected["revision"] != source_commit
             or selected["authority_uuid"] != store.authority_uuid
-            or selected["instance_id"] != authorization.instance()["root"]):
+            or selected["instance_id"] != store.authority_uuid):   # rule B (DB-9 item 6): named by its Authority UUID
         raise ContractRefusal("refused", "precondition", "recovery association belongs to another instance or source")
     project_reader = getattr(authorization, "work_project", None)
     if callable(project_reader):

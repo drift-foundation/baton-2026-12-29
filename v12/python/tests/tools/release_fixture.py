@@ -90,6 +90,9 @@ def write_sources(checkout, schemas=SCHEMAS, broker=2, version=FIRST_VERSION):
     for page, _ in release.SHIPPED_DOCS:
         (Path(checkout) / page).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source / page, Path(checkout) / page)
+    # 0I7: the optional host utilities the commit ships, copied from this tree with their modes.
+    shutil.copytree(source / release.UTILS_SOURCE, Path(checkout) / release.UTILS_SOURCE, dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("__pycache__"))    # 0EZ: a utility's tests may compile it here
     worker_context_fixture.write_sources(Path(checkout) / "v12")
     # The commit's own context writer: its presence marks a commit made after 04T.
     place = Path(checkout) / release.CONTEXT_WRITER
@@ -127,7 +130,8 @@ def own_images(destination, images):
 def unlock(directory):
     for place in [Path(directory)] + list(Path(directory).rglob("*")):
         if place.exists() and not place.is_symlink():
-            os.chmod(place, 0o755 if place.is_dir() else 0o644)
+            # Writable again, an executable (a shipped utility, 0I7) still executable, as `release._make_readonly` keeps it.
+            os.chmod(place, 0o755 if place.is_dir() or place.stat().st_mode & 0o111 else 0o644)
 
 
 def write_test_all(log, head, *, fail=None, skip=None, drift=False, exit=0):
@@ -171,7 +175,6 @@ class Runner:
         # (verb, whether the addressed runtime serves the new spelling)
         self.spoken = []
         self.fail = {}
-        self.stepped = []
         self.status = {"schema": "baton.v12.job-status/9", "canonical": True, "jobs": []}
         # How the stubbed `just test-all` run turns out.
         self.suite = {"fail": None, "skip": None, "drift": False, "exit": 0}
@@ -204,13 +207,6 @@ class Runner:
             worker_context_fixture.write_wheels((clone / "v12/python/requirements.lock").read_text(), wheels)
             worker_image_context.write_context(clone, destination, wheels=wheels)
             return self.ok()
-        if argv[0] == sys.executable and argv[1:4] == ["-I", "-B", "-c"]:
-            # 04X: the adapter probe over a target's worker-context runs for
-            # real: it imports only that context's own `provider_policy`.
-            if "probe" in self.fail:
-                return subprocess.CompletedProcess(argv, 1, "", self.fail["probe"])
-            done = subprocess.run(argv, capture_output=True, text=True, timeout=120)
-            return subprocess.CompletedProcess(argv, done.returncode, done.stdout, done.stderr)
         verb = next((a for a in argv[1:] if not a.startswith("-") and not a.startswith("/")), "")
         # 01L S6e: A RUNTIME SERVES ONE SPELLING. A runtime this fixture built
         # (it carries release.json) serves the new nouns; an installed
@@ -285,11 +281,7 @@ class Runner:
                 return {"frozen": True, "release": release_label.stated(label), "cli_spelling": 2,
                         "build_stamp": {"commit": label["commit"], "dirty": False}}
             stream = io.StringIO()
-            # Job 015: these stand-in stores carry only a version, so the
-            # Authority's in-place step is recorded here rather than run; it
-            # is proven against a real rc.1-shaped store in test_runtime_upgrade.
             from unittest import mock
-            from baton_v12.authority import Authority
             from tools import adapter_policy_upgrade as policy
             plan = argv[argv.index("--worker-images") + 1] if "--worker-images" in argv else None
             if plan is not None:
@@ -303,8 +295,7 @@ class Runner:
                     held=list(held)),
                 validate=lambda *_, again=None: None, publish=lambda *_: None, receipt=lambda batch: dict(request=batch["request"]))
             try:
-                with mock.patch.object(Authority, "upgrade_store_in_place",
-                                       side_effect=lambda path, **_: self.stepped.append(path)), batch:
+                with batch:
                     runtime_upgrade.upgrade(place, distro, stream=stream, reader=lambda _s: self.status, identity_of=said,
                                             worker_images=plan, image_reader=self.read_image)
             except Exception as failure:                     # noqa: BLE001 -- a process exits non-zero
@@ -375,6 +366,14 @@ class Fixture(unittest.TestCase):
         """07J: no version is passed; the release is the repository HEAD's v12/python/VERSION (see `bump`)."""
         return release.release(base=self.base, repository=self.repository, stream=self.stream, run=self.run,
                                **operands)
+
+    def predate(self, staged, member):
+        """A staged build as one from before `member` of BUILD.json existed (04T: worker_context, 0I7: utils): the
+        member dropped and the sums rewritten, through `release._sums`, as that build's were."""
+        record = json.loads((staged / "BUILD.json").read_text())
+        del record[member]
+        (staged / "BUILD.json").write_text(json.dumps(record))
+        release._sums(staged, ["BUILD.json", "build.log", release.INSTALL])
 
     def seed_history(self, version, commit="0" * 40):
         """07J: an rc release made before 07J, written directly as it lies on disk (a manifest in

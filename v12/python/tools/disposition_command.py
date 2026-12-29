@@ -112,6 +112,9 @@ DENIED = "denied"
 INTEGRATION_DUE = "integration-due"
 CLOSURE_DUE = "closure-due"
 CLOSED = "closed"
+# 0G0 review r2: the Job's selected Run is owner-marked DONE (no recorded integration): finished, satisfying its
+# dependents, and left open, since no close takes an owner DONE as its acceptance; nothing is due. `job decisions`.
+FINISHED = "finished"
 # 08W: the Run waits at a correction HOLD; `job decisions` sets it from the Run's hold record (never the receipts).
 CORRECTION_HOLD = "correction-hold"
 # 0BB: the Run waits for an owner decision (an attempt held for the owner, an open question, ...); `job decisions`
@@ -150,6 +153,8 @@ MEANING = {
                     "another owner act); `due` names each and its exact command",
     CLOSED: "this Job is terminal and its outcome is recorded; no further "
             "disposition is due",
+    FINISHED: "the Job's Run is owner-marked DONE, so the Job is finished and satisfies its dependents; no closure "
+              "or other owner act is due, and archiving it is the owner's own choice",
 }
 
 # The outcomes a close may record, and the ONE of them this command treats as
@@ -1425,10 +1430,9 @@ def main(argv=None, *, check=False):
         description="Record delivery elsewhere without accepting a candidate of this Job. Evidence is an owner citation, not a verified review or integration receipt.")
     acting(elsewhere)
     elsewhere.add_argument("--rationale", required=True)
-    from baton_v12.authority.satisfied_elsewhere import KINDS
+    from baton_v12.authority.satisfied_elsewhere import KINDS, references
     elsewhere.add_argument("--evidence-kind", required=True, choices=KINDS)
-    elsewhere.add_argument("--evidence-reference", required=True,
-                           help="full lowercase commit hash, a Job ID (display such as 04J, or full), or Run UUID")
+    elsewhere.add_argument("--evidence-reference", required=True, help="what each --evidence-kind holds: " + references())
     elsewhere.add_argument("--expect-assignment", default=None,
                            help="JSON file naming the exact live assignment being ended")
     elsewhere.set_defaults(outcome="satisfied-elsewhere", proposal=None, expect_candidate_digest=None, root=None,

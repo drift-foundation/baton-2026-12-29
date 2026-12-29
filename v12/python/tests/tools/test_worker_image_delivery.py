@@ -5,8 +5,6 @@ provider's reference, digest, CLI build and marker, and is the installed
 `pool install-images`. The engine is simulated; no Docker, network or provider.
 """
 import ast
-import contextlib
-import io
 import json
 from pathlib import Path
 import shutil
@@ -41,11 +39,8 @@ class WorkerDelivery(unittest.TestCase):
         return context.write_context(self.source, self.destination, wheels=self.wheels)
 
     def runner(self, argv, **kwargs):
-        self.calls.append((argv, kwargs))
-        provider = 'codex' if 'codex' in argv[argv.index('-t') + 1] else 'claude'
-        Path(kwargs['log']).write_text('simulated ' + provider + ' build\n')
-        Path(argv[argv.index('--iidfile') + 1]).write_text('sha256:' + ('c' if provider == 'codex' else 'a') * 64)
-        return subprocess.CompletedProcess(argv, 0)
+        return worker_context_fixture.simulated_build(
+            self.calls, lambda provider: 'sha256:' + ('c' if provider == 'codex' else 'a') * 64)(argv, **kwargs)
 
     def test_real_release_dockerfiles_resolve_all_copy_sources(self):
         record = self.build()
@@ -237,11 +232,7 @@ class WorkerDelivery(unittest.TestCase):
         self.assertIn('worker_image_install.install(', (SOURCE / 'python/tools/release.py').read_text())
 
     def invoke(self, *argv):
-        out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
-                mock.patch.object(installer, 'command', self.runner):
-            code = stack_command.cli(['pool', 'install-images', *argv])
-        return code, out.getvalue(), err.getvalue()
+        return worker_context_fixture.installed_command(list(argv), self.runner)
 
     def test_installed_command_builds_once_and_replays_by_request_id(self):
         self.build()

@@ -38,7 +38,7 @@ class Replacement(unittest.TestCase):
         request = templates._request_of(original)
         request['task'] = dict(request['task'], job_id=str(uuid4()), submission_id='replacement-' + str(uuid4()))
         resolution = templates.resolve(request, configuration=templates._configuration_of(original))
-        result = dict(operation_id=str(uuid4()), instance_id=self.fixture.owned['root'], work_id=self.work, expect_run=self.prior,
+        result = dict(operation_id=str(uuid4()), instance_id=self.store.authority_uuid, work_id=self.work, expect_run=self.prior,
                       expect_revision=1, reason='Retry unchanged acceptance', resolution=resolution,
                       source=creation.project_source_of(self.store, self.prior),
                       retained=dict(head='b' * 40, tree='c' * 40, producing_attempt='retained-attempt'))
@@ -60,7 +60,7 @@ class Replacement(unittest.TestCase):
             manual.refuse_reserved(self.store._connection, str(uuid4()), operands['resolution']['submission']['submission_id'])
 
     def test_accept_stopped_and_draining_keeps_original_schedule_and_lineage(self):
-        admission_drain.drain_admissions(self.store, self.owner, operation_id='drain', instance_id=self.fixture.owned['root'], reason='hold dispatch')
+        admission_drain.drain_admissions(self.store, self.owner, operation_id='drain', instance_id=self.store.authority_uuid, reason='hold dispatch')
         operands = self.operands()
         receipt = self.accept(operands)
         self.assertEqual(self.accept(operands), receipt)
@@ -249,7 +249,7 @@ class Replacement(unittest.TestCase):
         self.authority.create_project_work(self.owner, project_uuid=self.fixture.creation_project,
             source=self.fixture.source, job_id=job_id, work_id=foreign,
             request_digest='sha256:' + 'f' * 64, route='impl', contract=V12, labels=[],
-            operation_id='foreign-direct', instance_id=self.fixture.owned['root'])
+            operation_id='foreign-direct', instance_id=self.store.authority_uuid)
         self.assertEqual(self.authority.job_runs(foreign)['selected_job_id'], job_id)
         with self.assertRaisesRegex(Refusal, 'already has a selection'):
             self.accept(operands)
@@ -270,6 +270,8 @@ class Replacement(unittest.TestCase):
         self.assert_inert(operands)
 
     def test_foreign_instance_refuses_before_reservation(self):
+        # Rule B (Job 0EI slice 6): an absolute path in this Authority's records means this instance (its Authority
+        # UUID), so another instance is named by another logical identity.
         with self.assertRaisesRegex(Refusal, 'another instance'):
-            self.accept(self.operands(instance_id='/foreign-instance'))
+            self.accept(self.operands(instance_id='foreign-instance'))
         self.assertEqual(run_replacement.reservations(self.store._connection), [])

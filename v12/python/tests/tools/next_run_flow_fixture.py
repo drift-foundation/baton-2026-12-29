@@ -69,6 +69,17 @@ def main():
             settings[name] = value
             args = args[2:]
         command = args[0]
+        # 0EK: the adapter's PRIVATE BASELINE (`_baseline_of`): a bare repository of its own, then vectors run with
+        # `--git-dir=<baseline>`. Simulated as that bare directory (its `info/`) and the snapshot acts as no-ops;
+        # every later baseline question is answered from the line's simulated entry state, as before.
+        if command == 'init' and '--bare' in args:
+            (Path(args[-1]) / 'info').mkdir(parents=True, exist_ok=True)
+            return dict(returncode=0, stdout='', stderr='')
+        if any(one.startswith('--git-dir=') for one in argv) and command in ('fetch', 'read-tree'):
+            return dict(returncode=0, stdout='', stderr='')
+        if command == 'check-ignore':
+            # 0EK: the candidate walk asks which entries the baseline ignores; this line ignores none (status 1).
+            return dict(returncode=1, stdout='', stderr='')
         # 06O: Baton fills a line workspace from its own line repository
         # (init, fetch, checkout --detach). Simulated as a copy of that
         # repository's files and simulated head.

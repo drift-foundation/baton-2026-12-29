@@ -25,9 +25,11 @@ answers the same question about a scheduler's acts. One store's identity is
 not another store's, however identical the serialization looks.
 """
 
-from ..records import read_rows
+from .. import instance_paths
+from ..records import fold_wal, read_rows  # 0EE: fold_wal is the one fold, shared with the Authority store
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -48,38 +50,12 @@ __all__ = ["JobStore", "job_signature"]
 _BUSY_TIMEOUT_MS = 5000
 
 
-def fold_wal(connection, *, wait_ms=1000):
-    """Checkpoint and truncate a writable connection's WAL; never raises."""
-    try:
-        if connection.in_transaction:
-            return None
-        connection.execute(f"PRAGMA busy_timeout = {int(wait_ms)}")
-        return tuple(connection.execute(
-            "PRAGMA wal_checkpoint(TRUNCATE)").fetchone())
-    except sqlite3.Error:
-        return None
 _SQLITE_BUSY = 5
 _SQLITE_LOCKED = 6
 _META_STORE_KIND = "store_kind"
 _META_SCHEMA_VERSION = "schema_version"
-# 084L (DESIGN SCH-1c storage, DEP-3a, 06C option A): the Job store versions `job export` reads, READ-ONLY, through
-# `instance.read_stores`: the format the previous release wrote and this one. No other opener reads 19.
-EXPORT_READABLE = (SCHEMA_VERSION - 1, SCHEMA_VERSION)
 
 
-def move_exits(export_argv, export_text, load_argv=None, load_fill=()):
-    """084L2 (DEP-3a; owner rules: no dead ends, commands as data): THE ONE set of exits that moves a store's Jobs to
-    this release -- EXPORT_ARGV exports them (EXPORT_TEXT says by which release), then a fresh install of this
-    release (no single command: the INSTALL.md guide), then `job load` on the NEW instance with that instance's own
-    command: LOAD_ARGV (`tools.job_export.load_argv`, its blanks LOAD_FILL) where the caller can build it, else the
-    `job load` line `job export` prints. Every refusal that names the export/install/load upgrade carries these."""
-    from .. import command_line, exits
-    load_text = "then load the exported Jobs with the new instance's own command"
-    return [exits.exit("export", export_argv, export_text, export_argv and command_line.fill_of(export_argv)),
-            exits.exit("install", None, "then install this release fresh under a new project name with the same "
-                       "--team (INSTALL.md, \"Move to a later release\")"),
-            exits.exit("load", load_argv, load_text if load_argv else load_text + ": the `job load` line `job export` "
-                       "prints when it finishes", list(load_fill) + command_line.fill_of(load_argv or []))]
 # W83781: WHICH AUTHORITY THIS STORE BELONGS TO, persisted once and immutable.
 #
 # It is a BINDING and not a capability. The Authority, the Worker Manager
@@ -97,7 +73,7 @@ _META_AUTHORITY_UUID = "authority_uuid"
 # both, so the projection cache, the serving gate, its request poll and the
 # publisher all mark this store by this row and a clock-only commit is quiet.
 # 0GW: the one definition is `records.FACTS_KEY`, which the control store's mark shares.
-from ..records import FACTS_KEY, facts_in
+from ..records import FACTS_KEY
 
 _SIGNATURE_MEMBERS = ("kind", "operands")
 
@@ -223,15 +199,9 @@ class JobStore:
         """0E3: this store's one change mark (`facts_in`); see `FACTS_KEY`. Read
         again only once the connection's `(data_version, total_changes)` moved
         -- the mark cannot move otherwise -- so an unchanged store costs the
-        pragma alone."""
-        from .projection_cache import connection_watermark
-        moved = connection_watermark(self._connection)
-        if moved is None:
-            return None
-        held = self.__dict__.get("_facts_seen")
-        if held is None or held[0] != moved:
-            held = self._facts_seen = (moved, facts_in(self._connection))
-        return held[1]
+        pragma alone (`records.facts_mark`, 0HI: the one reading)."""
+        from ..records import facts_mark
+        return facts_mark(self)
 
     @property
     def schema_version(self):
@@ -333,7 +303,7 @@ class JobStore:
         connection.execute("PRAGMA foreign_keys = ON")
 
     @classmethod
-    def _recognized(cls, connection, path, readable=()):
+    def _recognized(cls, connection, path):
         """Is this non-empty database one of ours, and at which schema?
 
         THE NONMUTATING HALF OF `_adopt`, FACTORED OUT RATHER THAN COPIED.
@@ -365,10 +335,10 @@ class JobStore:
                 f"Job manager cannot read "
                 f"({name_value(type(failure).__name__)}), so it is not a Job "
                 f"store this build owns. Nothing was changed") from None
-        return cls._validate(recorded, path, readable)
+        return cls._validate(recorded, path)
 
     @classmethod
-    def open_readonly(cls, path, *, authority_uuid, incarnation, clock, readable=(SCHEMA_VERSION,)):
+    def open_readonly(cls, path, *, authority_uuid, incarnation, clock):
         """Read an existing store this build already owns; change nothing.
 
         W197661. WHY THIS EXISTS. `open` above is the only opener this store
@@ -394,9 +364,6 @@ class JobStore:
           NO MIGRATION AND NO OLDER FORMAT. The recorded schema must be exactly
           this build's, as for `open`. Reading an older store is the one-time
           converter's job, not the serving engine's (owner policy 2026-12-03).
-          084L: except READABLE, which `job export`'s shared opener widens to
-          `EXPORT_READABLE` so an instance the previous release installed is
-          exported by this one; nothing is migrated either way.
 
           NO WAL REQUEST. `PRAGMA journal_mode = WAL` is a write to a store
           this caller only reads.
@@ -454,7 +421,7 @@ class JobStore:
                     "refused", "precondition",
                     f"the database at {name_value(path)} is empty; a read-only "
                     f"Job store refuses it rather than initializing one")
-            cls._recognized(connection, path, tuple(str(one) for one in readable))
+            cls._recognized(connection, path)
             cls._bound(connection, path, authority_uuid)
             connection.execute("PRAGMA foreign_keys = ON")
             store = cls(connection, authority_uuid=authority_uuid,
@@ -477,6 +444,14 @@ class JobStore:
                 # evidence's "OperationalError" had to be diagnosed by hand.
                 raise reading_refusal("the Job store", path, failure) from None
             raise
+
+    @staticmethod
+    def _shape_digest(shape):
+        """THE digest of a `_schema_shape`: what a converter pins a store's
+        released schema by (`tools.job_store_conversion`, and the registered
+        steps' `ACCEPTS_DDL`, `tools.instance_convert.ddl_digest`)."""
+        return hashlib.sha256(json.dumps(sorted(shape.items()), sort_keys=True)
+                              .encode("utf-8")).hexdigest()
 
     @staticmethod
     def _schema_shape(connection):
@@ -605,10 +580,8 @@ class JobStore:
         connection.execute("PRAGMA foreign_keys = ON")
 
     @staticmethod
-    def _validate(recorded, path, readable=()):
+    def _validate(recorded, path):
         """Prove the store is this product's, and answer the version it is at.
-
-        READABLE (084L): the older versions a read-only caller may read as well (`open_readonly`'s `readable`).
 
         KIND BEFORE VERSION: version 1 is true of several stores beside this
         one, so telling a caller their store is the wrong VERSION when it is
@@ -625,28 +598,20 @@ class JobStore:
         # EXACTLY THIS BUILD'S VERSION, and nothing is migrated on open (owner
         # policy 2026-12-03: upgrades move forward through an explicit
         # converter, and the serving engine supports the current format only).
-        if version == str(SCHEMA_VERSION) or (version in readable and version.isdigit()):
+        if version == str(SCHEMA_VERSION):
             return int(version)
         if type(version) is str and version.isdigit() \
                 and 0 < int(version) < SCHEMA_VERSION:
-            # 084L (DESIGN SCH-1c storage, DEP-3a): NO CONVERTER FROM AN OLDER FORMAT. A store's Jobs move by export
-            # and load; this release's `job export` reads schema EXPORT_READABLE read-only (`instance.read_stores`),
-            # and an older store is first converted by the release that installed it.
+            # DEP-3a (Job 0DY S5): NO CONVERTER FROM AN OLDER FORMAT HERE. The instance moves whole: exported,
+            # converted (the converter alone knows an earlier version) and imported.
             from .. import command_line, exits
-            older = int(version) < EXPORT_READABLE[0]
             raise exits.refusal(
                 "refused", "precondition",
                 f"the Job store at {name_value(path)} is schema "
                 f"{name_value(version)}, an older format; this build serves "
-                f"schema {SCHEMA_VERSION} only, carries no converter from it "
-                f"and migrates nothing when it opens a store. Its Jobs move by "
-                f"export, fresh install and load"
-                + (f"; first convert it to schema {EXPORT_READABLE[0]} with the release "
-                   f"that installed it" if older else "")
-                + ". Nothing was changed",
-                move_exits(command_line.argv(["job", "export", "--instance", command_line.instance(),
-                                              "--output", "<jobs.json>"]),
-                           "export its Jobs with this release, which reads the store read-only"))
+                f"schema {SCHEMA_VERSION} only and migrates nothing when it "
+                f"opens a store. The instance moves by export, convert and "
+                f"import. Nothing was changed", command_line.move_exits())
         # A LATER OR UNKNOWN VERSION is not guessed across either.
         raise ContractRefusal(
             "integrity", "schema",
@@ -959,7 +924,7 @@ class JobStore:
         row = self._operation_row(operation_id)
         if row is None:
             return (False, None)
-        if row["signature"] != signature or (kind is not None
+        if not instance_paths.same_signature(self, row["signature"], signature, self.authority_uuid) or (kind is not None
                                              and row["kind"] != kind):
             raise ContractRefusal(
                 "refused", "operation-collision",

@@ -583,13 +583,16 @@ class Visibility(_LockCase):
         self.assertIn("review-a: IDLE; outstanding bindings: 0", lines)
         self.assertIn("account claude-team: LOCKED " + long_reason + " (by fixture.owner at " + fixtures.NOW + ")", lines)
         self.assertIn(" · LOCKED 3", job_observation.worker_header(document))
-        page = job_tui._worker_lines(document, 60)
+        # Wrapped at 60 columns, or wider when the real selector word (under 0HR's TTL test TMPDIR) would not fit a
+        # continuation line (`fixtures.command_page_columns`, shared with test_account_pause).
+        columns = fixtures.command_page_columns(self.unlock_line("lock-team", "--account", "claude-team"))
+        page = job_tui._worker_lines(document, columns)
         self.assertTrue(any(line.startswith("impl-c") and line.endswith(" · LOCKED") for line in page), page)
-        # Wrapped at 60 columns, nothing is cut: the reason survives, and the command is split
-        # only between shell words with ` \` continuations, so pasting the lines runs it exactly.
+        # Nothing is cut: the reason survives, and the command is split only between shell
+        # words with ` \` continuations, so pasting the lines runs it exactly.
         joined = " ".join(line.strip() for line in page)
         self.assertIn(long_reason, joined)
-        self.assertTrue(all(len(line) <= 60 for line in page), page)
+        self.assertTrue(all(len(line) <= columns for line in page), page)
         start = page.index("        unlock:")
         pasted = "\n".join(page[start + 1:start + 12])
         pasted = pasted[:pasted.index("\n      profile")]

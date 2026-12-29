@@ -218,13 +218,20 @@ class ImpossibleAdmission(scheduling.PoolCase, tui.Case):
                                 provider=provider, profile_name="review-" + provider))
         return scheduling.pool(workers=workers)
 
-    def shape(self, review_profiles=("review-claude",), reviewers=(("review-claude", "claude"), ("review-codex-1", "codex"),
-                                                                   ("review-codex-2", "codex")), job_id="04D", extra=()):
-        """The 04D shape: implementation done on Claude, review frozen to a Claude
-        profile with required provider diversity, codex reviewers in the pool."""
+    REVIEWERS = (("review-claude", "claude"), ("review-codex-1", "codex"), ("review-codex-2", "codex"))
+
+    @staticmethod
+    def pinned(stage, names, reviewers=REVIEWERS):
+        """Rule B: STAGE pinned by `--review-profile NAMES`, frozen as the reviewers carrying them (by worker id)."""
+        return dict(stage, eligible_profiles=[dict(profile_name=name, profile_digest=stage["profile_digest"], worker_ids=[
+            worker_id for worker_id, provider in reviewers if "review-" + provider == name]) for name in names])
+
+    def shape(self, review_profiles=("review-claude",), reviewers=REVIEWERS, job_id="04D", extra=()):
+        """The 04D shape: implementation done on Claude, review pinned to the Claude
+        reviewer with required provider diversity, codex reviewers in the pool."""
         self.activate(self.pool_of(reviewers))
-        review = fixtures.stage("review", "work:" + job_id, profile_name=review_profiles[0])
-        review["eligible_profiles"] = [dict(profile_name=name, profile_digest=review["profile_digest"]) for name in review_profiles]
+        review = self.pinned(fixtures.stage("review", "work:" + job_id, profile_name=review_profiles[0]), review_profiles,
+                             reviewers)
         review["provider_diversity"] = "required"
         jobs = [fixtures.job(job_id, stages=[fixtures.stage("implementation", "work:" + job_id, profile_name="implementation-claude"), review]),
                 *extra]
@@ -252,7 +259,7 @@ class ImpossibleAdmission(scheduling.PoolCase, tui.Case):
         impossible = stage["admission_impossible"]
         self.assertEqual((impossible["state"], impossible["filter"]), ("DECISION", "provider-diversity"))
         self.assertIn("implementer runs vendor anthropic", impossible["cause"])
-        self.assertIn("(review-claude) runs vendor anthropic", impossible["cause"])
+        self.assertIn("(its pin to worker(s) review-claude) runs vendor anthropic", impossible["cause"])
         view = tui.seen(doc, "04D")
         self.assertEqual(view["headline"], "DECISION")
         self.assertIn("Cannot be admitted as frozen: provider diversity is required", view["headline_reason"])
@@ -277,7 +284,8 @@ class ImpossibleAdmission(scheduling.PoolCase, tui.Case):
         self.assertFalse(caught.exception.durable)
 
     def test_transient_busy_reviewer_waits_and_then_is_queued(self):
-        busy = [fixtures.job(name, stages=[fixtures.stage("review", "work:" + name, profile_name="review-codex")]) for name in ("busy-1", "busy-2")]
+        busy = [fixtures.job(name, stages=[self.pinned(fixtures.stage("review", "work:" + name, profile_name="review-codex"),
+                                                       ("review-codex",))]) for name in ("busy-1", "busy-2")]
         review = self.shape(review_profiles=("review-codex",), extra=busy)
         held = [scheduler.reserve(self.jobs, self.attempting(self.jobs, name + "/review")) for name in ("busy-1", "busy-2")]
         self.assertEqual({one["worker_id"] for one in held}, {"review-codex-1", "review-codex-2"})
@@ -311,8 +319,9 @@ class ImpossibleAdmission(scheduling.PoolCase, tui.Case):
         review = self.shape(review_profiles=("review-codex",), reviewers=(("review-claude", "claude"), ("review-codex-1", "codex")))
         self.activate(self.pool_of((("review-claude", "claude"),)))
         impossible = scheduler.admission_impossible(self.jobs, review)
-        self.assertEqual(impossible["filter"], "profile")
-        self.assertIn("no review worker in the active pool carries its frozen profile (review-codex)", impossible["cause"])
+        self.assertEqual(impossible["filter"], "pin")
+        self.assertIn("no review worker in the active pool is one its pin admits (its pin to worker(s) review-codex-1)",
+                      impossible["cause"])
         self.assertTrue(impossible["fixes"][0].startswith("pool add-worker"))
         doc = status(self.jobs, fixtures.FakeOperations(), observed_at=tui.NOW)
         self.assertEqual(tui.seen(doc, "04D")["headline"], "DECISION")
@@ -327,6 +336,9 @@ class ImpossibleAdmission(scheduling.PoolCase, tui.Case):
         impossible = scheduler.admission_impossible(self.jobs, review)
         self.assertEqual(impossible["filter"], "closed-workers")
         self.assertTrue(impossible["fixes"][0].startswith("pool reopen-worker review-codex-1 --instance <instance>"))
+        # Rule B (review r2 concern): its pin names review-codex-1, so no added worker is advised.
+        self.assertFalse(any(fix.startswith("pool add-worker") for fix in impossible["fixes"]))
+        self.assertEqual(impossible["advice"], "reopen it, or cancel")
         doc = status(self.jobs, fixtures.FakeOperations(), observed_at=tui.NOW)
         self.assertEqual(tui.seen(doc, "04D")["headline"], "DECISION")
         # Retirement is permanent (it needs closure first): no reopen is offered.
@@ -335,6 +347,7 @@ class ImpossibleAdmission(scheduling.PoolCase, tui.Case):
             retired = scheduler.admission_impossible(self.jobs, review)
         self.assertEqual(retired["filter"], "retired-workers")
         self.assertFalse(any("reopen" in fix for fix in retired["fixes"]))
+        self.assertEqual(retired["advice"], "cancel")
 
     def test_only_eligible_reviewer_locked_is_a_decision_naming_the_unlock_in_every_surface(self):
         """02Y: a locked worker takes no new admission; when only locked

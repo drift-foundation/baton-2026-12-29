@@ -27,6 +27,7 @@ Run by the serving manager at startup and after each between-sweeps round of
 owner requests, and by the owner as `instance credential-sweep --instance
 <instance.json>`.
 """
+from baton_v12 import instance_paths
 import json
 import os
 import sys
@@ -148,8 +149,7 @@ def main(argv, *, clock=None, stream=None, prog=None, command=None):
     clock = clock or (lambda: datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"))
     try:
         selector = instance.read(args.instance)
-        with open(selector["deployment"], "rb") as reading:
-            configuration = json.loads(reading.read())
+        configuration = instance_paths.load(selector["deployment"])
         with ControlStore.open_readonly(selector["control_store"], incarnation="credential-sweep", clock=clock) as control:
             report = sweep(control, configured_homes(configuration))
     except (ContractRefusal, instance.InstanceRefusal, OSError, ValueError, KeyError) as failure:

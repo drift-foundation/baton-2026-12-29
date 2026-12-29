@@ -317,11 +317,23 @@ def phase_for_execution(store, execution_job_id):
     return None if row is None else _phase_snapshot(row)
 
 
+def job_rows(connection):
+    """Every MANUAL Job's row, in the order a status document lists them (`snapshot_in`, `projection.run_order`)."""
+    return read_rows(connection, 'manual_jobs', order=('job_id',))
+
+
+def executions_of(connection):
+    """`{execution Run: its MANUAL Run}` for every MANUAL Job's phase that names one; a status document renders the
+    execution inside its MANUAL Run (`manual_status.combine`), never as a Run of its own."""
+    return {row["execution_job_id"]: job["job_id"] for job in job_rows(connection)
+            for row in _phase_rows(connection, job["job_id"]) if row.get("execution_job_id") is not None}
+
+
 def snapshot_in(connection, now, clock=None):
     """Every MANUAL Job at `now`; 0E3: the trusted-clock watermark from `clock` (a live connection) when given."""
     watermark = job_control.watermark_in(connection if clock is None else clock)
     result = []
-    for job in read_rows(connection, 'manual_jobs', order=('job_id',)):
+    for job in job_rows(connection):
         document = json.loads(job["document"])
         rows = _phase_rows(connection, job["job_id"])
         phases = [_phase_snapshot(row) for row in rows]

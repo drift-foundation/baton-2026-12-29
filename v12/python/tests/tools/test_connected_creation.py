@@ -91,7 +91,10 @@ class ConnectedCreationCase(test_bootstrap.ValidFixture):
         registry = Path(self.root, "credential-sources.json")
         registry.write_text(json.dumps({"schema": "baton.user-credential-sources/1",
             "sources": [{"provider": "claude", "reference": "operator-file:w202663-development",
-                         "path": str(source)}]}))
+                         "path": str(source)},
+                        # Job 0ET (DEP-0): the pair these workers select (`claude=operator-file:w202663-development`)
+                        # resolves here, so the serving freeze judges them available (an unresolved pair is unavailable).
+                        {"provider": "operator-file", "reference": "w202663-development", "path": str(source)}]}))
         registry.chmod(0o600)
 
     def document(self, **members):
@@ -106,8 +109,9 @@ class ConnectedCreationCase(test_bootstrap.ValidFixture):
         (source / "_internal" / "lib.so").write_text("stand-in bytes")
         return str(source)
 
-    def installed(self, **members):
-        """One instance, installed by the real installer."""
+    def installed(self, *, team=None, repository_source=None, **members):
+        """One instance, installed by the real installer (with the team name TEAM when given; 0GZ: its repositories
+        cloned from REPOSITORY_SOURCE when given, else none)."""
         members.setdefault("owner_participant", "baton.slaw")
         document = self.document(**members)
         document.pop("state_root", None)
@@ -126,7 +130,9 @@ class ConnectedCreationCase(test_bootstrap.ValidFixture):
                 lambda command, runtime=None, distro=None: said):
             code = bootstrap.main(
                 ["--inputs", inputs, *test_bootstrap.placing(self.state),
-                 "--distro", self.stand_in_runtime(), "--no-repositories"],
+                 "--distro", self.stand_in_runtime(),
+                 *(("--repository-source", repository_source) if repository_source else ("--no-repositories",)),
+                 *(("--team", team) if team else ())],
                 stream=out)
         self.assertEqual(code, 0, out.getvalue())
         self.owned = instance_identity(self.state)
@@ -218,14 +224,14 @@ class ConnectedCreationCase(test_bootstrap.ValidFixture):
         return json.loads(said)
 
     def configuration(self):
-        return json.loads(
-            Path(self.owned["configuration"]
-                 if "configuration" in self.owned
-                 else os.path.join(self.state, "deployment.json")).read_text())
+        # Rule B (Job 0EI slice 6): read as the manager reads it, its places joined with the instance's `D`.
+        from baton_v12 import instance_paths
+        return instance_paths.load(self.owned["configuration"] if "configuration" in self.owned
+                                   else os.path.join(self.state, "deployment.json"))
 
     def install_document(self):
-        return json.loads(
-            Path(os.path.join(self.state, "install-inputs.json")).read_text())
+        from baton_v12 import instance_paths
+        return instance_paths.load(os.path.join(self.state, "install-inputs.json"))
 
     def creation_requests(self):
         """Every creation request row this instance's Job store holds (the durable Job identity reservation)."""
@@ -1660,8 +1666,9 @@ class ThePackagedResourcesResolve(ConnectedCreationCase):
         install's own output.
         """
         self.installed()
-        selector = json.loads(
-            Path(os.path.join(self.state, "instance.json")).read_text())
+        from tools import instance
+        # Read as every command reads it: the places it names derive from where it lies (rule B, Job 0EI slice 6).
+        selector = instance.read(os.path.join(self.state, "instance.json"))
         self.assertEqual(selector["authority_uuid"],
                          self.owned["authority_uuid"])
         self.assertIn("worker-control-1.0",

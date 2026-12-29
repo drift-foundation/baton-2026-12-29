@@ -12,6 +12,7 @@ the reservation cases run over a real Job store, a real pool activation and real
 No provider, no Docker: the selection is what the reservation journals and the assignment context delivers.
 """
 
+import contextlib
 import shlex
 import unittest
 from unittest import mock
@@ -20,7 +21,7 @@ from baton_v12.contracts import ContractRefusal
 from baton_v12.job_manager import POOL_SCHEMA, activate_pool, cost_tier, model_catalog, reserve, scheduler
 from baton_v12.job_manager.scheduler import admission_impossible, release, role_assignment
 
-from tests.job_manager.fixtures import PROFILE, UUID, WORK_A, WORK_B, WORK_C, JobManagerCase, admitted_submit, job, planned, submission
+from tests.job_manager.fixtures import LATER, NOW, PROFILE, UUID, WORK_A, WORK_B, WORK_C, JobManagerCase, admitted_submit, job, planned, submission
 # THE MODULE AND NOT ITS CLASS: a module-level case class would be collected here too.
 from tests.tools import test_stage_execution as stage_cases
 from tools import stage_execution
@@ -56,6 +57,11 @@ def pool_worker(worker_id, lane, provider):
 
 
 CLAUDE, CODEX = pool_worker("claude-1", "implementation", "claude"), pool_worker("codex-1", "review", "codex")
+
+
+def pin(*worker_ids):
+    """Rule B (DB-9 item 1): a stage's owner pin, frozen as the WORKERS carrying its profile; never a profile match."""
+    return {"eligible_profiles": [{"profile_name": "reference", "profile_digest": PROFILE, "worker_ids": sorted(worker_ids)}]}
 START = {"tier": 1, "reason": "start", "detail": "the instance's start tier"}
 
 
@@ -276,26 +282,43 @@ class Store(JobManagerCase):
         super().setUp()
         self.jobs = self.store()
 
-    def submit(self, records, runs=(("job-a", WORK_A),), **extra):
+    def submit(self, records, runs=(("job-a", WORK_A),), submission_id="sub-1", **extra):
         """EXTRA: per stage key, more members of its submitted stage (e.g. `eligible_profiles`). RUNS: each Run's
         id and Work, every one with these stages."""
-        admitted_submit(self.jobs, submission(jobs=[job(job_id, stages=[
+        admitted_submit(self.jobs, submission(submission_id, jobs=[job(job_id, stages=[
             {"kind": one["key"], "work_id": work_id, "profile_name": "reference", "profile_digest": PROFILE,
              "depends_on": [{"job_id": job_id, "kind": gate} for gate in one["depends_on"]], "stage": one,
              **extra.get(one["key"].replace("-", "_"), {})}
             for one in records]) for job_id, work_id in runs]))
 
-    def activate(self, workers, tier_map=MAP, start_tier=1, root=None):
-        """ROOT: the instance directory the generation freezes (its printed commands name it), else none."""
+    def activate(self, workers, tier_map=MAP, start_tier=1, root=None, upgrades=None, switches=(), stored=False):
+        """ROOT: the instance directory the generation freezes (its printed commands name it), else none. UPGRADES:
+        the configuration's legacy `stage_image_upgrades` (an image-upgrade remap an earlier build's switch recorded):
+        the pool document carries it and the activation is handed it as startup hands it
+        (`stage_execution.legacy_evidence`); with STORED, as an earlier build's generation stored it -- SIMULATED: this
+        build's `own_pool` ignores the member (0FD), so the earlier build's reading, which kept it, stands in for that
+        one activation. SWITCHES: the image switches the instance's receipts record
+        (`worker_image_upgrade.profile_switches`)."""
         frozen = model_catalog.frozen(dict(model_catalog.load(), start_tier=start_tier), root, tier_map)
+        if root is not None:
+            # Rule B (Job 0EI slice 6): the generation freezes the instance's places relative to ROOT, and a reader joins
+            # them with the instance the Job store belongs to -- SIMULATED: this fixture's store lies at ROOT/db.
+            located = mock.patch("baton_v12.instance_paths.store_instance", lambda database: root)
+            located.start()
+            self.addCleanup(located.stop)
         document = {"schema": POOL_SCHEMA, "variant": "primary", "separation_class": "provider-diverse",
                     "workers": [{"worker_id": one["worker_id"], "lane": one["lane"], "provider": one["provider"],
                                  "participant": one["participant"], "profile_name": "reference",
                                  "profile_digest": one.get("profile_digest", PROFILE), "eligible_kinds": [one["lane"]],
                                  **({"identity": one["identity"]} if "identity" in one else {})}
                                 for one in workers],
-                    "catalog": frozen}
-        activate_pool(self.jobs, document, {one["participant"]: one["canonical_principal"] for one in workers})
+                    "catalog": frozen, **({"stage_image_upgrades": upgrades} if upgrades else {})}
+        owned = scheduler.own_pool
+        earlier = mock.patch.object(scheduler, "own_pool", lambda given: dict(owned(given), stage_image_upgrades=upgrades))
+        evidence = dict(stage_execution.legacy_evidence({} if stored else document), switches=switches)
+        with earlier if stored else contextlib.nullcontext():
+            activate_pool(self.jobs, document, {one["participant"]: one["canonical_principal"] for one in workers},
+                          **evidence)
 
     def dispatch(self, key, run="job-a", hold=False):
         """Reserve the live attempt of one stage of RUN, then release it as completed (unless HOLD)."""
@@ -408,16 +431,16 @@ class TheReservation(Store):
         self.assertEqual((reviewed["worker_id"], said["slot"]), ("codex-1", "review@codex"))
 
     def test_the_set_binds_no_future_reviewer_its_own_stage_could_not_take(self):
-        """Review r1 8: a reviewer of another profile (ineligible for the review stage) or one closed to new
+        """Review r1 8: a reviewer outside the review stage's pin (rule B: by worker id) or one closed to new
         assignments is never bound by the first dispatch, though it sorts first."""
-        for case, workers, patch in (
-                ("profile", [CLAUDE, dict(pool_worker("codex-0", "review", "codex"), profile_digest="sha256:" + "9" * 64),
-                             CODEX], None),
+        for case, workers, patch, pinned in (
+                ("pin", [CLAUDE, pool_worker("codex-0", "review", "codex"), CODEX], None, pin("codex-1")),
                 ("closed", [CLAUDE, pool_worker("codex-0", "review", "codex"), CODEX],
-                 lambda store, worker_id: worker_id != "codex-0")):
+                 lambda store, worker_id: worker_id != "codex-0", {})):
             with self.subTest(case=case):
                 self.setUp()
-                self.submit([record("implementation", "produce"), record("review", "review", ["implementation"])])
+                self.submit([record("implementation", "produce"), record("review", "review", ["implementation"])],
+                            review=pinned)
                 self.activate(workers)
                 with mock.patch("baton_v12.job_manager.admission_drain.allows_first_assignment",
                                 patch or (lambda store, worker_id: True)):
@@ -427,16 +450,13 @@ class TheReservation(Store):
                 self.assertEqual(reviewed["worker_id"], "codex-1")
 
     def test_a_slot_binds_a_worker_every_one_of_its_stages_can_take(self):
-        """Review r2 8: Design accepts two profiles and Implementation only one; the producer slot is bound to the
-        worker that serves both, though the other sorts first."""
-        other = "sha256:" + "8" * 64
-        both = [{"profile_name": "reference", "profile_digest": PROFILE}, {"profile_name": "reference", "profile_digest": other}]
+        """Review r2 8: Design's pin admits two workers and Implementation's only one; the producer slot is bound to
+        the worker that serves both, though the other sorts first."""
         self.submit([record("design", "produce"), record("implementation", "produce", ["design"]),
                      record("review", "review", ["implementation"])],
-                    design={"eligible_profiles": both},
-                    implementation={"eligible_profiles": [{"profile_name": "reference", "profile_digest": other}]})
+                    design=pin("claude-a", "claude-b"), implementation=pin("claude-b"))
         self.activate([dict(pool_worker("claude-a", "implementation", "claude")),
-                       dict(pool_worker("claude-b", "implementation", "claude"), profile_digest=other), CODEX])
+                       dict(pool_worker("claude-b", "implementation", "claude")), CODEX])
         designed, _ = self.dispatch("design")
         built, said = self.dispatch("implementation")
         self.assertEqual((designed["worker_id"], built["worker_id"], said["reason"]), ("claude-b", "claude-b", "start"))
@@ -558,7 +578,6 @@ if __name__ == "__main__":
 
 
 PAIR_1 = [record("implementation", "produce"), record("review", "review", ["implementation"])]
-OTHER = "sha256:" + "0" * 64  # a profile no stage of these Runs froze
 
 
 def set_tier_words(exits):
@@ -684,9 +703,349 @@ class AnUnmappedSelectionIsRefusedAtReservation(Store):
         self.assertEqual(set_tier_words(exits.carried(caught.exception)), set_tier_words(decision["exits"]))
 
 
+class ALegacyFrozenPin(Store):
+    """Rule B (DB-9 item 1, SCH-3a rule B note; owner decisions 2026-12-27 (a)/(a)): a Run an earlier build froze with
+    eligible profiles and no worker ids keeps that record verbatim; its first activation records its LOGICAL eligibility
+    once beside it (`stage.eligibility`) by the legacy eligibility rule (`profile_choices._legacy`: a pin its creation
+    request named maps to its creation snapshot's workers, else its remap's, else every carrier of the generation that
+    served it; else requirements; else, no record mapping it, its providers, which `job status` states). LABELLED SIMULATION of the earlier build's creation request: `creation_requests.retained_request`
+    answers it as that build's retained row would."""
+
+    OLD = "sha256:" + "4" * 64
+    NEW = "sha256:" + "5" * 64
+
+    def legacy(self, *names, pinned=("review",), run="job-a"):
+        """RUN as an earlier build froze it: the review pinned to profiles (NAME, OLD), its creation request naming
+        PINNED kinds in `eligible_profiles`."""
+        from baton_v12.job_manager import creation_requests
+        stages = [record("implementation", "produce"), record("review", "review", ["implementation"])]
+        self.submit(stages, runs=((run, WORK_A),), submission_id="sub-" + run, review={"eligible_profiles": [
+            {"profile_name": name, "profile_digest": self.OLD} for name in names]})
+        request = {"request": {"eligible_profiles": {kind: list(names) for kind in pinned}}}
+        self.enterContext(mock.patch.object(creation_requests, "retained_request",
+                                            lambda store, job_id: request if job_id == "job-a" else None))
+        return self.frozen()
+
+    def frozen(self):
+        return [tuple(row) for row in self.jobs._connection.execute("SELECT * FROM submissions ORDER BY submission_id")]
+
+    def recorded(self, run="job-a"):
+        import json
+        from baton_v12.job_manager import profile_choices
+        found = self.jobs.operation_record(profile_choices.ELIGIBILITY_KIND + ":" + run + "/review")
+        return None if found is None else json.loads(found["result"])["eligibility"]
+
+    def recomposed(self, carrying=(), switches=(), absent=(), **upgrades):
+        """Every worker recomposed under NEW, but those named in CARRYING, which carry the frozen OLD profile; those
+        named in ABSENT are not in the pool."""
+        workers = [dict(one, profile_digest=self.OLD if one["worker_id"] in carrying else self.NEW) for one in (
+            CLAUDE, CODEX, pool_worker("codex-2", "review", "codex"), pool_worker("claude-r", "review", "claude"),
+            pool_worker("gemini-r", "review", "gemini")) if one["worker_id"] not in absent]
+        self.activate(workers, tier_map=None, switches=switches, **upgrades)
+
+    def earlier_build(self, carrying, absent=(), upgrades=None):
+        """The earlier build's own activation, which recorded nothing beside the Run; its generation STORES UPGRADES
+        (its remap), as that build's `own_pool` kept them."""
+        from baton_v12.job_manager import profile_choices
+        with mock.patch.object(profile_choices, "record_legacy", lambda store, switches=(), remaps=None: None):
+            self.recomposed(carrying, absent=absent, **({"upgrades": upgrades, "stored": True} if upgrades else {}))
+
+    REMAP = {"job-a/review": {"kind": "review", "original_name": "reference", "original_digest": OLD,
+                              "worker_id": "codex-1"}}
+
+    def test_0H6_pruning_a_configuration_only_remap_loses_an_unrecorded_pins_only_evidence(self):
+        """0H6 (owner 2026-12-28): before this build's first activation records a legacy pin's eligibility, pruning a
+        worker from the remap only the configuration carries changes what that activation would record
+        (`profile_choices.evidence_lost`); a generation that stores the remap, or a recorded eligibility, keeps it."""
+        from baton_v12.job_manager import profile_choices
+        pruned = {}  # codex-1 removed: the remap names no worker
+        self.legacy("reference")
+        self.earlier_build(carrying=("codex-2",))
+        self.assertEqual(profile_choices.evidence_lost(self.jobs, (), self.REMAP, pruned), [("job-a", "job-a/review")])
+        self.assertEqual(profile_choices.evidence_lost(self.jobs, (), self.REMAP, self.REMAP), [])
+        self.earlier_build(carrying=("codex-2",), upgrades=self.REMAP)
+        self.assertEqual(profile_choices.evidence_lost(self.jobs, (), self.REMAP, pruned), [])
+        self.recomposed(carrying=("codex-2",), upgrades=self.REMAP)
+        self.assertEqual(self.recorded(), {"workers": ["codex-1"]})
+        self.assertEqual(list(profile_choices._unrecorded(self.jobs)), [])
+
+    def test_0H6_an_unpinned_legacy_stage_has_no_evidence_to_lose(self):
+        """0H6 (review r3 item 2): a stage an earlier build froze with eligible profiles its creation request did not
+        name (no explicit pin) is held to its requirements, whatever any remap says: pruning loses nothing."""
+        from baton_v12.job_manager import profile_choices
+        self.legacy("reference", "other", pinned=())
+        self.earlier_build(carrying=("codex-2",))
+        self.assertEqual(profile_choices.evidence_lost(self.jobs, (), self.REMAP, {}), [])
+
+    def test_a_pin_frozen_before_activation_is_admitted_on_exactly_the_recomposed_worker_that_served_it(self):
+        # 0FD (review r1-r2 item 9): the remap only the configuration carries (its switch never activated) reaches the
+        # real first activation as startup hands it (`stage_execution.legacy_evidence`), and no generation stores it;
+        # a replay keeps the recorded set.
+        bytes_before = self.legacy("reference")
+        self.recomposed(carrying=("codex-2",), upgrades=self.REMAP)
+        self.assertEqual(self.recorded(), {"workers": ["codex-1"]})
+        self.assertNotIn("stage_image_upgrades", scheduler.active_pool_document(self.jobs))
+        self.recomposed(carrying=("codex-2",), upgrades=self.REMAP)
+        self.assertEqual(self.recorded(), {"workers": ["codex-1"]})
+        built, _ = self.dispatch("implementation")
+        reviewed, _ = self.dispatch("review")
+        self.assertEqual((built["worker_id"], reviewed["worker_id"], reviewed["worker_profile_digest"]),
+                         ("claude-1", "codex-1", self.NEW))
+        self.assertEqual(self.frozen(), bytes_before)
+
+    def test_a_remap_an_earlier_builds_generation_stored_still_maps_the_pin(self):
+        # 0FD: the earlier build activated its remap (STORED in that generation) and recorded nothing beside the Run;
+        # this build's activation, whose configuration no longer carries it, maps the pin from the stored generation.
+        self.legacy("reference")
+        self.earlier_build(("codex-2",), upgrades=self.REMAP)
+        self.instants.append(LATER)
+        self.recomposed(carrying=("codex-2",))
+        self.assertEqual(self.recorded(), {"workers": ["codex-1"]})
+
+    def test_a_remap_naming_both_selectors_is_no_evidence(self):
+        # 0FD (review r2 EDGE, near miss): `worker_id` codex-1 beside `worker_ids` [codex-2] is no remap an earlier build
+        # wrote; it maps nothing, so the pin falls to the carriers of the serving moment, never to either selector.
+        self.legacy("reference")
+        remap = {"job-a/review": dict(self.REMAP["job-a/review"], worker_ids=["codex-2"])}
+        self.recomposed(carrying=("claude-r",), upgrades=remap)
+        self.assertEqual(self.recorded(), {"workers": ["claude-r"]})
+
+    def test_a_worker_that_took_the_profile_after_the_run_was_frozen_is_not_one_its_pin_names(self):
+        # Review r1 item 2: the pool generation active at the Run's submission names who carried it; no later one.
+        self.legacy("reference")
+        self.earlier_build(carrying=("codex-1",))
+        self.instants.append(LATER)
+        self.recomposed(carrying=("codex-1", "codex-2"))
+        self.assertEqual(self.recorded(), {"workers": ["codex-1"]})
+
+    def test_every_carrier_of_the_serving_generation_is_retained_and_replacement_is_not_blocked(self):
+        # Legacy rule 3, test (a): the generation that SERVED the stage (`scheduler.allocation_rows`) names every
+        # worker carrying the pinned profile there -- not only the reservation winner -- and nothing later. LABELLED
+        # SIMULATION of the earlier build's reservation: it matched profiles, so its eligibility (requirements here)
+        # stands in while it reserves the review on codex-2 in generation 2.
+        from baton_v12.job_manager import profile_choices
+        self.legacy("reference")
+        self.earlier_build(carrying=("codex-1",))
+        self.instants.append(LATER)
+        self.earlier_build(carrying=("codex-1", "codex-2"))
+        self.dispatch("implementation")
+        stage = planned(self.jobs, self.attempting(self.jobs, "job-a/review"))
+        with mock.patch.object(profile_choices, "eligibility", lambda store, stage: {}):
+            others = ["codex-1", "claude-r", "gemini-r", "claude-1"]
+            self.assertEqual(reserve(self.jobs, stage, excluded={"worker_ids": others})["worker_id"], "codex-2")
+        self.recomposed(carrying=("codex-2", "gemini-r"))
+        self.assertEqual(self.recorded(), {"workers": ["codex-1", "codex-2"]})
+        # The reservation winner leaves the pool: a successor's slot (`cost_tier.pinned_slots`) still has codex-1.
+        without = [w for w in (CLAUDE, CODEX, pool_worker("claude-r", "review", "claude")) if w["worker_id"] != "codex-2"]
+        self.assertEqual(cost_tier.pinned_slots(self.jobs, "job-a", without)[0], {"review": {"codex-1"}})
+
+    def test_a_proven_creation_snapshot_is_authoritative(self):
+        # Legacy rule 1, test (b): the worker set the creation recorded (`worker_bounds`) is the pin's; codex-2, which
+        # took the profile before the first activation, is not added. LABELLED SIMULATION of that snapshot: the
+        # earlier build's creation recorded `worker_bounds` with worker ids (0DQ).
+        from baton_v12.job_manager import creation
+        self.legacy("reference")
+        recorded = {creation.WORKER_BOUNDS_MEMBER: {"review": [{"worker_id": "codex-1"}]}}
+        self.enterContext(mock.patch.object(creation, "_snapshot_derived",
+                                            lambda store, job_id: recorded if job_id == "job-a" else None))
+        self.recomposed(carrying=("codex-1", "codex-2"))
+        self.assertEqual(self.recorded(), {"workers": ["codex-1"]})
+
+    def test_a_remap_of_the_stage_outranks_a_worker_that_took_its_profile_before_the_first_activation(self):
+        # Review r2 item 3: the switch's record of where the stage moved is what maps it; codex-2, which carried the
+        # profile by then, is not added.
+        self.legacy("reference")
+        self.recomposed(carrying=("codex-2",), upgrades={"job-a/review": {
+            "kind": "review", "original_name": "reference", "original_digest": self.OLD, "worker_id": "codex-1"}})
+        self.assertEqual(self.recorded(), {"workers": ["codex-1"]})
+
+    # 0F3: instants between the Run's submission (NOW) and the first activation (LATER), for receipt switches.
+    T1, T2 = "2026-09-02T00:01:00.000Z", "2026-09-02T00:02:00.000Z"
+
+    def receipts(self, *switches):
+        """An instance directory holding a receipt written before 0F3 (no profiles) and one receipt per SWITCHES entry
+        (`worker_image_upgrade.switched_profiles`' shape); answers what an activation reads from it."""
+        import json
+        import tempfile
+        from pathlib import Path
+        from tools import worker_image_upgrade
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        for index, one in enumerate(({},) + tuple({"profiles": [entry]} for entry in switches)):
+            Path(root, "worker-image-" + format(index, "064x") + ".json").write_text(json.dumps(dict(selection={}, **one)))
+        return worker_image_upgrade.profile_switches(root)
+
+    def switch(self, worker, at, old, new):
+        """WORKER switched from profile OLD to NEW (digests of profile `reference`) at AT."""
+        return {"worker": worker, "recorded_at": at, "old": {"profile_name": "reference", "profile_digest": old},
+                "new": {"profile_name": "reference", "profile_digest": new}}
+
+    def test_a_worker_a_receipt_records_carrying_the_pin_before_its_switch_is_one_its_pin_names(self):
+        # 0F3 (legacy rule 3, test (c) first half): a Run frozen before any activation, its worker switched off the
+        # pinned profile before the first: no pool generation shows the profile, but the switch's receipt records
+        # codex-1 held OLD until then, so it held it at the Run's submission and is the pin's.
+        bytes_before = self.legacy("reference")
+        self.instants.append(LATER)
+        self.recomposed(switches=self.receipts(self.switch("codex-1", self.T1, self.OLD, self.NEW)))
+        self.assertEqual(self.recorded(), {"workers": ["codex-1"]})
+        self.dispatch("implementation")
+        reviewed, _ = self.dispatch("review")
+        self.assertEqual((reviewed["worker_id"], reviewed["worker_profile_digest"]), ("codex-1", self.NEW))
+        self.assertEqual(self.frozen(), bytes_before)
+
+    def test_several_switches_before_the_first_activation_keep_exactly_the_original_carriers(self):
+        # Copilot round 3 rule: receipts are ordered by their recorded time, never by generation (all four switch
+        # before generation 1). A worker is the pin's when what it held AT the Run's submission is the pinned profile:
+        # codex-1 carried it until its switch; claude-r left it and took it back (a carrier at submission);
+        # codex-2 took it and left it again, and gemini-r took it and kept it (generation 1 shows it): both
+        # acquired it later and never count. A receipt written before 0F3 adds nothing.
+        self.legacy("reference")
+        switches = self.receipts(
+            self.switch("codex-1", self.T1, self.OLD, self.NEW),
+            self.switch("codex-2", self.T1, self.NEW, self.OLD), self.switch("codex-2", self.T2, self.OLD, self.NEW),
+            self.switch("claude-r", self.T1, self.OLD, self.NEW), self.switch("claude-r", self.T2, self.NEW, self.OLD),
+            self.switch("gemini-r", self.T1, self.NEW, self.OLD))
+        self.assertEqual([one[:2] for one in switches], [(self.T1, "claude-r"), (self.T1, "codex-1"), (self.T1, "codex-2"),
+                                                         (self.T1, "gemini-r"), (self.T2, "claude-r"), (self.T2, "codex-2")])
+        self.instants.append(LATER)
+        self.recomposed(carrying=("claude-r", "gemini-r"), switches=switches)
+        self.assertEqual(self.recorded(), {"workers": ["claude-r", "codex-1"]})
+        # Replay: the set is recorded once; a later activation, even with a later switch, never reads it again, and
+        # a derivation from the same records answers the same set.
+        from baton_v12.job_manager import profile_choices
+        entries = [{"profile_name": "reference", "profile_digest": self.OLD}]
+        self.assertEqual(profile_choices._legacy(self.jobs, "job-a", "review", entries, switches), self.recorded())
+        self.instants.append("2026-09-02T00:06:00.000Z")
+        later = switches + ((LATER, "codex-2", ("reference", self.NEW), ("reference", self.OLD)),)
+        self.recomposed(carrying=("claude-r", "gemini-r", "codex-2"), switches=later)
+        self.assertEqual(self.recorded(), {"workers": ["claude-r", "codex-1"]})
+
+    def test_a_worker_added_after_the_submission_is_no_candidate(self):
+        # Review r3 item 3 (membership, copilot round 4): only codex-1 is in the pool at the Run's submission; codex-2
+        # joins afterwards already carrying the pinned profile. It was no member at the moment: {codex-1}.
+        self.legacy("reference")
+        self.earlier_build(carrying=("codex-1",), absent=("codex-2",))
+        self.instants.append(LATER)
+        self.recomposed(carrying=("codex-1", "codex-2"))
+        self.assertEqual(self.recorded(), {"workers": ["codex-1"]})
+
+    def test_a_worker_removed_before_the_submission_is_no_candidate(self):
+        # Review r3 item 3: codex-2 carried the pinned profile in an earlier generation but left the pool before the
+        # Run was submitted; it is back, carrying it, by the first activation under this build. Not a member at the
+        # moment: {codex-1}.
+        self.instants.append("2026-09-01T23:00:00.000Z")
+        self.earlier_build(carrying=("codex-1", "codex-2"))
+        self.earlier_build(carrying=("codex-1",), absent=("codex-2",))
+        self.instants.append(NOW)
+        self.legacy("reference")
+        self.instants.append(LATER)
+        self.recomposed(carrying=("codex-1", "codex-2"))
+        self.assertEqual(self.recorded(), {"workers": ["codex-1"]})
+
+    def test_a_receipt_after_the_serving_moment_does_not_widen_the_pin(self):
+        # Review r1 item 3 / C-b: generation 1 (at the Run's submission) shows codex-1 alone carrying the pin; codex-2
+        # acquired it in generation 2 and its receipt then records it leaving. What codex-2 held at the submission
+        # was generation 1's profile, so the pin stays {codex-1}.
+        self.legacy("reference")
+        self.earlier_build(carrying=("codex-1",))
+        self.instants.append(LATER)
+        self.earlier_build(carrying=("codex-1", "codex-2"))
+        switches = self.receipts(self.switch("codex-2", "2026-09-02T00:06:00.000Z", self.OLD, self.NEW))
+        self.instants.append("2026-09-02T00:07:00.000Z")
+        self.recomposed(carrying=("codex-1",), switches=switches)
+        self.assertEqual(self.recorded(), {"workers": ["codex-1"]})
+
+    def test_a_status_read_before_the_first_activation_under_this_build_derives_the_pin(self):
+        # Review r2 item 5: the detached status snapshot forbids SQL; the derivation reads only rows, so status (and
+        # every preflight reading it) works before anything is recorded, and says the pin is relaxed.
+        from baton_v12.job_manager import Unobserved, status
+        from tests.job_manager.fixtures import NOW
+        name = "codex-" + "a" * 64
+        self.legacy(name)
+        self.earlier_build(carrying=())
+        self.assertIsNone(self.recorded())
+        row = next(one for one in status(self.jobs, Unobserved(), observed_at=NOW)["jobs"] if one["job_id"] == "job-a")
+        self.assertEqual([one["providers"] for one in row["relaxed_pins"]], [["codex"]])
+
+    def test_a_successor_keeps_the_eligibility_its_predecessor_recorded(self):
+        # Review r1 item 7: a successor never widens what its predecessor's stage recorded (lineage: job-b <- job-a).
+        from baton_v12.job_manager import job_control
+        self.legacy("reference")
+        self.recomposed(carrying=("codex-1",))
+        self.assertEqual(self.recorded(), {"workers": ["codex-1"]})
+        self.instants.append(LATER)
+        self.legacy("reference", run="job-b")
+        self.enterContext(mock.patch.object(job_control, "run_lineage_in",
+                                            lambda connection, job_id: [job_id] + (["job-a"] if job_id == "job-b" else [])))
+        self.recomposed(carrying=("codex-1", "codex-2"))
+        self.assertEqual(self.recorded("job-b"), {"workers": ["codex-1"]})
+
+    def test_a_stage_its_creation_request_did_not_pin_is_held_to_requirements_only(self):
+        # Decision 2 (a), the near miss: the same frozen entries, but the request pinned another kind.
+        self.legacy("reference", pinned=("implementation",))
+        self.recomposed()
+        self.assertEqual(self.recorded(), {})
+        self.dispatch("implementation")
+        self.assertIn(self.dispatch("review")[0]["worker_id"], ("codex-1", "codex-2", "claude-r", "gemini-r"))
+
+    def test_an_unmappable_pin_is_relaxed_to_its_providers_and_job_status_says_so(self):
+        from baton_v12.job_manager import Unobserved, profile_choices, status
+        from tests.job_manager.fixtures import NOW
+        from tools import job_observation, job_status, work_show
+        codex, claude = "codex-" + "a" * 64, "claude-" + "b" * 64
+        bytes_before = self.legacy(codex, claude)
+        self.recomposed()
+        held = {"relaxed": ["claude", "codex"], "profiles": [claude, codex]}
+        self.assertEqual(self.recorded(), held)
+        # Review r1 item 4: relaxed to THOSE providers -- Gemini is not one of them.
+        self.assertEqual([one for one in ("codex-2", "claude-r", "gemini-r")
+                          if profile_choices.admits(held, one, one.split("-")[0])], ["codex-2", "claude-r"])
+        self.dispatch("implementation")
+        self.assertIn(self.dispatch("review")[0]["worker_id"], ("codex-1", "codex-2", "claude-r"))
+        document = status(self.jobs, Unobserved(), observed_at=NOW)
+        row = next(one for one in document["jobs"] if one["job_id"] == "job-a")
+        text = ("its pin to profile(s) " + claude + ", " + codex + ", which no record maps to a worker, relaxed to "
+                "provider(s) claude, codex workers")
+        said = {"phase": "review", "profiles": [claude, codex], "providers": ["claude", "codex"], "text": text}
+        self.assertEqual(row["relaxed_pins"], [said])
+        self.assertEqual(job_observation.pin_summary(row), "; review: " + text)
+        # Review r1 item 5: installed `job status` (`work show`) carries it, and so does the Run's printed reason.
+        self.assertEqual(work_show._relaxed_pins(document, ["job-a"]), [dict(said, run="job-a")])
+        self.assertIn("; review: " + text, job_status.run_words(document, ["job-a"])["job-a"][1])
+        self.assertEqual(self.frozen(), bytes_before)
+        # Recorded once: a later activation does not read the stage again.
+        with mock.patch("baton_v12.job_manager.profile_choices._legacy", side_effect=AssertionError("read again")):
+            self.recomposed()
+
+
+class APinnedWorkerAbsentFromAnotherSlot(Store):
+    """Review r1 item 8, rule B: a Run whose FUTURE review slot is pinned to a worker the pool lacks holds its
+    implementation with that slot and its pin named, never the independence text; and the one configured eligibility
+    (`scheduler.eligible_among`, review r1 C-c) admits only the workers a stage's pin names."""
+
+    def test_the_decision_names_the_slot_and_its_pin(self):
+        stages = [record("implementation", "produce"), record("review", "review", ["implementation"])]
+        self.submit(stages, review=pin("codex-gone"))
+        self.activate([CLAUDE, CODEX, pool_worker("claude-r", "review", "claude")])
+        decision = admission_impossible(self.jobs, planned(self.jobs, self.attempting(self.jobs, "job-a/implementation")))
+        self.assertEqual((decision["state"], decision["filter"]), ("DECISION", "cost-tier"))
+        self.assertIn("the review slot is held to its pin to worker(s) codex-gone and no worker in the pool meets it",
+                      decision["cause"])
+        self.assertIn("add back the review worker(s) its pin names (codex-gone)", decision["advice"])
+        self.assertNotIn("independen", decision["cause"])
+        self.assertNotIn(scheduler.SET_TIER_FIX, decision["fixes"])
+
+    def test_configured_eligibility_admits_only_the_pinned_workers(self):
+        made = [configured("r-a", "codex", "gpt-6.3-astra"), configured("r-b", "codex", "gpt-6.3-astra")]
+        records = OneVendorAnswerEverywhere.PAIR
+        found, why = scheduler.eligible_among(made, records, records[1], context={"pin": {"workers": ["r-a"]}})
+        self.assertEqual(([one["worker_id"] for one in found], sorted(why)), (["r-a"], ["r-b"]))
+        self.assertIn("its pin to worker(s) r-a", why["r-b"])
+        self.assertEqual(len(scheduler.eligible_among(made, records, records[1])[0]), 2)
+
+
 class AFrozenProfileThePoolCannotRun(Store):
-    """09L (Drift 00D): a Run whose frozen profiles hold it off every binding set. When a worker
-    carrying a frozen profile COULD run the stage (its provider lacks only the tier map entry), the decision keeps
+    """09L (Drift 00D): a Run whose frozen pins hold it off every binding set. When a worker
+    its pin names COULD run the stage (its provider lacks only the tier map entry), the decision keeps
     `pool set-tier` / `pool add-worker`; when NO pool change can admit it (`cost_tier.frozen_never`), it offers neither
     and carries, as argv exits, the draft candidate, this Run's cancellation and -- when a fresh binding runs it --
     `job replace-run`."""
@@ -770,19 +1129,18 @@ class AFrozenProfileThePoolCannotRun(Store):
         return raised
 
     def test_drift_00d_review_admission_keeps_set_tier_when_the_frozen_reviewers_provider_lacks_only_the_tier(self):
-        # The Run bound Claude to produce and Codex (the review's frozen profile) to review; then the activated map
-        # lost Codex. A Claude reviewer of another profile is in the pool: the Run may not take it.
-        self.submit(PAIR_1)
+        # The Run bound Claude to produce and Codex (the review's pin) to review; then the activated map lost Codex.
+        # A Claude reviewer outside the pin is in the pool: the Run may not take it.
+        self.submit(PAIR_1, review=pin("codex-1"))
         self.activate([CLAUDE, CODEX])
         self.dispatch("implementation")
-        self.activate([CLAUDE, CODEX, dict(pool_worker("claude-r", "review", "claude"), profile_digest=OTHER)],
-                      tier_map={"claude": MAP["claude"]})
+        self.activate([CLAUDE, CODEX, pool_worker("claude-r", "review", "claude")], tier_map={"claude": MAP["claude"]})
         stage = planned(self.jobs, self.attempting(self.jobs, "job-a/review"))
         decision = admission_impossible(self.jobs, stage)
         self.assertEqual((decision["state"], decision["filter"]), ("DECISION", "cost-tier"))
         self.assertIn("stage review (Review) runs at tier 1, and no tier map entry serves it for codex, the provider "
                       "of every review worker this Run may bind (codex-1)", decision["cause"])
-        # A worker carrying the frozen profile CAN run it once Codex maps the tier: the remedy stays.
+        # A worker its pin names CAN run it once Codex maps the tier: the remedy stays.
         self.assertEqual(decision["fixes"], [scheduler.SET_TIER_FIX, scheduler._add_worker_fix("review"),
                                              scheduler.CANCEL_FIX])
         # Owner ruling 2026-12-24: the stack's stop first, then the setter (the map changes only with it stopped).
@@ -793,12 +1151,11 @@ class AFrozenProfileThePoolCannotRun(Store):
         self.assertEqual((reviewed["worker_id"], said["selection"]["provider"]), ("codex-1", "codex"))
 
     def test_a_tier_2_run_whose_frozen_codex_reviewer_lacks_the_tier_keeps_the_pool_remedies_end_to_end(self):
-        """The possible case through every layer: the Run starts at tier 2, Codex (the review's frozen profile, as
-        Claude's) maps only tier 1, and a Claude reviewer of another profile is in the pool. Mapping Codex at tier 2
+        """The possible case through every layer: the Run starts at tier 2, Codex (pinned for both stages, as
+        Claude) maps only tier 1, and a Claude reviewer outside the pins is in the pool. Mapping Codex at tier 2
         admits it, so the raised refusal carries the set-tier / add-worker exits, unchanged at every point."""
-        self.submit(PAIR_1)
-        self.activate([CLAUDE, CODEX, dict(pool_worker("claude-r", "review", "claude"), profile_digest=OTHER)],
-                      start_tier=2, root="/i")
+        self.submit(PAIR_1, implementation=pin("claude-1", "codex-1"), review=pin("claude-1", "codex-1"))
+        self.activate([CLAUDE, CODEX, pool_worker("claude-r", "review", "claude")], start_tier=2, root="/i")
         stage = planned(self.jobs, self.attempting(self.jobs, "job-a/implementation"))
         decision = admission_impossible(self.jobs, stage)
         self.assertEqual(decision["fixes"], [scheduler.SET_TIER_FIX, scheduler._add_worker_fix("implementation"),
@@ -838,19 +1195,18 @@ class AFrozenProfileThePoolCannotRun(Store):
         self.assertNotIn("a review's worker must not be a producer's", decision["cause"])
 
     def test_no_pool_change_admits_it_so_no_set_tier_or_add_worker_is_offered(self):
-        # Required diversity; every worker carrying the review's frozen profile runs Claude, as the producer does.
-        # The pool's Codex reviewer carries another profile: neither a tier map entry nor another worker helps.
-        self.submit(PAIR_1)
-        self.activate([CLAUDE, pool_worker("claude-2", "review", "claude"),
-                       dict(pool_worker("codex-r", "review", "codex"), profile_digest=OTHER)])
+        # Required diversity; every worker the review's pin names runs Claude, as the producer does. The pool's
+        # Codex reviewer is outside the pins: neither a tier map entry nor another worker helps.
+        self.submit(PAIR_1, implementation=pin("claude-1", "claude-2"), review=pin("claude-1", "claude-2"))
+        self.activate([CLAUDE, pool_worker("claude-2", "review", "claude"), pool_worker("codex-r", "review", "codex")])
         stage = planned(self.jobs, self.attempting(self.jobs, "job-a/implementation"))
         with mock.patch.object(scheduler, "run_diversity", lambda store, job_id: "required"), self.installed():
             decision = admission_impossible(self.jobs, stage)
         self.assertEqual((decision["state"], decision["filter"], decision["fixes"]), ("DECISION", "cost-tier", []))
-        self.assertIn("frozen profiles", decision["cause"])
+        self.assertIn("frozen pins", decision["cause"])
         self.assertIn("must run on a provider other than every producer's (required provider diversity)", decision["cause"])
-        self.assertIn("job replace-run keeps these frozen profiles and would hold the same way", decision["advice"])
-        # Nothing produced yet, so no candidate to export; a successor keeps the same profiles, so no replace-run:
+        self.assertIn("job replace-run keeps these frozen pins and would hold the same way", decision["advice"])
+        # Nothing produced yet, so no candidate to export; a successor keeps the same pins, so no replace-run:
         # the cancellation pinned to this Run, a template naming its <text>.
         raised = self.through(stage, diverse="required")
         self.assertEqual([(one["label"], one["command"][1:], one["fill"]) for one in raised],
@@ -864,19 +1220,16 @@ class AFrozenProfileThePoolCannotRun(Store):
 
     def test_at_review_admission_all_three_exits_reach_the_owner_end_to_end(self):
         """Review r3 item 10 (owner round 4): the impossible case with ALL THREE exits, real. Two Claude workers bind
-        and production completes; Codex joins as an eligible PRODUCER (its profile is one only implementation froze);
-        the Run requires provider diversity. The review's only frozen-profile workers run Claude, as the bound producer
+        and production completes; Codex joins as an eligible PRODUCER (only implementation's pin names it);
+        the Run requires provider diversity. The review's only pinned workers run Claude, as the bound producer
         does: no pool change admits it, a candidate exists, and a successor -- Codex producing, Claude reviewing --
         binds afresh at tier 1. Draft, Run-pinned cancel and replace travel identically through the raised refusal,
         the manager report, the status document and the rendering."""
-        both = [{"profile_name": "reference", "profile_digest": PROFILE},
-                {"profile_name": "reference", "profile_digest": OTHER}]
-        self.submit(PAIR_1, implementation={"eligible_profiles": both})
+        self.submit(PAIR_1, implementation=pin("claude-1", "claude-2", "codex-i"), review=pin("claude-1", "claude-2"))
         claude_2 = pool_worker("claude-2", "review", "claude")
         self.activate([CLAUDE, claude_2], root="/i")
         self.dispatch("implementation")
-        self.activate([CLAUDE, claude_2, dict(pool_worker("codex-i", "implementation", "codex"), profile_digest=OTHER)],
-                      root="/i")
+        self.activate([CLAUDE, claude_2, pool_worker("codex-i", "implementation", "codex")], root="/i")
         from tests.job_manager.fixtures import FakeOperations
         acts = FakeOperations()
         acts.frozen("job-a/implementation", "completed")
@@ -903,9 +1256,9 @@ class AFrozenProfileThePoolCannotRun(Store):
         self.assertFalse(cost_tier.frozen_never(PAIR, workers, MAP, START, candidates={"review": {"codex-1"}}))
         self.assertFalse(cost_tier.frozen_never(PAIR_1, [CLAUDE, dict(claude_2, canonical_principal="principal:claude-1")],
                                                 MAP, START, candidates=only_claude))
-        # Required diversity with only Claude carrying either frozen profile: none does.
+        # Required diversity with only Claude named by either pin: none does.
         self.assertTrue(cost_tier.frozen_never(PAIR_1, workers, MAP, START, candidates=only_claude, diverse=True))
-        # A slot whose frozen profiles no pool worker with a provider carries is not judged (adding one may help).
+        # A slot whose pin names no pool worker with a provider is not judged (adding one may help).
         self.assertFalse(cost_tier.frozen_never(PAIR_1, workers, MAP, START, candidates={"review": set()}, diverse=True))
         # A bound producer of the reviewer's only provider: no pool change; a successor binds afresh.
         held = {"implementation": {"claude-1", "codex-i"}, "review": {"claude-2"}}
@@ -932,13 +1285,11 @@ class AFrozenProfileThePoolCannotRun(Store):
         self.assertEqual([one["command"] for one in cost_tier.never_exits(
             self.jobs, {"work_id": WORK_A, "job_id": "job-a"}, {"candidate": False, "replace": []})], [None])
 
-    def test_a_frozen_profile_no_present_worker_carries_is_not_judged_never(self):
-        """Review r1 EDGE: the review froze two profiles; the one Codex carried left with Codex. Re-adding it
-        admits the Run, so the remedy to add a worker stays."""
-        self.submit(PAIR_1, review={"eligible_profiles": [{"profile_name": "reference", "profile_digest": PROFILE},
-                                                          {"profile_name": "reference", "profile_digest": OTHER}]})
-        self.activate([CLAUDE, pool_worker("claude-2", "review", "claude"),
-                       dict(pool_worker("codex-r", "review", "codex"), profile_digest=OTHER)])
+    def test_a_pinned_worker_that_left_the_pool_is_not_judged_never(self):
+        """Review r1 EDGE, rule B: the review's pin names Codex too, and Codex left. Adding it back admits the Run,
+        so the remedy to add a worker stays."""
+        self.submit(PAIR_1, implementation=pin("claude-1", "claude-2"), review=pin("claude-1", "claude-2", "codex-r"))
+        self.activate([CLAUDE, pool_worker("claude-2", "review", "claude"), pool_worker("codex-r", "review", "codex")])
         self.activate([CLAUDE, pool_worker("claude-2", "review", "claude")])
         with mock.patch.object(scheduler, "run_diversity", lambda store, job_id: "required"):
             decision = admission_impossible(self.jobs, planned(self.jobs, self.attempting(self.jobs, "job-a/implementation")))

@@ -181,8 +181,7 @@ class MaintenanceCase(unittest.TestCase):
             self.storage, "attempt-1", which, operation)
 
     def domain(self):
-        held = os.lstat(self.workspace)
-        return tokens.domain_of("workspace", f"{held.st_dev}:{held.st_ino}")
+        return tokens.domain_of("workspace", "attempt-1")
 
     def recorded(self, kinds=("acquired", "launch", "bound", "activating",
                               "activation-settled", "returned")):
@@ -209,8 +208,7 @@ class MaintenanceCase(unittest.TestCase):
         return name
 
     def domain_of(self, assignment_id):
-        held = os.lstat(os.path.join(self.storage, assignment_id, "workspace"))
-        return tokens.domain_of("workspace", f"{held.st_dev}:{held.st_ino}")
+        return tokens.domain_of("workspace", assignment_id)
 
     def reopened(self):
         """A FRESH store handle on the same journal, holding no answer object."""
@@ -408,10 +406,8 @@ class TheTokenIsTheTasksOwnAndNotASecondJournal(MaintenanceCase):
     """The G1 conflict identity, retained across maintenance and task."""
 
     def test_the_domain_is_the_one_a_task_start_resolves(self):
-        held = os.lstat(self.workspace)
         attempt = {"runtime_attempt_id": "attempt-1",
-                   "workspace_device": held.st_dev,
-                   "workspace_inode": held.st_ino}
+                   "workspace_device": None, "workspace_inode": None}
         self.prepared()
         # The identity the task's own governance answers, computed from the
         # attempt row rather than from this module.
@@ -461,15 +457,32 @@ class TheTokenIsTheTasksOwnAndNotASecondJournal(MaintenanceCase):
 
     def test_the_pre_allocation_identity_names_the_object_inside_the_domain(self):
         held = os.lstat(self.workspace)
-        governed, pre = maintenance._resource_identity(self.workspace,
-                                                      "result-attempt-1")
-        self.assertEqual(governed, f"{held.st_dev}:{held.st_ino}")
-        self.assertEqual(pre, f"{held.st_dev}:{held.st_ino}/result-attempt-1")
+        governed, pre, measured = maintenance._resource_identity(
+            self.store, "attempt-1", self.workspace, "result-attempt-1")
+        self.assertEqual(governed, "attempt-1")
+        self.assertEqual(pre, "attempt-1/result-attempt-1")
+        self.assertEqual(measured, (held.st_dev, held.st_ino))
         # STABLE BEFORE THE OBJECT EXISTS, which is the property it is for.
         self.assertFalse(os.path.exists(self.result))
-        self.assertEqual(maintenance._resource_identity(self.workspace,
+        self.assertEqual(maintenance._resource_identity(self.store, "attempt-1", self.workspace,
                                                        "result-attempt-1")[1],
                          pre)
+
+    def test_0EI_a_legacy_rows_maintenance_contends_in_its_task_domain(self):
+        """The one legacy reader: a row an earlier build pinned names its task domain by that
+        recorded name, and maintenance names the same domain through the same reader."""
+        from baton_v12.worker_manager import attempts as manager_attempts
+
+        manager_attempts.record_attempt(
+            self.store, attempt_id="attempt-1", adapter_name="oci",
+            adapter_digest="sha256:" + "d" * 64, profile_digest="sha256:" + "e" * 64)
+        manager_attempts.pin_boundary_identity(
+            self.store, attempt_id="attempt-1", source=(7, 1), workspace=(7, 9))
+        row = manager_attempts._require_attempt(self.store, "attempt-1")
+        governed = maintenance._resource_identity(self.store, "attempt-1", self.workspace,
+                                                  "result-attempt-1")[0]
+        self.assertEqual(governed, tokens.workspace_identity(row))
+        self.assertEqual(governed, "7:9")
 
 
 class TheLaunchIsTwoActsAndTheJournalDecidesBetweenThem(MaintenanceCase):
@@ -875,10 +888,9 @@ class ARepeatedPreparationDecidesAtTheJournalBeforeTheEngine(MaintenanceCase):
         launched = tokens.journal_launch(self.store, token, token["operation"])
         self.assertEqual([one["cut"] for one in self.unresolved()],
                          ["launched-unbound"])
-        held = os.lstat(self.workspace)
         self.instant = "2026-09-27T00:20:00.000Z"          # past MAINTENANCE_SECONDS
         revoked = tokens.revoke(
-            self.store, f"{held.st_dev}:{held.st_ino}", "workspace",
+            self.store, "attempt-1", "workspace",
             execution=maintenance._execution_identity("attempt-1", "workspace"),
             operation=maintenance._operation_identity(
                 maintenance.ESTABLISH_RESULT_ROOT, "attempt-1", "workspace"))
@@ -1294,11 +1306,9 @@ class TheHostsOwnSettlementIsDurable(MaintenanceCase):
                          "maintenance-execution:attempt-1:workspace")
         self.assertEqual(settled["attempt"], "attempt-1")
         self.assertTrue(settled["established"])
-        # THE PRE-ALLOCATION IDENTITY'S PROMISE, KEPT AS A FACT: the prepared
-        # object's own identity, recorded beside the resource it sits inside.
-        held = os.lstat(self.result)
-        self.assertEqual(settled["object_identity"],
-                         f"{held.st_dev}:{held.st_ino}")
+        # Rule B (DB-9): no host fact is recorded; the pre-allocation identity names
+        # the object inside the domain by the attempt's logical name.
+        self.assertNotIn("object_identity", settled)
         self.assertEqual(settled["pre_allocation"].rsplit("/", 1)[0],
                          settled["domain"].split(":", 1)[1])
 
@@ -2345,16 +2355,13 @@ class TheEXECUTIONAllowanceIsTheAttemptsOwnCurrentRun(MaintenanceCase):
     ATTEMPT = "attempt-1"
 
     def pinned(self):
+        """The attempt's durable row; rule B names its domain by the attempt id."""
         from baton_v12.worker_manager import attempts as manager_attempts
 
         manager_attempts.record_attempt(
             self.store, attempt_id=self.ATTEMPT, adapter_name="oci",
             adapter_digest="sha256:" + "d" * 64,
             profile_digest="sha256:" + "e" * 64)
-        held = os.lstat(self.workspace)
-        manager_attempts.pin_boundary_identity(
-            self.store, attempt_id=self.ATTEMPT, source=(held.st_dev, 1),
-            workspace=(held.st_dev, held.st_ino))
         from baton_v12.worker_manager import attempts as _a
         return _a._require_attempt(self.store, self.ATTEMPT)
 
@@ -2465,33 +2472,11 @@ class TheEXECUTIONAllowanceIsTheAttemptsOwnCurrentRun(MaintenanceCase):
                 self.storage, self.ATTEMPT, control=self.store)
         self.assertIn("has not been returned", str(refused.exception))
 
-    def test_an_UNKNOWN_governed_state_earns_NO_allowance_and_NO_refusal(self):
-        """An attempt with no pinned workspace object has no generation to arbitrate.
-
-        The predicate answers `None` -- no refusal -- and that is not a weakening: a
-        generation cannot be acquired over a workspace object nobody recorded, which
-        `tokens.workspace_identity` refuses outright, so there is nothing outstanding for
-        this to pass over. The case drives both halves so the pairing is not assumed.
-        """
-        from baton_v12.worker_manager import attempts as manager_attempts
-
-        manager_attempts.record_attempt(
-            self.store, attempt_id=self.ATTEMPT, adapter_name="oci",
-            adapter_digest="sha256:" + "d" * 64,
-            profile_digest="sha256:" + "e" * 64)
-        from baton_v12.worker_manager import attempts as _a
-
-        self.assertIsNone(self.refusal())
-        self.assertIsNone(self.refusal(mine=self.ATTEMPT))
-        # THE OTHER HALF, through the path a real start takes: the resource this attempt
-        # would contend for cannot even be NAMED without the pinned object, so there is
-        # nothing outstanding for the predicate to have passed over. (The fixture's own
-        # `domain()` composes from an `lstat` and would bypass that, which is why this asks
-        # the product's reader instead.)
-        with self.assertRaises(ContractRefusal) as refused:
-            tokens.workspace_identity(_a._require_attempt(self.store,
-                                                          self.ATTEMPT))
-        self.assertIn("no pinned workspace object", str(refused.exception))
+    def test_0EI_a_row_with_no_pin_is_named_by_its_attempt_id(self):
+        """Rule B: the domain is the logical owner, so a row needs no measured object."""
+        attempt = self.pinned()
+        self.assertEqual(tokens.workspace_identity(attempt), self.ATTEMPT)
+        self.assertIsNone(self.refusal(), "nothing is outstanding to refuse by")
 
     def test_an_attempt_with_NO_ROW_at_all_is_not_arbitrated_here(self):
         """The reader refuses to invent a domain for an attempt it has no record of."""
@@ -2514,6 +2499,9 @@ class THEREVALIDATIONComparesTheLayoutItsRecordIsAbout(MaintenanceCase):
     relaxed: the attempt layout still compares both roots, the line layout still compares
     the inputs it can locate, replacement and substitution still refuse, and a record
     whose layout is unstated is refused rather than compared.
+
+    SUPERSEDED IN PART (Job 0EI slice 3, DB-9 rule B): the record holds no device or inode
+    and none is compared across time; the room is proved on the spot by its position.
     """
 
     ATTEMPT = "attempt-1"
@@ -2523,8 +2511,8 @@ class THEREVALIDATIONComparesTheLayoutItsRecordIsAbout(MaintenanceCase):
         return workspaces.record_preparation(self.store, attempt or self.ATTEMPT,
                                              roots, published=[])
 
-    def attempt_row(self, workspace=None):
-        """A durable attempt row whose PINNED workspace object is the real one.
+    def attempt_row(self):
+        """A durable attempt row; rule B names its token domain by the attempt id.
 
         `_task_token_refusal` computes the domain from the row, not from an `lstat`, so
         the row is what decides whether the live-token branch is reached at all.
@@ -2535,10 +2523,6 @@ class THEREVALIDATIONComparesTheLayoutItsRecordIsAbout(MaintenanceCase):
             self.store, attempt_id=self.ATTEMPT, adapter_name="oci",
             adapter_digest="sha256:" + "d" * 64,
             profile_digest="sha256:" + "e" * 64)
-        held = os.lstat(workspace or self.workspace)
-        manager_attempts.pin_boundary_identity(
-            self.store, attempt_id=self.ATTEMPT, source=(held.st_dev, 1),
-            workspace=(held.st_dev, held.st_ino))
 
     def live_task(self):
         """The attempt's OWN task generation, outstanding -- what selects revalidation."""
@@ -2608,35 +2592,6 @@ class THEREVALIDATIONComparesTheLayoutItsRecordIsAbout(MaintenanceCase):
         self.assertEqual(self.revalidating()["workspace"], self.workspace)
 
     # -- and nothing was relaxed -----------------------------------------
-
-    def test_a_REPLACED_workspace_under_the_attempt_layout_still_refuses(self):
-        """The accepted replacement guard, on the operands it is actually about."""
-        self.prepared(self.attempt_roots())
-        self.attempt_row()
-        self.live_task()
-        # THE SAME PATH, A DIFFERENT OBJECT: moved aside and rebuilt, so the shape is
-        # right and only the inode differs.
-        os.rename(self.workspace, os.path.join(self.home, "displaced"))
-        os.mkdir(self.workspace)
-        os.makedirs(self.result)
-        with self.assertRaises(ContractRefusal) as refused:
-            self.revalidating()
-        self.assertIn("a replaced object is not the one this preparation completed over",
-                      str(refused.exception))
-
-    def test_a_REPLACED_inputs_root_under_the_LINE_layout_still_refuses(self):
-        """The line branch compares the INPUTS -- it does not stop comparing."""
-        self.line_roots()
-        self.prepared(self.line_roots()[1])
-        self.attempt_row()
-        self.live_task()
-        inputs = os.path.join(self.home, "inputs")
-        os.chmod(inputs, 0o755)
-        os.rename(inputs, os.path.join(self.home, "displaced-inputs"))
-        os.mkdir(inputs)
-        with self.assertRaises(ContractRefusal) as refused:
-            self.revalidating()
-        self.assertIn("prepared inputs root was", str(refused.exception))
 
     def test_a_SUBSTITUTED_workspace_is_refused_before_any_comparison(self):
         """A symlink at the workspace's path: the `_no_link` rule, unchanged."""
@@ -2736,25 +2691,9 @@ class THEREVALIDATIONComparesTheLayoutItsRecordIsAbout(MaintenanceCase):
             workspaces.line_assignment_workspace(
                 self.storage, self.ATTEMPT, place,
                 (pinned.st_dev, pinned.st_ino), control=self.store)
-        self.assertIn("no longer has its persisted object identity",
+        # 0FC (0EI slice 5): the pin is the launch's own on-the-spot measurement, never a persisted identity.
+        self.assertIn("is no longer the object measured when this launch was composed",
                       str(refused.exception))
-
-    def test_an_UNSTATED_layout_is_REFUSED_rather_than_compared(self):
-        """A record that does not say which layout it is about names unknown operands.
-
-        Every record this manager writes now states it. What must not happen is the
-        comparison proceeding on a guess, which is exactly the defect: the operands were
-        assumed to be the same object and were not.
-        """
-        recorded = dict(self.prepared(self.attempt_roots()))
-        recorded.pop("workspace_layout", None)
-        self.attempt_row()
-        self.live_task()
-        with mock.patch.object(workspaces, "preparation_completed",
-                               return_value=recorded):
-            with self.assertRaises(ContractRefusal) as refused:
-                self.revalidating()
-        self.assertIn("not known to be the same object", str(refused.exception))
 
 
 class TheORDINARYEndingCompletesWithNoHelperOrItHolds(unittest.TestCase):

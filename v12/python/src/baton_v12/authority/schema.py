@@ -23,7 +23,7 @@ creates records WHOSE it is before it records how old it is, and the open path
 checks the kind first.
 """
 
-__all__ = ["STORE_KIND", "SCHEMA_VERSION", "IN_PLACE_FROM", "SCHEMA", "SCHEMA_10", "SCHEMA_11", "META_STORE_KIND",
+__all__ = ["STORE_KIND", "SCHEMA_VERSION", "SCHEMA", "SCHEMA_10", "META_STORE_KIND",
            "META_SCHEMA_VERSION", "META_AUTHORITY_UUID"]
 
 # The marker that makes this store recognizably ours.  It names the host, the
@@ -121,10 +121,8 @@ STORE_KIND = "baton.v12.python.authority"
 # 6 becomes unreadable by this build, is refused read-only, and is not
 # migrated; an instance is reinstalled rather than reopened.
 SCHEMA_VERSION = 12
-# Older versions this build upgrades IN PLACE (additive tables only) through
-# `Store.upgrade_in_place`, and reads read-only until then. Every other
-# version is refused as before.
-IN_PLACE_FROM = (10, 11)
+# Job 0DY S5 (DEP-3a, Q7): no earlier version is read or upgraded in place; an
+# instance moves between schemas by export, convert and import.
 
 META_STORE_KIND = "store_kind"
 META_SCHEMA_VERSION = "schema_version"
@@ -871,8 +869,8 @@ SCHEMA_10 = SCHEMA
 # never updated or deleted. The bump is what refuses a rollback: a runtime
 # older than 015 would read only the capture and nominate revision-1 text, so
 # it must not open this store. 10 -> 11 adds this one table and nothing else,
-# so `instance upgrade-runtime` (and `just deploy`, which runs it) migrates it
-# in place under the write lock: `IN_PLACE_FROM`, `Store.upgrade_in_place`.
+# so it was migrated in place by `instance upgrade-runtime` until Job 0DY S5
+# (Q7) retired every in-place step.
 SCHEMA += """
 CREATE TABLE IF NOT EXISTS work_objective_revision (
     work_id TEXT NOT NULL REFERENCES work_capture(work_id),
@@ -883,17 +881,13 @@ CREATE TABLE IF NOT EXISTS work_objective_revision (
 );
 """
 
-# Schema 11 exactly, for tests that stand up an older store in place.
-SCHEMA_11 = SCHEMA
-
 # SCHEMA 12 (Job 05N, owner rulings 2026-12-16): a Job's progress status,
 # append-only so every status is kept; the latest row is the current one.
 # `attested_by` is the authenticated owner who vouched for a status recorded
 # as another participant (`job progress --as`), NULL when the owner is the
 # author. 11 -> 12 adds this table and its index and nothing else; like
-# 10 -> 11 it happens only through `instance upgrade-runtime` (`IN_PLACE_FROM`,
-# `Store.upgrade_in_place`), never as a side effect of an open, and the bump
-# refuses a rollback to a runtime that does not know the table.
+# 10 -> 11 it was an in-place step until Job 0DY S5 (Q7), and the bump refuses
+# a rollback to a runtime that does not know the table.
 SCHEMA += """
 CREATE TABLE IF NOT EXISTS work_progress (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,

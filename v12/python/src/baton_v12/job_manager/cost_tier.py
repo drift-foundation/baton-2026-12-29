@@ -123,9 +123,27 @@ def facts(store):
     from . import scheduler
     held = scheduler.active_pool_document(store).get("catalog") if store is not None else None
     if type(held) is dict:
-        return held
+        return placed(store, held)
     return {"version": _catalog().LEGACY_VERSION, "start_tier": DEFAULT_TIER, "tiers": list(_catalog().LEGACY_TIERS),
             "instance": None, "overlay": None}
+
+
+def placed(store, frozen):
+    """FROZEN (a pool generation's catalog facts) with its instance places joined with the instance STORE belongs
+    to (rule B, DB-9, Job 0EI slice 6: `model_catalog.frozen` freezes them relative to it); a generation an earlier
+    build froze names them absolutely and is read as recorded."""
+    from .. import instance_paths
+    root = instance_paths.instance_of(store)
+    frozen = _catalog().logical(frozen)
+    return frozen if root is None else at_instance(frozen, root)
+
+
+def at_instance(frozen, root):
+    """FROZEN (catalog facts naming the instance's selector and overlay relative to it) with both joined with the
+    instance directory ROOT (`instance_paths.joined`): THE one placement of a frozen catalog's places."""
+    from .. import instance_paths
+    return dict(frozen, **{key: instance_paths.joined(root, frozen[key]) for key in ("instance", "overlay")
+                           if type(frozen.get(key)) is str})
 
 
 def recording_scale(store):
@@ -183,8 +201,7 @@ def _work_records(store, kind, work_id):
 
 
 def journal_once(store, identity, kind, operands, result):
-    """Journal one committed record in its own act, or replay it (shared: `tools.job_export` records a loaded
-    Job's template through it)."""
+    """Journal one committed record in its own act, or replay it."""
     signature = job_signature(kind, operands)
     found, recorded = store.replay(identity, signature, kind=kind)
     if found:
@@ -222,7 +239,7 @@ def owner_scale(store, destination, *, rerun="rerun this command", configured=No
     from . import scheduler
     model_catalog = _catalog()
     try:
-        want = model_catalog.frozen(model_catalog.for_instance(destination), destination)
+        want = at_instance(model_catalog.frozen(model_catalog.for_instance(destination), destination), destination)
     except model_catalog.CatalogRefusal as refusal:
         _refuse(str(refusal))
     active = scheduler.active_generation(store) if store is not None else None
@@ -231,7 +248,7 @@ def owner_scale(store, destination, *, rerun="rerun this command", configured=No
         # Nothing was ever activated: no Run can be dispatched before the
         # first start, which activates the configured pool (or refuses it);
         # 084T: its tiers are the configured pool's tier map's.
-        return pending["catalog"] if pending is not None else want
+        return placed(store, pending["catalog"]) if pending is not None else want
     held = scheduler.active_pool_document(store).get("catalog")
     same = type(held) is dict and all(held.get(key) == want[key] for key in _SCALE)
     # Owner ruling R2 (2026-12-16, review r5): THE SCALE'S IDENTITY IS THE
@@ -247,16 +264,17 @@ def owner_scale(store, destination, *, rerun="rerun this command", configured=No
         # No configured pool to ask (the instance configures no worker, or
         # the caller holds no instance): only the frozen facts can be compared.
         if same:
-            return held
+            return placed(store, held)
         stale = "the configured pool has not been re-derived for it"
     elif not pending["refreshed"]:
         stale = (f"the configured pool has not been re-derived for it (it names pool generation {pending['configured']} "
                  f"and this runtime, model catalog and tier map mint generation {pending['generation']}: a tier map "
                  f"entry, a worker or the runtime changed since)")
     elif pending["generation"] == active["generation"] and same:
-        return held
+        return placed(store, held)
     elif pending["generation"] > active["generation"] and all(pending["catalog"].get(key) == want[key] for key in _SCALE):
-        return dict(pending["catalog"], awaits_generation=pending["generation"], active_generation=active["generation"])
+        return dict(placed(store, pending["catalog"]), awaits_generation=pending["generation"],
+                    active_generation=active["generation"])
     else:
         stale = "the configured pool does not carry it"
     was = (f"model catalog v{held.get('version')} (start tier {held.get('start_tier')})" if type(held) is dict else
@@ -621,7 +639,7 @@ def binding_sets(stages, workers, held_map, default, *, candidates=None, fixed=N
 
 def _allowed(workers, key, candidates=None, fixed=None):
     """THE WORKERS a binding set may hold in slot KEY: those serving it (`_serves`), among CANDIDATES' ids for it when
-    given (the Run's frozen profiles, `narrow`) and the one FIXED names when pinned."""
+    given (the Run's frozen pins, `narrow`) and the one FIXED names when pinned."""
     _, provider = _slot_parts(key)
     return [w for w in workers if _serves(w, provider)
             and (candidates is None or key not in candidates or w["worker_id"] in candidates[key])
@@ -666,7 +684,8 @@ def infeasible(stages, workers, held_map, default, *, candidates=None, fixed=Non
     if binding_sets(stages, workers, held_map, default, candidates=candidates, fixed=fixed, diverse=diverse):
         return None
     records = _template_stages(stages)
-    lacking = lacking_stages(records, workers, held_map, default)
+    # Rule B (review r2 item 8): judged among the workers the Run may hold in each slot (its pins, its bindings).
+    lacking = lacking_stages(records, workers, held_map, default, candidates, fixed)
     if lacking:
         return "; ".join(lacking)
     final = stage_roles.delivery_review(records)
@@ -685,10 +704,10 @@ _SIMULATED_ENTRY = {"model": "-", "level": "-", "reported_identity": "-"}
 def frozen_never(stages, workers, held_map, default, *, candidates=None, fixed=None, produced=(), diverse=False):
     """09L (Drift 00D): whether NO POOL CHANGE can ever admit this Run as frozen -- no tier map entry and no added
     worker. Same arguments as `binding_sets`. A worker the Run may take in a slot restricted by CANDIDATES carries one
-    of its frozen profiles, so it runs the provider of one of the pool workers carrying them; SIMULATED: every tier
+    of its frozen pins, so it runs the provider of one of the pool workers they name; SIMULATED: every tier
     each stage needs mapped for every provider, and a fresh worker (its own participant and principal) of each such
     provider in every slot not FIXED -- a slot with no candidates restriction of every provider. When even that has
-    no binding set, `pool set-tier` and `pool add-worker` cannot help; a slot whose frozen profiles no pool worker
+    no binding set, `pool set-tier` and `pool add-worker` cannot help; a slot whose frozen pins no pool worker
     with a provider carries is not judged here (adding a worker carrying them may). Pure."""
     from .scheduler import run_slots
     records = _template_stages(stages)
@@ -699,7 +718,7 @@ def frozen_never(stages, workers, held_map, default, *, candidates=None, fixed=N
         if (fixed or {}).get(key) is not None:
             continue
         restricted = key in held
-        # The providers of the workers carrying its frozen profiles, whichever provider the slot names: a frozen
+        # The providers of the workers its frozen pins name, whichever provider the slot names: a frozen
         # profile of another provider than a named one can never serve it.
         providers = sorted({w["provider"] for w in workers if w["worker_id"] in held[key] and w.get("provider")}
                            if restricted else every)
@@ -720,17 +739,37 @@ def frozen_never(stages, workers, held_map, default, *, candidates=None, fixed=N
                             candidates=held, fixed=fixed, produced=produced, diverse=diverse)
 
 
-def _profiles_carried(store, job_id, workers):
-    """09L (review r1 EDGE): whether every profile the Run's template stages froze is carried by a worker of the
-    active pool (`profile_choices.matches`). A frozen profile no present worker carries may run a provider none of
-    them runs, so `frozen_never` cannot judge it: a worker carrying it may yet be added."""
+def _pins_present(store, job_id, workers):
+    """09L (review r1 EDGE), rule B: whether every worker a pin of the Run's template stages names
+    (`profile_choices.eligibility`) is in WORKERS (the active pool). A pinned worker that left may be added back, so
+    `frozen_never` cannot judge the Run."""
     from . import profile_choices
     from .submission import stages_of
     keys = {one["key"] for one in _template_stages(stage_roles.job_stages(store, job_id))}
-    return all(any(profile_choices.matches({"eligible_profiles": [held]}, w["profile_name"], w["profile_digest"])
-                   for w in workers)
-               for row in stages_of(store, job_id) if row["kind"] in keys
-               for held in row.get("eligible_profiles", [row]))
+    present = {w["worker_id"] for w in workers}
+    return all(set(profile_choices.eligibility(store, row).get("workers", ())) <= present
+               for row in stages_of(store, job_id) if row["kind"] in keys)
+
+
+def pinned_slots(store, job_id, workers):
+    """Rule B: `(candidates, pins)` of Run JOB_ID's pinned slots over WORKERS (`{worker_id, provider}`) -- each slot
+    (`slot`) any of whose template stages is pinned (`profile_choices.eligibility`), held to the workers every one of
+    its pins admits (`profile_choices.admits`), and those pins. A slot with no pin restricts nothing. THE ONE reading
+    of a Run's pins by slot, for the scheduler's diagnosis (`narrow`) and a successor's up-front check
+    (`creation_ports.inherited_candidates`)."""
+    from . import profile_choices
+    from .submission import stages_of
+    records = {one["key"]: one for one in _template_stages(stage_roles.job_stages(store, job_id))}
+    candidates, pins = {}, {}
+    for row in stages_of(store, job_id):
+        held = profile_choices.eligibility(store, row) if row["kind"] in records else {}
+        if not held:
+            continue
+        key = slot(records[row["kind"]])
+        ids = {w["worker_id"] for w in workers if profile_choices.admits(held, w["worker_id"], w.get("provider"))}
+        candidates[key] = ids & candidates.get(key, ids)
+        pins.setdefault(key, []).append(held)
+    return candidates, pins
 
 
 def never_exits(store, stage, held):
@@ -760,7 +799,7 @@ def never_exits(store, stage, held):
 
 
 def replace_tiers(stages, workers, held_map, *, candidates=None, diverse=False):
-    """09L: the tiers a SUCCESSOR Run (`job replace-run`, its frozen profiles inherited, no binding and nothing
+    """09L: the tiers a SUCCESSOR Run (`job replace-run`, its frozen pins inherited, no binding and nothing
     produced yet) runs whole on this pool and tier map; [] when none."""
     from . import model_catalog
     return [tier for tier in model_catalog.map_tiers(held_map)
@@ -771,7 +810,7 @@ def replace_tiers(stages, workers, held_map, *, candidates=None, diverse=False):
 def lacking_stages(records, workers, held_map, default, candidates=None, fixed=None):
     """Each template stage of RECORDS whose slot no worker can run: a named provider no worker runs, or a tier no
     tier map entry serves for the providers of its workers -- 09L (Drift 00D): with CANDIDATES and FIXED (`narrow`:
-    the Run's frozen profiles and bindings), only the workers the Run may hold there. A list of reasons."""
+    the Run's frozen pins and bindings), only the workers the Run may hold there. A list of reasons."""
     from . import model_catalog
     lacking = []
     for one in _template_stages(records):
@@ -781,7 +820,11 @@ def lacking_stages(records, workers, held_map, default, candidates=None, fixed=N
         providers = sorted({w.get("provider") for w in held if w.get("provider")})
         whose = f"{lane} worker this Run may bind ({', '.join(sorted(w['worker_id'] for w in held))})" if (
             candidates or fixed) and held else f"{lane} worker"
-        if provider is not None and provider not in providers:
+        if candidates and slot(one) in candidates and not candidates[slot(one)]:
+            # 0GK (Drift 01Q): a slot the Run may hold no pool worker in is that slot, never the generic text.
+            lacking.append(f"stage {one['key']} ({one['name']}) runs in the {slot(one)} slot, and no pool worker is "
+                           f"eligible for it in this Run")
+        elif provider is not None and provider not in providers:
             lacking.append(f"stage {one['key']} ({one['name']}) names provider {provider}, and the pool has no "
                            f"{lane} worker of it" + (" this Run may bind" if candidates or fixed else ""))
         elif held_map is not None and not any(model_catalog.serving_tier(held_map, one_provider, tier) is not None
@@ -857,20 +900,17 @@ def _slot_candidates(store, job_id, key, *, first=True, besides=None):
     (`scheduler._eligible_workers(slot_only=True)`: lane, profile, image upgrade, independence) -- the slot being
     reserved included (review r2 8: one worker serves all of a slot's stages) -- and, for a slot not yet bound
     (FIRST), unlocked and open to a first assignment: what each stage's own reservation would demand of the worker the
-    binding keeps (review r1 8). None when the Run has no stage row of the slot. Job 09C: each row is read AS ITS
-    RESERVATION READS IT, through the active pool's image upgrade (`scheduler.effective_stage`): an upgrade
-    `worker image-upgrade` records names the stage's original profile, so the raw row would hold every upgraded
-    worker off its own slot. 0CM: BESIDES, the stage whose own filter pass already chose the candidates handed to
-    `narrow`, is not filtered again."""
-    from .scheduler import _eligible_workers, active_pool_document, effective_stage, lane_keys
+    binding keeps (review r1 8). None when the Run has no stage row of the slot. Rule B: a row is held to its pin by
+    worker id, so a recomposed worker keeps its slot. 0CM: BESIDES, the stage whose own filter pass already chose the
+    candidates handed to `narrow`, is not filtered again."""
+    from .scheduler import _eligible_workers, lane_keys
     from .submission import stages_of
     from . import worker_lock
     keys = set(lane_keys(store, job_id, key))
     held = None
-    pool = active_pool_document(store)
     for row in stages_of(store, job_id):
         if row["kind"] in keys and row["stage_id"] != besides:
-            ids = {w["worker_id"] for w in _eligible_workers(store, effective_stage(dict(row), pool), slot_only=True)}
+            ids = {w["worker_id"] for w in _eligible_workers(store, dict(row), slot_only=True)}
             held = ids if held is None else held & ids
     if held is None or not first:
         return held
@@ -978,6 +1018,12 @@ def narrow(store, stage, eligible, *, fresh=False, order=None, settled=None):
                             order=order, diverse=diverse, load=load)
     sets = sets_under(candidates)
     tier, reason = stage_tier(record, default)
+    pinned, pins = pinned_slots(store, stage["job_id"], workers) if not sets else ({}, {})
+    if (unmet := next((key for key in keys if key in pinned and not pinned[key]), None)) is not None:
+        # Rule B: A SLOT WHOSE PINS NO POOL WORKER MEETS is that slot and its pins (`profile_choices.unmet`), never
+        # the independence a binding set over the remaining workers would fail.
+        return [], {"map": held_map is not None, "unmet": {"slot": unmet, "pins": pins[unmet]}, "tier": tier,
+                    "reason": reason, "slot": mine, "catalog": catalog, "default": default, "rebind": False}
     if not sets:
         # 084L4 (review r1 EDGE): a Run that only LOCKED or CLOSED workers of its other slots could complete is the
         # locked-worker decision (`scheduler._locked_decision`: their unlock commands), not a binding failure.
@@ -996,7 +1042,7 @@ def narrow(store, stage, eligible, *, fresh=False, order=None, settled=None):
         if groups:
             return [], {"map": held_map is not None, "locked": groups, "tier": tier, "reason": reason, "slot": mine,
                         "catalog": catalog, "default": default, "rebind": False}
-        # 09L (Drift 00D): a pool that could run the Run but for its frozen profiles names the stage those profiles'
+        # 09L (Drift 00D): a pool that could run the Run but for its frozen pins names the stage those pins'
         # workers cannot run; and when NO POOL CHANGE can admit it (`frozen_never`), the decision says so and names
         # only what can: the draft candidate, cancellation, a successor Run (`scheduler._emptied`).
         # Review r1: the Run's own (frozen, bound) workers first, so the pool-wide diagnosis never masks them.
@@ -1008,7 +1054,7 @@ def narrow(store, stage, eligible, *, fresh=False, order=None, settled=None):
             f"workers for its other slots" + (f", its delivery review off the vendors that already produced "
                                               f"({', '.join(sorted(one or 'an unknown vendor' for one in produced))})" if produced and diverse else ""))
         # Review r2 EDGE: judged over LOOSE, which keeps the Run's locked and closed workers -- reopened, they count.
-        never = (held_map is not None and _profiles_carried(store, stage["job_id"], workers)
+        never = (held_map is not None and _pins_present(store, stage["job_id"], workers)
                  and frozen_never(stages, workers, held_map, default, candidates=loose, fixed=fixed,
                                   produced=produced, diverse=diverse))
         # Owner ruling 2026-12-24 (review r2): the ONE smallest mapping that admits the Run with its own workers and
@@ -1044,12 +1090,14 @@ def narrow(store, stage, eligible, *, fresh=False, order=None, settled=None):
 def eligibility_context(store, stage):
     """084L (owner round 4): what `scheduler.eligible` reads of a Run from its Job store beside its records and pins:
     the tier map its generation froze, its default tier, the providers already produced, its provider diversity
-    (`scheduler.run_diversity`), and the participant a pending answer review of STAGE is addressed to (02J)."""
+    (`scheduler.run_diversity`), the participant a pending answer review of STAGE is addressed to (02J), and STAGE's
+    pin (rule B, `profile_choices.eligibility`)."""
+    from . import profile_choices
     from .native_handoffs import pending_answer_destination
     from .scheduler import run_diversity
     return {"tier_map": tier_map(store), "default": start_of(store, stage.get("work_id"), stage["job_id"]),
             "produced": _produced(store, stage["job_id"]), "diversity": run_diversity(store, stage["job_id"]),
-            "addressed": pending_answer_destination(store, stage)}
+            "addressed": pending_answer_destination(store, stage), "pin": profile_choices.eligibility(store, stage)}
 
 
 def fresh_choice(store, stage, eligible):
@@ -1163,6 +1211,8 @@ def empty_exits(tiering):
     the restart (and the refresh first, should start refuse) a Run waiting for its refreshed pool needs, else
     `untiered_exits`."""
     frozen = tiering.get("catalog") or {}
+    if tiering.get("unmet") is not None:
+        return []
     if tiering.get("awaits") is not None:
         return [*restart_exits(frozen.get("instance")),
                 _instance_exit("refresh", ["pool", "refresh"], "if start refuses a configuration that has moved on, "
@@ -1170,7 +1220,7 @@ def empty_exits(tiering):
     return untiered_exits(frozen, mapped=not tiering.get("unbound"), needs=tiering.get("needs") or ())
 
 
-def empty_cause(stage, tiering, lane, profiles):
+def empty_cause(stage, tiering, lane):
     """05B's DECISION cause and advice when no binding set can run the Run (084T), or a Run waits for the pool
     generation its owner tier was recorded for. Prose only: its commands are `empty_exits`."""
     if tiering.get("awaits") is not None:
@@ -1182,18 +1232,22 @@ def empty_cause(stage, tiering, lane, profiles):
                 f"restart the stack (the commands below): its next start activates pool generation "
                 f"{held['awaits_generation']} and this Run is admitted at tier {held['tier']} (if start refuses a "
                 f"configuration that has moved on, refresh the pool first); or cancel")
+    if tiering.get("unmet") is not None:
+        from .profile_choices import unmet
+        held = tiering["unmet"]
+        return unmet(held["slot"], held["pins"], _slot_parts(held["slot"])[0])
     if tiering.get("unbound"):
         return (f"no binding set of the active pool can run every stage of this Run ({tiering['infeasible']})",
                 UNBOUND_ADVICE)
     if tiering.get("never") is not None:
         held = tiering["never"]
         return (f"no binding set of the active pool can run every stage of this Run with the workers its frozen "
-                f"profiles allow ({tiering['infeasible']}), and no pool change can give one: a worker carrying a frozen "
-                f"profile runs that profile's provider, so no tier map entry and no added worker admits this Run",
+                f"pins allow ({tiering['infeasible']}), and no pool change can give one: a pin names its workers, so "
+                f"no tier map entry and no added worker admits this Run",
                 ("export the candidate as a draft for owner review and a host fix, or " if held["candidate"] else "")
                 + "cancel this Run" + (f", then replace it at tier {', '.join(str(one) for one in held['replace'])}: "
                                        f"a new Run binds its workers afresh" if held["replace"] else
-                                       "; job replace-run keeps these frozen profiles and would hold the same way"))
+                                       "; job replace-run keeps these frozen pins and would hold the same way"))
     if not tiering.get("map"):
         return (f"this Run's template names what only a tier map applies ({tiering['infeasible']})", UNTIERED_ADVICE)
     return (f"no binding set of the active pool and its tier map can run every stage of this Run ({tiering['infeasible']})",

@@ -1,5 +1,12 @@
 # baton — the v11 coordination product
 
+> **Frozen v11 (0H8, owner 2026-12-27).** This page documents v11, which is
+> frozen; nothing should run it. The repository root `justfile` no longer
+> imports v11: its `just start`, `just stop`, `just status` and
+> `just provider-checks` are v12's ([v12/docs/STACK.md](../v12/docs/STACK.md),
+> [v12/docs/PROVIDER-CHECKS.md](../v12/docs/PROVIDER-CHECKS.md)), and the v11
+> commands below are history, not instructions.
+
 `baton` is the protocol-11 Work authority: a strict `baton.json`
 configuration, one SQLite authority per instance, a JSON CLI for
 agents, and a curses console for humans. This document is the
@@ -9,6 +16,8 @@ design dossier holds the full rulings.
 ## Install
 
 Each release is deployed into a NEW explicit immutable directory:
+
+> Frozen v11 (0H8): `deploy-v11` is no longer a recipe of the repository root.
 
     just deploy-v11 /your/dist/baton-rN
 

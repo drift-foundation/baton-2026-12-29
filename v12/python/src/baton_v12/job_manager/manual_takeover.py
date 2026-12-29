@@ -1,5 +1,6 @@
 """Durable owner control of an ordinary Job; never an ending or acceptance."""
 
+from .. import instance_paths
 from ..records import read_rows
 from ..contracts import digest
 from ..worker_manager import boundaries
@@ -97,6 +98,7 @@ def enqueue(store, instance, operands):
     """A request to the existing manager, not an admission or a new scheduler."""
     identity = request_identity(operands)
     request = dict(request_id=identity, instance=str(instance), operands=operands)
+    request = instance_paths.journalled_request(store, request)
     original = store.transact(identity, QUEUE, job_signature(QUEUE, request), lambda _: request)
     request = original
     retry = 0

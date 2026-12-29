@@ -139,6 +139,7 @@ TASK_MEMBERS = ("schema", "task_id", "instructions", "verification",
 # the package's directory on `sys.path` under this same top-level name, which
 # is reproducing the image's layout rather than relaxing the rule.
 import source_profiles as _profiles
+from source_profiles import candidate as _candidate
 
 # W321776: THE SHARED VERIFICATION CONTRACT, under the name the image gives it.
 #
@@ -350,7 +351,7 @@ PROVIDER_UMASK = 0o077
 # it is produced -- a killed turn keeps what it did. `provider.stdout` still
 # holds exactly the terminal `result` line(s) `json` printed, so every reader
 # of the final answer reads the same bytes as before (`_UsageMeter.take`).
-from provider_policy import CLAUDE_ARGV_POLICY as _CLAUDE_ARGV  # noqa: E402  (the one policy, shared with the host)
+from provider_policy import CLAUDE_ARGV_POLICY as _CLAUDE_ARGV, correction_outcome  # noqa: E402  (the one policy, shared with the host)
 PROVIDER_ARGUMENTS = tuple(_CLAUDE_ARGV["arguments"])
 
 # HOW MUCH OF THE PROVIDER'S STRUCTURED STDOUT IS EVER HELD, and W39357's
@@ -2611,6 +2612,7 @@ class ClaudeAgent:
         self._context_label = None  # set by `_provider` under a selection
         self._response_manifest = None
         self._history_repository = None
+        self._baseline = None  # 0EK: made per line turn by `_baseline_of`
         self._unable_cause = None
         self._verification_tails = {}
         try:
@@ -2768,6 +2770,7 @@ class ClaudeAgent:
             reserved = _reserved(declared)
             _reserve(candidate, reserved)
             entry = self._entered(candidate, plan["base"], reserved)
+            self._baseline_of(candidate, scratch, entry, plan["base"], reserved)
             skip, walk_skip, copied = None, reserved | {VCS_METADATA}, None
         else:
             # WHAT THE PROVIDER EDITS IS A COPY OF THE BASELINE, so the diff
@@ -2831,10 +2834,6 @@ class ClaudeAgent:
                 # -- and the provider answers for what it CHANGED, measured
                 # by this adapter's own no-follow walk against the pinned
                 # baseline tree, never by Git's opinion of what changed.
-                provider_head = self._provider_head(candidate, entry)
-                if self._git(candidate, "ls-files", "-z", "--", *sorted(reserved),
-                             what="reserved output inspection").stdout:
-                    raise TaskRefusal("the provider tracked a reserved output path")
                 written, measured, removed, collection, inventory = self._line_delta(
                     candidate, what, entry=entry)
                 # Delivery is cumulative from the declared base. A same-Job
@@ -2951,8 +2950,6 @@ class ClaudeAgent:
                 # runtime has stopped the manager copies them into Baton's own
                 # repository and Baton commits them. What is reported here is
                 # only what changed, cumulatively from the declared base.
-                if self._revision(candidate, "HEAD", "verified head") != provider_head:
-                    raise TaskRefusal("verification changed the provider's selected HEAD")
                 changed = self._worktree_changed(candidate, plan["base"], written) if patch else []
                 head = None
                 record = {"schema": LINE_RESULT_SCHEMA,
@@ -3593,7 +3590,7 @@ class ClaudeAgent:
     # -- W105575: the prepared private line ----------------------------------
 
     def _git(self, repository, *arguments, what, binary=False, allow=(0,),
-             stdin=None):
+             stdin=None, baseline=False):
         """One closed Git vector against the line, run through the same seam.
 
         THE OVERRIDES ARE COMPOSED, NEVER CONFIGURED. `safe.directory` is here
@@ -3615,6 +3612,12 @@ class ClaudeAgent:
         """
         argv = ["git", "--no-replace-objects", "-c", f"safe.directory={_line_path(repository)}",
                 "-c", f"core.hooksPath={NO_HOOKS}",
+                # 0EK: `baseline` MEASURES THE WORKTREE AGAINST THIS ADAPTER'S
+                # OWN COPY OF THE ADMITTED STATE (`_baseline_of`), never
+                # through the worker's `.git`, which the worker may rewrite,
+                # re-clone or remove.
+                *(("-c", "core.bare=false", f"--git-dir={_line_path(self._baseline)}",
+                   f"--work-tree={_line_path(repository)}") if baseline else ()),
                 "-C", repository, *arguments]
         try:
             answer = self._run(argv, capture_output=True, text=not binary,
@@ -3729,19 +3732,30 @@ class ClaudeAgent:
                     "worktree is on another")
         return entry
 
-    def _provider_head(self, repository, entry):
-        if os.path.lexists(os.path.join(repository, ".git", "info", "grafts")):
-            raise TaskRefusal("private line grafts prevent literal ancestry proof",
-                              reason_code=fault_detail.ENTRY_NOT_ANCESTOR)
-        try:
-            head = self._revision(repository, "HEAD", "post-provider head")
-        except TaskRefusal as refusal:
-            raise TaskRefusal("the private line has no provable final HEAD", reason_code=fault_detail.ENTRY_NOT_ANCESTOR) from refusal
-        if self._git(repository, "merge-base", "--is-ancestor", entry, head,
-                     what="provider ancestry", allow=(0, 1)).returncode:
-            raise TaskRefusal("the private line's HEAD does not descend from the admitted entry",
-                              reason_code=fault_detail.ENTRY_NOT_ANCESTOR)
-        return head
+    def _baseline_of(self, candidate, scratch, entry, base, reserved):
+        """THIS ADAPTER'S OWN COPY OF THE ADMITTED STATE, taken at entry.
+
+        0EK (owner 2026-12-27): inside its container the worker may do
+        anything -- reset, rewrite, re-clone or delete its `.git`. What it
+        hands in is the worktree's final content, so the turn is measured
+        against the entry (and the cumulative patch against the base) from a
+        private repository made here, before the provider runs: a shallow
+        snapshot of exactly those two commits on the attempt's disk temp
+        space, with this workload's reservations and an index of the entry.
+        Nothing after the provider reads the worker's Git metadata.
+        """
+        made = self._new_directory(self._ephemera_parent(scratch), "baseline")
+        # Every vector runs from the line, like every other here (its
+        # ownership override); the fetch's upload-pack reads the line.
+        self._git(candidate, "init", "--quiet", "--bare", made, what="private baseline")
+        self._baseline = made
+        self._git(candidate, "-c", "uploadpack.allowAnySHA1InWant=true", "fetch", "--quiet", "--no-tags",
+                  "--no-write-fetch-head", "--depth=1", f"file://{_line_path(candidate)}",
+                  *sorted({entry, base}), what="private baseline snapshot", baseline=True)
+        self._git(candidate, "update-ref", "--no-deref", "HEAD", entry, what="private baseline head", baseline=True)
+        with open(os.path.join(made, "info", "exclude"), "w", encoding="utf-8") as writing:
+            writing.write(_exclusions(reserved))
+        self._git(candidate, "read-tree", entry, what="private baseline index", baseline=True)
 
     def _line_status(self, repository, *, ignored=False):
         """One status listing, parsed closed, as the collection inventory.
@@ -3763,7 +3777,7 @@ class ClaudeAgent:
         argv = ["status", "--no-renames", "--porcelain", "-z", "--untracked-files=all"]
         if ignored:
             argv.append("--ignored=matching")
-        raw = self._git(repository, *argv, what="collection inventory").stdout
+        raw = self._git(repository, *argv, what="collection inventory", baseline=True).stdout
         found = []
         for record in raw.split("\0"):
             if not record:
@@ -3786,6 +3800,28 @@ class ClaudeAgent:
                     f"collection is bounded, and a change list this large "
                     f"is not one turn's proposal")
         return found
+
+    def _turn_range(self, candidate, entry):
+        """Every path the worktree differs from the admitted entry at: tracked
+        changes against the entry (Git diff omits untracked files) plus what
+        status lists as new, both against the private baseline (0EK)."""
+        paths = set(_paths(self._git(candidate, "diff", "--no-renames", "--name-only",
+                                     "-z", entry, "--", what="turn range", baseline=True).stdout))
+        paths.update(self._untracked(candidate))
+        return paths
+
+    def _untracked(self, candidate):
+        """Every candidate file the private baseline's index does not hold
+        (0EK): the working copy's files as `candidate.walk` -- the one walk
+        that decides a line's candidate, which capture's `ignored_paths`
+        uses too -- decides them, nested repositories' files included."""
+        tracked = _paths(self._git(candidate, "ls-files", "--cached", "-z",
+                                   what="baseline tracked paths", baseline=True).stdout)
+        files, _ignored = _candidate.walk(candidate, lambda entries: _paths(self._git(
+            candidate, "check-ignore", "--stdin", "-z", stdin="\0".join(entries) + "\0",
+            what="candidate ignore rules", allow=(0, 1), baseline=True).stdout), lambda: tracked)
+        held = set(tracked)
+        return [one for one in files if one not in held]
 
     def _line_delta(self, candidate, what, *, entry):
         """The turn's changes, collected -- not the repository, judged.
@@ -3815,9 +3851,7 @@ class ClaudeAgent:
         payload_entries, payload_bytes = 0, 0
         # Compare tracked paths with the admitted tree, including committed
         # edits. Git diff omits untracked files; status supplies those.
-        paths = set(_paths(self._git(candidate, "diff", "--no-renames", "--name-only",
-                                      "-z", entry, "--", what="turn range").stdout))
-        paths.update(path for marks, path in self._line_status(candidate) if marks == "??")
+        paths = self._turn_range(candidate, entry)
         if len(paths) > MAX_LINE_STATUS_ENTRIES:
             raise TaskRefusal("the collected turn range exceeds the changed path bound")
         for relative in sorted(paths):
@@ -3893,9 +3927,7 @@ class ClaudeAgent:
         # 06O rule F: THE INVENTORY IS TAKEN AGAIN. Baton commits the
         # workspace as it is, so a path verification deleted or added that
         # the measurement never saw would reach Baton's commit unaccounted.
-        now = set(_paths(self._git(candidate, "diff", "--no-renames", "--name-only",
-                                   "-z", entry, "--", what="turn range").stdout))
-        now.update(path for marks, path in self._line_status(candidate) if marks == "??")
+        now = self._turn_range(candidate, entry)
         for relative in sorted(now - inventory["paths"]):
             if not os.path.lexists(os.path.join(candidate, relative)):
                 raise TaskRefusal(
@@ -3912,16 +3944,21 @@ class ClaudeAgent:
         From the worktree rather than from a commit (06R): tracked changes
         against the base plus the new regular files the collector measured.
         """
-        # New measured files are marked intent-to-add in this worker's own
-        # index, so the reader's patch shows them like any other change.
-        new = [path for marks, path in self._line_status(repository)
-               if marks == "??" and path in written]
+        # New measured files are marked intent-to-add in the private
+        # baseline's index, so the reader's patch shows them like any other change.
+        new = [path for path in self._untracked(repository) if path in written]
         if new:
             self._git(repository, "add", "--intent-to-add", "--", *new,
-                      what="new candidate files")
-        return sorted(_paths(self._git(
+                      what="new candidate files", baseline=True)
+        # An embedded repository's files cannot enter an index (0EK); they
+        # are changes all the same, as capture copies them.
+        return sorted(set(self._base_range(repository, base)) | set(new))
+
+    def _base_range(self, repository, base):
+        """The paths the baseline's index and worktree differ from the base at."""
+        return _paths(self._git(
             repository, "diff", "--name-only", "-z", "--no-renames", base, "--",
-            what="proposed path inventory").stdout))
+            what="proposed path inventory", baseline=True).stdout)
 
     def _line_has_candidate(self, repository, base, written):
         """A nonempty base-to-worktree delta, including measured new files.
@@ -3931,10 +3968,9 @@ class ClaudeAgent:
         count only the regular new files the collector actually measured.
         """
         tracked = self._git(repository, "diff", "--quiet", base, "--",
-                            what="cumulative candidate change", allow=(0, 1))
+                            what="cumulative candidate change", allow=(0, 1), baseline=True)
         return bool(tracked.returncode or any(
-            path in written for marks, path in self._line_status(repository)
-            if marks == "??"))
+            path in written for path in self._untracked(repository)))
 
     def _publish_line(self, proposal, repository, base, verification,
                       result):
@@ -3950,10 +3986,18 @@ class ClaudeAgent:
                                if os.path.lexists(os.path.join(repository, relative)))
         _made(proposal)
         _discarded(proposal, BUNDLE)
-        _written(os.path.join(proposal, PATCH),
-                 self._git(repository, "diff", "--no-renames", base, "--",
-                           what="proposed patch").stdout
-                 if result["changed_paths"] else "")
+        patch = ""
+        if result["changed_paths"]:
+            patch = self._git(repository, "diff", "--no-renames", base, "--",
+                              what="proposed patch", baseline=True).stdout
+            # 0EK: an embedded repository's new files are outside every
+            # index, so each is shown as Git shows a new file.
+            covered = set(self._base_range(repository, base))
+            for relative in result["changed_paths"]:
+                if relative not in covered:
+                    patch += self._git(repository, "diff", "--no-index", "--no-renames", "--", "/dev/null",
+                                       relative, what="proposed patch", allow=(0, 1), baseline=True).stdout
+        _written(os.path.join(proposal, PATCH), patch)
         _written(os.path.join(proposal, VERIFICATION),
                  verification["text"] if verification is not None
                  else "no verification was attempted\n")
@@ -7600,7 +7644,13 @@ def _reserve(repository, reserved):
             f"and is never cloned, reset or rebuilt here") from None
     os.close(walking)
     with os.fdopen(opened, "w", encoding="utf-8") as writing:
-        writing.write("".join(f"/{name}\n" for name in sorted(reserved)))
+        writing.write(_exclusions(reserved))
+
+
+def _exclusions(reserved):
+    """The reserved names as root-anchored exclude lines, one per name: the
+    line's own `info/exclude` (`_reserve`) and the private baseline's (0EK)."""
+    return "".join(f"/{name}\n" for name in sorted(reserved))
 
 
 def _statuses(raw):
@@ -9147,7 +9197,7 @@ def _prompt(task, feedback=None, attachments=None):
             f"An independent review of your previous proposal in this same "
             f"working copy requested changes. Revise your work here "
             f"accordingly; the verification command above is unchanged and "
-            f"must still pass.\n\n"
+            f"must still pass. {correction_outcome()}\n\n"
             f"THE REVIEW'S FINDINGS:\n{feedback}\n"
             + ("" if attachments is None else _correction_sections(attachments)))
 

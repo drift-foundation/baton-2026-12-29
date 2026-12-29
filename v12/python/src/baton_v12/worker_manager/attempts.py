@@ -41,7 +41,7 @@ from ..contracts.errors import (MESSAGE_LIMIT, name_value,
                                 type_name_of)
 from . import (boundaries, documents, lanes, oci, schema, sessions,
                workspaces)
-from .store import manager_signature
+from .store import ACTIVITY_COLUMNS, manager_signature
 
 # `_fixed_assignment` is PRIVATE until something outside this module needs it.
 # It projects an attempt row this build has already adopted, and an exported
@@ -263,7 +263,7 @@ def _log_room_identity(store, attempt_id):
     return tuple(sorted(found))
 
 
-def _ended_memo(store, attempt_id, key, compute):
+def _ended_memo(store, attempt_id, key, compute, also=None):
     """047b: an ENDED runtime's derivation, once per store change AND file move.
 
     A LIVE (or absent) runtime is always derived fresh.
@@ -303,6 +303,10 @@ def _ended_memo(store, attempt_id, key, compute):
     0GW: in a warm status reader, by the store's facts mark (`watermark_memo(quiet=True)`) and this attempt's own
     activity (the only activity it reads, `failure_cause` `execution`): another attempt's liveness heartbeat, every
     12 s while one runs, no longer re-derives every ended attempt (about 4 s of each read on a team's stores).
+    0H9: and by its Run's rows' version (`watermark_memo(owner=...)`): every record listed above names the attempt,
+    its runtime or its Run, so another Run's change no longer re-derives it either.
+    0J1 r2: `also`, the identity of any further file a derivation reads (the recovery inventory's provider home,
+    `model_attribution.home_identity_of`), read before it like the others.
     """
     from ..records import Records, watermark_memo
     connection = getattr(store, "_connection", None)
@@ -316,7 +320,9 @@ def _ended_memo(store, attempt_id, key, compute):
     identity = _ended_identity(store, attempt_id)
     if identity is None:
         return compute(store)
-    return watermark_memo(store, (key, attempt_id), compute, also=identity, quiet=True)
+    if also is not None:
+        identity = (identity, also(store))
+    return watermark_memo(store, (key, attempt_id), compute, also=identity, quiet=True, owner=attempt_id)
 
 
 def _ended_identity(store, attempt_id):
@@ -355,7 +361,52 @@ def _log_delivery(store, attempt_id):
         selected = model_attribution.selection_of(one, attempt_id)
         root = selected.get("logs_root") if isinstance(selected, dict) else None
         return attempt_logs.AttemptLogs(root=root, attempt_id=attempt_id) if isinstance(root, str) else None
-    return watermark_memo(store, ("attempts.log_delivery", attempt_id), rooted, copy=False, quiet=True)
+    return watermark_memo(store, ("attempts.log_delivery", attempt_id), rooted, copy=False, quiet=True, owner=attempt_id)
+
+
+# 0GW (0HI: moved here from `tools.stack`, shared by the publisher and the scheduler): the execution-runtime axis
+# values no live process can advance; anything else is a runtime whose exchange and log files move without a store
+# write.
+QUIET_RUNTIMES = ("not-started", "quiescent", "destroyed")
+
+
+def _live_attempt_ids(connection):
+    """0GW/0HI: THE ATTEMPTS WHOSE RUNTIME IS LIVE (not in `QUIET_RUNTIMES`), by id, in order, read on `connection`
+    (a control store's). The runtime axis moves only by a control-store commit that moves its facts mark, so a
+    caller may keep this answer for one facts mark. Raises what the read raises (`sqlite3.Error`)."""
+    return tuple(row[0] for row in _by_runtime(connection, ("runtime_attempt_id",), quiet=False))
+
+
+def _by_runtime(connection, columns, *, quiet):
+    """0HI r3: `columns` of every attempt whose runtime is (`quiet`) or is not in `QUIET_RUNTIMES`, by id."""
+    held = ", ".join("?" for _ in QUIET_RUNTIMES)
+    return connection.execute("SELECT %s FROM attempts WHERE execution_runtime %sIN (%s) ORDER BY runtime_attempt_id"
+                              % (", ".join(columns), "" if quiet else "NOT ", held), QUIET_RUNTIMES).fetchall()
+
+
+def _quiet_activity(connection):
+    """0HI r3: `(attempt_id, activity_bytes, activity_at)` of every attempt whose runtime is quiet (`QUIET_RUNTIMES`),
+    in order, read on `connection` (a control store's): the activity no facts mark covers that an observation the
+    serving cache keeps (`projection_cache.ObservationCache`) can carry. Raises what the read raises."""
+    return tuple(tuple(row) for row in _by_runtime(connection, ("runtime_attempt_id",) + ACTIVITY_COLUMNS, quiet=True))
+
+
+def _live_attempts_mark(store, live):
+    """0GW/0HI: THE ONE MARK OF WHAT LIVE ATTEMPTS CHANGE WITHOUT A STORE WRITE: `[[attempt_id, live_files_mark]]`
+    for each attempt in `live` (`_live_attempt_ids`), or None when any of them cannot be marked -- a mark its callers
+    read as one that always moves. Their liveness heartbeat (`ACTIVITY_DOCUMENT` and the row `observe_activity`
+    writes) is not in it: a renewal is no change (the publisher re-renders it, the scheduler journals it at its next
+    sweep). A JSON value (equal to itself after a round trip)."""
+    found = []
+    for one in live:
+        try:
+            mark = live_files_mark(store, one)
+        except ContractRefusal:
+            return None
+        if mark is None:
+            return None
+        found.append([one, mark])
+    return found
 
 
 def live_files_mark(store, attempt_id):
@@ -363,7 +414,8 @@ def live_files_mark(store, attempt_id):
 
     ITS EXCHANGE (the launch root `launch.adopt` reads: the launch document, the command and every worker event),
     each file by `durable.tree_mark` -- the provider invocation timing (`exchange.INVOCATION_DOCUMENT`, rewritten
-    every second while the provider runs) by its CONTENT, and the activity count (`exchange.ACTIVITY_DOCUMENT`, the
+    every second while the provider runs) by its CONTENT, and the activity count (`exchange.ACTIVITY_DOCUMENT` and,
+    0HI r2, its staging name, which the worker writes before each publication; the
     liveness heartbeat the manager journals and `render` re-reads from that row) and the invocation's staging name
     not at all. ITS LOG ROOM's SHAPE, through the room's own no-follow descriptor (`attempt_logs._room`): each log's
     name and whether it is empty, each stream declaration (`*.status.json`) and any other entry by its stamp, never
@@ -411,7 +463,8 @@ def live_files_mark(store, attempt_id):
         finally:
             os.close(room)
     exchanged = durable.tree_mark(os.path.join(os.path.dirname(logs), attempt_id), content=(exchange.INVOCATION_DOCUMENT,),
-                                  skip=(exchange.ACTIVITY_DOCUMENT, "." + exchange.INVOCATION_DOCUMENT + ".tmp"))
+                                  skip=(exchange.ACTIVITY_DOCUMENT, "." + exchange.ACTIVITY_DOCUMENT + ".tmp",
+                                        "." + exchange.INVOCATION_DOCUMENT + ".tmp"))
     return [exchanged, shape]
 
 
@@ -437,7 +490,7 @@ def attempt_runtime_of(store, attempt_id):
     found = _attempt_row(store, attempt_id)
     if found is None:
         return None
-    from . import model_attribution
+    from . import interruption, model_attribution
     selected = model_attribution.selection_of(store, attempt_id)
     account = model_attribution.assessment_of(store, attempt_id) if selected is not None else None
     return {"attempt_id": found["runtime_attempt_id"],
@@ -460,6 +513,8 @@ def attempt_runtime_of(store, attempt_id):
             # 05C (SCH-3b): whether the provider reported the model it ran.
             # 08A (D50): with no frozen assessment, the pending text for this attempt's own record.
             **({"model_identity": model_attribution.reported_identity(account, found)} if selected is not None else {}),
+            # 0FB: its runtime ended outside Baton (a force stop, or gone at a first start), with the cause.
+            **({"interrupted": held} if (held := interruption.of(store, attempt_id)) is not None else {}),
             "runtime_id": found["runtime_id"],
             "execution_runtime": found["execution_runtime"],
             "cleanup": found["cleanup"],
@@ -566,8 +621,9 @@ def _never_started_settled(store, row):
 
     The pre-attach fence moves `not-started` to `cancel-requested` inside the
     transaction that commits its declaration, so a start can no longer commit;
-    `settle_fenced_unstarted` later moves it to the terminal `destroyed` with
-    cleanup `complete` and journals its record. Either way no runtime is
+    `settle_fenced_unstarted` later moves it to the terminal `destroyed` and
+    journals its record, then cleanup `complete` once its room is removed
+    (0F6; `pending` until then). Either way no runtime is
     attached and no `runtime.start` was ever committed, which is the same
     positive absence a recorded failed preparation proves. Any other value,
     an attached runtime or a committed start refuses.
@@ -583,7 +639,9 @@ def _never_started_settled(store, row):
             return json.loads(declaration["result"]).get("runtime_id", "attached") is None
         except (TypeError, ValueError, AttributeError):
             return False
-    if (row["execution_runtime"] == "destroyed" and row["cleanup"] == "complete") or _ended_without_start(store, row):
+    # 0F6: `destroyed` with cleanup still `pending` is that settlement committed with its room removal owed
+    # (`intake._unstarted_cleanup` records `complete` only once the room is off the disk): never started all the same.
+    if (row["execution_runtime"] == "destroyed" and row["cleanup"] in ("complete", "pending")) or _ended_without_start(store, row):
         settled = store.operation_record(_unstarted_settle_operation_id(row))
         return settled is not None and settled["state"] == "committed" and settled["kind"] == UNSTARTED_SETTLE_KIND
     return False
@@ -712,18 +770,43 @@ def runtime_recovery_inventory(store):
 
 
 def _runtime_recovery_inventory(store):
-    from . import tokens
+    from . import model_attribution, tokens
+    from ..records import watermark_memo
     result = []
     for row in _attempts(store, order=("runtime_attempt_id",)):
-        token = None
         identity = row['runtime_attempt_id']
-        if row['workspace_device'] is not None and row['workspace_inode'] is not None:
-            domain = tokens.domain_of('workspace', tokens.workspace_identity(row))
-            generation = tokens.generation_of(store, domain, execution=identity, operation=_start_operation_id(row))
-            if generation is not None:
-                token = tokens.token_of(store, domain, generation)
-        result.append({'attempt_id': identity, 'runtime': attempt_runtime_of(store, identity), 'token': token})
+        if row["execution_runtime"] in ENDED_RUNTIMES:
+            # 0H9: an ended runtime's entry is kept like its other derivations (`_ended_memo`): every record it reads
+            # names the attempt, its runtime or its workspace token's launch.
+            # 0J1 r2: keyed also by the provider home its runtime facts read (`model_attribution.home_identity_of`).
+            entry = _ended_memo(store, identity, "attempts.recovery_inventory", lambda one, row=row: _inventory_entry(one, row),
+                                also=lambda one, identity=identity: model_attribution.home_identity_of(one, identity))
+        else:
+            # 0J1 r3: a running attempt's runtime is read fresh, its workspace token's records are kept on its own rows
+            # (`watermark_memo(owner=...)`: what the token's records select).
+            entry = _inventory_entry(store, row, token=lambda one, row: watermark_memo(
+                one, ("attempts.inventory_token", row['runtime_attempt_id']), lambda held: _inventory_token(held, row), quiet=True, owner=row['runtime_attempt_id']))
+        if entry["token"] is not None:
+            # 0H9 r2: a kept token's expiry is the clock's, judged again at this read's instant (`tokens._expired_at`).
+            entry["token"]["expired"] = tokens._expired_at(entry["token"], store._now())
+        result.append(entry)
     return result
+
+
+def _inventory_entry(store, row, token=None):
+    """THE one `runtime_recovery_inventory` entry builder, for an ended and a running attempt alike: its runtime
+    (`attempt_runtime_of`) and its workspace token (`_inventory_token`, or `token(store, row)`: how a caller keeps it)."""
+    return {'attempt_id': row['runtime_attempt_id'], 'runtime': attempt_runtime_of(store, row['runtime_attempt_id']),
+            'token': (token or _inventory_token)(store, row)}
+
+
+def _inventory_token(store, row):
+    """Attempt ROW's workspace token (`tokens.token_of`), or None."""
+    from . import tokens
+    identity = row['runtime_attempt_id']
+    domain = tokens.domain_of('workspace', tokens.workspace_identity(row))
+    generation = tokens.generation_of(store, domain, execution=identity, operation=_start_operation_id(row))
+    return None if generation is None else tokens.token_of(store, domain, generation)
 
 
 def _committed_record(store, attempt_id, operation_id, what, members):
@@ -3889,6 +3972,34 @@ def request_cancellation(store, port, agent, adapter, *, attempt_id,
     boundaries.capability(getattr(agent, "cancel", None), "the agent's cancel")
     boundaries.capability(getattr(adapter, "stop", None),
                           "the runtime adapter's stop")
+    attempt, expected, manager_operation_id, intent, fenced = _fence_cancellation(store, port, attempt_id, reason)
+    # ONLY NOW. Everything below this line runs after the generation is fenced
+    # and the assignment is ended.
+    # W6627: the SESSION's own announcement, on the axis, before the agent is
+    # asked -- the same place the runtime axis's `cancel-requested` is recorded
+    # and in the same order. Nothing below moves.
+    session_quiescence = sessions._request_session_quiescence(
+        store._connection, attempt_id)
+    return documents.attempt_cancelled(
+        intent=intent, fenced=fenced,
+        session_quiescence=session_quiescence,
+        quiescence=_order_quiescence(store, agent, adapter, attempt_id,
+                                     expected, manager_operation_id))
+
+
+def fence_cancellation(store, port, *, attempt_id, reason=None):
+    """Job 0FE: THE CANCELLATION'S AUTHORITY FENCE ALONE, for an attempt whose runtime already ceased before the
+    cancel (its container gone -- a force stop, a reboot -- and its custody settled by the reclaim pass): there is
+    nothing to stop, but its assignment is still live until the cancellation fences it. The same journalled intent and
+    fence as `request_cancellation`'s first step, effectively once by the attempt's own operation identities; the
+    `runtime-quiescence` gate it installs is carried by the attempt's proven absence (`discharge_ended_quiescence_gate`).
+    The fence answer."""
+    return _fence_cancellation(store, port, attempt_id, reason)[4]
+
+
+def _fence_cancellation(store, port, attempt_id, reason):
+    """`request_cancellation`'s first step, shared with `fence_cancellation`: (attempt, expected assignment, manager
+    operation id, journalled intent, the Authority's fence answer)."""
     attempt = _require_attempt(store, attempt_id)
     expected = _fixed_assignment(attempt)
     if expected is None:
@@ -3925,18 +4036,7 @@ def request_cancellation(store, port, agent, adapter, *, attempt_id,
     fenced = port.cancel(expected, authority_operation_id, reason,
                          expected["work_ref"]["work_id"],
                          expected["work_ref"]["authority_uuid"])
-    # ONLY NOW. Everything below this line runs after the generation is fenced
-    # and the assignment is ended.
-    # W6627: the SESSION's own announcement, on the axis, before the agent is
-    # asked -- the same place the runtime axis's `cancel-requested` is recorded
-    # and in the same order. Nothing below moves.
-    session_quiescence = sessions._request_session_quiescence(
-        store._connection, attempt_id)
-    return documents.attempt_cancelled(
-        intent=intent, fenced=fenced,
-        session_quiescence=session_quiescence,
-        quiescence=_order_quiescence(store, agent, adapter, attempt_id,
-                                     expected, manager_operation_id))
+    return attempt, expected, manager_operation_id, intent, fenced
 
 
 def _owned_fences(value, work_id):
@@ -4252,36 +4352,32 @@ def _order_quiescence(store, agent, adapter, attempt_id, assignment,
     # terminating component and carries its own operation identity and its own
     # typed outcome, so a composed cause does not answer `unknown` for an
     # attempt that cancellation actually ended.
-    from . import failure_cause
-    domain = None
-    generation = None
+    from . import failure_cause, tokens
     runtime_id = attempt["runtime_id"]
-    if attempt["workspace_device"] is not None and attempt["workspace_inode"] is not None:
-        from . import tokens
-        domain = tokens.domain_of("workspace", tokens.workspace_identity(attempt))
-        generation = tokens.generation_of(store, domain, execution=attempt_id, operation=_start_operation_id(attempt))
-        if generation is not None:
-            token = tokens.token_of(store, domain, generation)
-            bound = token["container"]
-            if runtime_id is not None and bound is not None and bound != runtime_id:
-                # W341357 R2: THE RECORDER'S ANSWER IS CARRIED ON THE
-                # REFUSAL. The return was dropped, so a journal that could
-                # not write this manager's own typed fact raised exactly the
-                # ordinary refusal and nothing said the fact was lost. The
-                # pair and the message leave unchanged; nothing is ordered
-                # either way, which is what this refusal protects.
-                reported = failure_cause.record_cessation_outcome(
-                    store, attempt_id, component="cancellation",
-                    generation=generation, runtime_id=bound,
-                    correlation_id=operation_id, effects=(),
-                    outcome="identity-mismatch",
-                    category="runtime-observation", code="identity-mismatch")
-                raise failure_cause.carry_degradation(
-                    ContractRefusal("runtime-observation", "identity-mismatch",
-                                    "the attempt and its token name different runtimes; cancellation cannot choose another execution"),
-                    reported)
-            if runtime_id is None and not token["returned"]:
-                runtime_id = bound
+    domain = tokens.domain_of("workspace", tokens.workspace_identity(attempt))
+    generation = tokens.generation_of(store, domain, execution=attempt_id, operation=_start_operation_id(attempt))
+    if generation is not None:
+        token = tokens.token_of(store, domain, generation)
+        bound = token["container"]
+        if runtime_id is not None and bound is not None and bound != runtime_id:
+            # W341357 R2: THE RECORDER'S ANSWER IS CARRIED ON THE
+            # REFUSAL. The return was dropped, so a journal that could
+            # not write this manager's own typed fact raised exactly the
+            # ordinary refusal and nothing said the fact was lost. The
+            # pair and the message leave unchanged; nothing is ordered
+            # either way, which is what this refusal protects.
+            reported = failure_cause.record_cessation_outcome(
+                store, attempt_id, component="cancellation",
+                generation=generation, runtime_id=bound,
+                correlation_id=operation_id, effects=(),
+                outcome="identity-mismatch",
+                category="runtime-observation", code="identity-mismatch")
+            raise failure_cause.carry_degradation(
+                ContractRefusal("runtime-observation", "identity-mismatch",
+                                "the attempt and its token name different runtimes; cancellation cannot choose another execution"),
+                reported)
+        if runtime_id is None and not token["returned"]:
+            runtime_id = bound
     current = attempt["execution_runtime"]
     if "cancel-requested" in TRANSITIONS["execution_runtime"][current]:
         observe(store, attempt_id=attempt_id, axis="execution_runtime",

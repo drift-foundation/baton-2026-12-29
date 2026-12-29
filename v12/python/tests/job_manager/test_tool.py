@@ -996,6 +996,47 @@ def leaking_factory(store, control):
     raise ContractRefusal("integrity", "schema", "and nothing was released")
 
 
+def fake_factory(store, control):
+    """0HI r3: the serving loop's operations at the provider boundary (`FakeOperations`)."""
+    return FakeOperations()
+
+
+class TheServingLoopSurvivesRepeatedWakeups(ToolCase):
+    """0HI r3 (review r2 #5): the serving loop entered again after waits that mail ends early, the mail intake
+    answering a recorded message and then nothing in turn, keeps serving: the intake's results never replace the
+    parsed options (an interval read on the next pass), and the loop ends only on its stop signal. SIMULATION LABEL:
+    the real `scheduler serve` loop (`job_manager.serve_main`, no `--once`) over real Job and control stores; the
+    operations are `FakeOperations`, the mail intake's two answers are patched."""
+
+    def test_recorded_and_empty_intakes_in_turn_keep_the_loop_serving(self):
+        import signal
+        from tools import mail_intake
+        store = self.store()
+        submit(store, submission(jobs=[job("job-a")]))
+        store.close()
+        calls, faults = [], []
+
+        def intake(**_kwargs):
+            calls.append(len(calls))
+            if len(calls) >= 4:
+                os.kill(os.getpid(), signal.SIGTERM)    # the serving loop's own stop handler ends it
+            return [("in", "message-1", "recorded", "recorded")] if len(calls) % 2 else []
+        kept = {one: signal.getsignal(one) for one in (signal.SIGINT, signal.SIGTERM)}
+        self.addCleanup(lambda: [signal.signal(one, handler) for one, handler in kept.items()])
+        stream = io.StringIO()
+        with mock.patch.object(mail_intake, "serving_intake", side_effect=intake), \
+                mock.patch.object(mail_intake, "pending", return_value=True), \
+                mock.patch.object(job_manager, "_survived", side_effect=lambda fault, what: faults.append((what, fault))), \
+                mock.patch.object(job_manager, "submit", submit):
+            code = job_manager.serve_main(
+                ["--store", self.job_path, "--authority-uuid", UUID, "--incarnation", "jobs-1", "--control", self.control_path,
+                 "--interval", "1", "--operations", f"{__name__}:fake_factory"], clock=self.clock, stream=stream)
+        self.assertEqual(faults, [], "no pass faulted")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(calls), 4, "four wakeups, each answered, then the stop")
+        self.assertIn("observed_at", json.loads(stream.getvalue()))
+
+
 class TheFactoryHandleIsReleased(ToolCase):
     """Review [P1]: construction now happens INSIDE the release boundary.
 
@@ -1127,15 +1168,7 @@ class TheStatusSurfaceMayReadIntegrationAndStillActOnNothing(unittest.TestCase):
         # one set of rows, so there is no second copy to disagree with itself.
         case = _running_governed_attempt(self)
         control = case["store"]
-        vectors = []
-
-        def engine(argv, *, seconds=None):
-            del seconds
-            vectors.append(list(argv))
-            if argv[1] == "stop":
-                return {"status": 0, "stdout": "", "stderr": ""}
-            return {"status": 1, "stdout": "",
-                    "stderr": "Error: No such object: " + argv[-1]}
+        vectors, engine = _stopping_engine()
 
         answer = job_manager._reclaiming(control, "docker", engine)(
             now="2026-08-24T01:00:00.000Z")
@@ -1799,6 +1832,120 @@ class TheStatusSurfaceMayReadIntegrationAndStillActOnNothing(unittest.TestCase):
             self.assertFalse(hasattr(surface, verb), verb)
 
 
+class TheServingGateWakesAtTheNextTokenExpiry(unittest.TestCase):
+    """0HI r3 (review r2 #4), r4 (review r3 #4): the serving gate's token deadlines (`_token_expiries`) are each
+    attempt's own unreturned governed token -- read through the reclaim's own candidate scan (`_governed_held`) --
+    keyed by that attempt, so once the clock passes one it is that attempt's expiry and the reclaim's candidate."""
+
+    def test_an_outstanding_token_is_its_attempts_expiry_until_it_is_overdue(self):
+        from baton_v12.job_manager import job_control
+        from baton_v12.worker_manager import tokens
+        case = _unsettled_governed_attempt(self)
+        control = case["store"]
+        governance = tokens.workspace_governance()
+        held = tokens.token_of(control, case["domain"], 1)
+        self.assertEqual(job_manager._token_expiries(control), {case["attempt_id"]: (held["expires_at"], False)})
+        self.assertEqual(job_manager._governed_candidates(control, governance), [])
+        overdue = "2026-08-24T01:00:00.000Z"
+        self.assertTrue(job_control.reached(held["expires_at"], overdue))
+        control._clock = lambda: overdue
+        self.assertEqual(job_manager._token_expiries(control), {case["attempt_id"]: (held["expires_at"], True)},
+                         "an overdue token is still its attempt's: the reclaim's")
+        self.assertEqual([row["runtime_attempt_id"] for row in job_manager._governed_candidates(control, governance)],
+                         [case["attempt_id"]])
+
+
+class TwoRunningAttemptsOneExpiredToken(ToolCase):
+    """0HI r5 (review r3/r4 #4): TWO RUNNING ATTEMPTS IN ONE CONTROL STORE, each holding its own governed lease
+    token: A's taken first, B's ten minutes later. One serving tick after A's token expired, with B's still valid,
+    sweeps and reclaims A (stop, remove, confirm -- only A's container) and leaves B untouched: still running, its
+    token unchanged. A renewal of A before that instant keeps A unreclaimed. SIMULATION LABEL: real control-store
+    rows and real token records (A through the intake suite's fixture, B through the same owners: its attempt row,
+    its pinned workspace, its reservation, bind and settle), the real serving loop over the real `_sweep_gate` with
+    real token discovery (`_token_expiries`) and the real reclaim pass (`_reclaiming`); only the engine is a
+    recording runner and the provider side is `FakeOperations` over an empty Job store."""
+
+    B = "attempt-b"
+
+    def two(self):
+        from baton_v12.worker_manager import attempts, observe, tokens
+        from baton_v12.worker_manager import workspaces as _workspaces
+        from tests.manager import input_roots as _input_roots
+        from tests.manager import test_output
+        a = _running_governed_attempt(self, overdue=False)          # A's token: taken at 00:00, expires 00:15
+        control, now = a["store"], ["2026-08-24T00:10:00.000Z"]
+        control._clock = lambda: now[0]
+        attempts.record_attempt(control, attempt_id=self.B, adapter_name="acp", adapter_digest=test_output.ADAPTER,
+                                profile_digest=test_output.PROFILE)
+        attempts.pin_boundary_identity(control, attempt_id=self.B, source=(66, 112), workspace=(66, 4343))
+        _workspaces.assignment_workspace(_input_roots.configured_group(control),
+                                         _workspaces.configured_workspace_storage(control).place, self.B)
+        observe(control, attempt_id=self.B, axis="execution_runtime", value="running")
+        row = attempts._attempt_row(control, self.B)
+        reservation = tokens.workspace_governance().reserve(control, row, operation=attempts._start_operation_id(row))
+        reservation.bind("runtime-b")()
+        reservation.settle("runtime-b")                              # B's token: taken at 00:10, expires 00:25
+        b = {"domain": tokens.domain_of("workspace", "66:4343")}
+        return a, b, control, now
+
+    def tick(self, control, now, at, before=None):
+        """The real serving loop: its entry sweep, then ONE tick whose wait moves the clock to `at`."""
+        import types
+        from baton_v12.job_manager import manager, projection_cache
+        store = self.store()
+        self.addCleanup(store.close)
+        operations = FakeOperations()
+        operations.observation_cache = projection_cache.ObservationCache(control)
+        taken = types.SimpleNamespace(idle_sweep_seconds=300, interval=5, engine="docker")
+        gate = job_manager._sweep_gate(taken, store, control, lambda: operations, clock=lambda: now[0])
+        (vectors, engine), ticks, swept = _stopping_engine(), [0], []
+
+        def wait(seconds):
+            ticks[0] += 1
+            if before is not None:
+                before()
+            now[0] = at
+
+        def counted(*args, **kwargs):
+            swept.append(ticks[0])
+            return original(*args, **kwargs)
+        original = manager.sweep
+        with mock.patch.object(manager, "sweep", side_effect=counted):
+            manager.serve(store, operations, clock=lambda: now[0], sleep=wait, reconcile_first=False, gate=gate,
+                          should_continue=lambda: ticks[0] < 1, reclaim=job_manager._reclaiming(control, "docker", engine))
+        return vectors, swept
+
+    def test_A_expired_and_B_valid_one_tick_reclaims_A_and_leaves_B(self):
+        from baton_v12.worker_manager import attempt_runtime_of, tokens
+        a, b, control, now = self.two()
+        held_b = tokens.token_of(control, b["domain"], 1)
+        self.assertEqual(set(job_manager._token_expiries(control)), {a["attempt_id"], self.B}, "both tokens discovered")
+        vectors, swept = self.tick(control, now, "2026-08-24T00:16:00.000Z")   # past A's expiry, before B's
+        self.assertEqual(swept, [0, 1], "the entry sweep, then the tick that reached A's expiry")
+        self.assertEqual([one[1] for one in vectors], ["stop", "rm", "inspect", "inspect"], vectors)
+        self.assertTrue(all(one[-1] == a["runtime_id"] for one in vectors), "only A's container was asked about")
+        self.assertTrue(tokens.token_of(control, a["domain"], 1)["revoked"], "A was reclaimed")
+        self.assertEqual(tokens.token_of(control, b["domain"], 1), held_b, "B's token is unchanged")
+        self.assertFalse(held_b["expired"])
+        self.assertEqual(attempt_runtime_of(control, self.B)["execution_runtime"], "running", "B still runs")
+
+    def test_A_renewed_before_its_expiry_is_not_reclaimed(self):
+        from baton_v12.worker_manager import tokens
+        a, b, control, now = self.two()
+        held_b = tokens.token_of(control, b["domain"], 1)
+
+        def renew():
+            now[0] = "2026-08-24T00:14:00.000Z"
+            tokens.renew(control, a["token"], execution=a["attempt_id"], operation=a["operation"], expected_revision=0)
+        vectors, _swept = self.tick(control, now, "2026-08-24T00:16:00.000Z", before=renew)
+        renewed = tokens.token_of(control, a["domain"], 1)
+        self.assertEqual(renewed["revision"], 1)
+        self.assertFalse(renewed["expired"], "renewed past the tick")
+        self.assertFalse(renewed["revoked"], "A is not reclaimed")
+        self.assertEqual(vectors, [], "no container was asked about")
+        self.assertEqual(tokens.token_of(control, b["domain"], 1), held_b, "B's token is unchanged")
+
+
 class TheRecoveryPassVisitsTheUNCERTAINTokensToo(unittest.TestCase):
     """W275776 (Child C), TOK-10: "restart recovery processes overdue AND UNCERTAIN
     tokens before admitting conflicts."
@@ -2080,11 +2227,26 @@ def _unsettled_governed_attempt(case):
             "store": fixture.store}
 
 
-def _running_governed_attempt(case):
+def _stopping_engine():
+    """A recording engine runner whose `stop` succeeds and whose every other verb answers Docker's absence:
+    `(vectors, run)`, every vector it was given in order. 0HI r6: the reclaim tests' one runner."""
+    vectors = []
+
+    def run(argv, *, seconds=None):
+        del seconds
+        vectors.append(list(argv))
+        if argv[1] == "stop":
+            return {"status": 0, "stdout": "", "stderr": ""}
+        return {"status": 1, "stdout": "", "stderr": "Error: No such object: " + argv[-1]}
+    return vectors, run
+
+
+def _running_governed_attempt(case, overdue=True):
     """One RUNNING attempt holding an overdue governed workspace token.
 
     Built through the intake suite's own fixture so the rows are the real ones, and
     the clock is moved past the token lifetime rather than the token being forged.
+    0HI r5: with `overdue=False` the clock stays where the token was taken (the caller moves it).
     """
     from baton_v12.worker_manager import attempts as manager_attempts
     from baton_v12.worker_manager import tokens
@@ -2121,7 +2283,9 @@ def _running_governed_attempt(case):
         operation=manager_attempts._start_operation_id(attempt))
     reservation.bind(attempt["runtime_id"])()
     reservation.settle(attempt["runtime_id"])
-    fixture.store._clock = lambda: "2026-08-24T01:00:00.000Z"
+    if overdue:
+        fixture.store._clock = lambda: "2026-08-24T01:00:00.000Z"
     return {"runtime_id": attempt["runtime_id"],
             "domain": tokens.domain_of("workspace", "66:4242"),
-            "store": fixture.store}
+            "store": fixture.store, "attempt_id": test_intake.ATTEMPT, "token": reservation.token,
+            "operation": manager_attempts._start_operation_id(attempt), "fixture": fixture}

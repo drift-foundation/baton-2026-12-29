@@ -107,7 +107,7 @@ def check_authority(value, *, what):
 # eligible kinds and serves every template stage, each allocation in the lane its
 # stage's kind selects; a lane-bearing row every template stage of its lane.
 # An allocation keeps its own lane and refers to its worker without one. There is
-# no converter from 19: the upgrade is `job export` / `job load` (DEP-3a).
+# no converter from 19 in the engine: an instance moves by export, convert and import (DEP-3a).
 SCHEMA_VERSION = 20
 
 # W197661 review 2026-09-18T02-59-56Z [R2]: `deferrals` was in `SCHEMA` and in

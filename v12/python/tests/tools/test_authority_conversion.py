@@ -4,7 +4,7 @@ not claims of live provider, execution or owner-approval coverage.
 09I (2026-12-23): RETIRED WITH SCHEMA 19, as 09E retired `test_job_store_conversion`'s. The Authority convert
 reads the Run store at the schema-18 shape this build's Run-store converter derives (`job_store_conversion._shapes`),
 and Job 084L (DESIGN SCH-1c, owner 2026-12-21) moved this build's Job store to schema 20 with no converter from 19:
-the upgrade is `job export` / `job load` (DEP-3a). So on this build the convert refuses at that format check before
+an instance moves by export, convert and import (DEP-3a). So on this build the convert refuses at that format check before
 any effect. The cases that converted a store, or refused past that check (ambiguous order, unknown acting evidence,
 a pending recovery, a completed predecessor), pinned the in-place 9 -> 10 / 18 -> 19 behaviour and are removed.
 What remains is what this build still runs: the old store's open refusal and the convert's refusal before any effect.
@@ -67,7 +67,11 @@ class HistoryConversion(unittest.TestCase):
         with self.assertRaises(preservation.ConversionRefusal) as raised:
             conversion.convert_copy(self.source, self.target, job_store=str(self.jobs))
         self.assertIn("wrong converter for this build", str(raised.exception))
-        self.assertIn("by export, fresh install and load", str(raised.exception))
+        self.assertIn("by export, convert and import", str(raised.exception))
+        # Job 0DY S5 (review r2 #8, r3 K): the Authority 7 -> 9 copy is deleted; this one historical-Authority case
+        # pins that the move travels as the one set of structured exits.
+        from baton_v12 import command_line, exits
+        self.assertEqual(exits.exits_of(raised.exception), command_line.move_exits())
         self.assertEqual(self.source.read_bytes(), self.original)
         self.assertEqual(self.jobs.read_bytes(), self.original_jobs)
         self.assertFalse(self.target.exists())

@@ -36,8 +36,8 @@ from baton_v12.worker_manager.attempts import (activate_assignment,
                                               assignment_of, observe,
                                               record_attempt,
                                               request_cancellation)
-from baton_v12.worker_manager.offers import (accept_offer, issue_offer,
-                                             submit_claim)
+from baton_v12.worker_manager.offers import (accept_offer, certify_profile,
+                                             issue_offer, submit_claim)
 from baton_v12.worker_manager.intake import (intake_receipt_of,
                                              request_intake)
 from baton_v12.worker_manager.manifests import retain_manifest
@@ -170,6 +170,7 @@ class CapacityCase(fixtures.JobManagerCase):
     # CONFIGURED INTEGRATION ACTOR, so the session claiming for it acts for
     # that actor rather than the fixture's default identity.
     PROFILE = fixtures.PROFILE
+    PROFILE_NAME = "reference"
     ACTOR = "baton.impl-a"
     # MEASURED, step 50: a sealed result carries its assignment's Work
     # reference, and §4 refuses a Work id that does not carry its authority's
@@ -337,7 +338,7 @@ class CapacityCase(fixtures.JobManagerCase):
                     runtime_attempt_id=attempt_id,
                     input_digest=self.input_digest,
                     policy_digest=self.POLICY,
-                    profile_digest=self.PROFILE, profile_name="reference",
+                    profile_digest=self.PROFILE, profile_name=self.PROFILE_NAME,
                     mint_bearer=lambda: "bearer-" + offer_id)
         accept_offer(control, self.port, offer_id=offer_id, decision="accept",
                      bearer="bearer-" + offer_id, now=fixtures.NOW,
@@ -661,6 +662,49 @@ class TheRootNamesCapacityItDidNotCreate(CapacityCase):
                                prepare={"task_digest": "sha256:" + "f" * 64}))
         self.assertEqual(caught.exception.code, "operation-collision")
 
+    RECOMPOSED = "sha256:" + "e" * 64
+
+    def recomposed(self):
+        """`pool set-resources` / `upgrade-image` on this worker, as its Worker
+        Manager sees it: the new profile is certified, so a fresh claim offers and
+        records the worker's CURRENT profile. (The Job store's next pool
+        generation cannot name it yet while the worker holds this allocation:
+        `admission_drain._profile_strands` refuses that until Job 0EH, B1.)"""
+        certify_profile(self.owners(), "runtime", "recomposed", self.RECOMPOSED)
+        self.PROFILE, self.PROFILE_NAME = self.RECOMPOSED, "recomposed"
+
+    def test_capacity_still_applies_after_its_worker_is_recomposed(self):
+        """0ER (DB-9 rule B, 0EI B5), in order: capacity is registered, its
+        worker is recomposed, the sweep registers again naming the worker's
+        current profile (the same registration: it replays, a changed logical
+        member still collides), and a fresh claim under the new profile is
+        admitted. The capacity names its worker (`worker_id`, participant); the
+        planned profile stays on the member, verbatim, as provenance."""
+        store, stage, allocation = self.reserved()
+        self.owners()
+
+        def register(**changed):
+            return capacity.register_integration_capacity(
+                store, orchestration_id=self.ORCHESTRATION,
+                root_assignment_id=allocation["assignment_id"],
+                authority_uuid=fixtures.UUID, plan=self.plan(stage, **changed))
+
+        first = register()
+        self.recomposed()
+        now = {"profile_digest": self.RECOMPOSED}
+        self.assertEqual(register(prepare=now, apply=now), first)
+        with self.assertRaises(ContractRefusal) as caught:
+            register(prepare=dict(now, task_digest="sha256:" + "f" * 64),
+                     apply=now)
+        self.assertEqual(caught.exception.code, "operation-collision")
+        answer = self.admit("prepare", "prepare-attempt-1", "prepare-offer-1",
+                            store)
+        self.assertEqual(answer["root"]["worker_id"], allocation["worker_id"])
+        [preparing] = [one for one in answer["members"]
+                       if one["phase"] == "prepare"]
+        self.assertEqual((preparing["state"], preparing["profile_digest"]),
+                         ("admitted", fixtures.PROFILE))
+
 
 class ThePhasesAreSerial(CapacityCase):
 
@@ -800,8 +844,10 @@ class ThePhasesAreSerial(CapacityCase):
     def test_a_plan_whose_digests_disagree_with_the_claim_is_refused(self):
         """[P1] The plan says what the phase was meant to run, the offer says
         what was claimed, and the attempt record says what the manager
-        configured. Two of three agreeing is not agreement."""
-        for name in ("profile_digest", "input_digest"):
+        configured. Two of three agreeing is not agreement. (0ER: the planned
+        profile is provenance and is not one of them; see
+        `TheRootNamesCapacityItDidNotCreate` for the recomposed worker.)"""
+        for name in ("input_digest",):
             with self.subTest(digest=name):
                 case = type(self)(self._testMethodName)
                 case.setUp()
@@ -845,7 +891,8 @@ class ThePhasesAreSerial(CapacityCase):
                 phase="prepare", execution_attempt_id="prepare-attempt-1",
                 assignment=self.claim_of("prepare-attempt-1"),
                 input_manifest=self.configured_manifest())
-        self.assertIn("planned with profile_digest", str(caught.exception))
+        self.assertIn("claimed an offer carrying profile_digest",
+                      str(caught.exception))
         self.assertIn("recorded with 'sha256:" + "f" * 20,
                       str(caught.exception))
 
@@ -2312,15 +2359,33 @@ class ADecisionIsJournalledBeforeTheWorkExists(CapacityCase):
                 self.assertEqual(caught.exception.code, "operation-collision")
                 case.doCleanups()
 
-    def test_a_plan_that_disagrees_with_the_request_is_refused(self):
+    def test_an_intent_retried_after_its_worker_is_recomposed_replays(self):
+        """0ER (K): the same decision retried naming the recomposed worker's
+        profile replays the committed intent verbatim; any other change to the
+        plan is still another decision."""
         store, stage, allocation = self.prepared_intent()
-        for member in ("profile_digest",):
-            with self.subTest(member=member):
-                with self.assertRaises(ContractRefusal) as caught:
-                    self.intended(store, stage, allocation,
-                                  plan=self.plan(stage, prepare={
-                                      member: "sha256:" + "f" * 64}))
-                self.assertIn("and the request names", str(caught.exception))
+        first = self.intended(store, stage, allocation)
+        now = {"profile_digest": "sha256:" + "e" * 64}
+        again = self.intended(store, stage, allocation,
+                              plan=self.plan(stage, prepare=now, apply=now))
+        self.assertEqual(again, first)
+        self.assertEqual(capacity.preparation_intent_of(
+            store, self.ORCHESTRATION), first)
+        with self.assertRaises(ContractRefusal) as caught:
+            self.intended(store, stage, allocation, plan=self.plan(
+                stage, prepare=dict(now, task_digest="sha256:" + "f" * 64)))
+        self.assertEqual(caught.exception.code, "operation-collision")
+
+    def test_a_plan_naming_a_recomposed_workers_profile_is_decided(self):
+        """0ER (DB-9 rule B): the request was published under the profile its
+        worker had and the plan names the recomposed worker's current one. A
+        profile is provenance, so the two are not compared."""
+        store, stage, allocation = self.prepared_intent()
+        current = "sha256:" + "f" * 64
+        answer = self.intended(store, stage, allocation,
+                               plan=self.plan(stage, prepare={
+                                   "profile_digest": current}))
+        self.assertEqual(answer["plan"][0]["profile_digest"], current)
 
     def test_manifest_identity_is_distinct_from_published_source_content(self):
         store, stage, allocation = self.prepared_intent()

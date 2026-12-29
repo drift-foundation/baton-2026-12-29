@@ -24,9 +24,9 @@ one of two things:
                         an installation: a project directory or a timestamp
                         directory. Two uses (08D, finding D51):
                         the TEAM NAME (`bootstrap --team <name>`), the one stable
-                        name of a team's live instance, which `job load` on a
-                        later release's fresh instance moves to it in one step
-                        (`name_instance`); and the LEGACY LINK
+                        name of a team's live instance, which `instance import`
+                        moves with the instance in one step (`name_instance`);
+                        and the LEGACY LINK
                         (`ln -s -- 20261206T232154Z <instances root>/<project>`):
                         an installation made under the retired timestamp
                         convention keeps that real path, because its records
@@ -161,6 +161,11 @@ def _exits():
 Form = collections.namedtuple("Form", "label words text")
 
 
+def form_exit(form):
+    """THE exit of one Form (`baton_v12.exits`): its label, its words as the argv, its prose, its Blanks to fill."""
+    return _exits().exit(form.label, form.words, form.text, [word for word in form.words if isinstance(word, Blank)])
+
+
 class Refusal(Exception):
     """An operator-facing refusal. `why` is prose; `exits` are exits (`baton_v12.exits`: plain argv, the Blanks as
     `fill`), each command runnable verbatim once its <blanks> are replaced; `lines` are their printed lines
@@ -170,8 +175,7 @@ class Refusal(Exception):
         forms = list(forms)
         self.why = why
         self.lines = [joined(one.words) for one in forms]
-        _exits().attach(self, [_exits().exit(one.label, one.words, one.text, [word for word in one.words if isinstance(word, Blank)])
-                               for one in forms])
+        _exits().attach(self, [form_exit(one) for one in forms])
         super().__init__(why + "".join("\n  " + text + ":\n    " + line for text, line in self.printed()))
 
     def printed(self):
@@ -550,9 +554,8 @@ def resolve(chosen, verb, environ=None, justfile=None):
 #
 # ONE STABLE NAME PER TEAM, IN THE FOLDER ITS INSTANCES ARE PLACED IN, never machine-wide: `<folder>/<team>` is a name
 # link to the directory of the team's live instance, so `<folder>/<team>/instance/instance.json` is the instance a
-# team's scripts, `status` and `tui` name across releases. A later release is installed fresh under a new project
-# name and records the same team name (`bootstrap --team`); `job load` on it moves the name in one step (a rename of a
-# new link over the old one), refusing while the instance the name leaves still serves. An instance whose recorded
+# team's scripts, `status` and `tui` name across releases. `instance import` moves the name with the instance in one
+# step (a rename of a new link over the old one), refusing while the instance the name leaves still serves. An instance whose recorded
 # team name names another directory is RETIRED, and says so when opened (`instance.team_notice`).
 
 
@@ -651,7 +654,8 @@ def team_target(destination, team):
 # The installer's own options (`tools.bootstrap`), as `just bootstrap` reads its EXTRA operand: None for a flag, () for
 # an option that takes any value, or the values it takes. tests/tools/test_deploy.py pins this to the real parser.
 INSTALLER = {"--inputs": (), "--example-inputs": None, "--project": (), "--destination": (), "--distro": (),
-             "--repository-source": (), "--channel": ("dev", "release"), "--no-repositories": None, "--team": ()}
+             "--repository-source": (), "--channel": ("dev", "release"), "--no-repositories": None, "--team": (),
+             "--temp-root": ()}
 OPERANDS = ("--inputs", "--project", "--distro")           # the recipe's own positional operands
 NOTHING = ". Nothing was followed, built or changed."
 
@@ -682,7 +686,7 @@ def _placed(root, project):
     if _is_link(at) and TIMESTAMP.match(os.readlink(at)) is None:
         raise Refusal(at + " is a team name, the link to " + os.readlink(at) + ", and an installation goes into its "
                       "project's own directory: install under a new project name, naming " + project + " as its team "
-                      "name, and `job load` on the new instance moves the team name to it")
+                      "name; a team name moves with its instance (`instance export`, `instance import`)")
     home = at if home is None else home
     if _is_link(os.path.join(home, HOME)):
         raise Refusal(os.path.join(home, HOME) + " is a link, and nothing is installed through a link but a project's "

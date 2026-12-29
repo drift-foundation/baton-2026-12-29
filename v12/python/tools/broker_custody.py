@@ -211,7 +211,9 @@ def _deployment_of(instance_dir, unfollowed, held):
             continue
         document = _json(place)
         if type(document) is dict:
-            return document
+            # Rule B (Job 0EI slice 6): its places inside the instance are stored relative to it.
+            from baton_v12 import instance_paths
+            return instance_paths.loaded(document, os.path.dirname(place))
     return None
 
 
@@ -225,15 +227,19 @@ class NotFollowed(ValueError):
     Its text is the scan's own not-followed fault for each (one builder, `_unfollowed_faults`)."""
 
 
-def instance_registries(instance_json):
+def instance_registries(instance_json, *, published=None):
     """The credential-source registries named by one instance's deployment (via its instance.json), each by its
     real path. 06G r1: the deployment and every registry are reached by `_recorded`; one behind a retired name
-    raises NotFollowed instead of being read."""
+    raises NotFollowed instead of being read. PUBLISHED (Job 0DY S4b): where an unpublished `instance_json` will be;
+    its directory is the instance's."""
     document, unfollowed = _json(instance_json), {}
-    home = instance_name.real_directory(os.path.dirname(os.path.join(os.getcwd(), instance_json))) or ""
+    home = instance_name.real_directory(os.path.dirname(os.path.join(os.getcwd(), published or instance_json))) or ""
     held = (os.path.dirname(home) if os.path.basename(home) == instance_name.HOME else home,) if home else ()
     place = _file(document["deployment"], unfollowed, held) if type(document) is dict and type(document.get("deployment")) is str else None
     deployment = _json(place) if place is not None else None
+    if type(deployment) is dict:                            # Rule B (Job 0EI slice 6): places relative to the instance
+        from baton_v12 import instance_paths
+        deployment = instance_paths.loaded(deployment, os.path.dirname(place))
     found = _worker_registries(_workers(deployment if type(deployment) is dict else None), unfollowed, held)
     if unfollowed:
         raise NotFollowed("; ".join(str(fault) for fault in _unfollowed_faults(unfollowed)))

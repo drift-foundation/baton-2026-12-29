@@ -63,9 +63,12 @@ class ReleaseTarballInstall(packaging.Fixture):
         release_label.write(distro, release_label.released("12.0.0-rc.99", "f" * 40))
         # 04Z: the user documentation this tree ships, as `just build` writes it.
         release.ship_docs(Path(__file__).resolve().parents[4], stage)
+        # 0I7: and the optional host utilities it ships (J15D review r1 9: an archive holds every ARCHIVED member).
+        release.ship_utils(Path(__file__).resolve().parents[4], stage)
         self.archive = self.root / "baton-12.0.0-rc.99-linux-x86_64.tar.gz"
         release._deterministic_tar({"distro": distro, release.WORKER_CONTEXT: context,
-                                    release.INSTALL: stage / release.INSTALL, release.DOCS: stage / release.DOCS},
+                                    release.INSTALL: stage / release.INSTALL, release.DOCS: stage / release.DOCS,
+                                    release.UTILS: stage / release.UTILS},
                                    self.archive, 0)
         shutil.rmtree(stage)
         shutil.rmtree(source)

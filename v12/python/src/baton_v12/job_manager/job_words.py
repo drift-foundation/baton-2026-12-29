@@ -23,19 +23,51 @@ SUCCESSOR = ('new text or a newer base is a new Job: create one that says "super
 
 
 
-def candidate(job, selector, *, diff, draft=False):
-    """`job candidate J --diff FILE [--draft]`: write the accepted (DRAFT: the latest unaccepted) candidate's diff."""
-    return ["job", "candidate", job, "--instance", selector, "--diff", diff, *(["--draft"] if draft else [])]
+def candidate(job, selector, *, diff=None, checkout=None, run=None, draft=False, latest=False):
+    """`job candidate J --diff FILE | --checkout DIR [--run R] [--draft | --latest]`: write the accepted (DRAFT: the
+    latest unaccepted; LATEST: the Run's latest retained work, 0EW) candidate as a diff or a working copy."""
+    output = ["--checkout", checkout] if checkout is not None else ["--diff", diff]
+    return ["job", "candidate", job, "--instance", selector, *output, *(["--run", run] if run else []),
+            *(["--draft"] if draft else ["--latest"] if latest else [])]
 
 
 def finish(job, selector, *, message):
-    """`job finish J --message TEXT`: record the Job's outcome and archive it (every Run terminal)."""
+    """`job finish J --message TEXT`: record the Job's outcome and close it (every Run terminal; 0G0: never archives)."""
     return ["job", "finish", job, "--instance", selector, "--message", message]
 
 
-def create(selector, *, title, objective, request):
-    """`job create`: one parked Job."""
-    return ["job", "create", "--instance", selector, "--title", title, "--objective", objective, "--request-id", request]
+def create(selector, *, title, objective, request, project=None):
+    """`job create`: one parked Job (under PROJECT when given)."""
+    return ["job", "create", "--instance", selector, *(["--project", project] if project else []), "--title", title,
+            "--objective", objective, "--request-id", request]
+
+
+def open_host_run(job, selector, *, request, statement, phase="implementation"):
+    """`job open-host-run J`: a MANUAL host Run for Job J with PHASE started (SCH-2h); dispatches no worker."""
+    return ["job", "open-host-run", job, "--instance", selector, "--request-id", request, "--statement", statement, "--phase", phase]
+
+
+def handover_exits(job, run, selector, *, head, place, project=None):
+    """0EW (owner rescope 2026-12-27): what follows writing Run `run`'s latest retained work HEAD of Job `job` to PLACE
+    by hand -- the D46 successor path (`successor_exits`) for work continued on the host, in working order: create the
+    owner's new Job naming `job` (in PROJECT, `job`'s own), open its MANUAL host Run, and once the change is on main
+    finish the new Job on its commit; THEN complete the held Run and finish `job` naming the new Job. Existing commands
+    only; `<placeholder>`s are declared as `fill`."""
+    from .job_archive import STEPS
+    one = word_exit
+    return [one("create", create(selector, title="Continue " + job + " by hand",
+                                 objective="Continue Job " + job + " by hand from " + head + " (" + place + "); supersedes " + job,
+                                 request="<new-uuid>", project=project),
+                "create your Job for the work you continue by hand; it names " + job),
+            one("host-run", open_host_run("<new-job>", selector, request="<new-uuid>",
+                                          statement="Continue " + job + " by hand from " + head),
+                "open its host Run: no worker, no network; the work is yours"),
+            one("integrate", ["job", "finish", "<new-job>", "--instance", selector, "--commit", "<commit>", "--repository", "<repository>"],
+                "once your change is committed on main, finish your Job on that commit (the repository where main lives)"),
+            one("complete", command_line.filled(STEPS["complete"], job=job, run=run, instance=selector),
+                "then end the held Run " + run + " of " + job + " (message: continued by hand in your Job)"),
+            one("finish", finish(job, selector, message=SUPERSEDED),
+                "and finish " + job + ": it closes satisfied-elsewhere naming your Job")]
 
 
 def word_exit(label, words, text, argv=command_line.argv):
@@ -96,12 +128,12 @@ def caps_exits(caps, selector, *, lower=None, lane=()):
 
 def no_run_exits(job, selector):
     """0AW (owner 2026-12-25): the exits of a Job with no Run -- schedule its first Run (`templates.schedule_words`), or
-    finish it without one (`job finish J --message`: closed satisfied-elsewhere and archived). Words to replace are
+    finish it without one (`job finish J --message`: closed satisfied-elsewhere). Words to replace are
     `<placeholder>`s, declared as `fill`."""
     from . import templates
     return [word_exit("schedule", templates.schedule_words(job, selector), "schedule its first Run"),
             word_exit("finish", finish(job, selector, message="<why>"),
-                      "or finish it without a Run: it closes satisfied-elsewhere with this message and is archived")]
+                      "or finish it without a Run: it closes satisfied-elsewhere with this message")]
 
 
 def successor_exits(job, selector, run=None):

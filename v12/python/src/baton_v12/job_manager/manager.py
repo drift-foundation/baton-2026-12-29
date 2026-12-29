@@ -159,7 +159,9 @@ def _sweep(store, operations, *, now, recovered, attach):
         resume_replacements()
     # 0H7: a phase whose never-started attempt the owner settled is queued again on its checkpoint, before the
     # launch pass could prepare the settled attempt.
-    _requeue_unstarted(store, getattr(getattr(operations, "deployment", None), "control", None))
+    # 0IQ: and a phase whose never-started attempt's preparation was refused over a released writer (`operations`
+    # settles that attempt).
+    _requeue_unstarted(store, getattr(getattr(operations, "deployment", None), "control", None), operations)
     replaced = _replace(store, operations)
     # W85500: AND THE ENGINE IS ASKED BEFORE ANYTHING IS PROJECTED.
     #
@@ -254,6 +256,9 @@ def _sweep(store, operations, *, now, recovered, attach):
     # tick has already moved past.
     started = _launch(store, operations, projection.stage_states(store,
                                                                  operations))
+    # 0IQ (review r1 2): AND AGAIN AFTER THE LAUNCH, so a preparation this tick's launch saw refused over a released
+    # writer is queued again in the same tick, never projected FAILED until the next one.
+    _requeue_unstarted(store, getattr(getattr(operations, "deployment", None), "control", None), operations)
     # W81857: AND THE EXCHANGE PASS IS AFTER THE LAUNCH, REACQUIRING AGAIN.
     # A stage this tick just started is a stage that now owes a command, and
     # deriving that from state read before the launch would make every fresh
@@ -1027,8 +1032,17 @@ def _observe(store, operations, *, attach, admitted_only=False):
     return drained
 
 
-def _refresh(store, operations):
-    """Ask the engine about every live attempt, one stage at a time.
+def refresh_live(store, operations, attempt_ids):
+    """0HI: THE LIVE ATTEMPTS' OWN RUNTIME READ BETWEEN TWO SWEEPS -- `_refresh` for the stages whose live episode
+    is one of `attempt_ids` (the attempts whose runtime is live), nothing else -- so their activity count, temp-space
+    measurement and stop, and the exits their exchange holds keep the serving tick's pace while the gate skips the
+    sweep (`SweepGate.skipped`). What it records moves a store mark, so the next tick sweeps."""
+    if attempt_ids:
+        _refresh(store, operations, only=frozenset(attempt_ids))
+
+
+def _refresh(store, operations, only=None):
+    """Ask the engine about every live attempt, one stage at a time (0HI: with `only`, those attempts alone).
 
     ONE STAGE'S FAILURE IS ONE STAGE'S. The acceptance says plainly that a
     faulted stage must not stop another from being observed or progressed, so
@@ -1076,13 +1090,12 @@ def _refresh(store, operations):
     stage kind keeps what it had: the refusal is in the sweep report only.
     """
     refreshed = []
-    pool = scheduler.active_pool_document(store)
     for stage in submission.stage_rows(store):
         live = episodes.live_of(store, stage["stage_id"])
-        if live is None:
+        if live is None or (only is not None and live["attempt_id"] not in only):
             continue
-        if pool.get("stage_image_upgrades"):
-            stage = scheduler.effective_stage(stage, pool, scheduler.allocation_of(store, live["attempt_id"]))
+        # 0FD: the attempt's profile is its reservation's, as admission gave it (`scheduler.effective_stage`).
+        stage = scheduler.effective_stage(stage, scheduler.allocation_of(store, live["attempt_id"]))
         attempt = episodes.attempting(stage, live)
         members = {"stage_id": stage["stage_id"], "episode": live["episode"],
                    "attempt_id": live["attempt_id"]}
@@ -1235,13 +1248,13 @@ def _unstarted_settling(store):
 REQUEUE_ACT = "requeue"
 
 
-def _requeue_unstarted(store, control):
+def _requeue_unstarted(store, control, operations=None):
     """0H7: `owner_settlement.requeue_unstarted`, each outcome kept current on the deferral axis: a requeue held by
     another attempt's review attachment (or refused) is this attempt's outstanding reason, its holder's settle as
     exits (`owner_settlement.holder_said`); a requeued attempt's reason is cleared. Each attempt's refusal is contained
     to it (`requeue_unstarted`)."""
     from . import owner_settlement
-    answers = owner_settlement.requeue_unstarted(store, control)
+    answers = owner_settlement.requeue_unstarted(store, control, operations)
     for one in answers:
         members = dict(stage_id=one["stage_id"], episode=one["episode"], act=REQUEUE_ACT, attempt_id=one["attempt_id"])
         if one["outcome"] == "requeued":
@@ -1433,7 +1446,10 @@ def _cancel(store, operations, held):
                 except _CONDITION_REFUSALS as fault:
                     refusal = _contained(fault, f"the unstarted settlement of stage {stage_id}", exits=[])
                     outcome = "refused" if refusal.durable else "deferred"
-                    detail = _reason(refusal)
+                    # 0F6: with the settle that repeats it (its room removal owed), as the owner's command carries.
+                    from . import owner_settlement
+                    detail = _reason(owner_settlement.with_ordinary_exits(store, refusal, {
+                        "job_id": attempt["job_id"], "phase": attempt["kind"], "attempt_id": attempt["attempt_id"]}))
             acted.append(documents.stage_cancellation(
                 stage_id=stage_id, episode=attempt["episode"], attempt_id=attempt["attempt_id"],
                 effect=cancellation.SETTLE_UNSTARTED, outcome=outcome, **({} if detail is None else {"detail": detail})))
@@ -1547,11 +1563,35 @@ def _clean_up_cancelled(store, operations, held, reasons):
                 cancellation.record_cleaned(store, job_id=job_id, attempt_id=attempt["attempt_id"], state=outcome,
                                             acted=answer.get("acted") is True)
             elif answer.get("why"):
-                detail = {"category": "runtime-observation", "code": "cleanup-pending", "message": answer["why"]}
+                # 0JJ: a gate the cleanup could not carry yet (`gate-pending`), or a cleanup Docker did not answer
+                # (`cleanup-unanswered`), is asked again at the next tick (`_swept`) whatever its marks say.
+                detail = {"category": "runtime-observation", "message": answer["why"],
+                          "code": GATE_PENDING if answer.get("gate") else UNANSWERED if answer.get("unanswered") else "cleanup-pending"}
         acted.append(documents.stage_cancellation(
             stage_id=stage_id, episode=attempt["episode"], attempt_id=attempt["attempt_id"],
             effect=CLEAN_UP, outcome=outcome, **({} if detail is None else {"detail": detail})))
     return acted
+
+
+GATE_PENDING, UNANSWERED = "gate-pending", "cleanup-unanswered"
+
+
+def _owed_again(report):
+    """0JJ: whether a sweep REPORT left a cancelled attempt's cleanup owed to the next tick: its runtime-quiescence gate
+    outstanding (`GATE_PENDING`), or Docker not answering it (`UNANSWERED`; the engine's digest may still answer
+    unchanged)."""
+    return any((entry.get("detail") or {}).get("code") in (GATE_PENDING, UNANSWERED)
+               for entry in ((report or {}).get("cancelled") or ()) if type(entry) is dict)
+
+
+def _swept(gate, report, full=True):
+    """The serving loop's record of one sweep on its GATE (`SweepGate.swept`, then its report). 0JJ (Drift 01D): a
+    sweep that left a cancelled attempt's cleanup owed (`_owed_again`) is followed by another at the next tick
+    (`forget`), so an idle manager carries its gate as soon as that is answerable, not at the 300 s backstop."""
+    gate.swept(full=full)
+    if _owed_again(report):
+        gate.forget()
+    gate.report = report
 
 
 def _order_evidence(answer):
@@ -1784,7 +1824,9 @@ def _adopt(store, operations, held):
     return adopted
 
 
-IDLE_SWEEP_SECONDS = 60
+# 0HI (owner 2026-12-28: "its 5-minute backstop and any due deadline"): the backstop of a tick no mark moved; a
+# control deadline or a MANUAL wall budget falling due sweeps at the tick that reaches it (`SweepGate`'s `deadline`).
+IDLE_SWEEP_SECONDS = 300
 
 
 class SweepGate:
@@ -1796,25 +1838,37 @@ class SweepGate:
     not left for the next tick), (2) the engine's container digest differs
     from the last one known (`engine`: `None` = unknown, sweep; asked only
     when the marks alone did not already decide), (3) the last sweep observed
-    something only a sweep can follow -- a live runtime or an unsettled
-    integration, whose files and stores no mark covers (`live`: a count that
-    moves on each such observation; `None` = unknown), or wrote anything
-    itself (progress continues next tick). Time-triggered facts (deadlines,
-    leases, expiry, retries) are reached by the bounded fallback: a FULL tick
+    something only a sweep can follow -- an unsettled integration, whose
+    stores no mark covers (`live`: a count that moves on each such
+    observation; `None` = unknown; 0HI: a live runtime's files are one more
+    mark instead, `tools.job_manager._sweep_gate`), or wrote anything
+    itself (progress continues next tick). 0HI: (4) a control deadline
+    reached since the last sweep began (`deadline`: the next one, asked as
+    each sweep begins; `reached(deadline)` asks the clock; 0HI r3: a token
+    expiry too, so an entry it decides is the full tick, `pressed`). Every other
+    time-triggered fact (leases, expiry, retries) is reached by the bounded
+    fallback: a FULL tick
     (sweep and reclaim) whenever waiting one more `interval` would leave more
     than `ceiling` seconds since the last one, measured on `monotonic`, so
     early wakes and the entry sweeps they cause cannot postpone the reclaim
     pass (an entry whose fallback is due is itself the full tick, 0DS); the
     ceiling is asked before and after the engine probe. Fails toward sweeping.
+    0HI: a tick that does not sweep runs `between` (the live attempts' own
+    runtime read, `refresh_live`), so their activity count and temp-space
+    measurement keep the tick's pace without a sweep.
     """
 
-    def __init__(self, marks, *, engine=None, live=None, ceiling, interval, monotonic=None):
+    def __init__(self, marks, *, engine=None, live=None, ceiling, interval, monotonic=None, deadline=None,
+                 reached=None, between=None):
         import time
         self._marks, self._engine, self._live = marks, engine, live
+        self._deadline, self._reached, self._between, self._next = deadline, reached, between, None
         self._ceiling, self._interval = ceiling, interval
         self._monotonic = time.monotonic if monotonic is None else monotonic
         self._full, self._seen = self._monotonic(), None
         self._began = self._full
+        self.report = None      # 0EE: the last sweep's report, kept when a wait ends the loop early
+        self.pressed = False    # 0HI r3: a deadline decided this sweep (a re-entry runs the reclaim pass, too)
         self._before = (None, None, None)
 
     def _digest(self):
@@ -1835,10 +1889,31 @@ class SweepGate:
         counts one more interval."""
         return self._monotonic() - self._full + self._interval * (2 if entry else 1) > self._ceiling
 
+    def quiet_entry(self):
+        """0EE: whether a RE-ENTRY that owes no recovery pass may skip its entry sweep: a sweep has been
+        seen, the entry's fallback is not due (`fallback_due(entry=True)`, so early wakes still cannot
+        starve the full tick) and nothing a tick reads moved (`due`). A wait that ends early every interval
+        without writing anything (mail the intake keeps, a request not answerable yet) otherwise swept
+        the whole store once per interval."""
+        return self._seen is not None and not self.fallback_due(entry=True) and not self.due()
+
+    def forget(self):
+        """0HI: the next tick sweeps whatever the marks say (a pass between two sweeps recorded what no mark
+        covers: mail taken into the Authority)."""
+        self._seen = None
+
+    def skipped(self):
+        """0HI: a tick that does not sweep runs `between`, when composed."""
+        if self._between is not None:
+            self._between()
+
+    def _deadline_due(self):
+        return self._next is not None and self._reached(self._next)
+
     def due(self):
         """Whether this tick sweeps; a skipped tick reads only the marks and the digest."""
         marks = self._marks()
-        if self._seen is None or marks is None or marks != self._seen[0] or self.fallback_due():
+        if self._seen is None or marks is None or marks != self._seen[0] or self.fallback_due() or self._deadline_due():
             self.begin(marks)
             return True
         digest = self._digest()
@@ -1853,6 +1928,8 @@ class SweepGate:
         """Record the state a sweep starts from (an entry sweep, too). Without
         a digest read now, the last known one is what the sweep's end is compared with."""
         self._began = self._monotonic()   # a full tick's ceiling counts from its decision
+        self.pressed = self.pressed or self._deadline_due()   # 0HI r3: whatever else decided this sweep
+        self._next = None if self._deadline is None else self._deadline()   # 0HI: before the sweep reads anything
         self._before = (self._marks() if marks is None else marks,
                         self._known() if digest is None else digest, self._count())
 
@@ -1872,6 +1949,7 @@ class SweepGate:
             digest = self._digest()
             moved = digest is None or (before[1] is not None and digest != before[1]) or self._marks() != marks
         self._seen = None if moved else (marks, digest)
+        self.pressed = False
         if full:
             self._full = self._began
 
@@ -1913,26 +1991,33 @@ def serve(store, operations, *, clock, sleep, should_continue,
         boundaries.capability(reclaim, "a resource reclaim pass")
     # 047b: a RE-ENTRY whose stores did not move since the loop left (the
     # serving tool decides) owes no recovery pass: `reconcile` resynchronizes
-    # after downtime, and nothing happened in between. It still sweeps once,
-    # so a wait that keeps ending early can never starve the sweep.
-    if gate is not None:
-        gate.begin()   # 0DR: the entry sweep is never gated; its own writes are seen
-    report = (reconcile(store, operations, now=clock()) if reconcile_first
-              else sweep(store, operations, now=clock()))
-    if gate is not None:
+    # after downtime, and nothing happened in between. Without a gate it still
+    # sweeps once; 0EE: with one, the entry is a gated tick (`quiet_entry`)
+    # whose fallback keeps a wait that ends early from starving the sweep.
+    # Answers None when nothing swept before the loop stopped.
+    report = None
+    if gate is None or reconcile_first or not gate.quiet_entry():
+        if gate is not None:
+            gate.begin()   # 0DR: its own writes are seen
+        report = (reconcile(store, operations, now=clock()) if reconcile_first
+                  else sweep(store, operations, now=clock()))
+    elif gate is not None:
+        gate.skipped()   # 0HI r3: a quiet re-entry is a tick that does not sweep, too
+    if gate is not None and report is not None:
         # 0DS: AN ENTRY WHOSE FALLBACK IS DUE IS THE FULL TICK. A wait ended
         # early every time (mail, requests) never reaches the tick below, so
         # the reclaim pass runs here on elapsed time; otherwise no reclaim ran
         # and the fallback count goes on.
-        full = gate.fallback_due(entry=True)
+        full = gate.fallback_due(entry=True) or gate.pressed   # 0HI r3: a token expiry is the reclaim's
         if full:
             report = _reclaimed(report, reclaim, clock)
-        gate.swept(full=full)
+        _swept(gate, report, full=full)
     while should_continue():
         sleep(interval)
         # 0DR: A TICK WITH NOTHING THAT COULD HAVE CHANGED SWEEPS NOTHING
         # (`SweepGate`); the reclaim pass below shares the sweep's turn.
         if gate is not None and not gate.due():
+            gate.skipped()   # 0HI: the live attempts' runtime read, at the tick's pace
             continue
         report = sweep(store, operations, now=clock())
         # W275774: THE OVERDUE-RESOURCE PASS, INJECTED for the same reason the clock
@@ -1957,7 +2042,7 @@ def serve(store, operations, *, clock, sleep, should_continue,
             # operator with a sweep report that said nothing about expiry at all.
             report = _reclaimed(report, reclaim, clock)
         if gate is not None:
-            gate.swept()
+            _swept(gate, report)
     return report
 
 

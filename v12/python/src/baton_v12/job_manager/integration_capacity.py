@@ -53,7 +53,8 @@ __all__ = ["INTENT_KIND", "PREPARATION_INTENT_MEMBERS",
            "EXCLUSIONS", "register_integration_capacity",
            "admit_integration_execution", "end_integration_execution",
            "require_integration_recovery", "begin_integration_ending",
-           "integration_capacity_of", "root_of_allocation", "unfinished_of_job"]
+           "integration_capacity_of", "root_of_allocation", "unfinished_of_job",
+           "logical_operands"]
 
 LIFECYCLES = ("open", "ending", "ended")
 PHASES = ("prepare", "apply")
@@ -322,6 +323,47 @@ def _owned_plan(plan):
     return taken
 
 
+def logical_operands(document):
+    """A plan member or a preparation request with its worker's profile left out.
+
+    DB-9 rule B (Job 0EI B5): capacity names its worker by `worker_id` (the root)
+    and participant, never by the profile the worker had. A `profile_digest` in a
+    plan or a request is provenance -- what the worker was when it was written --
+    and `pool set-resources` / `upgrade-image` recompose the same worker, so a
+    replay and a recovered request are compared as these logical operands.
+    """
+    return {name: value for name, value in document.items()
+            if name != "profile_digest"}
+
+
+def _replayed_signature(store, operation_id, signature, earlier):
+    """The signature an exact retry is compared under: `signature`, or the one an
+    earlier build signed the same logical act with (`earlier()`) when that is the
+    one committed. Signed history is kept verbatim (DB-9 item 7); a retry of it is
+    the same act, not a collision."""
+    committed = store.operation_record(operation_id)
+    if committed is None or committed["signature"] == signature:
+        return signature
+    legacy = earlier()
+    return legacy if committed["signature"] == legacy else signature
+
+
+def _replayed_plan_signature(store, operation_id, signed, plan, recorded):
+    """`signed(plan)`, or the signature this act was committed with when the
+    committed plan (`recorded()`) differs from `plan` only in profiles (0ER, DB-9
+    rule B). A record keeps the profile each member was planned under as
+    provenance, verbatim (item 7); a retry after the worker was recomposed is the
+    same act, and any other change is still another one."""
+    def earlier():
+        held = {one["execution_attempt_id"]: one["profile_digest"]
+                for one in recorded()}
+        return signed([dict(one, profile_digest=held.get(
+            one["execution_attempt_id"], one["profile_digest"]))
+            for one in plan])
+
+    return _replayed_signature(store, operation_id, signed(plan), earlier)
+
+
 _PREPARATION_RECOVERY = "integration-capacity.recover-pre-intent"
 
 
@@ -496,12 +538,9 @@ def record_preparation_intent(store, *, orchestration_id, root_assignment_id,
     # The request measures published source content; the membership binds the
     # ordinary worker input manifest. Admission checks that manifest against
     # the actual offer and attempt. Equating these distinct digests prevents
-    # any ordinary launch. The profile remains the same configured identity.
-    for mine, theirs in (("profile_digest", "profile_digest"),):
-        if preparing[mine] != held[theirs]:
-            _refuse(f"the preparation is planned with {mine} "
-                    f"{name_value(preparing[mine])} and the request names "
-                    f"{name_value(held[theirs])}")
+    # any ordinary launch. Nor are their profiles compared (0ER, DB-9 rule B):
+    # a request published before its worker was recomposed keeps the profile it
+    # was published under, and the plan names the worker's current one.
 
     def intend(connection):
         parent = _parent_facts(connection, store, root_assignment_id)
@@ -523,7 +562,13 @@ def record_preparation_intent(store, *, orchestration_id, root_assignment_id,
     # parent would make two different reservations one decision.
     operands = intend(store._connection)
     operation_id = _intent_identity(operands)
-    signature = job_signature(INTENT_KIND, operands)
+    # A retry after the worker was recomposed is the same decision (0ER, DB-9
+    # rule B); the committed intent keeps the plan it decided, verbatim.
+    signature = _replayed_plan_signature(
+        store, operation_id,
+        lambda plan: job_signature(INTENT_KIND, dict(operands, plan=plan)),
+        operands["plan"],
+        lambda: preparation_intent_of(store, orchestration_id)["plan"])
 
     def perform(connection):
         # RE-READ UNDER THE WRITE LOCK. The parent may have been released
@@ -587,6 +632,15 @@ def root_of_allocation(store, assignment_id):
     return read_documents(store._connection, 'integration_capacity_roots', equal=(('root_assignment_id', assignment_id),)).fetchone()
 
 
+def membership_of(store, execution_attempt_id):
+    """0EC: `(membership, root)` of the execution EXECUTION_ATTEMPT_ID (an integration's preparation worker, which
+    holds no allocation of its own: it runs under its root's), or None when it is no member."""
+    boundaries.identity(execution_attempt_id, "an execution attempt id")
+    member = read_documents(store._connection, 'integration_capacity_members', equal=(('execution_attempt_id', execution_attempt_id),)).fetchone()
+    root = None if member is None else read_documents(store._connection, 'integration_capacity_roots', equal=(('orchestration_id', member['orchestration_id']),)).fetchone()
+    return None if root is None else (member, root)
+
+
 def _members(connection, orchestration_id):
     return read_documents(connection, 'integration_capacity_members', equal=(('orchestration_id', orchestration_id),), order=('phase',)).fetchall()
 
@@ -643,12 +697,18 @@ def register_integration_capacity(store, *, orchestration_id,
                 f"this root names {name_value(authority_uuid)}")
     taken = _owned_plan(plan)
     operation_id = "integration-capacity.register:" + orchestration_id
-    signature = job_signature(
-        "integration-capacity.register",
-        {"orchestration_id": orchestration_id,
-         "root_assignment_id": root_assignment_id,
-         "authority_uuid": authority_uuid,
-         "plan": [dict(one) for one in taken]})
+    registered = {"orchestration_id": orchestration_id,
+                  "root_assignment_id": root_assignment_id,
+                  "authority_uuid": authority_uuid}
+
+    def signed(plan):
+        return job_signature("integration-capacity.register",
+                             dict(registered, plan=[dict(one) for one in plan]))
+
+    # Re-registering after the worker was recomposed replays (0ER, DB-9 rule B).
+    signature = _replayed_plan_signature(
+        store, operation_id, signed, taken,
+        lambda: _members(store._connection, orchestration_id))
 
     def perform(connection):
         # AND IT REGISTERS THE DECISION THIS ORCHESTRATION ALREADY MADE.
@@ -667,7 +727,8 @@ def register_integration_capacity(store, *, orchestration_id,
                             f"committed its intent with {member} "
                             f"{name_value(decided[member])} and this "
                             f"registration names {name_value(given)}")
-            if decided["plan"] != [dict(one) for one in taken]:
+            if ([logical_operands(one) for one in decided["plan"]]
+                    != [logical_operands(one) for one in taken]):
                 _refuse(f"orchestration {name_value(orchestration_id)} "
                         f"committed a different plan than this registration "
                         f"describes; a decision is not revised by registering "
@@ -1023,16 +1084,15 @@ def admit_integration_execution(store, control, *, orchestration_id, phase,
                    "derived_result_id": approved["derived_result_id"],
                    "derived_result_digest": approved["derived_result_digest"],
                    "content_digest": preparing["collected_digest"]}})
-    signature = signed(projection)
     # 02O: an admission COMMITTED before the Job input projection changed was
     # signed with the pre-02O identity of this same manifest; its exact retry
     # replays rather than colliding.
-    committed = store.operation_record(operation_id)
-    if committed is not None and committed["signature"] != signature:
+    def earlier():
         from ..contracts.manifest import legacy_job_input_identity
-        legacy = signed(legacy_job_input_identity(held_manifest))
-        if committed["signature"] == legacy:
-            signature = legacy
+        return signed(legacy_job_input_identity(held_manifest))
+
+    signature = _replayed_signature(store, operation_id, signed(projection),
+                                    earlier)
 
     def perform(connection):
         root = _row(connection,
@@ -1120,18 +1180,18 @@ def admit_integration_execution(store, control, *, orchestration_id, phase,
             _refuse(f"the offer {name_value(offer['offer_id'])} settled "
                     f"{parts}; an offer and the claim it settled are one "
                     f"identity")
-        # AND THE CONFIGURED DIGESTS AGREE ACROSS ALL THREE. The plan says what
-        # this phase was meant to run; the offer says what was claimed; the
-        # attempt record says what the manager configured. Two of three
-        # agreeing is not agreement.
-        # W285465 review 2026-09-28T13-09-26Z [P1]: NOT A CHAINED COMPARISON. `A != B != C` is
-        # `A != B and B != C` in Python, which ADMITS A,A,B and B,A,A -- two of the three
-        # disagreements this rule exists to catch. Three-way equality is stated as one predicate.
-        if not (member["profile_digest"] == offer["profile_digest"]
-                == recorded.get("profile_digest")):
-            _refuse(f"execution {name_value(execution_attempt_id)} is planned "
-                    f"with profile_digest {name_value(member['profile_digest'])}, "
-                    f"claimed an offer carrying "
+        # THE MEMBER NAMES ITS WORKER, NOT THE WORKER'S PROFILE (DB-9 rule B,
+        # Job 0EI B5). The worker is the root's `worker_id`, reached through the
+        # participant compared above (allocation, plan, claim and offer name one).
+        # The planned `profile_digest` is provenance -- what the worker was when
+        # capacity was planned -- and a `pool set-resources` or `upgrade-image`
+        # between planning and admission recomposes the same worker, so it is
+        # never compared here. What IS compared is one launch with itself: the
+        # offer this attempt claimed and the attempt record the manager wrote for
+        # it carry the profile measured for THIS attempt, and they agree.
+        if offer["profile_digest"] != recorded.get("profile_digest"):
+            _refuse(f"execution {name_value(execution_attempt_id)} claimed an "
+                    f"offer carrying profile_digest "
                     f"{name_value(offer['profile_digest'])} and was recorded "
                     f"with {name_value(recorded.get('profile_digest'))}")
         # AND THE INPUT IDENTITY, WHICH IS TWO FACTS ABOUT ONE MANIFEST.

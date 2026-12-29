@@ -77,12 +77,8 @@ class MailRefusal(ValueError):
 
 
 def _pairs(pairs):
-    held = {}
-    for key, value in pairs:
-        if key in held:
-            raise MailRefusal("the member " + repr(key) + " appears twice")
-        held[key] = value
-    return held
+    from .contracts.canonical import unique_members
+    return unique_members(pairs, MailRefusal)
 
 
 def canonical(document):
@@ -290,9 +286,15 @@ SUBJECT = "Subject: "
 FROM_TO = re.compile(r"From (\S+) to (\S+)\Z")
 
 
+def heading(subject, sender, receiver):
+    """THE ONE RENDERING of who wrote what to whom: the subject line, then `From <sender> to <receiver>` (`header`
+    of one message; a broadcast's Job objective names `TO_ALL` as its receiver)."""
+    return SUBJECT + subject + "\nFrom " + sender + " to " + receiver
+
+
 def header(document):
     """The human lines after the record: the subject, then who wrote to whom."""
-    text = SUBJECT + document["subject"] + "\nFrom " + document["from"]["team"] + " to " + document["to"]["team"]
+    text = heading(document["subject"], document["from"]["team"], document["to"]["team"])
     if len(text.encode("utf-8")) > MAX_HEADER_BYTES:
         raise MailRefusal("the header is over " + str(MAX_HEADER_BYTES) + " bytes: shorten the subject")
     return text
@@ -330,9 +332,131 @@ def post_text(document, direction):
     return canonical(record(document, direction, team)).decode("utf-8") + "\n" + header(document) + "\n\n" + document["body"]
 
 
-def objective(document):
-    """A conversation Job's objective: the rendered first message (header and body)."""
-    return header(document) + "\n\n" + document["body"]
+# 089 (owner 2026-12-27): a broadcast (`mail send --to-all`) is one message per receiving team, each its own envelope
+# in its own thread on the sender's ONE conversation Job; nothing in the envelope names a broadcast, so every receiver
+# reads an ordinary message. The SENDER keeps its identity: one broadcast record (`baton.mail-broadcast/1`) in its own
+# mailbox's `broadcasts/`, written once before anything is bound, naming the request, the instant, the Job and the
+# roster of receiving teams with each copy's message and thread. `mail list|show` and every rerun read it.
+TO_ALL = "every registered team"
+BROADCAST_SCHEMA = "baton.mail-broadcast/1"
+BROADCASTS = "broadcasts"
+BROADCAST_MEMBERS = {"schema", "broadcast_id", "request_id", "team", "job", "subject", "body_sha256", "regarding",
+                     "created_at", "teams"}
+MAX_BROADCAST_BYTES = 1 << 20
+
+
+def objective(document, receiver=None):
+    """A conversation Job's objective: the rendered first message (`heading` and body); `receiver` names whom it went
+    to when that is not the envelope's team (a broadcast: `TO_ALL`)."""
+    return heading(document["subject"], document["from"]["team"], receiver or document["to"]["team"]) + "\n\n" + document["body"]
+
+
+def broadcast_ids(request_id, team):
+    """(message id, thread id) of the copy of broadcast `request_id` for `team`: derived from the request and the
+    team, so a retry under the same request id composes the same message in the same thread for each team."""
+    from .authority.identity import derived
+    return derived(request_id, "mail", "to-all", team), derived(request_id, "thread", "to-all", team)
+
+
+def broadcast_record(*, request_id, team, job, subject, body_sha256, regarding, created_at, teams, team_name,
+                     reply_required=False):
+    """One checked broadcast record: what `mail send --to-all` under `request_id` composed, its receiving `teams`
+    (names) each with its copy's ids (`broadcast_ids`)."""
+    from .authority.identity import derived
+    return check_broadcast({"schema": BROADCAST_SCHEMA, "broadcast_id": derived(request_id, "broadcast"),
+                            "request_id": request_id, "team": team, "job": job, "subject": subject,
+                            "body_sha256": body_sha256, "regarding": [dict(one) for one in regarding],
+                            "created_at": created_at, **({KIND: True} if reply_required else {}),
+                            "teams": [dict(zip(("team", "message_id", "thread_id"), (one,) + broadcast_ids(request_id, one)))
+                                      for one in teams]}, team_name)
+
+
+def check_broadcast(document, team_name):
+    if type(document) is not dict or not BROADCAST_MEMBERS <= set(document) <= BROADCAST_MEMBERS | {KIND}:
+        raise MailRefusal("a broadcast record has exactly the members " + ", ".join(sorted(BROADCAST_MEMBERS))
+                          + " and optionally reply_required")
+    if document["schema"] != BROADCAST_SCHEMA:
+        raise MailRefusal("this build reads broadcast records " + BROADCAST_SCHEMA + ", not " + repr(document["schema"]))
+    for key in ("broadcast_id", "request_id"):
+        _uuid(document[key], key)
+    _team(document["team"], "the broadcasting team", team_name)
+    _job(document["job"], "the broadcast's Job")
+    check_subject(document["subject"])
+    check_regarding(document["regarding"], team_name)
+    if KIND in document and document[KIND] is not True:
+        raise MailRefusal("reply_required, when present, is true")
+    if type(document["body_sha256"]) is not str or re.fullmatch(r"[0-9a-f]{64}", document["body_sha256"]) is None:
+        raise MailRefusal("body_sha256 is a SHA-256 in lowercase hexadecimal")
+    if type(document["created_at"]) is not str or type(document["teams"]) is not list or not document["teams"]:
+        raise MailRefusal("a broadcast record names its instant and at least one receiving team")
+    seen = set()
+    for one in document["teams"]:
+        if type(one) is not dict or set(one) != {"team", "message_id", "thread_id"}:
+            raise MailRefusal("each receiving team of a broadcast record is {team, message_id, thread_id}")
+        if (_team(one["team"], "a receiving team", team_name) in seen or one["team"] == document["team"]
+                or (one["message_id"], one["thread_id"]) != broadcast_ids(document["request_id"], one["team"])):
+            raise MailRefusal("a broadcast record names team " + one["team"] + " twice, names its own team, or names "
+                              "ids its request does not derive")
+        seen.add(one["team"])
+    return document
+
+
+def broadcast_file(broadcast_id):
+    return _uuid(broadcast_id, "broadcast_id") + ".json"
+
+
+def read_broadcast(mailbox, broadcast_id, team_name):
+    """This team's broadcast record `broadcast_id`, checked, or None when it holds none."""
+    place = os.path.join(mailbox, BROADCASTS, broadcast_file(broadcast_id))
+    payload = read_file(place, MAX_BROADCAST_BYTES)
+    if payload is None:
+        return None
+    held = check_broadcast(loads(payload, place), team_name)
+    if held["broadcast_id"] != broadcast_id:
+        raise MailRefusal(place + " records broadcast " + held["broadcast_id"] + ", not " + broadcast_id)
+    return held
+
+
+def keep_broadcast(mailbox, document, team_name):
+    """Write broadcast record `document` into this team's `broadcasts/` ONCE (made private when absent), BEFORE its
+    request is bound; an existing record is never replaced and is returned as it stands (the first run's)."""
+    payload = canonical(document)
+    if len(payload) > MAX_BROADCAST_BYTES:
+        raise MailRefusal("a broadcast to " + str(len(document["teams"])) + " teams is over the "
+                          + str(MAX_BROADCAST_BYTES) + "-byte record of its roster")
+    durable.make_directory(os.path.join(mailbox, BROADCASTS), 0o700)
+    fd = private(os.path.join(mailbox, BROADCASTS), "the mailbox directory")
+    try:
+        durable.create(broadcast_file(document["broadcast_id"]), payload, mode=0o600, directory=fd, exact_mode=0o600)
+    except FileExistsError:
+        pass
+    finally:
+        os.close(fd)
+    return read_broadcast(mailbox, document["broadcast_id"], team_name)
+
+
+def broadcasts(mailbox, team_name):
+    """[(broadcast id, its record or the MailRefusal saying why it is unreadable)] of this team's `broadcasts/`, by
+    instant then id ([] when it sent none)."""
+    place = os.path.join(mailbox, BROADCASTS)
+    if not os.path.lexists(place):
+        return []
+    found = []
+    for one in entries(mailbox, BROADCASTS):
+        try:
+            found.append((one, read_broadcast(mailbox, one, team_name)))
+        except MailRefusal as failure:
+            found.append((one, failure))
+    return sorted(found, key=lambda pair: (pair[1]["created_at"] if isinstance(pair[1], dict) else "", pair[0]))
+
+
+def delivery(mailbox, record):
+    """Each receiving team of broadcast `record` with the state of its copy here: `SENDER_STATE` of the directory
+    holding it, else "not delivered" (nothing was persisted for it yet)."""
+    return [dict(one, state=SENDER_STATE.get(held(mailbox, one["message_id"])[0], NOT_DELIVERED)) for one in record["teams"]]
+
+
+NOT_DELIVERED = "not delivered"
 
 
 def _line_one(thread, body, schema, members, optional=()):
@@ -415,17 +539,19 @@ def post_parts(thread, body):
 
 
 def send_words(instance, *, to=None, subject=None, body_file=None, body=None, thread=None, job=None, reply_to=(),
-               regarding=(), closes=False, reply_required=False, request_id):
+               regarding=(), closes=False, reply_required=False, request_id, to_all=False):
     """THE ONE argv words of `mail send` after the installed executable, `--instance` included (`mail send`'s own
-    rerun steps and the launch hold's close-with-a-summary exit)."""
-    words = ["mail", "send", "--instance", instance]
+    rerun steps and the launch hold's close-with-a-summary exit). 089: `to_all` is the broadcast (`--to-all`)."""
+    from .command_line import option
+    words = ["mail", "send", "--instance", instance] + (["--to-all"] if to_all else [])
+    # 089 review r1: each value through THE ONE option rule, so a value starting with "-" stays that option's value.
     for flag, value in (("--to", to), ("--subject", subject), ("--body-file", body_file), ("--body", body),
                         ("--thread", thread), ("--job", job)):
         if value is not None:
-            words += [flag, value]
+            words += option(flag, value)
     for flag, values in (("--reply-to", reply_to), ("--regarding", regarding)):
         for value in values or ():
-            words += [flag, value]
+            words += option(flag, value)
     return words + (["--closes"] if closes else []) + (["--reply-required"] if reply_required else []) + ["--request-id", request_id]
 
 
@@ -571,6 +697,13 @@ def summary(discussion, owed=True):
                                                             subject=message_facts(record, parts[1])["subject"],
                                                             created_at=record["created_at"], number=numbered[record["message_id"]]))
         result["owed"] = [found[one] for one in held["owed"] if one in found]
+    if held["waiting"]:
+        # 0G9 (review r1 #4): whom our waiting messages wait on, {team: count}, so the sender's status names a team that
+        # is AWAY beside them whether or not it has received them.
+        teams = {row["message_id"]: row["team"] for rows in records(discussion).values() for row in rows}
+        result["waiting_on"] = {}
+        for one in held["waiting"]:
+            result["waiting_on"][teams[one]] = result["waiting_on"].get(teams[one], 0) + 1
     return result
 
 
@@ -594,6 +727,15 @@ def owed_line(one):
     position of a list that also holds owner posts."""
     return ("reply owed to " + str(one.get("team")) + ": " + str(one.get("subject") or "(subject not read)") + " (mail #"
             + str(one.get("number")) + ", since " + str(one.get("created_at")) + ")")
+
+
+def unreceived_line(one):
+    """0G9 (owner 2026-12-27): THE WORDS of one reply-required message of ours another team has not received (the
+    instance member's `unreceived` entry, `tools/mail_command.unreceived`): "not received by <team> (AWAY: <why>):
+    <subject> (REPLY NEEDED, message <id>, sent <time>)", or "... after N minutes ..." when the team is not AWAY."""
+    return ("not received by " + str(one.get("team")) + (" (AWAY: " + str(one["away"]) + ")" if one.get("away") else
+            " after " + str(UNRECEIVED_SECONDS // 60) + " minutes") + ": " + str(one.get("subject")) + " (" + REPLY_NEEDED
+            + ", message " + str(one.get("message_id")) + ", sent " + str(one.get("sent_at")) + ")")
 
 
 def threads(discussion, parts_of=None, owed=True):
@@ -666,13 +808,19 @@ def registry_path(config, team):
     return os.path.join(config["registry"], team + ".json")
 
 
+def registry_file(place, team_name):
+    """The registry entry at `place` (`check_registry`), or None when absent. Also check-dump's validator of the
+    carried part (0F8)."""
+    payload = read_file(place)
+    return None if payload is None else check_registry(loads(payload, place), team_name)
+
+
 def registered(config, team, team_name):
     """The registry entry of `team` in `config`'s registry, or None."""
     place = registry_path(config, team)
-    payload = read_file(place)
-    if payload is None:
+    held = registry_file(place, team_name)
+    if held is None:
         return None
-    held = check_registry(loads(payload, place), team_name)
     if held["team"] != team:
         raise MailRefusal(place + " registers team " + held["team"] + ", not " + team)
     return held
@@ -696,15 +844,21 @@ def peers(destination, names, team_name):
     return found
 
 
-def registry_entry(*, team, mailbox, instance, seen_at, team_name):
-    """One team's registry entry: where its mailbox is, what it reads and which instance owns it."""
+def registry_entry(*, team, mailbox, instance, seen_at, team_name, last_read=None):
+    """One team's registry entry: where its mailbox is, what it reads and which instance owns it; 0F8: when the team
+    last read its mail (`last_read`, absent until it first does)."""
     return check_registry({"schema": REGISTRY_SCHEMA, "team": team, "mailbox": mailbox, "reads": list(READS),
-                           "instance": instance, "seen_at": seen_at}, team_name)
+                           "instance": instance, "seen_at": seen_at,
+                           **({} if last_read is None else {"last_read": last_read})}, team_name)
+
+
+REGISTRY_MEMBERS = {"schema", "team", "mailbox", "reads", "instance", "seen_at"}
 
 
 def check_registry(document, team_name):
-    if type(document) is not dict or set(document) != {"schema", "team", "mailbox", "reads", "instance", "seen_at"}:
-        raise MailRefusal("a registry entry has exactly schema, team, mailbox, reads, instance and seen_at")
+    if type(document) is not dict or not REGISTRY_MEMBERS <= set(document) <= REGISTRY_MEMBERS | {"last_read"}:
+        raise MailRefusal("a registry entry has exactly schema, team, mailbox, reads, instance, seen_at and optionally "
+                          "last_read")
     if document["schema"] != REGISTRY_SCHEMA:
         raise MailRefusal("this build reads registry entries " + REGISTRY_SCHEMA + ", not " + repr(document["schema"]))
     _team(document["team"], "the registered team", team_name)
@@ -715,6 +869,8 @@ def check_registry(document, team_name):
         raise MailRefusal("the registered reads is a list of format names")
     if type(document["seen_at"]) is not str:
         raise MailRefusal("the registered seen_at is a time")
+    if "last_read" in document:
+        check_instant(document["last_read"], "the registered last_read")
     return document
 
 
@@ -921,6 +1077,117 @@ def settle_sent(mailbox, message_id):
     if not _move(mailbox, OUTGOING, SENT, message_id) and held(mailbox, message_id)[0] != SENT:
         raise MailRefusal("message " + message_id + " is in neither outgoing/ nor sent/")
     return SENT
+
+
+# -- receipt and AWAY (0G9, owner 2026-12-27) -------------------------------------------------------------------------
+# A sender tells "sent" (published into the receiver's new/) from "received" (the receiver's intake took it out of
+# new/) by where the receiver's mailbox holds the message, read by name alone (no envelope of theirs is opened).
+RECEIVED, NOT_RECEIVED, REFUSED, RECEIPT_UNKNOWN = ("received", "not received yet", "refused by the receiver as bad",
+                                                    "receipt unknown: the receiver's mailbox holds no such message")
+# done/ and bad/ first: a send's recovery may publish again a message the receiver already took (review r1 #2), and a
+# copy in done/ or bad/ is the receiver's answer whatever new/ holds since.
+RECEIPT = ((DONE, RECEIVED), (BAD, REFUSED), (NEW, NOT_RECEIVED))
+# A reply-required message not received this long after its publication is named by the sender's status.
+UNRECEIVED_SECONDS = 600
+# 0F8 (owner 2026-12-27): a team's presence as every sender sees it, in the mail root every team shares: its AWAY
+# notice (`mail away`), one versioned document `away.json` in the root of its mailbox (`away_path`), and when it last
+# read its mail, the optional `last_read` of its registry entry (`registry_entry`). Every sender reads both from there
+# (the registry entry, then the mailbox it names), never through the instance, so a copy moved aside or imported
+# elsewhere changes neither. `instance export` carries both beside the instance (`tools.instance_export._beside`);
+# `instance import` writes each only where it is absent. Every time is absolute UTC (`check_instant`); an age is
+# computed only where it is shown.
+AWAY = "away.json"
+AWAY_SCHEMA = "baton.mail-away/1"
+AWAY_REQUIRED, AWAY_OPTIONAL = {"schema", "message", "set_at", "set_by"}, {"until"}
+MAX_AWAY_BYTES = 4096
+# Why a team is AWAY (`tools/mail_command.away_causes`, THE one classification): its manager is not running, and/or
+# it set an AWAY notice; both are kept.
+AWAY_STOPPED, AWAY_DECLARED = "manager-stopped", "declared"
+AWAY_STATES = (AWAY_STOPPED, AWAY_DECLARED)
+
+
+def receipt(mailbox, message_id):
+    """0G9: the receipt of message `message_id` in the RECEIVING `mailbox` (`RECEIPT`: still in its new/, taken into
+    done/, or set aside in bad/), from the names alone; RECEIPT_UNKNOWN when none holds it."""
+    name = message_file(message_id)
+    return next((said for directory, said in RECEIPT if os.path.lexists(os.path.join(mailbox, directory, name))),
+                RECEIPT_UNKNOWN)
+
+
+def written_at(mailbox, directory, message_id):
+    """THE AGE of one mailbox entry: when message `message_id` was written into `directory` of `mailbox` (its file's
+    modification time, seconds since the epoch; a move keeps it), or None when that directory no longer holds it.
+    0G9: in a receiver's new/, when it was published there; intake's outgoing/ settling reads it too."""
+    try:
+        return os.lstat(os.path.join(mailbox, directory, message_file(message_id))).st_mtime
+    except FileNotFoundError:
+        return None
+
+
+def check_instant(value, what):
+    """0F8: a durable UTC instant -- the frozen grammar and a real calendar moment (no 30 February) -- by THE ONE
+    check (`worker_manager.boundaries.instant`), its refusal said as a MailRefusal."""
+    from .contracts import ContractRefusal
+    from .worker_manager.boundaries import instant
+    try:
+        return instant(value, what)
+    except ContractRefusal as failure:
+        raise MailRefusal(str(failure)) from None
+
+
+def utc_instant(text):
+    """0F8 `mail away --until WHEN`: an absolute time with its zone (`2026-12-29T08:00Z`, `2026-12-29T09:00+01:00`) as
+    a durable UTC instant (`authority.identity.timestamp_text`); a time without its zone is refused, never read as
+    local."""
+    from datetime import datetime
+    from .authority.identity import timestamp_text
+    try:
+        moment = datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        moment = None
+    if moment is None or moment.utcoffset() is None:
+        raise MailRefusal("--until is " + repr(text) + "; it is an absolute time with its zone, e.g. 2026-12-29T08:00Z")
+    return check_instant(timestamp_text(moment), "--until")
+
+
+def away_document(*, message, set_at, set_by, team_name, until=None):
+    """0F8: a team's AWAY notice (`mail away --message`): its free text verbatim -- whatever the team wants senders to
+    find (who to ask instead, when it is back, what is running, links) -- when and by which team it was set, and
+    optionally until when."""
+    if (type(message) is not str or not _text(message) or not message.strip()
+            or len(message.encode("utf-8")) > MAX_AWAY_BYTES):
+        raise MailRefusal("an AWAY message is nonblank UTF-8 text of at most " + str(MAX_AWAY_BYTES) + " bytes")
+    return {"schema": AWAY_SCHEMA, "message": message, "set_at": check_instant(set_at, "an AWAY notice's set_at"),
+            "set_by": _team(set_by, "an AWAY notice's set_by", team_name),
+            **({} if until is None else {"until": check_instant(until, "an AWAY notice's until")})}
+
+
+def away_path(mailbox):
+    """0F8: where the team owning `mailbox` keeps its AWAY notice: `<mailbox>/away.json`."""
+    return os.path.join(str(mailbox), AWAY)
+
+
+def read_away(place, team_name):
+    """0F8: the AWAY notice at `place` (`away_document`), or None when absent; another schema (an unknown version) or a
+    malformed one refuses (MailRefusal naming the file). Also check-dump's validator of the carried part."""
+    payload = read_file(place)
+    if payload is None:
+        return None
+    held = loads(payload, place)
+    try:
+        if held.get("schema") != AWAY_SCHEMA:
+            raise MailRefusal("this build reads " + AWAY_SCHEMA + ", not " + repr(held.get("schema")))
+        if not AWAY_REQUIRED <= set(held) <= AWAY_REQUIRED | AWAY_OPTIONAL:
+            raise MailRefusal("an AWAY notice has exactly schema, message, set_at, set_by and optionally until")
+        return away_document(message=held["message"], set_at=held["set_at"], set_by=held["set_by"],
+                             until=held.get("until"), team_name=team_name)
+    except MailRefusal as failure:
+        raise MailRefusal(place + ": " + str(failure)) from None
+
+
+def declared_away(mailbox, team_name):
+    """0F8: the AWAY notice of the team owning `mailbox` (`read_away`), or None."""
+    return read_away(away_path(mailbox), team_name)
 
 
 def entries(mailbox, name):

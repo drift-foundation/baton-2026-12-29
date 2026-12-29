@@ -8,7 +8,6 @@ one. No live endpoint, no Docker, no real home: every root, registry and
 instance tree is a case-owned temporary directory holding FAKE logins.
 """
 
-import base64
 import contextlib
 import fcntl
 import importlib.util
@@ -27,6 +26,7 @@ import urllib.error
 from unittest import mock
 
 from tools import broker_accounts, broker_custody, command_errors, creation_ports, credential_broker, instance_name, provider_checks, user_credentials
+from tests.tools import install_provider_network_guard as setUpModule  # noqa: E402,F401  0J5: provider_checks reads provider endpoints
 
 ENDPOINT = "https://token.invalid/oauth/token"
 CLIENT = "fixture-client"
@@ -34,9 +34,7 @@ LIFETIME = 28800
 TOOLS = Path(credential_broker.__file__).resolve().parent
 
 
-def _jwt(claims):
-    body = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b"=").decode()
-    return f"e30.{body}.fixture-signature"
+from tests.tools import FixtureAnswer as _Answer, fixture_jwt as _jwt  # noqa: E402  the shared fixtures
 
 
 class Clock:
@@ -51,14 +49,6 @@ class Clock:
     def advance(self, seconds):
         with self.lock:
             self.now += seconds
-
-
-class _Answer(io.BytesIO):
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        self.close()
 
 
 class LockWaiters:
@@ -411,9 +401,9 @@ class ContractAcrossReleases(_SharedRoot):
         self.assertIn(f"requires broker contract {newer} or newer", str(caught.exception))
         # 061 review r4 (owner ruling 2026-12-17): THE RULING, NOT A SOURCE RECIPE. This refusal is read by a release
         # team's installed bundle, which has no checkout and no upgrade in place.
-        ruling = ("No command upgrades a release installation in place (owner ruling 2026-12-17): a team moves to a later "
-                  "release by exporting its Jobs and loading them into a fresh installation of that release (`job export`, "
-                  "then `job load`; INSTALL.md, \"Move to a later release\").")
+        ruling = ("No command upgrades a release installation in place (owner ruling 2026-12-17): a team moves its "
+                  "instance to a later release by `instance export`, `instance convert` and `instance import` (INSTALL.md, "
+                  "\"Move to a later release\").")
         self.assertIn(f"The fix is a release whose broker contract is at least {newer}. " + ruling, str(caught.exception))
         self.assertNotIn("just ", str(caught.exception))
         self.assertNotIn(" deploy ", str(caught.exception))
@@ -478,15 +468,15 @@ class TheInstanceNamesItsRoot(_SharedRoot):
             json.dump({"deployment": deployment}, stream)
         with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": os.path.join(self.tmp, "xdg"),
                                           "BATON_BROKER_ROOT": os.path.join(self.tmp, "not-this-root")}):
-            code, text = self.run_tool(provider_checks, "--instance", os.path.join(team, "instance", "instance.json"))
+            code, text = self.run_tool(provider_checks, "--details", "--instance", os.path.join(team, "instance", "instance.json"))
         self.assertEqual(code, 0, text)
         self.assertIn(f"broker root: {self.root} (named by {self.registries['team-a']})", text)
         self.assertIn(f"broker contract: root 1 (compatible with 1); this release {credential_broker.BROKER_CONTRACT_VERSION}", text)
-        self.assertIn(f"[{self.kind}/{self.account}] source {self.root}/{self.account} (broker, timing only)", text)
+        self.assertIn(f"[{self.kind}/{self.account}] source {self.root}/{self.account} (broker login, read-only)", text)
 
     def test_provider_checks_says_where_an_unnamed_root_came_from(self):
         with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": os.path.join(self.tmp, "xdg"), "BATON_BROKER_ROOT": self.root}):
-            code, text = self.run_tool(provider_checks)
+            code, text = self.run_tool(provider_checks, "--details")
         self.assertEqual(code, 0, text)
         self.assertIn(f"broker root: {self.root} ($BATON_BROKER_ROOT)", text)
 

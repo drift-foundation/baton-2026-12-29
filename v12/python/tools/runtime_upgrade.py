@@ -41,7 +41,7 @@ import os
 import tempfile
 from pathlib import Path
 
-from baton_v12 import command_line
+from baton_v12 import command_line, instance_paths
 from baton_v12.job_manager import scheduler
 from tools import instance, stack
 
@@ -340,11 +340,44 @@ def resume_exits(places, identity, *, stop_epoch, drain_epoch, selector=None):
 def prepare_stop_exit(places, identity=None, label="1. Prepare stop"):
     """0CT: THE ONE `instance prepare-stop` exit (a template: request id and reason are the owner's), on the instance
     at `places` in the spelling `identity` speaks (None: this build)."""
+    from baton_v12.job_manager import admission_drain
+    return admission_drain.prepare_stop_exit(instance.own_argv(
+        places, ["manager", "prepare-stop", "--operation-id", "<request-id>", "--reason", "<reason>"], identity), label)
+
+
+def wait_exit(places, identity, label, worker):
+    """0BN step 2 for a running attempt LABEL (`settle_refusal`; Job 0DY S2 `instance export`): wait for it to end, or
+    move it off its WORKER (`pool lock`, None: wait only), on the instance at `places` in the spelling `identity` speaks."""
     from baton_v12 import exits
-    argv = instance.own_argv(places, ["manager", "prepare-stop", "--operation-id", "<request-id>", "--reason", "<reason>"],
+    if not worker:
+        return exits.exit("2. " + label, None, "wait for " + label + " to end")
+    argv = instance.own_argv(places, ["pool", "lock", worker, "--reason", "<reason>", "--operation-id", "<request-id>"],
                              identity)
-    return exits.exit(label, argv, "first fence every new stage reservation, the next phases of underway Runs included "
-                      "(a drain holds only first dispatch); nothing running is cancelled", command_line.fill_of(argv))
+    return exits.exit("2. " + label, argv, "wait for " + label + " on worker " + worker + " to end, or move it off: when "
+                      "it can be moved this lock's receipt prints its `run settle-attempt`; `pool unlock` the worker "
+                      "after the step below", command_line.fill_of(argv))
+
+
+def settle_exit(places, identity, label, job_id, phase, attempt):
+    """0BN step 2 for an ended attempt LABEL (`settle_refusal`; Job 0DY S2 `instance export`): its `run settle-attempt`
+    through its original owners (no attempt: wait for it to settle)."""
+    from baton_v12 import exits
+    from tools import owner_settlement
+    if not (type(attempt) is str and attempt):
+        return exits.exit("2. Settle " + label, None, "wait for " + label + " to settle")
+    argv = instance.own_argv(places, owner_settlement.settle_words(job_id, phase, attempt, "<settle request-id>"), identity)
+    return exits.exit("2. Settle " + label, argv, "settle " + label + "'s ended attempt through its original owners",
+                      command_line.fill_of(argv))
+
+
+def stop_head(places, identity=None):
+    """0BN step 1, THE ONE pair (`settle_refusal`; Job 0DY S2 `instance export`): `instance prepare-stop` and its
+    confirmation `manager drain-status`, on the instance at `places` in the spelling `identity` speaks."""
+    from baton_v12 import exits
+    argv = instance.own_argv(places, ["manager", "drain-status"], identity)
+    return [prepare_stop_exit(places, identity),
+            exits.exit("1. Confirm the stop", argv, "its stop epoch is open (a serving manager may answer prepare-stop "
+                       "only `accepted`)", command_line.fill_of(argv))]
 
 
 # 0E5: what a refusal says of a held phase it settles now and starts after the move (`_after_move`).
@@ -383,12 +416,8 @@ def settle_refusal(status, places, *, why, again=None, identity=None, after_iden
     prose: what the refused command needs. 0E5 DEPLOY RULE: with CARRIED (`carried_reader`), an attempt that holds
     only records is named apart, `CARRIED`, with no exit: the move carries it."""
     from baton_v12 import exits
-    from tools import job_observation, owner_settlement
+    from tools import job_observation
     order, running, held, settling, later = [], [], [], [], []
-
-    def own(label, words, text):
-        argv = instance.own_argv(places, words, identity)
-        return exits.exit(label, argv, text, command_line.fill_of(argv))
     seen, unmapped = [], []
     kept = []
     for job, stage, text, hold in _unsettled(status, worker_id=worker_id, inert=inert, instance=str(places["instance"]),
@@ -420,12 +449,7 @@ def settle_refusal(status, places, *, why, again=None, identity=None, after_iden
             continue
         if job_observation.confirmed_running(stage):
             running.append(said)
-            order.append(own("2. " + label, ["pool", "lock", worker, "--reason", "<reason>", "--operation-id",
-                                             "<request-id>"],
-                             "wait for " + label + " on worker " + worker + " to end, or move it off: when it can be "
-                             "moved this lock's receipt prints its `run settle-attempt`; `pool unlock` the worker "
-                             "after the step below") if worker else
-                         exits.exit("2. " + label, None, "wait for " + label + " to end"))
+            order.append(wait_exit(places, identity, label, worker))
             continue
         settling.append(said)
         attempt = stage.get("attempt_id")
@@ -434,19 +458,14 @@ def settle_refusal(status, places, *, why, again=None, identity=None, after_iden
             from baton_v12.job_manager.owner_settlement import NO_SETTLEMENT_YET
             order.append(exits.exit("2. Settle " + label, None, NO_SETTLEMENT_YET))
             continue
-        order.append(own("2. Settle " + label, owner_settlement.settle_words(
-            job.get("job_id"), stage.get("kind") or job_observation.phase_name(stage, job)["name"], attempt,
-            "<settle request-id>"), "settle " + label + "'s ended attempt through its original owners")
-                     if type(attempt) is str and attempt else
-                     exits.exit("2. Settle " + label, None, "wait for " + label + " to settle"))
+        order.append(settle_exit(places, identity, label, job.get("job_id"),
+                                 stage.get("kind") or job_observation.phase_name(stage, job)["name"], attempt))
     for text in unmapped:
         # 0E5 (review r3 C-a): what names no phase gets the command that resolves it (`_unmapped_exit`).
         order.append(_unmapped_exit(text, again))
     head = []
     if not (stop := _open(status, "stop")[1]):
-        head = [prepare_stop_exit(places, identity),
-                own("1. Confirm the stop", ["manager", "drain-status"],
-                    "its stop epoch is open (a serving manager may answer prepare-stop only `accepted`)")]
+        head = stop_head(places, identity)
     order = head + order
     for argv, text in again or [(None, "then run the refused command again")]:
         order.append(exits.exit("3. Again", argv, text, command_line.fill_of(argv or ())))
@@ -655,6 +674,61 @@ def _quiet(document, reader, *, worker_id=None, again=None):
 
 # 0E5 DEPLOY RULE: THE journal of attempts a replacement carried, beside the instance (`carry`, `settle_carried`).
 CARRIED_JOURNAL = "carried-attempts.jsonl"
+# Job 0DY S4b: the attempts `instance import` carried, in the same lines. It describes this installation only, so it
+# is never exported (DEP-3a R7) and a moved instance exports exactly as its dump did.
+IMPORT_JOURNAL = "imports.jsonl"
+
+
+def carried_journals(destination):
+    """The journals the first start settles from (`settle_carried`), in order: a replacement's, then an import's."""
+    return [Path(destination) / CARRIED_JOURNAL, Path(destination) / IMPORT_JOURNAL]
+
+
+def journal(path, moved, *, by):
+    """Append each attempt of MOVED ({job_id, stage_id, phase, attempt_id}) not yet in the journal at PATH, once, BY
+    the replacement or import that carried it, and sync it."""
+    known = {one.get("attempt_id") for one in _history(Path(path))}
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC, 0o644), "a") as appending:
+        for one in moved:
+            if one["attempt_id"] is not None and one["attempt_id"] not in known:
+                known.add(one["attempt_id"])
+                appending.write(json.dumps(dict({key: one[key] for key in ("job_id", "stage_id", "phase", "attempt_id")},
+                                                by=by, recorded_at=_now()), sort_keys=True) + "\n")
+        appending.flush()
+        os.fsync(appending.fileno())
+
+
+def records_only_attempts(document):
+    """[{job_id, stage_id, phase, attempt_id}] of each attempt of the instance DOCUMENT names that still holds a
+    worker allocation and holds only records (`owner_settlement.records_only`, THE classifier), and of each ended
+    attempt whose cancellation cleanup owes only its workspace token (`token_owed`), read from its stores
+    alone -- no configuration is composed and the host is not asked, so a moved instance answers on any host."""
+    from baton_v12.job_manager import JobStore, owner_settlement
+    from baton_v12.worker_manager import ControlStore
+    places = instance.layout(document["destination"])
+    with JobStore.open_readonly(places["job_store"], authority_uuid=document["authority_uuid"], incarnation="carry",
+                                clock=_now) as jobs, \
+            ControlStore.open_readonly(places["control_store"], incarnation="carry", clock=_now) as control:
+        found = owner_settlement.unstarted_attempts(jobs, control)
+        held = {one["attempt_id"] for one in found}
+        found += [one for attempt, one in token_owed(jobs, control).items() if attempt not in held]
+    return found
+
+
+def token_owed(jobs, control):
+    """{attempt_id: {job_id, stage_id, phase, attempt_id}} of each ended attempt of a cancelled Run whose cleanup
+    still owes only its workspace token (`cancellation.cleanup_outstanding`, THE guard's report: its only hold
+    `token`). Records alone: the workspace is a part of the instance tree, so the move carries it and the first
+    start settles it through the owner's settlement, the act the guard's `run settle-attempt` exit runs."""
+    from baton_v12.job_manager import cancellation
+    found = {}
+    for job_id in sorted(cancellation.fences_of(jobs)):
+        report = cancellation.cleanup_outstanding(jobs, job_id, control) or {}
+        for item in (report.get("cleanup") or {}).get("leftovers") or ():
+            if item["holds"] == ["token"]:
+                found[item["attempt_id"]] = dict(job_id=job_id, stage_id=item["stage_id"], phase=item["phase"],
+                                                 attempt_id=item["attempt_id"])
+    return found
 
 
 def carry(document, status, *, by, worker_ids=(None,), reader=None, stream=None):
@@ -671,16 +745,7 @@ def carry(document, status, *, by, worker_ids=(None,), reader=None, stream=None)
             if (one["attempt_id"] or one["said"]) not in seen:
                 seen.add(one["attempt_id"] or one["said"])
                 moved.append(one)
-    journal = Path(document["destination"]) / CARRIED_JOURNAL
-    known = {one.get("attempt_id") for one in _history(journal)}
-    with os.fdopen(os.open(journal, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC, 0o644), "a") as appending:
-        for one in moved:
-            if one["attempt_id"] is not None and one["attempt_id"] not in known:
-                known.add(one["attempt_id"])
-                appending.write(json.dumps(dict({key: one[key] for key in ("job_id", "stage_id", "phase", "attempt_id")},
-                                                by=by, recorded_at=_now()), sort_keys=True) + "\n")
-        appending.flush()
-        os.fsync(appending.fileno())
+    journal(Path(document["destination"]) / CARRIED_JOURNAL, moved, by=by)
     for one in moved if stream is not None else ():
         print("carried    " + ("attempt " + one["attempt_id"] + " of Run " + str(one["job_id"]) + ", phase " + str(one["phase"])
                                + " (" + one["said"] + ")" if one["attempt_id"] else one["said"]) + ": "
@@ -692,7 +757,7 @@ def _upgrade_id(intent):
     """The completion key: the intent's own operands, not when it finished."""
     operands = {key: intent[key] for key in
                 ("schema", "recorded_at", "destination", "from", "to",
-                 "staging", "retired")}
+                 "staging", "retired") if key in intent}
     return "runtime-upgrade:" + hashlib.sha256(json.dumps(
         operands, sort_keys=True).encode("utf-8")).hexdigest()
 
@@ -902,7 +967,7 @@ def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now, w
             held = sorted(one["worker"] for one in holds)
             batch = policy.prepare(document, place, wanted, prior_reader=prior_reader, held=held, again=again) if wanted else None
             if batch:
-                _current_images(document, place, distro, image_reader, deployment=batch["after"][1], held=held)
+                _current_images(document, place, distro, image_reader, deployment=policy.prepared(document, batch)[1], held=held)
             kept_all = False
             if batch:
                 status = policy.validate(document, batch, reader, again=again)
@@ -954,14 +1019,15 @@ def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now, w
                     raise UpgradeRefusal(
                         "the runtime copied to " + names["staging"] + " does not "
                         "digest as " + str(distro) + "; nothing was replaced.")
+            # 0EI S6 (C13): the intent names its places relative to the instance; a resume joins them with the
+            # serving destination (an intent an earlier build wrote names them absolutely and is read as written).
             intent = {"schema": SCHEMA, "recorded_at": now(),
-                      "destination": places["destination"],
                       "from": {"identity": document["identity"],
                                "runtime": dict(document["runtime"])},
                       "to": {"identity": said,
                              "runtime": {"files": source["files"],
                                          "digest": source["digest"]}},
-                      **names}
+                      **{key: instance_paths.relative(places["destination"], one) for key, one in names.items()}}
             if batch:
                 intent["workers"] = batch
                 intent["workers_digest"] = policy.file_identity(batch)
@@ -974,26 +1040,16 @@ def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now, w
             print("intent     " + str(intent_place), file=stream)
         old = intent["from"]["runtime"]["digest"]
         new = intent["to"]["runtime"]["digest"]
-        # Job 015: THE AUTHORITY STORE'S IN-PLACE STEP (10 -> 11), after the
-        # stopped-and-settled checks and the durable intent, before the swap.
-        # One transaction; a rerun finds it current and does nothing. From here
-        # a runtime older than this one refuses the store, so an interruption
-        # is finished by rerunning this upgrade, as for the swap below.
-        # (A destination without an Authority store has nothing to step; the
-        # durable read above is what refuses an instance missing its stores.)
-        from baton_v12.authority import Authority
-        stepped = Authority.upgrade_store_in_place(places["authority_store"],
-                                                   expected_authority_uuid=document["authority_uuid"]) \
-            if os.path.lexists(places["authority_store"]) else None
-        if stepped:
-            print("migrated   authority store schema %d -> %d in place" % stepped, file=stream)
+        staging = instance_paths.joined(places["destination"], intent["staging"])
+        retired = instance_paths.joined(places["destination"], intent["retired"])
+        # Job 0DY S5 (DEP-3a, Q7): no store is stepped in place; a runtime change that crosses a schema is a move.
         # ROLL FORWARD, each step only when the names say it has not happened.
         if _held_digest(places["distro"]) == old \
-                and not os.path.lexists(intent["retired"]):
-            os.rename(places["distro"], intent["retired"])
+                and not os.path.lexists(retired):
+            os.rename(places["distro"], retired)
         if not os.path.lexists(places["distro"]) \
-                and _held_digest(intent["staging"]) == new:
-            os.rename(intent["staging"], places["distro"])
+                and _held_digest(staging) == new:
+            os.rename(staging, places["distro"])
         if _held_digest(places["distro"]) != new:
             raise UpgradeRefusal(
                 "the runtime at " + places["distro"] + " is not the recorded "
@@ -1068,7 +1124,7 @@ def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now, w
                 os.fsync(appending.fileno())
         os.unlink(intent_place)
         print("upgraded   runtime " + old[:16] + " -> " + new[:16]
-              + "; retired runtime kept at " + intent["retired"], file=stream)
+              + "; retired runtime kept at " + retired, file=stream)
         held = ", ".join(one["worker"] for one in holds) + " held on " + (
             "its team image" if len(holds) == 1 else "their team images") + " (NOT READY, above)"
         if intent.get("kept_all"):
@@ -1112,7 +1168,8 @@ def settle_carried(configuration, store, control, *, clock, stream):
     replacement carried (`CARRIED_JOURNAL`, `carry`) with its own code: the owner never-started settlement
     (`tools.owner_settlement._perform`, the act `run settle-attempt` performs) under `carried_operation`'s request
     id, so a restart replays and settles each once, resuming from what an interrupted one committed
-    (`owner_settlement.resuming`). An attempt that no longer holds only records (an owner settled it, or it launched)
+    (`owner_settlement.resuming`); an ended attempt of a cancelled Run whose cleanup owes only its workspace token
+    (`token_owed`) is settled by the same act. An attempt that no longer holds only records (an owner settled it, or it launched)
     and no interrupted settlement of it is left to its owners. Each line starts with
     `stack.FIRST_START`, so `instance start` repeats it on its own output: one per attempt settled now; one it
     cannot settle with its refusal's exits -- it stays a held attempt status shows with them, never dropped.
@@ -1129,7 +1186,8 @@ def settle_carried(configuration, store, control, *, clock, stream):
     def say(text):
         for line in text.splitlines():
             print(stack.FIRST_START + line, file=stream, flush=True)
-    for one in _history(Path(places["destination"]) / CARRIED_JOURNAL):
+    owed = token_owed(store, control)
+    for one in [line for path in carried_journals(places["destination"]) for line in _history(path)]:
         if one.get("attempt_id") in seen or not one.get("attempt_id"):
             continue
         seen.add(one["attempt_id"])
@@ -1139,7 +1197,7 @@ def settle_carried(configuration, store, control, *, clock, stream):
         if store.operation_record(owner.identity(operands)) is not None:
             done.append((one["attempt_id"], "replayed"))
             continue
-        if not owner.records_only(control, one["attempt_id"]) and not owner.resuming(store, operands):
+        if not (owner.records_only(control, one["attempt_id"]) or owner.resuming(store, operands) or one["attempt_id"] in owed):
             done.append((one["attempt_id"], "left"))
             continue
         try:
@@ -1154,6 +1212,7 @@ def settle_carried(configuration, store, control, *, clock, stream):
                 + str(failure)[:400] + "\n" + shown.getvalue())
             done.append((one["attempt_id"], "refused"))
             continue
-        say("settled    " + said + " (never prepared on the host), at this runtime's first start")
+        say("settled    " + said + (" (ended; its cleanup owed only the workspace token)" if one["attempt_id"] in owed
+                                         else " (never started)") + ", at this runtime's first start")
         done.append((one["attempt_id"], "settled"))
     return done

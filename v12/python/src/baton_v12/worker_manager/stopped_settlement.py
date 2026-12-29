@@ -87,7 +87,7 @@ def _state(store, request):
     if current["activating"] or current["activation_started"] is None:
         raise ContractRefusal("runtime-observation", "quiescence-unknown", "unsettled activation keeps stopped execution held")
     prepared = workspaces.settlement_preparation(store, request["attempt_id"])
-    if request["token"]["domain"] != tokens.domain_of("workspace", prepared["workspace"]):
+    if request["token"]["domain"] != tokens.domain_of("workspace", tokens.workspace_identity(attempt)):
         raise ContractRefusal("runtime-observation", "identity-mismatch", "settlement token does not govern the prepared workspace")
     if not attempts.start_submission_returned(store, attempt):
         raise ContractRefusal("runtime-observation", "quiescence-unknown", "start submission remains unresolved")

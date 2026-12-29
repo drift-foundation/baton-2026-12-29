@@ -139,6 +139,8 @@ def configured_workers(core, uid):
         document = None
     if type(document) is not dict:
         raise _Unavailable(place + " is not one JSON deployment configuration")
+    from .. import instance_paths                       # Rule B (Job 0EI slice 6): its places relative to the instance
+    document = instance_paths.loaded(document, os.path.dirname(os.path.abspath(place)))
     named = document.get("authority_store")
     try:
         own = (document.get("authority_uuid") == core.authority_uuid and type(named) is str

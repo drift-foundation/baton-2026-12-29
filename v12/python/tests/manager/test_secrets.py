@@ -856,12 +856,12 @@ class TheBearerIsHeldForTheActsThatSpendIt(SecretCase):
 # journal, each naming it. An entry here is a decision somebody made, and it is
 # checked to name a writer that exists.
 COVERED_ELSEWHERE = {
-    ("review_cycles.py", "_upgrade_run_lines", "review_lines_runs"):
+    # Job 0GB moved the line table's copy into `_rebuild_lines` (one implementation for the in-place path and the
+    # control store's converter step) and the schema stamp into `store._set_schema_stamp` (14.15 join, J15A).
+    ("review_cycles.py", "_rebuild_lines", "review_lines_runs"):
         "copies existing retained line rows verbatim; no new caller values",
-    ("owner_phase_start.py", "_upgrade_verdicts", "checkpoint_verdicts_v20"):
-        "copies already retained verdict rows verbatim; no new caller values",
-    ("owner_phase_start.py", "_upgrade_verdicts", "meta"):
-        "writes the constant schema version 20 inside the atomic conversion",
+    ("store.py", "_set_schema_stamp", "meta"):
+        "writes a constant schema version (21) inside the atomic line-table upgrade",
     ("owner_phase_start.py", "prepare", "review_attachments"):
         "constant ended state and manager clock, within the owner-start transaction whose selection signature is walked",
     ("owner_phase_start.py", "prepare", "review_lines"):
@@ -1008,25 +1008,23 @@ COVERED_ELSEWHERE = {
     ("review_cycles.py", "restore_abandoned_correction", "review_lines"):
         "the module's own `_CORRECTION_READY` constant, inside the same act",
     # Work 030: the unstarted settlement writes only closed constants.
+    # 0IQ (joined J15F): both unstarted settlements (`settle_fenced_unstarted`, `_settle_prelaunch_custody`) and
+    # `revoke_unstarted_writer` revoke a never-started writer through the one `revoke_never_started`, inside the
+    # caller's journalled act; its line returns through `_return_line` (covered above).
+    ("review_cycles.py", "revoke_never_started", "line_writers"):
+        "the constant state `revoked`, constant reason `never-started` and the "
+        "caller's manager clock, inside its caller's journalled settlement act",
     ("intake.py", "settle_fenced_unstarted", "attempts"):
-        "the constant terminal axes `destroyed` and `complete`, inside the "
+        "the constant terminal axis `destroyed`, inside the "
         "journalled unstarted settlement whose signature walks the attempt and "
         "its fixed assignment before the transaction opens",
-    ("intake.py", "settle_fenced_unstarted", "line_writers"):
-        "the constant state `revoked`, constant reason `never-started` and the "
-        "manager clock inside that same journalled settlement act",
-    ("intake.py", "settle_fenced_unstarted", "review_lines"):
-        "the state the line returns to, `idle` or `correction-ready`, decided "
-        "from the row under the lock inside that same act",
     # Work 03Q: the pre-launch custody settlement writes only closed constants,
     # row-derived states and the manager clock, inside one journalled act whose
     # signature walks the attempt, its fixed assignment and `finish` first.
-    ("intake.py", "_settle_prelaunch_custody", "attempts"):
-        "the constant cleanup `complete`, guarded by the constant axis "
-        "`not-started`, inside the journalled pre-launch settlement",
-    ("intake.py", "_settle_prelaunch_custody", "line_writers"):
-        "the constant state `revoked`, constant reason `never-started` and the "
-        "manager clock inside that same journalled act",
+    ("intake.py", "_unstarted_cleanup", "attempts"):
+        "the constant cleanup `complete` (0F6: after the never-started room is removed), guarded by the "
+        "settlement's constant axis and pending cleanup, inside its own journalled act whose signature "
+        "names the attempt and the committed settlement",
     ("intake.py", "_settle_prelaunch_custody", "review_attachments"):
         "the constant state `ended` and the manager clock, selected by the "
         "attachment id read under the lock inside that same act",
@@ -1388,6 +1386,8 @@ RETURNS_NO_CONSTRUCTED_ARTEFACT = {
     "reconcile_runtime": "the same",
     "request_cancellation": "the same; the adapter settlements ride back "
                             "uninterpreted and reach no durable surface here",
+    # Job 0FE: `request_cancellation`'s first step alone (`_fence_cancellation`, shared), for a force stop.
+    "fence_cancellation": "the same",
     # W61984. The already-quiescent finalization answers this manager's own
     # committed decision -- every member of it derived from the attempt row --
     # beside the authority's own closed fence answer. The operator's `reason`

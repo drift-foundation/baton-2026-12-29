@@ -10,7 +10,6 @@ real Codex seeded-refreshed leaf replacement (`provider_policy.home.prepare`)
 are exercised.
 """
 
-import base64
 import io
 import json
 import os
@@ -45,10 +44,7 @@ class Clock:
             self.now += seconds
 
 
-def _jwt(claims):
-    def part(value):
-        return base64.urlsafe_b64encode(json.dumps(value).encode()).rstrip(b"=").decode()
-    return f"{part({'alg': 'none'})}.{part(claims)}.fixture-signature"
+from tests.tools import fixture_jwt as _jwt  # noqa: E402  the one fixture encoder
 
 
 class RotatingProvider:

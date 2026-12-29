@@ -8,7 +8,7 @@ When adding capacity, add workers per account. A Job keeps the worker that holds
 baton-v12-stack pool check --instance I
 ```
 
-Add a worker with the instance stopped (a serving instance refuses, naming the stop command), naming its account and the job template it serves (never a model: the tier map below names the `model@level` each assignment runs) (its `--role` is recorded and restricts nothing); `--request-id K` is a fresh UUID:
+Add a worker (a serving instance's manager performs it without a stop; a stopped instance takes it directly), naming its account and the job template it serves (never a model: the tier map below names the `model@level` each assignment runs) (its `--role` is recorded and restricts nothing); `--request-id K` is a fresh UUID:
 
 ```sh
 baton-v12-stack pool add-worker codex-team-review-2 --instance I --request-id K \

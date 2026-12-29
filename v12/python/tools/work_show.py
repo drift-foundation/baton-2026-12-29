@@ -69,6 +69,15 @@ def _tiers(document, job_ids):
             and "no_progress_rounds" in job["cost_tier"]]
 
 
+def _relaxed_pins(document, job_ids):
+    """Rule B (owner R1): [{run, phase, profiles, providers, text}] of these Runs: each phase whose pin, frozen by an
+    earlier build, no record maps to a worker and is relaxed to its providers (the status document's `relaxed_pins`)."""
+    if isinstance(document, Exception):
+        return [dict(state="UNKNOWN", reason=_unread(document))]
+    return [dict(one, run=job["job_id"]) for job in document.get("jobs", ()) if job.get("job_id") in job_ids
+            for one in job.get("relaxed_pins") or ()]
+
+
 def _verification(document, job_ids):
     """081 (Drift pilot 28): the argv the Job's current Run is verified by, top-level rather than only inside its
     task document: the status document's `verification` (`creation.job_verification_of`) of the first current
@@ -187,6 +196,7 @@ def main(argv):
             result["runs"] = _headlines(document, admitted) if admitted else []
             result["verification"] = _verification(document, admitted) if admitted else None
             result["resources"] = _resources(document, admitted) if admitted else []
+            result["relaxed_pins"] = _relaxed_pins(document, admitted) if admitted else []
     if unread is not None:
         result["waiting"] = _selection_unknown(args.instance, unread)
         # 081 (review r1): which Run is current is unknown, so its verification is too -- never null.

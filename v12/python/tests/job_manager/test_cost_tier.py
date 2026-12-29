@@ -39,6 +39,15 @@ class TierCase(holds.HoldCase):
     INSTANCE = "/inst/instance.json"
     OVERLAY = "/inst/config/model-catalog.json"
 
+    def setUp(self):
+        super().setUp()
+        # Rule B (Job 0EI slice 6): a generation freezes the instance's places relative to it, and they are joined
+        # with the instance the Job store belongs to -- here `/inst`, as a store at `/inst/db/` would.
+        from baton_v12 import instance_paths
+        patcher = unittest.mock.patch.object(instance_paths, "store_instance", lambda database: "/inst")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def frozen(self, tier_map=MAP, start_tier=1, version=2):
         """What a generation activated now freezes (`model_catalog.frozen`): the catalog's version and start tier,
         the instance's paths and its tier map with the tiers it serves."""

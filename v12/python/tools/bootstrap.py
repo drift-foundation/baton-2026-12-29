@@ -29,6 +29,7 @@ a Work already bound as this document binds it is left alone; a Work bound
 DIFFERENTLY is refused rather than rewritten, because a Job's line and target
 are not something a setup command may quietly move.
 """
+from baton_v12 import instance_paths
 from tools import command_errors, source_identity
 import argparse
 import contextlib
@@ -545,8 +546,12 @@ def _missing(document):
     return absent
 
 
-def held(document):
+def held(document, *, host=True):
     """The operator's selections, proved before anything durable happens.
+
+    `host=False` is its CONTENT part alone (DESIGN DEP-3a: a dump is checked on any host): which Jobs are terminal is
+    the Job store's answer, read at the document's `state_root` on this host (`terminal_jobs`), so it is not asked
+    and every named Job counts as terminal -- the rules that need it are the store's own, checked with its part.
 
     EVERY FAULT AT ONCE. An operator assembling this for the first time should
     see the whole list rather than discover it one run at a time, which is the
@@ -612,7 +617,7 @@ def held(document):
     serving = stage_workers(workers_of(document))
     unserved = ("implementation", "review")[min(len(serving), 2):]
     if owing and unserved:
-        settled = terminal_jobs(document, [job["job_id"] for job in jobs])
+        settled = terminal_jobs(document, [job["job_id"] for job in jobs]) if host else {job["job_id"] for job in jobs}
         owing = [index for index in owing if jobs[index]["job_id"] not in settled]
     for role in unserved if owing else ():
         faults.append(
@@ -670,7 +675,8 @@ def held(document):
     # worker id; only a live Job naming an unconfigured producer is a fault,
     # and "terminal" is the Job store owner's answer, read here read-only.
     unproduced = [job for job in jobs_of(document) if job["source_worker_id"] not in producing]
-    settled = terminal_jobs(document, [job["job_id"] for job in unproduced]) if unproduced else ()
+    settled = (terminal_jobs(document, [job["job_id"] for job in unproduced]) if host
+               else {job["job_id"] for job in unproduced}) if unproduced else ()
     for job in unproduced:
         if job["job_id"] not in settled:
             faults.append("job " + repr(job["job_id"]) + " names the producer "
@@ -1484,7 +1490,7 @@ def _previous(places):
     place = Path(places["record"])
     emitted = Path(places["configuration"])
     try:
-        held = json.loads(place.read_bytes())
+        held = instance_paths.load(place)
     except FileNotFoundError:
         if emitted.exists():
             return {"unreadable": True,
@@ -1573,7 +1579,7 @@ def _drifted(places, held):
 
     place = Path(places["configuration"])
     try:
-        emitted = json.loads(place.read_bytes())
+        emitted = instance_paths.load(place)
     except FileNotFoundError:
         return ("there is a record at " + str(places["record"]) + " but no "
                 "configuration at " + str(place))
@@ -1654,7 +1660,7 @@ def dropped_selections(places, configured):
     """
     place = Path(places["configuration"])
     try:
-        held = json.loads(place.read_bytes())
+        held = instance_paths.load(place)
     except (FileNotFoundError, ValueError, OSError):
         return []
     if type(held) is not dict:
@@ -1738,13 +1744,15 @@ def owner_writable(place):
             "`chmod go-w " + str(place) + "` and retry.")
 
 
-def owner_directory(place):
+def owner_directory(place, *, made=None):
     """Create `place` and its missing ancestors at OWNER_DIRECTORY_MODE.
 
     `Path.mkdir(parents=True)` gives every directory it makes the umask's
     answer. Each directory THIS call creates is opened without following a
     link and given the explicit mode; one that already exists is left exactly
     as it is (custody and the owner gate refuse an unsafe one, naming the fix).
+    MADE (Job 0DY S4b, a caller that removes what it created): each directory
+    this call creates is appended, outermost first, before it is created.
     """
     place = Path(place)
     missing = []
@@ -1753,9 +1761,13 @@ def owner_directory(place):
         missing.append(probe)
         probe = probe.parent
     for one in reversed(missing):
+        if made is not None:
+            made.append(str(one))
         try:
             os.mkdir(one, OWNER_DIRECTORY_MODE)
         except FileExistsError:
+            if made is not None:
+                made.pop()
             continue
         handle = os.open(one, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
                          | os.O_CLOEXEC)
@@ -1790,8 +1802,10 @@ def owner_file(place, like=None):
 def _publish(place, document):
     """Atomically, so an interrupted write cannot turn a known configuration
     into partial JSON. At OWNER_FILE_MODE whatever the umask (Job 04F)."""
+    from baton_v12 import instance_paths
     temporary = Path(str(place) + ".tmp")
-    temporary.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n")
+    # Rule B (DB-9, Job 0EI slice 6): every place inside the instance is stored relative to it.
+    temporary.write_text(json.dumps(instance_paths.at(place, document), indent=2, sort_keys=True) + "\n")
     owner_file(temporary)
     os.replace(temporary, place)
 
@@ -1969,34 +1983,22 @@ def pool_change_faults(document, uuid=None):
         finally:
             control.close()
     try:
-        previous = json.loads(Path(places["configuration"]).read_bytes())
+        previous = instance_paths.load(places["configuration"])
     except FileNotFoundError:
         previous = {}
     removed = sorted({one["worker_id"] for one in workers_of(previous)}
                      - {one["worker_id"] for one in workers_of(document)})
-    # W02X: AND A WORKER KEPT UNDER ANOTHER RUNTIME PROFILE. The manager's
-    # `validate_pool` refuses a re-composition whose live stage still needs the
-    # old profile, but only at its next start -- after the stack was stopped.
-    profiles = {one["worker_id"]: _profile_of(one) for one in workers_of(previous)}
-    recomposed = sorted(one["worker_id"] for one in workers_of(document)
-                        if one["worker_id"] in profiles and _profile_of(one) != profiles[one["worker_id"]])
+    # Rule B (DB-9 item 1, 0EI slice 1b): a worker kept under another runtime profile strands nothing -- a live
+    # stage runs on its reserved worker, never by profile -- so a recomposition is not checked here.
     # 07U: AND A WORKER REBUILT FOR ANOTHER TEMPLATE under the same runtime profile (`pool add-worker W
     # --template T`): its role instructions, so the manifest a bound Run was admitted against, change; it is held
     # exactly as a removed worker is.
     bound = {one["worker_id"]: _instructions_of(one) for one in workers_of(previous)}
     rebuilt = sorted(one["worker_id"] for one in workers_of(document)
                      if one["worker_id"] in bound and _instructions_of(one) != bound[one["worker_id"]])
-    if (removed or recomposed or rebuilt) and os.path.isfile(places["job_store"]):
-        from baton_v12.contracts import ContractRefusal
-        from baton_v12.job_manager import JobStore, admission_drain
-        from tools import stage_execution
-        if uuid is None:
-            uuid = identity(places)[0]
-        jobs = JobStore.open_readonly(places["job_store"], authority_uuid=uuid,
-                                      incarnation="bootstrap-preflight", clock=stage_execution._now)
-        control = _control_reader(places)
-        observed = admission_drain.observer(control)
-        try:
+    if (removed or rebuilt) and os.path.isfile(places["job_store"]):
+        from baton_v12.job_manager import admission_drain
+        with _preflight_jobs(places, uuid) as (jobs, observed):
             allocations = admission_drain.live_allocations(jobs, operations=observed)
             for worker_id in removed + rebuilt:
                 pins = sorted({row["job_id"] + "/" + row["role"] for row in admission_drain.outstanding_bindings(jobs, worker_id, operations=observed)}
@@ -2006,43 +2008,118 @@ def pool_change_faults(document, uuid=None):
                                                                                else "rebuilt for another template")
                                   + ": it is pinned by " + ", ".join(pins) + "; wait for those Jobs to settle, or "
                                   "close it with `pool close-worker` until they do")
-            if recomposed:
-                pool = {"workers": [dict(worker_id=one["worker_id"], profile_name=_profile_of(one)[0], profile_digest=_profile_of(one)[1])
-                                    for one in workers_of(document)],
-                        **({"stage_image_upgrades": document["stage_image_upgrades"]} if document.get("stage_image_upgrades") else {})}
-                try:
-                    stranded = admission_drain.recomposed_pins(jobs, pool, observed)
-                except ContractRefusal as refusal:
-                    stranded, faults = [], faults + [str(refusal)]
-                for worker_id in recomposed:
-                    pins = sorted(blocker for one, blocker in stranded if one == worker_id)
-                    if pins:
-                        faults.append("worker " + repr(worker_id) + " cannot be recomposed under runtime profile "
-                                      + repr(_profile_of(next(w for w in workers_of(document) if w["worker_id"] == worker_id))[0])
-                                      + ": its live " + ", ".join(pins) + " still pins its old profile "
-                                      + repr(profiles[worker_id][0]) + "; wait for that stage to settle, or select "
-                                      "the change with `pool upgrade-image`")
-        finally:
-            jobs.close()
-            if control is not None:
-                control.close()
     return faults
 
 
-def _profile_of(worker):
-    deployment = worker.get("deployment") or {}
-    return deployment.get("profile_name"), deployment.get("profile_digest")
+@contextlib.contextmanager
+def _preflight_jobs(places, uuid=None):
+    """This instance's (`places`) job store, read-only, with the observation of its manager the Run predicates take
+    (07H, `admission_drain.observer`): `(jobs, observed)`. The one preflight reader of a pool change."""
+    from baton_v12.job_manager import JobStore, admission_drain
+    from tools import stage_execution
+    if uuid is None:
+        uuid = identity(places)[0]
+    jobs = JobStore.open_readonly(places["job_store"], authority_uuid=uuid,
+                                  incarnation="bootstrap-preflight", clock=stage_execution._now)
+    control = _control_reader(places)
+    try:
+        yield jobs, admission_drain.observer(control)
+    finally:
+        jobs.close()
+        if control is not None:
+            control.close()
+
+
+def upgrades_without(entries, worker_id):
+    """0H6: the legacy `stage_image_upgrades` ENTRIES (`{stage id: remap}`, what an earlier build's `pool
+    upgrade-image` recorded) with WORKER_ID dropped from every worker set a remap names (`worker_id`, `worker_ids`,
+    each eligible profile's `worker_ids`): `(entries, emptied)`, EMPTIED the stage ids whose remap named the worker
+    and that leaves naming none (dropped from the answer). A remap
+    that does not name the worker, or is not a remap, is kept as it is. The stored pool generations keep each remap as
+    recorded (`profile_choices.legacy_remaps`). Answers ENTRIES unchanged when they are not a mapping."""
+    if type(entries) is not dict:
+        return entries, []
+    kept, emptied = {}, []
+    for stage_id, remap in entries.items():
+        if type(remap) is not dict or not _names_worker(remap, worker_id):
+            kept[stage_id] = remap
+            continue
+        remap = dict(remap)
+        if remap.get("worker_id") == worker_id:
+            del remap["worker_id"]
+        if type(remap.get("worker_ids")) is list:
+            remap["worker_ids"] = [one for one in remap["worker_ids"] if one != worker_id]
+            if not remap["worker_ids"]:
+                del remap["worker_ids"]
+        if type(remap.get("eligible_profiles")) is list:
+            profiles = [dict(one, worker_ids=[w for w in one["worker_ids"] if w != worker_id])
+                        if type(one) is dict and type(one.get("worker_ids")) is list else one
+                        for one in remap["eligible_profiles"]]
+            profiles = [one for one in profiles if not (type(one) is dict and one.get("worker_ids") == [])]
+            remap["eligible_profiles"] = profiles
+            if not profiles:
+                del remap["eligible_profiles"]
+        if "worker_id" in remap or "worker_ids" in remap:
+            kept[stage_id] = remap
+        else:
+            emptied.append(stage_id)
+    return kept, sorted(emptied)
+
+
+def _names_worker(remap, worker_id):
+    """Whether one remap names WORKER_ID in any of its worker sets (`upgrades_without`)."""
+    sets = [[remap.get("worker_id")], remap.get("worker_ids")] + [
+        one.get("worker_ids") for one in remap.get("eligible_profiles") or () if type(one) is dict]
+    return any(type(one) is list and worker_id in one for one in sets)
+
+
+def upgrade_holds(document, emptied, pruned, uuid=None):
+    """0H6: what a worker removal's pruning of the legacy `stage_image_upgrades` of configuration DOCUMENT
+    (`upgrades_without`: its EMPTIED stage ids, the PRUNED entries) must respect in its instance, `(live, lost)`, each
+    a list of stage rows (`submission.stage_row`: `stage_id`, `job_id`, `work_id`) of Runs not terminal
+    (`admission_drain.terminal_runs`); none with no job store. LIVE: the EMPTIED stages that have not ended (neither
+    their Run nor the stage itself: a terminal stage state, `documents.TERMINAL_STAGE_STATES`, with every allocation
+    released, `projection.stage_states`). LOST: the stages whose legacy eligibility no activation has recorded and
+    whose only evidence the pruning destroys (`profile_choices.evidence_lost`, with the configuration's image switches
+    and remaps, `stage_execution.legacy_evidence`)."""
+    places = layout(document["state_root"])
+    if not os.path.isfile(places["job_store"]):
+        return [], []
+    from baton_v12.job_manager import admission_drain, documents, profile_choices, projection, submission
+    from baton_v12.job_manager.delegation import Unobserved
+    from tools import stage_execution
+    evidence = stage_execution.legacy_evidence(document)
+    with _preflight_jobs(places, uuid) as (jobs, observed):
+        lost = [key for _job, key in profile_choices.evidence_lost(jobs, evidence["switches"], evidence["remaps"], pruned)]
+        rows = {one: row for one in sorted(set(emptied) | set(lost)) if one
+                for row in [submission.stage_row(jobs, one)] if row is not None}
+        runs = sorted({row["job_id"] for row in rows.values()})
+        runs = sorted(set(runs) - admission_drain.terminal_runs(jobs, runs, observed)) if runs else []
+        if not runs:
+            return [], []
+        states = projection.stage_states(jobs, observed or Unobserved(), snapshot=projection.materialized(jobs, job_ids=runs))
+
+        def ended(stage_id):
+            entry = states.get(stage_id)
+            return (entry is not None and entry["state"] in documents.TERMINAL_STAGE_STATES
+                    and all(one["allocation_state"] == "released" for one in entry["allocations"]))
+        open_rows = lambda ids: [rows[one] for one in ids if one in rows and rows[one]["job_id"] in runs]  # noqa: E731
+        return [row for row in open_rows(emptied) if not ended(row["stage_id"])], open_rows(lost)
 
 
 def credential_preflight(document):
-    """Prove user credential custody before installation or lifecycle effects."""
+    """Prove user credential custody before installation or pool changes.
+
+    Job 0ET (DESIGN DEP-0): a registry or login that does not exist is no fault here: the worker selecting it is
+    unavailable until it exists. `instance start` and a Job's binding (`prepare`) never ask this: a worker whose own
+    credential fails is unavailable there (`account_identities`), and the Jobs that need it wait."""
     from tools import user_credentials
 
     places = [worker["deployment"]["credential_sources"]
               for worker in workers_of(document)
               if worker.get("deployment", {}).get("credential_sources") is not None]
     try:
-        user_credentials.preflight(places)
+        user_credentials.preflight(places, absent=True)
     except user_credentials.SourceRefusal as refusal:
         raise BootstrapRefusal(str(refusal)) from None
 
@@ -2064,7 +2141,9 @@ def prepare(document, *, stream=sys.stdout, opener=None, installing=False):
     whole configuration can be proved before a directory is made.
     """
     document = held(without_installer_members(document))
-    credential_preflight(document)
+    # Job 0ET (DESIGN DEP-0): no credential preflight here. `prepare` also binds each new Job (`creation_ports`,
+    # `fresh_attempt_ports`), and a worker without a usable credential only makes the Jobs that need it wait;
+    # `main` and the pool changes prove custody before they call this.
     places = layout(document["state_root"])
 
     tree = checkout()
@@ -2182,9 +2261,16 @@ def prepare(document, *, stream=sys.stdout, opener=None, installing=False):
         # 07R: AN INSTALLED INSTANCE carries the four operands in its selector, so it is told its own start line
         # (`operating_instructions`, whose form the instance's channel decides); only a checkout deployment, which
         # has no selector, is told the exports.
-        from tools import instance, instance_name
+        from tools import instance, instance_name, stack
         selector = instance.installed(places["state_root"])
-        if selector is not None:
+        running = dict(stack.serving(selector["state"])) if selector is not None and selector.get("state") else {}
+        if running.get(stack.MANAGER) == stack.LIVE:
+            # 0G8 (review r1): a repeat the serving manager performs (`pool add-worker` / `remove-worker`) or one run
+            # beside a live stack: the instance is not to be started again.
+            print("\nThe instance is running; its manager serves this configuration from its next composition (a "
+                  "pool change it performs, a Job it adopts, or its next start).",
+                  file=stream)
+        elif selector is not None and not running:
             print("\nStart the instance:\n", file=stream)
             print(operating_instructions(instance.layout(places["state_root"]), instance.channel(selector),
                                          selector.get("identity"))[0], file=stream)
@@ -4295,8 +4381,22 @@ def initialize_job_store(places, *, authority_uuid, incarnation, clock):
         owner_file(places["job_store"])
 
 
+def install_runtime(distro, target, digest, *, made):
+    """THE runtime install step (`install`, and `instance import`, Job 0DY S4b): copy the admitted runtime DISTRO to
+    TARGET (`copy_runtime`, each object recorded in MADE as it is created) and hold the copy to the admitted DIGEST.
+    Answers (the copy's counts, the copy's manifest)."""
+    from tools import instance
+    counted = copy_runtime(distro, target, made=made)
+    runtime = instance.manifest(target)
+    if runtime["digest"] != digest:
+        raise BootstrapRefusal(
+            "the runtime copied into " + str(target) + " does not digest as the one admitted from " + str(distro)
+            + "; nothing here installs a runtime it did not verify.")
+    return counted, runtime
+
+
 def install(destination, distro, document, *, stream=sys.stdout, now=None,
-            admitted=None, wait=120.0, channel="dev", team=None, team_predecessor=None):
+            admitted=None, wait=120.0, channel="dev", team=None, team_predecessor=None, temp_root=None):
     """Prepare an external destination and emit the one selector for it.
 
     W183883, OWNER-INSTANCE-DESTINATION-20260916.md. The deployment this
@@ -4371,17 +4471,11 @@ def install(destination, distro, document, *, stream=sys.stdout, now=None,
         try:
             prepare_prerequisites(document, places, made=prerequisites,
                                   stream=stream)
-            counted = copy_runtime(distro, places["distro"], made=copied)
-            runtime = instance.manifest(places["distro"])
-            if runtime["digest"] != runtime_before["digest"]:
-                raise BootstrapRefusal(
-                    "the runtime copied into " + places["distro"] + " does not "
-                    "digest as the one admitted from " + str(distro)
-                    + "; nothing here installs a runtime it did not verify.")
+            counted, runtime = install_runtime(distro, places["distro"], runtime_before["digest"], made=copied)
             selector = instance.emit(
                 destination, authority_uuid=document["authority_uuid"],
                 identity=identity, runtime=runtime, now=now, channel=channel, team=team,
-                team_predecessor=team_predecessor)
+                team_predecessor=team_predecessor, temp_root=temp_root)
             # NOT `publish`. A selector that appeared since `custody` looked
             # would be REPLACED by an atomic rewrite; `create` refuses the name
             # it cannot have, and leaves whatever is there exactly as it is.
@@ -4455,10 +4549,11 @@ def install(destination, distro, document, *, stream=sys.stdout, now=None,
                     "destination is prepared once.")
             install_inputs_identity = _OwnedPrerequisite(
                 _identity_of_handle(opened), opened)
+            from baton_v12 import instance_paths
             with os.fdopen(opened, "w") as writing:
-                writing.write(json.dumps(
+                writing.write(json.dumps(instance_paths.at(places["install_inputs"],
                     {name: value for name, value in document.items()
-                     if name not in SUPERSEDED},
+                     if name not in SUPERSEDED}),
                     indent=2, sort_keys=True) + "\n")
             # W361912: THE INPUT DOCUMENT IS KEPT, beside the configuration.
             #
@@ -4681,7 +4776,11 @@ def arguments():
     parser.add_argument("--team", default=None, action=_Once,
                         help="08D: the team's stable name, a link <destination>/<team> naming its live instance "
                              "(project-name rule). Made here when absent; when it names the team's earlier instance, "
-                             "`job load` on this one moves it here once that one is stopped")
+                             "it stays there: a team name moves with its instance (`instance import`)")
+    parser.add_argument("--temp-root", default=None, action=_Once,
+                        help="0HR: the absolute directory every Baton process of the instance puts its temporary files "
+                             "in (TMPDIR); default /tmp/<team>/, without a team /tmp/baton-<project>/. Not a ttl "
+                             "bucket. `instance set-temp-root` changes it later")
     parser.add_argument("--distro", default=None, action=_Once,
                         help="the built one-folder runtime to install; omitted "
                              "from an installed bundle, that bundle")
@@ -4736,8 +4835,8 @@ def team_step(destination, team, stream):
     if held == directory:
         print("team name     " + at + " -> " + directory + " (the team's live instance)", file=stream)
     else:
-        print("team name     " + at + " still names " + held + "; `job load` on this instance moves it here, once "
-              + held + " is stopped", file=stream)
+        print("team name     " + at + " still names " + held + "; a team name moves with its instance (`instance "
+              "export`, `instance import`)", file=stream)
 
 
 def placed(taken):
@@ -4750,6 +4849,12 @@ def placed(taken):
     COMMAND'S FIXED FORM, its words left to fill in; nothing that was typed is put back into a command."""
     from tools import instance_name
 
+    if taken.temp_root is not None:
+        from tools import instance
+        problem = instance.malformed_temp_root(taken.temp_root)
+        if problem or (taken.project is None and taken.destination is None):
+            raise BootstrapRefusal((problem or "--temp-root is recorded when an instance is installed, so it goes "
+                                    "with --project") + ". Fixed form: `" + fixed_form()[1] + " --temp-root <directory>`.")
     if taken.project is None and taken.destination is None:
         if taken.team is not None:
             raise BootstrapRefusal("--team names the team's live instance, and is recorded when an instance is "
@@ -4793,7 +4898,7 @@ def main(argv=None, *, stream=None, runner=None, holds_admission=False):
     taken.distro, taken.channel = default_distro(taken.distro), taken.channel or "dev"
     try:
         try:
-            document = json.loads(Path(taken.inputs).read_bytes())
+            document = instance_paths.load(taken.inputs)
         except FileNotFoundError:
             raise BootstrapRefusal("there is no input document at " + shown(taken.inputs) + "." + first_inputs())
         except ValueError as failure:
@@ -4903,7 +5008,7 @@ def main(argv=None, *, stream=None, runner=None, holds_admission=False):
             install(destination, taken.distro,
                     dict(document, authority_uuid=prepared["authority_uuid"]),
                     stream=stream, admitted=admitted, channel=taken.channel, team=taken.team,
-                    team_predecessor=team_predecessor)
+                    team_predecessor=team_predecessor, temp_root=taken.temp_root)
             if taken.team is not None:
                 team_step(destination, taken.team, stream)
         else:

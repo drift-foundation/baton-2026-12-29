@@ -17,8 +17,14 @@ FIXED = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null/gitconfig",
 
 
 def environment(**extra):
-    """The fixed environment (plus `extra`, e.g. GIT_OPTIONAL_LOCKS="0")."""
-    return dict(FIXED, PATH=os.environ.get("PATH") or os.defpath, **extra)
+    """The fixed environment (plus `extra`, e.g. GIT_OPTIONAL_LOCKS="0"), with this process's `temp_dir`."""
+    return {**FIXED, "PATH": os.environ.get("PATH") or os.defpath, **temp_dir(), **extra}
+
+
+def temp_dir():
+    """0HR: THE ONE carrier of this process's TMPDIR (its instance's temp root, `tools.instance.entered_temp_root`)
+    into an environment built from nothing, as {"TMPDIR": ...}; {} when unset."""
+    return {"TMPDIR": os.environ["TMPDIR"]} if os.environ.get("TMPDIR") else {}
 
 
 def is_git(argv):

@@ -189,20 +189,153 @@ def channel(document):
     return document.get("channel") or DEFAULT_CHANNEL
 
 
-def installed(destination):
-    """07R: the selector installed at `destination`, or None when there is none (a checkout deployment) or it cannot
-    be read. Only what is PRINTED depends on it; every lifecycle command still reads and refuses the selector in its
-    own words."""
+# 0HR (host rule, owner 2026-12-28): everything a team writes to /tmp goes under /tmp/<team>/ (scratch under
+# /tmp/<team>/ttl/<15m|1h|4h|1d>/, which cron sweeps). THE ONE PER-INSTANCE TEMP ROOT every Baton process of an
+# instance puts its temporary files in: `temp_root` decides it, `entered_temp_root` makes it the process's TMPDIR.
+TEMP_BASE = "/tmp"
+# Where the DEFAULT root is made instead of /tmp: only a test run sets it (its ttl bucket, python/justfile), so a
+# fixture instance's root never lands at the top of /tmp. A configured root ignores it.
+TEMP_BASE_ENV = "BATON_V12_TEMP_BASE"
+TEMP_ROOT = "temp_root"
+
+
+def ttl_bucket(path):
+    """Whether absolute PATH is in a swept ttl bucket, /tmp/<team>/ttl/... -- no place for long-lived temp state."""
+    parts = os.path.relpath(os.path.normpath(path), TEMP_BASE).split("/")
+    return parts[0] != ".." and len(parts) > 1 and parts[1] == "ttl"
+
+
+def temp_root(document, environ=None):
+    """0HR: THE ONE DECISION of instance DOCUMENT's temp root: its configured `temp_root` (`bootstrap --temp-root`,
+    `instance set-temp-root`), else `<base>/<team>` -- the team of its mail configuration, else its recorded team --
+    else `<base>/baton-<project>`; the base is /tmp (`TEMP_BASE_ENV` in a test run)."""
+    if document.get(TEMP_ROOT):
+        return document[TEMP_ROOT]
+    environ = os.environ if environ is None else environ
+    from tools import instance_name, mail_command
     try:
-        return read(layout(destination)["instance"])
+        team = (mail_command.configured(document["destination"]) or {}).get("team")
+    except Exception:                                       # noqa: BLE001 -- an unreadable mail file is mail's refusal
+        team = None
+    team = team or document.get("team")
+    name = team if instance_name.project_name(team or "") else "baton-" + instance_name.beside(document["destination"])[1]
+    return os.path.join(environ.get(TEMP_BASE_ENV) or TEMP_BASE, name)
+
+
+def set_temp_root_argv(selector, root="<directory>"):
+    return ["instance", "set-temp-root", root, "--instance", selector]
+
+
+@contextlib.contextmanager
+def entered_temp_root(document, selector):
+    """0HR: run the body with instance DOCUMENT's temp root (`temp_root`, made 0700 when absent) as this process's
+    TMPDIR and `tempfile` directory, so every temporary file it and its children make lands there; both restored after.
+    A root that is a link, not a directory, not this user's or writable by every user is refused naming `instance
+    set-temp-root` (a configured one leading into a ttl bucket is refused when the selector is read, `malformed`)."""
+    root = temp_root(document)
+    try:
+        os.makedirs(root, mode=0o700, exist_ok=True)
+        held = os.lstat(root)
+        unsafe = None if os.path.isdir(root) and not os.path.islink(root) and held.st_uid == os.getuid() else \
+            "is a link, not a directory, or not owned by this user"
+        unsafe = unsafe or (None if not held.st_mode & 0o002 else "is writable by every user")
+    except OSError as failure:
+        unsafe = "cannot be made (" + (failure.strerror or type(failure).__name__) + ")"
+    if unsafe is not None:
+        from baton_v12 import exits
+        from tools import command_errors
+        raise exits.attach(InstanceRefusal(
+            "this instance's temp root " + root + " " + unsafe + ", so no temporary file is put there. Name a directory "
+            "of your own; nothing was run."), [exits.exit(
+                "set-temp-root", command_errors.installed_argv(set_temp_root_argv(selector)),
+                "put this instance's temporary files in a directory of your own", fill=["<directory>"])])
+    before, cached = os.environ.get("TMPDIR"), tempfile.tempdir
+    os.environ["TMPDIR"], tempfile.tempdir = root, root
+    try:
+        yield root
+    finally:
+        tempfile.tempdir = cached
+        if before is None:
+            os.environ.pop("TMPDIR", None)
+        else:
+            os.environ["TMPDIR"] = before
+
+
+SET_TEMP_ROOT = ("Record the directory every Baton process of this instance puts its temporary files in (TMPDIR), or "
+                 "--default for /tmp/<team>/ (an instance with no team: /tmp/baton-<project>/). Processes started from "
+                 "now use it.")
+
+
+def set_temp_root(argv, *, prog=None, stream=None):
+    """0HR: `instance set-temp-root DIR|--default --instance I`: record (or clear) the instance's temp root. Processes
+    started from now use it; a running one keeps the root it started with until it is restarted."""
+    from tools import command_errors
+    stream = stream or sys.stdout
+    parser = command_errors.ArgumentParser(prog=prog or "instance set-temp-root", description=SET_TEMP_ROOT)
+    parser.add_argument("root", nargs="?", metavar="DIR", help="an absolute directory of your own (made 0700 when absent)")
+    parser.add_argument("--default", action="store_true", help="clear the setting: /tmp/<team>, else /tmp/baton-<project>")
+    parser.add_argument("--instance", required=True, help="the instance.json (or the instance directory)")
+    taken = parser.parse_args(argv)
+    if (taken.root is None) == (not taken.default):
+        raise command_errors.CommandRefusal("name the directory, or --default; not both and not neither")
+    problem = None if taken.default else malformed_temp_root(taken.root)
+    if problem:
+        raise command_errors.CommandRefusal(problem + ". Nothing was changed.")
+    from tools import stack
+    place = selector_file(taken.instance)
+    # Under the stack's admission lock, which a start, a stop and `instance upgrade-runtime` hold while they rewrite
+    # the selector, and read again inside it, so no concurrent rewrite is lost.
+    with stack.admission(Path(read(place)["state"])):
+        document = read(place)
+        changed = {key: one for key, one in document.items() if key != TEMP_ROOT}
+        if taken.root is not None:
+            changed[TEMP_ROOT] = os.path.normpath(taken.root)
+        if changed != document:
+            publish(place, changed)
+    print(place + " temp root " + temp_root(changed) + ("" if taken.root else " (default)"), file=stream)
+    return 0
+
+
+def malformed_temp_root(root):
+    """Why ROOT is no configurable temp root, or None: absolute text, and neither it nor where its links lead in a swept
+    ttl bucket."""
+    if type(root) is not str or not os.path.isabs(root):
+        return "a temp root is an absolute directory, not " + repr(root)
+    if ttl_bucket(root) or ttl_bucket(os.path.realpath(root)):
+        return ("a temp root holds long-lived temporary state and " + root + " is in a ttl bucket, which is swept; "
+                "name a directory outside /tmp/<team>/ttl/")
+    return None
+
+
+def queued_selector(store, request):
+    """The selector a queued owner request (settlement, Start, withdrawal, takeover) is answered on: the instance whose
+    store STORE holds it (rule B, Job 0EI slice 6: it moves with that instance), else the selector it recorded (a store
+    outside any instance layout). A selector recorded before a move names the place the instance left."""
+    from baton_v12 import instance_paths
+    root = instance_paths.instance_of(store)
+    return layout(root)["instance"] if root is not None else request["instance"]
+
+
+def selector_file(place):
+    """0HR: the selector file an `--instance` PLACE names: itself, or an instance directory's `instance.json`."""
+    return str(place) if os.path.isfile(str(place)) else layout(place)["instance"]
+
+
+def installed(destination):
+    """07R: the selector installed at `destination` -- an instance directory, or (0HR) a selector file itself, the
+    two forms an `--instance` takes (`destination_of`) -- or None when there is none (a checkout deployment) or it
+    cannot be read. Only what is PRINTED (and, 0HR, where temporary files go) depends on it; every lifecycle command
+    still reads and refuses the selector in its own words."""
+    try:
+        return read(selector_file(destination))
     except InstanceRefusal:
         return None
 
 
 def team_notice(document):
     """08D (finding D51; review r1 #3, #10): THE ONE SENTENCE an instance whose team name names another installation
-    is opened with, or None. While the name names this instance's recorded predecessor (`team_predecessor`) it
-    awaits its `job load`, which moves the name here; naming any other installation, it is RETIRED, and the live
+    is opened with, or None. While the name names this instance's recorded predecessor (`team_predecessor`) it is
+    not yet the team's (a team name moves with its instance, `instance import`); naming any other installation, it is RETIRED, and the live
     instance is named, the team name first, with its own status command (07R `lifecycle`)."""
     from tools import instance_name
     team = document.get("team")
@@ -212,8 +345,8 @@ def team_notice(document):
     if named is None or os.path.basename(named) == instance_name.beside(document["destination"])[1]:
         return None
     if os.path.basename(named) == document.get("team_predecessor"):
-        return ("awaiting load: the team name " + team + " still names " + named + "; `job load` on this instance "
-                "moves it here once that instance is stopped")
+        return ("not yet the team's: the team name " + team + " still names " + named + "; a team name moves with "
+                "its instance (`instance export`, `instance import`; INSTALL.md, \"Move to a later release\")")
     places = layout(os.path.join(at, instance_name.HOME))
     live = installed(places["destination"])
     said = ("retired: the team name " + team + " names the live instance " + at + " (" + named + "); this instance "
@@ -271,7 +404,7 @@ def lifecycle(places, verb, channel_name, identity=None, selector=None):
 
 
 def emit(destination, *, authority_uuid, identity, runtime, now=None,
-         channel=DEFAULT_CHANNEL, team=None, team_predecessor=None):
+         channel=DEFAULT_CHANNEL, team=None, team_predecessor=None, temp_root=None):
     """The document every lifecycle command will be given. 08D: `team`, the team name (`bootstrap --team`), and
     `team_predecessor`, the team's instance before this one (`instance_name.predecessor`), are recorded only when
     given."""
@@ -279,6 +412,8 @@ def emit(destination, *, authority_uuid, identity, runtime, now=None,
     return {
         **({"team": team} if team else {}),
         **({"team_predecessor": team_predecessor} if team and team_predecessor else {}),
+        # 0HR: an installation's own temp root (`bootstrap --temp-root`), recorded only when given; not a logical member.
+        **({TEMP_ROOT: temp_root} if temp_root else {}),
         "channel": channel,
         "schema": SCHEMA,
         "destination": places["destination"],
@@ -302,6 +437,9 @@ def emit(destination, *, authority_uuid, identity, runtime, now=None,
 _MEMBERS = ("schema", "destination", "command", "authority_uuid", "deployment",
             "job_store", "control_store", "state", "logs", "repository",
             "identity", "runtime")
+# C2 (rule B, DB-9, Job 0EI slice 6): the places a selector names are DERIVED from where it lies (`read`), never
+# stored (`_owned` writes a selector without them), so a moved or copied instance's selector names that instance.
+PLACES = ("destination", "command", "deployment", "job_store", "control_store", "state", "logs", "repository")
 
 
 def malformed(document, place):
@@ -342,11 +480,52 @@ def malformed(document, place):
             return (str(place) + " names team_predecessor " + repr(document["team_predecessor"]) + "; it is the "
                     "name of an instance directory beside this one. No command reads this file until it names one "
                     "or none: edit " + str(place))
+    if TEMP_ROOT in document and malformed_temp_root(document[TEMP_ROOT]):
+        return (str(place) + " names temp_root " + repr(document[TEMP_ROOT]) + ": " + malformed_temp_root(document[TEMP_ROOT])
+                + ". No command reads this file until it names one or none: edit " + str(place))
     runtime = document["runtime"]
     if type(runtime) is not dict or type(runtime.get("digest")) is not str \
             or type(runtime.get("files")) is not int or runtime["files"] < 1:
         return str(place) + " does not record what runtime it was prepared with"
     return None
+
+
+# DEP-3a R8 (owner 2026-12-27, Job 0DY S4b): the instance's LOGICAL identity, the dump part `instance.json` is not.
+# The selector only describes this installation (its runtime binding, the instant it was prepared, the destination
+# every place derives from), so it is never carried; an importer writes its own (`emit`) from these members.
+IDENTITY_PART = "instance-identity.json"
+IDENTITY_SCHEMA = "baton.v12.instance-logical-identity/1"
+LOGICAL = ("authority_uuid", "channel", "team", "team_predecessor")
+
+
+def logical_identity(document):
+    """The deterministic bytes of the selector DOCUMENT's logical members (`LOGICAL`, each one it holds; the channel
+    always, as `channel` reads it, so a selector from before Job 04A that names none exports what `emit` writes)."""
+    held = dict({name: document[name] for name in LOGICAL if name in document}, channel=channel(document))
+    return (json.dumps(dict(held, schema=IDENTITY_SCHEMA), indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def malformed_identity(document, place):
+    """Why DOCUMENT is not an instance's logical identity (`logical_identity`), or None: its members are checked by
+    the selector's own rule (`malformed`, over the selector they would emit)."""
+    if type(document) is not dict:
+        return "an instance's logical identity is one document, not " + type(document).__name__
+    if document.get("schema") != IDENTITY_SCHEMA:
+        return "this reads " + IDENTITY_SCHEMA + " and " + str(place) + " is " + repr(document.get("schema"))
+    unknown = sorted(set(document) - set(LOGICAL) - {"schema"})
+    if unknown:
+        return str(place) + " holds " + ", ".join(unknown) + ", which no instance's logical identity names"
+    if type(document.get("authority_uuid")) is not str or not document["authority_uuid"]:
+        return str(place) + " does not name authority_uuid"
+    return malformed(selector_of(document, "/", runtime={"files": 1, "digest": "-"}, identity={"-": "-"}), place)
+
+
+def selector_of(logical, destination, *, runtime, identity, now=None):
+    """The selector an installation at DESTINATION with RUNTIME and IDENTITY writes for the logical identity LOGICAL
+    (`logical_identity`'s document): `emit`, the one writer."""
+    return emit(destination, authority_uuid=logical["authority_uuid"], identity=identity, runtime=runtime, now=now,
+                channel=logical.get("channel", DEFAULT_CHANNEL), team=logical.get("team"),
+                team_predecessor=logical.get("team_predecessor"))
 
 
 def own_selector():
@@ -411,8 +590,9 @@ def selector_path(place):
     return path
 
 
-def read(place):
-    """One instance selector, validated before anything is derived from it."""
+def read(place, *, published=None):
+    """One instance selector, validated before anything is derived from it. PUBLISHED (Job 0DY S4b): the place an
+    unpublished selector at `place` is about to take; it is held to that place's rules, the importer's round trip."""
     place = Path(place)
     try:
         document = json.loads(place.read_bytes())
@@ -426,20 +606,16 @@ def read(place):
         raise InstanceRefusal(str(place) + " could not be read as an instance ("
                               + type(failure).__name__ + "), so nothing was "
                               "derived from it")
+    # THE INSTANCE AT THIS PATH (C2, rule B, Job 0EI slice 6): every place a selector names is derived from the
+    # directory it lies in, so a selector read anywhere drives only the instance there. Places an earlier build
+    # stored are not read.
+    held = os.path.realpath(Path(published or place).parent)
+    if type(document) is dict and document.get("schema") == SCHEMA:
+        derived = layout(held)
+        document = dict(document, **{name: derived[name] for name in PLACES})
     problem = malformed(document, place)
     if problem is not None:
         raise InstanceRefusal(problem)
-    # AND IT HAS TO BE THE INSTANCE AT THIS PATH. A selector copied somewhere
-    # else still names the destination it was prepared for, and following it
-    # would drive that other deployment from here without saying so.
-    held = os.path.realpath(place.parent)
-    named = os.path.realpath(document["destination"])
-    if held != named:
-        raise InstanceRefusal(
-            str(place) + " was prepared for " + named + " and is being read "
-            "from " + held + "; an instance selector names its own destination, "
-            "and a copied one would drive somebody else's deployment. Use the "
-            "selector that is in the destination you mean.")
     # [K1]: only the destination was compared, so a selector kept at A with A's
     # valid runtime but B's state, stores, configuration and logs passed -- and
     # `stop` went to B's state root. Every path IS the layout's, so every path
@@ -548,15 +724,13 @@ def job_store_place(document):
 
 
 @contextlib.contextmanager
-def read_stores(document, *, incarnation, clock=None, readable=None):
+def read_stores(document, *, incarnation, clock=None):
     """THE read-only opener of one instance's stores (06C review D): a context
     manager yielding `(Authority, Job store or None)`, both opened read-only, so
     nothing is created, migrated, locked or written. The Job store is None only
-    when it is proven absent (`job_store_place`). The runtime is NOT verified:
-    reading needs no runtime of the instance's own (`job export` reads an
-    instance an earlier release installed). READABLE (Job 09C, 084L DEP-3a): the
-    Job store schema versions read, default this build's only; `job export`
-    passes `JobStore`'s `EXPORT_READABLE`, the previous release's format too."""
+    when it is proven absent (`job_store_place`). The runtime is NOT verified.
+    Each store is read at this build's version only (DEP-3a: an earlier one is
+    the converter's)."""
     from baton_v12.authority import Authority
     from baton_v12.job_manager import JobStore
     with contextlib.ExitStack() as stack:
@@ -570,8 +744,7 @@ def read_stores(document, *, incarnation, clock=None, readable=None):
                 from tools.job_manager import _utc_clock
                 clock = _utc_clock()
             jobs = stack.enter_context(JobStore.open_readonly(place, authority_uuid=document["authority_uuid"],
-                                                              incarnation=incarnation, clock=clock,
-                                                              **({} if readable is None else {"readable": readable})))
+                                                              incarnation=incarnation, clock=clock))
         yield authority, jobs
 
 
@@ -607,6 +780,8 @@ def _owned(place, document):
     handle, temporary = tempfile.mkstemp(prefix=".instance-", suffix=".new",
                                          dir=str(Path(place).parent))
     try:
+        if type(document) is dict and document.get("schema") == SCHEMA:
+            document = {key: one for key, one in document.items() if key not in PLACES}
         with os.fdopen(handle, "w") as writing:
             writing.write(json.dumps(document, indent=2, sort_keys=True) + "\n")
     except BaseException:

@@ -1,4 +1,5 @@
 """Replace one stopped instance worker's immutable image, preserving attempt history."""
+from baton_v12 import instance_paths
 from tools import command_errors
 from contextlib import ExitStack
 from copy import deepcopy
@@ -11,21 +12,35 @@ import stat
 
 from baton_v12 import provider_policy
 from baton_v12.contracts import ContractRefusal, digest
-from baton_v12.job_manager import profile_choices
 from baton_v12.job_manager import stage_roles
 from tools import bootstrap, installed_worker, instance, job_status, next_run_bindings
 from tools import pool, runtime_upgrade, stack
 from tools.fresh_attempt_ports import DeploymentBinding
 
 INTENT = "worker-image-upgrade.json"
+# 0DY S2 (DESIGN DEP-3a): the in-band stamps of the intent and of each completed receipt `worker-image-<id>.json`, so
+# an instance dump carries them at their own version. A file written before the stamp has none and is read the same.
+INTENT_SCHEMA = "baton.v12.worker-image-upgrade-intent/1"
+RECEIPT_SCHEMA = "baton.v12.worker-image-receipt/1"
 # 07T: where INSTALL.md's team-image switch block records its plans, so `pool check` reads them.
 SWITCHES = os.path.join("config", "image-switches")
+# 0DY S2 (DESIGN DEP-3a): the in-band layout stamp of SWITCHES, a marker file beside the plans (a plan line is read by
+# INSTALL.md's block, so a plan carries no header). INSTALL.md's switch block writes it with the plan, before any switch.
+SWITCHES_MARKER = ".baton-image-switches"
+SWITCHES_SCHEMA = "baton.v12.image-switches/1"
 # A switch's identity: what a receipt's selection and a plan line record (the source path aside).
 KEYS = ("worker", "from_image", "image", "cli_build")
 
 
 def file_identity(document):
     return hashlib.sha256(json.dumps(document, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def stored_identity(place, document):
+    """THE identity of an instance configuration DOCUMENT of PLACE (Rule B, Job 0EI slice 6): `file_identity` of it as
+    written there (`instance_paths.at`, its places relative to the instance directory), so no instance location enters
+    an expected identity, an intent or a receipt, and a moved instance keeps them."""
+    return file_identity(instance_paths.at(place, document))
 
 
 def arguments(verbs):
@@ -44,12 +59,18 @@ def worker_in(document, worker_id):
     return matches[0]
 
 
+def switchable(worker):
+    """084B1c: whether `upgrade-image` switches WORKER: A PROVIDER WORKER THAT SERVES TEMPLATE STAGES -- one with no
+    role, or one whose role a built-in stage has -- and never by a list of stage names; its adapter keeps its own
+    variant."""
+    return bool(worker["deployment"].get("provider_contract")) and any(
+        bootstrap.serves(worker.get("role"), one) for one in stage_roles.KEYED.values())
+
+
 def replacement(worker, image, build):
     deployment = worker["deployment"]
     binding = deployment.get("provider_contract")
-    # 084B1c: A PROVIDER WORKER THAT SERVES TEMPLATE STAGES -- one with no role, or one whose role a built-in stage
-    # has -- and never by a list of stage names; its adapter keeps its own variant.
-    if not binding or not any(bootstrap.serves(worker["role"], one) for one in stage_roles.KEYED.values()):
+    if not switchable(worker):
         raise pool.PoolRefusal("upgrade-image selects a provider worker that serves template stages")
     selection = provider_policy.selection(dict(binding["selection"], cli_build=build))
     adapter = provider_policy.adapter(selection, network=deployment["network"], **provider_policy.adapter_options(binding["adapter"]))
@@ -63,20 +84,6 @@ def replacement(worker, image, build):
     return dict(image_digest=image, profile_name=profile["name"], profile_digest=digest(profile),
                 adapter_digest=digest(adapter), input_manifest=manifest,
                 provider_contract=dict(selection=selection, adapter=adapter, runtime_profile=profile))
-
-
-def frozen_stages(store, job_id, stages):
-    """084B1c: each of one Job's STAGES with its FROZEN record (`scheduler.stage_record`, the Job's own retained
-    resolution) as `frozen`, and `approval_gated`: whether an owner approval gates it -- every stage the Job's
-    records mark approved (`stage_roles.approval_after`), and for an approved review the producer it judges
-    (`stage_roles.pair`). Never a key list and never another template's records."""
-    from baton_v12.job_manager import scheduler
-    records = stage_roles.job_stages(store, job_id)
-    approved = [one for one in records if stage_roles.approval_after(one)]
-    gated = {one["key"] for one in approved} | {producer["key"] for producer in (
-        stage_roles.pair(records, one) for one in approved if stage_roles.is_review(one)) if producer is not None}
-    return [dict(stage, frozen=scheduler.stage_record(store, stage, records), approval_gated=stage["kind"] in gated)
-            for stage in stages]
 
 
 def qualify(worker, source, build):
@@ -95,47 +102,26 @@ def qualify(worker, source, build):
     return dict(measured, version_output=actual)
 
 
-def upgrade_stages(selector, status):
-    """Read the submitted choices. A status row can name a historical allocation's profile. 099 (review r1): a Run with
-    no submitted stage (a host-only Run, open or closed) has no submission and pins no worker profile, so it is
-    skipped rather than read."""
-    from baton_v12.job_manager import JobStore
-    from baton_v12.job_manager.submission import stages_of
-    from tools import stage_execution
-
-    jobs = [job["job_id"] for job in status["jobs"] if not job.get("integration") and job.get("stages")]
-    if not jobs:
-        return []
-    store = JobStore.open_readonly(selector["job_store"], authority_uuid=selector["authority_uuid"],
-                                   incarnation=pool.INCARNATION, clock=stage_execution._now)
-    try:
-        return [stage for job in jobs for stage in frozen_stages(store, job, stages_of(store, job))]
-    finally:
-        store.close()
+def prepare(document, inputs, selected):
+    return prepare_workers(document, inputs, [selected])
 
 
-def prepare(document, inputs, stages, selected):
-    return prepare_workers(document, inputs, stages, [selected])
-
-
-def prepare_workers(document, inputs, stages, selections):
+def prepare_workers(document, inputs, selections):
+    """Each of SELECTIONS' workers switched to its new image in copies of DOCUMENT (the deployment) and INPUTS, and the
+    generation that mints. 0FD (DB-9 rule B): no stage is remapped -- a live stage keeps its reservation, and a later
+    reservation reads the worker's new profile."""
     from tools import stage_execution
 
     after, new_inputs = deepcopy(document), deepcopy(inputs)
     for selected in selections:
-        _replace_worker(document, inputs, stages, selected, after, new_inputs)
-    updates = after.get("stage_image_upgrades", {})
-    if not updates:
-        after.pop("stage_image_upgrades", None)
+        _replace_worker(document, inputs, selected, after, new_inputs)
     held = stage_execution.held_configuration(after)
     after["pool_generation"] = pool.minted_generation(document, held)
     new_inputs["pool_generation"] = after["pool_generation"]
-    if updates:
-        new_inputs["stage_image_upgrades"] = deepcopy(updates)
     return new_inputs, after
 
 
-def _replace_worker(document, inputs, stages, selected, after, new_inputs):
+def _replace_worker(document, inputs, selected, after, new_inputs):
     worker = worker_in(document, selected["worker"])
     old = worker["deployment"]
     installed = worker_in(inputs, selected["worker"])
@@ -147,35 +133,9 @@ def _replace_worker(document, inputs, stages, selected, after, new_inputs):
         raise pool.PoolRefusal("configured image differs from the provider runtime profile")
     if old["image_digest"] != selected["from_image"]:
         raise pool.PoolRefusal("current worker image differs from --from-image")
-    if inputs.get("stage_image_upgrades", {}) != document.get("stage_image_upgrades", {}):
-        raise pool.PoolRefusal("stored stage upgrades disagree between install inputs and deployment")
     changes = replacement(worker, selected["image"], selected["cli_build"])
     worker_in(after, selected["worker"])["deployment"].update(changes)
-    remap_stages(document["workers"], worker, stages, after.setdefault("stage_image_upgrades", {}))
     worker_in(new_inputs, selected["worker"])["deployment"].update(changes)
-
-
-def remap_stages(workers, worker, stages, updates):
-    """THE ONE STAGE REMAP of a worker given a new runtime profile (an image switch, 099: new resource caps): each of
-    the Jobs' `stages` (`upgrade_stages`) whose frozen record `worker`'s CURRENT profile serves is recorded in
-    `updates` (`stage_image_upgrades`) as running on the worker's new one, so the change strands no live pin; a stage
-    already recorded keeps its entry. `workers` are the configured workers before the change."""
-    old = worker["deployment"]
-    for stage in stages:
-        key = stage["stage_id"]
-        record = stage["frozen"]
-        if key in updates or not bootstrap.serves(worker["role"], record) or not profile_choices.matches(stage, old["profile_name"], old["profile_digest"]):
-            continue
-        members = sorted(other["worker_id"] for other in workers
-                         if bootstrap.serves(other["role"], record) and profile_choices.matches(
-                             stage, other["deployment"]["profile_name"], other["deployment"]["profile_digest"]))
-        # Approval-gated stage reservations use the recorded membership even for a single original worker.
-        explicit_members = len(members) > 1 or "eligible_profiles" in stage or stage["approval_gated"]
-        identity = {"worker_ids": members} if explicit_members else {"worker_id": worker["worker_id"]}
-        if "eligible_profiles" in stage:
-            identity["eligible_profiles"] = stage["eligible_profiles"]
-        updates[key] = dict(identity, kind=stage["kind"], original_name=stage["profile_name"], original_digest=stage["profile_digest"])
-    return updates
 
 
 LAYOUT_RETIRED = "verifier-layout.retired"
@@ -294,12 +254,42 @@ def retire_stale_layout(deployment, from_image):
         return os.path.join(retired, moves[0][2])
 
 
+def receipts(root):
+    """THE reader of an instance's completed image-switch receipts: (path, document) of each, in name order."""
+    for path in sorted(Path(root).glob("worker-image-[0-9a-f]*.json")):
+        yield path, json.loads(path.read_bytes())
+
+
+def switched_profiles(before, after, workers, recorded_at):
+    """0F3 (0EI slice 1b, DB-9 rule B): each switched worker's old and new runtime profile, from the deployments
+    BEFORE and AFTER the switch, and when the switch was recorded (RECORDED_AT): the provenance a receipt records, so a
+    later activation knows which profile the worker held at which moment (`profile_switches`)."""
+    def profile(document, worker):
+        held = worker_in(document, worker)["deployment"]
+        return {key: held[key] for key in ("profile_name", "profile_digest")}
+    return [{"worker": one, "recorded_at": recorded_at, "old": profile(before, one), "new": profile(after, one)}
+            for one in workers]
+
+
+def profile_switches(root):
+    """0F3 (owner legacy eligibility rule, 0EH): (recorded time, worker id, (old profile name, digest), (new profile
+    name, digest)) of every image switch a receipt under ROOT records, in recorded order: the ordered evidence
+    `profile_choices._legacy` reads what a worker held at a moment from. A generation number is no moment (several
+    switches can share one before an activation), so none is kept. A receipt written before 0F3 records none. No
+    ROOT, or none recorded: ()."""
+    if root is None or not os.path.isdir(root):
+        return ()
+    held = lambda profile: (profile["profile_name"], profile["profile_digest"])
+    return tuple(sorted((one["recorded_at"], one["worker"], held(one["old"]), held(one["new"]))
+                        for _, document in receipts(root) for one in document.get("profiles", ())))
+
+
 def completed_receipt(root, selected):
     """The one receipt recording this exact switch (the source path aside), or a refusal."""
     wanted = {k: v for k, v in selected.items() if k != "source"}
     found = []
-    for path in sorted(Path(root).glob("worker-image-[0-9a-f]*.json")):
-        recorded = json.loads(path.read_bytes()).get("selection", {})
+    for path, document in receipts(root):
+        recorded = document.get("selection", {})
         if {k: recorded.get(k) for k in wanted} == wanted:
             found.append(path)
     if len(found) != 1:
@@ -359,31 +349,14 @@ def stale_exits(selector, deployment, rows, *, distro=None, installed=None):
     now (default `deployment`): each plan row's `from_image` is the image it pins, whatever `deployment` -- a
     prepared, unpublished one -- selects, and a current worker keeps the image and build `deployment` selects. Every
     command, the plan's writer included, travels whole as an exit (never through bounded prose)."""
-    from baton_v12 import command_line, exits
+    from baton_v12 import exits
     from tools import adapter_policy_upgrade
-    context = "<release>/worker-context"
+    context = _CONTEXT
     named = "baton-v12-stack" if distro is None else str(Path(distro) / "baton-v12-stack")
-
-    def own(words):
-        # Every placeholder word is named for the owner, `<release>/worker-context` included (the one fill rule).
-        argv = pool.template(words)[0]
-        return (argv if distro is None else [named, *argv[1:]]), command_line.fill_of(argv)
-    found = []
-    argv, fill = own(["pool", "install-images", "--request-id", "<new-uuid>", "--state", "<new state directory>",
-                      "--context", context])
-    found.append(exits.exit("Build", argv, "build the release's worker images from its worker-context with " + named
-                            + "; its worker-images.json names each provider's reference, image ID and CLI build", fill))
-    # The team's own build (its Dockerfile, its tag): INSTALL.md gives it; `worker_image_install` alone builds images.
-    found.append(exits.exit("Team image", None, "a team image (a toolchain layer on a release image) is rebuilt on "
-                            "that reference with the team's own build (INSTALL.md, A team's own worker image: BASE "
-                            "set to the reference) and its ID used instead"))
+    own = (lambda words: _own(words, None if distro is None else named))
+    found = build_exits(named, own)
     if distro is None:
-        for row in rows:
-            argv, fill = own(retry_words(selector, dict(worker=row["worker_id"], from_image=row["image"],
-                                                        image=None, cli_build=None, source=context)))
-            found.append(exits.exit("Switch " + row["worker_id"], argv, "with the instance stopped, switch "
-                                    + row["worker_id"] + " to its new image", fill))
-        return found
+        return found + [switch_exit(selector, row, own) for row in rows]
     # The plan selects every provider worker exactly once (`adapter_policy_upgrade.prepare`): a stale one moves to
     # its new image, a current one stays on its own.
     stale = {row["worker_id"] for row in rows}
@@ -403,6 +376,56 @@ def stale_exits(selector, deployment, rows, *, distro=None, installed=None):
     argv, fill = own(["instance", "upgrade-runtime", "--instance", str(selector), "--distro", str(distro),
                       "--worker-images", "<plan.json>"])
     found.append(exits.exit("Upgrade", argv, "upgrade the runtime and replace the images in one step", fill))
+    return found
+
+
+_CONTEXT = "<release>/worker-context"
+
+
+def _own(words, named=None):
+    """THE placeholder command of WORDS: its argv, run by NAMED (an executable path) when given, else the installed
+    runtime, and the words to fill -- every placeholder word named for the owner, `<release>/worker-context` included
+    (the one fill rule)."""
+    from baton_v12 import command_line
+    argv = pool.template(words)[0]
+    return (argv if named is None else [named, *argv[1:]]), command_line.fill_of(argv)
+
+
+def build_exits(named, own=_own, after=""):
+    """THE exits that build images: the release's `pool install-images` from its worker-context (run by NAMED, whose
+    `own` places it), then a team image rebuilt with the team's own build. AFTER: what follows the build."""
+    from baton_v12 import exits
+    argv, fill = own(["pool", "install-images", "--request-id", "<new-uuid>", "--state", "<new state directory>",
+                      "--context", _CONTEXT])
+    return [exits.exit("Build", argv, "build the release's worker images from its worker-context with " + named
+                       + "; its worker-images.json names each provider's reference, image ID and CLI build" + after, fill),
+            # The team's own build (its Dockerfile, its tag): INSTALL.md gives it; `worker_image_install` alone builds.
+            exits.exit("Team image", None, "a team image (a toolchain layer on a release image) is rebuilt on "
+                       "that reference with the team's own build (INSTALL.md, A team's own worker image: BASE "
+                       "set to the reference) and its ID used instead" + after)]
+
+
+def switch_exit(selector, row, own=_own):
+    """THE `pool upgrade-image` exit switching one worker (`{worker_id, image}`) to a new image, its image and CLI
+    build to fill."""
+    from baton_v12 import exits
+    argv, fill = own(retry_words(selector, dict(worker=row["worker_id"], from_image=row["image"], image=None,
+                                                cli_build=None, source=_CONTEXT)))
+    return exits.exit("Switch " + row["worker_id"], argv, "with the instance stopped, switch " + row["worker_id"]
+                      + " to its new image", fill)
+
+
+def missing_image_exits(selector, worker):
+    """Job 0G3 (DESIGN DEP-3a): the exits of a worker whose image this host lacks: build it (`build_exits`; the serving
+    manager finds it within an interval, with no restart), or -- for a worker `upgrade-image` switches -- stop the
+    instance, switch the worker to another image (`switch_exit`) and start it again, in that order."""
+    from baton_v12.job_manager import cost_tier
+    found = build_exits("baton-v12-stack", after="; the serving manager finds worker " + worker["worker_id"] + "'s "
+                        "image within an interval, with no restart")
+    if switchable(worker):
+        stop, start = cost_tier.restart_exits(selector)
+        found += [stop, switch_exit(selector, dict(worker_id=worker["worker_id"], image=worker["deployment"]["image_digest"])),
+                  start]
     return found
 
 
@@ -598,32 +621,39 @@ def upgrade(args, stream):
                 mark_plans(root, selected)
                 print("unchanged  worker already configured for selected image and CLI build", file=stream)
                 return
-            new_inputs, new_deployment = prepare(deployment, inputs, upgrade_stages(selector, status), selected)
+            new_inputs, new_deployment = prepare(deployment, inputs, selected)
             evidence = qualify(worker_in(new_deployment, args.worker_id), args.source, args.cli_build)
             hold = installed_worker.holds_of(root, deployment["workers"]).get(args.worker_id)
             if hold is not None:
                 rebuilt_on(args.instance, root, hold, worker_in(new_deployment, args.worker_id))
-            intent = dict(selection=selected, qualification=evidence, before=[file_identity(inputs), file_identity(deployment)],
-                          after=[new_inputs, new_deployment])
+            from tools import stage_execution
+            intent = dict(schema=INTENT_SCHEMA, selection=selected, qualification=evidence, before=[stored_identity(path, one) for path, one in zip(places, (inputs, deployment))],
+                          after=[instance_paths.at(path, one) for path, one in zip(places, (new_inputs, new_deployment))],
+                          profiles=switched_profiles(deployment, new_deployment, [args.worker_id], stage_execution._now()))
             intent["content_digest"] = file_identity(intent)
             instance.publish(pending, intent)
         for path, current, original, new in zip(places, (inputs, deployment), intent["before"], intent["after"], strict=True):
-            if current != new and file_identity(current) != original:
+            if instance_paths.at(path, current) != new and stored_identity(path, current) != original:
                 raise pool.PoolRefusal(f"{path.name} changed during this upgrade; retained the intent")
         for path, current, new in zip(places, (inputs, deployment), intent["after"], strict=True):
-            if current != new:
+            if instance_paths.at(path, current) != new:
                 instance.publish(path, new)
         # The manager adopts a delivered verifier layout only if it is byte-identical to the one it composes, and
         # that document names the image, profile and adapter. Retire the old image's document, after the
         # configuration names the new image and before the receipt, so the next start delivers the new one.
-        retired = retire_stale_layout(worker_in(intent["after"][1], args.worker_id)["deployment"], args.from_image)
+        retired = retire_stale_layout(worker_in(instance_paths.loaded(intent["after"][1], str(root)), args.worker_id)["deployment"],
+                                      args.from_image)
         if retired is not None:
             print(f"retired    the verifier layout delivered for {args.from_image} to {retired}", file=stream)
         receipt = root / ("worker-image-" + file_identity(intent) + ".json")
-        evidence = {key: intent[key] for key in ("selection", "qualification", "before")}
+        # 0F3: and each switched worker's old and new profile (an intent recorded before 0F3 has none to carry).
+        evidence = {key: intent[key] for key in ("selection", "qualification", "before", "profiles") if key in intent}
         evidence["after"] = [file_identity(one) for one in intent["after"]]
+        evidence["schema"] = RECEIPT_SCHEMA
         if receipt.exists():
-            if json.loads(receipt.read_bytes()) != evidence:
+            # 0DY S2: a receipt an unstamped intent's earlier run wrote has no stamp; it is the same receipt.
+            held = json.loads(receipt.read_bytes())
+            if (held if "schema" in held else dict(held, schema=RECEIPT_SCHEMA)) != evidence:
                 raise pool.PoolRefusal("existing image upgrade receipt conflicts with the pending selection")
         else:
             instance.create(receipt, evidence)

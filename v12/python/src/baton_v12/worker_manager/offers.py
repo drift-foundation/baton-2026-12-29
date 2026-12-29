@@ -131,6 +131,12 @@ def claimed_offers_for(store, attempt_id):
     return _offers(store, equal=(('runtime_attempt_id', attempt_id), ('state', 'claimed')))
 
 
+def offers_for(store, attempt_id):
+    """0H4: every offer naming this attempt, in any state, through the one crossing (none: it was never admitted)."""
+    boundaries.identity(attempt_id, "a runtime attempt id")
+    return _offers(store, equal=(('runtime_attempt_id', attempt_id),))
+
+
 def offer_input_digest(store, offer_id):
     """The Job input identity an issued offer recorded, or `None` (02O).
 

@@ -17,6 +17,14 @@ MARKER = 'owner-satisfied-elsewhere: '
 # owner's own statement is the evidence: its reference is the stating owner participant, its prose the message.
 OWNER_STATEMENT = 'owner-statement'
 KINDS = ('main-commit', 'work', 'job', OWNER_STATEMENT)
+# 0ES: what the delivering reference holds for each kind, THE one wording every help names (`references`).
+REFERENCES = {'main-commit': 'a full lowercase Git commit hash', 'work': 'another Job ID (display such as 04J, or full)',
+              'job': 'the delivering Run UUID', OWNER_STATEMENT: 'the closing owner participant itself (as --participant)'}
+
+
+def references():
+    """0ES: `kind: what the reference holds; ...` for a help line."""
+    return '; '.join(kind + ': ' + REFERENCES[kind] for kind in KINDS)
 
 
 def compose(rationale, kind, reference, work_id):

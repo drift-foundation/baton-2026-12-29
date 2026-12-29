@@ -4171,6 +4171,7 @@ class OciAdapter:
                 "policy", "denied",
                 f"the retained-result locator {name_value(custody)} is inside "
                 f"the writer's own mount")
+        workspaces._same_launched_line(self.assignment_roots, subject["pinned"], assignment_id)
         walked = workspaces._prove_line_consumable(subject["line_path"],
                                                    subject["pinned"])
         current = _lifecycle.consumption_subject(

@@ -144,6 +144,13 @@ BINDINGS = {
     WORKERS: _SCROLL + (_PROJECT, (_BACK, "return to the Job list")),
 }
 NO_RUN_NOTE = "A Job without a Run has no phases: its Phases tab is one pane of its information, with the pane keys."
+# 0IO: the keys of every typed line (`edit_line`), as the help page lists them.
+LINE_EDITING = (("← →", "move the cursor one character"), ("Home End Ctrl-A Ctrl-E", "go to the start or the end of the line"),
+                ("Backspace Delete", "delete the character before the cursor, or the one under it"),
+                ("Ctrl-W", "delete the word before the cursor"), ("Ctrl-U", "delete everything before the cursor"),
+                ("Ctrl-K", "delete everything from the cursor on"),
+                ("Enter Esc Tab", "commit, or cancel; on the command line Tab completes the whole command, as before"))
+LINE_KEYS = " Enter commit  Esc cancel  ←→ Home End ^A^E Bksp Del ^W^U^K"      # whole at 60 columns
 SCREEN_NAMES = {LIST: "the Job list", DETAIL: "a Job's Details", THREAD: "a Job's main inbox", WORKERS: "the workers page"}
 
 
@@ -182,6 +189,7 @@ class State:
     for_us: bool = False        # 09W: `f` on the Job list: only the Jobs with new mail for us, whatever `labels` says
     editing: str = ""
     draft: str = ""
+    cursor: int = 0             # 0IO: where in `draft` the next key edits (`edit_line`); set to its end when a line opens
     message: str = ""           # one command-line answer (unknown command, Tab's candidates); any key clears it
     quit: bool = False
     version: str = ""           # 07J: `stack_command.version_line()`, read once at start; it ends every page header's row 1 (09Q)
@@ -232,6 +240,7 @@ class Frame:
     keys: tuple = ()            # 09R: (row, start, end) of each tab's key, painted bold and underlined
     pulse: tuple = ()           # 09R: (row, start, end) blinking cells: the Messages tab while its mail change's cue lasts (0BL)
     current: tuple = ()         # 09R: (row, start, end) of the current Details tab, in reverse video
+    cursor: object = None       # 0IO: (row, cell) where the typed line's cursor is drawn (`typed_line`), or None: hidden
 
 
 def view_of(snapshot, project=None, archive="visible"):
@@ -380,7 +389,7 @@ HELP = ("d (in a Run's Details): show or hide every diagnostic of the selected p
         "L labels: +include -exclude, each a regex matched against the whole label (regex, whole label): "
         "14\\..* every 14.x label, pc|drift either. "
         "Header: tabs, then host (load: 1, 5 and 15 minute averages; mem: in use, MemTotal - MemAvailable, of the "
-        "total) | version; below, the page's words (· N for us: the new mail of every Job; · N waiting intake: mail not yet received; mail unknown: not readable) | team and project (the "
+        "total) | version; below, the page's words (· N for us: the new mail of every Job; · N waiting intake: mail not yet received; AWAY: this team cannot receive (manager not running) or declared away; N not received: our reply-needed messages another team has not taken; mail unknown: not readable) | team and project (the "
         "instance catalog), right-aligned. "
         "Narrow: the host goes, then the version shortens; the team and project go before the words shorten. "
         "An ID followed by '— not in the current snapshot' is a selected Job the latest reading no longer has. "
@@ -522,7 +531,9 @@ COMMANDS = _registry(
             ((":jobs", "return to the Job list from the workers page, the help page or a Job's Details"),),
             _opens(LIST), page=LIST),
     Command("workers", "open the workers page", ":workers",
-            "Opens the workers page from any screen: every published worker with its role, provider, profile, state, the time "
+            "Opens the workers page from any screen: first this instance's mail attention whole when there is any (this "
+            "team AWAY with the exits that end it: start the instance, mail receive, mail away --clear; AWAY teams our "
+            "messages wait on), then every published worker with its role, provider, profile, state, the time "
             "in that state and the Job it is bound to, read from the same snapshot as the Job list. "
             "↑↓, PgUp/PgDn and Home/End scroll it; Esc returns to the Job list.",
             ((":workers", "see which workers are busy, idle, held, locked or paused"),),
@@ -606,6 +617,7 @@ def _help_lines(state, columns):
             + [""] + wrapped("Keys on " + SCREEN_NAMES[origin] + " (where :help was opened)") + _table(BINDINGS[origin], columns)
             + (wrapped(NO_RUN_NOTE, "  ") if origin == DETAIL else [])
             + [""] + wrapped("Keys on every screen") + _table(EVERYWHERE, columns)
+            + [""] + wrapped("Keys on a typed line (: command, / search, L labels)") + _table(LINE_EDITING, columns)
             + [""] + wrapped("Rows, markers and cells") + wrapped(HELP, "  "))
 
 
@@ -680,8 +692,42 @@ def mail_words(document):
         return ""
     if held.get("unavailable"):
         return "mail unknown"
-    return " · ".join("%d %s" % (held[key], words) for key, words in (("for_us", "for us"), ("waiting_intake", "waiting intake"))
-                      if isinstance(held.get(key), int) and held[key])
+    from baton_v12.job_manager import work_views
+    # 0G9: AWAY first -- "AWAY: not receiving" while this instance's manager is not running -- and, as status names
+    # them (`work_views.mail_alerts`), our reply-required messages another team has not received.
+    away = ["AWAY: not receiving" if work_views.receiving_stopped(held) else "AWAY"] if isinstance(held.get("away"), dict) else []
+    late = len(held["unreceived"]) if isinstance(held.get("unreceived"), list) else 0
+    return " · ".join(away + ["%d %s" % (held[key], words) for key, words in (("for_us", "for us"), ("waiting_intake", "waiting intake"))
+                              if isinstance(held.get(key), int) and held[key]] + (["%d not received" % late] if late else []))
+
+
+def _mail_attention(document, columns):
+    """0G9: the instance `mail` member's attention lines (`work_views.away_lines`) for `MAIL_PAGE`, each laid out whole
+    by `_fact_lines`: prose wrapped, a command as one copyable unit (`command_lines`), never cut; then a blank line."""
+    from baton_v12.job_manager import work_views
+    held = document.get("mail") if isinstance(document, dict) else None
+    lines = [piece for line in work_views.away_lines(held) for piece in _fact_lines(line, columns)] if isinstance(held, dict) else []
+    return ["Mail attention (exits whole; status prints the same):"] + lines + [""] if lines else []
+
+
+def _mail_area(document, columns, room):
+    """0G9 (review r2 #1): the Jobs list's mail attention in AT MOST ONE line and never more than `room`, as the
+    temp-space notices are bounded (`_temp_space_area`): (lines, a marker for a head line or None). The line is the
+    longest wording that fits whole -- the first attention line, then how many there are and `MAIL_PAGE`, where every
+    one and the exits (start the instance, `mail receive`, `mail away --clear`) are whole and scroll -- and never a cut
+    count or page; with no row to spare, the marker."""
+    from baton_v12.job_manager import work_views
+    held = document.get("mail") if isinstance(document, dict) else None
+    alerts = work_views.mail_alerts(held) if isinstance(held, dict) else []
+    if not alerts:
+        return [], None
+    total = "%d mail alert%s" % (len(alerts), "" if len(alerts) == 1 else "s")
+    if room < 1:
+        return [], " · " + total + " (" + MAIL_PAGE + ")"
+    tail = " (" + total + ", exits whole on " + MAIL_PAGE + ")"
+    forms = ("Mail: " + alerts[0] + tail, "Mail: " + total + ", exits whole on " + MAIL_PAGE,
+             "Mail: " + total + " (" + MAIL_PAGE + ")")
+    return [next((one for one in forms if cells(one) <= columns), _cut(forms[-1], columns))], None
 
 
 def site_forms(document):
@@ -793,6 +839,69 @@ def tab_bar(screen):
     return bar, span
 
 
+# 0IO: the prefix of each typed line; `typed_line` paints all four, `edit_line` edits them.
+TYPED = {"command": ":", "find": "/", "search": "Search: ", "labels": "Labels (+include -exclude; regex, whole label): "}
+# 0IO: the line editor's keys, as a terminal sends them while a line is typed (`line_key`).
+_EDIT_CODES = {1: "line-start", 5: "line-end", 8: "erase", 127: "erase", 11: "kill-end", 21: "kill-start", 23: "kill-word"}
+
+
+def line_key(code, curses):
+    """0IO: a terminal key code, while a line is typed, as one of `edit_line`'s key names, or None (the
+    key keeps its ordinary meaning: Enter commits, Esc cancels, Tab completes)."""
+    special = {curses.KEY_LEFT: "left", curses.KEY_RIGHT: "right", curses.KEY_HOME: "line-start", curses.KEY_END: "line-end",
+               curses.KEY_BACKSPACE: "erase", curses.KEY_DC: "delete"}
+    return special.get(code) or _EDIT_CODES.get(code)
+
+
+def edit_line(draft, cursor, name):
+    """0IO: THE line editor of every typed line (`TYPED`): one key name on (text, cursor index) gives the new
+    (text, cursor), or None when the key is not an editing key. `text:` inserts at the cursor."""
+    at = max(0, min(cursor, len(draft)))
+    if name.startswith("text:"):
+        return draft[:at] + name[5:] + draft[at:], at + len(name) - 5
+    word = len(draft[:at].rstrip())
+    word = draft.rfind(" ", 0, word) + 1
+    edits = {"left": (draft, max(0, at - 1)), "right": (draft, min(len(draft), at + 1)),
+             "line-start": (draft, 0), "line-end": (draft, len(draft)),
+             "erase": (draft[:max(0, at - 1)] + draft[at:], max(0, at - 1)), "delete": (draft[:at] + draft[at + 1:], at),
+             "kill-word": (draft[:word] + draft[at:], word), "kill-start": (draft[at:], 0), "kill-end": (draft[:at], at)}
+    return edits.get(name)
+
+
+def typed_line(state, columns):
+    """0IO: the line being typed as painted within `columns` cells, and the cell its cursor is drawn in.
+    A cursor at the end has a cell of its own, so a line takes at most `columns` - 1 cells whole. A longer
+    one is cut with "…" on each side that has more: its end while the cursor is in it (so moving from the
+    end moves the cursor, not the text), else its head, else the stretch round the cursor."""
+    prefix = TYPED[state.editing]
+    line, at = prefix + state.draft, len(prefix) + max(0, min(state.cursor, len(state.draft)))
+    last = max(0, columns - 1)
+    if cells(line) < columns:
+        return line, cells(line[:at])
+    tail = len(line)
+    while tail > 0 and 1 + cells(line[tail - 1:]) <= last:
+        tail -= 1
+    if at >= tail:
+        return "…" + line[tail:], min(1 + cells(line[tail:at]), last)
+    head = fit_cells(line, last)
+    if at < len(head):
+        return head + "…", cells(line[:at])
+    start = at
+    while start > 0 and 1 + cells(line[start - 1:at + 1]) <= last:    # the character under the cursor whole, before the right "…"
+        start -= 1
+    return fit_cells("…" + line[start:], last) + "…", min(1 + cells(line[start:at]), last)
+
+
+def _with_cursor(painted, columns):
+    """0IO: the frame, with the cursor of the line typed on the bottom row (: and a pane's /) where `typed_line`
+    put it. The Job list's / and L lines are laid out in its head, which places their cursor itself (`_frame`)."""
+    state = painted.state
+    if state is None or state.editing not in ("command", "find") or not painted.lines:
+        return painted
+    line, cell = typed_line(state, columns)
+    return dataclasses.replace(painted, cursor=(len(painted.lines) - 1, cell)) if painted.lines[-1] == line else painted
+
+
 def _with_tab(painted):
     """083: the frame, marking its current view's tab when header row 1
     starts with the whole tab bar (a detail, a thread or a too-small screen
@@ -826,8 +935,7 @@ def _bottom(state, keys, rows, columns):
     if state.editing in ("command", "find"):
         # 067: Tab's answer (the candidates, or the completed command's purpose) sits above the line being typed.
         # 09R: a pane search is typed on the same line, after / (down) or ? (up).
-        line = {"command": ":", "find": "/"}[state.editing] + state.draft
-        line = line if cells(line) <= columns else fit_cells(line, columns - 1) + "…"
+        line, _ = typed_line(state, columns)
         return (said(rows - 1) if state.message and rows > 1 else []) + [line]
     if state.message and not isinstance(state.message, Answer) and rows > 1:
         # 09R: a notice or an answer sits ABOVE the key line and never replaces it, so J, W and ? always show.
@@ -2383,12 +2491,7 @@ def _absent_message(key):
 OVERFLOW_NOTE = "(ONE command: it is hard-wrapped at the screen edge; join the lines below with nothing between them)"
 
 
-def cells(text):
-    """Terminal display cells: wide and fullwidth characters take 2, combining
-    and other zero-width characters 0, everything else 1 (02Y R4)."""
-    import unicodedata
-    return sum(0 if unicodedata.combining(char) or unicodedata.category(char) in ("Mn", "Me", "Cf")
-               else 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1 for char in text)
+from baton_v12.display_cells import cells  # noqa: E402  0JD: one measure of display cells, shared with plain-python3 tools
 
 
 def command_lines(label, command, columns, *, indent):
@@ -2621,6 +2724,7 @@ def _thread_lines(view, columns):
 # 05S round 3 (S3): the most rows the list gives the temp-space notices.
 TEMP_NOTICE_ROWS = 3
 TEMP_NOTICE_PAGE = ":workers"
+MAIL_PAGE = TEMP_NOTICE_PAGE     # 0G9: the scrolling page that prints the instance's mail attention whole
 
 
 def _temp_space_area(document, columns, room):
@@ -2724,8 +2828,8 @@ def _worker_lines(document, columns):
             + ("profile " + row["profile"] if row["profile"] else "no pool facts in this snapshot") \
             + ((" · " + row["participant"]) if row["participant"] else "")
         lines.extend(_worker_said(profile, columns))  # 09F: a profile name is never cut
-        # Owner ruling 2026-12-24: a worker that shares a broker login says so, with every worker on it.
-        for said, steps in row.get("shared_login") or ():
+        # Job 0ET: a worker that lacks its credential says why, then each exit whole (`account add`, `account login`).
+        for said, steps in [*(row.get("no_credential") or ()), *(row.get("shared_login") or ())]:
             lines.extend(_worker_said(said, columns))
             # 0CO: the account add of its next free login and its in-place rebuild, each whole and pasteable.
             for step, command, fill in steps:
@@ -2748,7 +2852,7 @@ def _worker_lines(document, columns):
 def frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=(), mail_cue=()):
     """The whole screen (`_frame`), its current view's tab marked (083)."""
     _new_reading(snapshot)
-    return _with_tab(_frame(state, snapshot, now, wall_now, rows, columns, view=view, blink=blink, mail_cue=mail_cue))
+    return _with_cursor(_with_tab(_frame(state, snapshot, now, wall_now, rows, columns, view=view, blink=blink, mail_cue=mail_cue)), columns)
 
 
 def _frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=(), mail_cue=()):
@@ -2761,6 +2865,7 @@ def _frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=()
     """
     rows, columns = max(1, rows), max(1, columns)
     pane_marks, detail_keys, pulse, marked = [], (), (), ()       # 09R: a Details pane's search matches, the tab keys and the blinking tab
+    cursor = None                   # 0IO: (head row, cell) of the Job list's typed / or L line
     # 098: the team and project in every title, from this snapshot's instance catalog.
     state = dataclasses.replace(state, site=site_forms(snapshot.document), mail=mail_words(snapshot.document))
     said = banner(snapshot, now, wall_now)
@@ -2804,7 +2909,8 @@ def _frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=()
             + ([_cut(role_line, columns)] if role_line else []) + saying + [""]
         # 05S round 3 (S3): every temp-space notice WHOLE, wrapped and never
         # cut, above the workers whose space it is; the page scrolls.
-        details = _temp_space_lines(snapshot.document or {}, columns) + _worker_lines(snapshot.document or {}, columns)
+        details = (_mail_attention(snapshot.document or {}, columns) + _temp_space_lines(snapshot.document or {}, columns)
+                   + _worker_lines(snapshot.document or {}, columns))
         height = max(1, rows - len(head) - 1)
         top = max(0, min(state.workers_line, len(details) - height))
         body = details[top:top + height]
@@ -2836,7 +2942,8 @@ def _frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=()
         elif state.labels:
             head.append(_cut(job_observation.visible_line(label_line(state.labels)), columns))
         if state.editing in ('search', 'labels'):
-            head.append(_cut(('Search: ' if state.editing == 'search' else 'Labels (+include -exclude; regex, whole label): ') + state.draft, columns))
+            typed_line_at, (text, typed_cell) = len(head), typed_line(state, columns)
+            head.append(text)
         elif state.query:
             head.append(_cut('Search: ' + state.query + ' — %d hits' % len(search_hits(view, state.query)), columns))
         blocks, selected, matches, own = _list_rows(state, view, columns)
@@ -2848,6 +2955,14 @@ def _frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=()
         # row of the list are counted, and never more than `TEMP_NOTICE_ROWS`.
         area, folded = _temp_space_area(snapshot.document or {}, columns, rows - len(head) - 2)
         head[notices_at:notices_at] = area
+        # 0G9 (review r2 #1): the mail attention takes ONE bounded line after them, or the marker when no row is left;
+        # every line and the exits whole are on `MAIL_PAGE`, which scrolls.
+        said, marker = _mail_area(snapshot.document or {}, columns, rows - len(head) - 2)
+        head[notices_at + len(area):notices_at + len(area)] = said
+        folded = (folded or "") + (marker or "")
+        if state.editing in ('search', 'labels'):
+            typed_line_at += len(area) + len(said)    # 0IO: the notices went in above it
+            cursor = (typed_line_at, typed_cell)
         if folded:
             # Round 4: NO ROW TO SPARE, so one head line carries the marker --
             # WHOLE, its count and its page -- and that line's own text is cut
@@ -2856,7 +2971,14 @@ def _frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=()
             # filter line. Never the title: its counts are not this notice's to cut.
             typed = list(range(notices_at, notices_at + bool(state.labels or state.for_us) + bool(state.editing in ('search', 'labels') or state.query)))
             give = filter_at if not typed else typed[0] if state.editing and len(typed) == 2 else typed[-1]
-            head[give] = _cut(head[give], max(0, columns - len(folded))) + folded
+            if cursor is not None and give == cursor[0] and columns - len(folded) < len(TYPED[state.editing]) + 2:
+                give = filter_at    # 0IO: too little left for the line being typed and its cursor: the project filter line gives way
+            if cursor is not None and give == cursor[0]:
+                # 0IO: the line being typed gives the room, and keeps its cursor shown within what is left.
+                text, typed_cell = typed_line(state, max(1, columns - len(folded)))
+                head[give], cursor = text + folded, (give, typed_cell)
+            else:
+                head[give] = _cut(head[give], max(0, columns - len(folded))) + folded
         if view.jobs and rows - len(head) - 1 < 1 and head[-1] == RULE * columns:
             # 09Q: the two-row header took a row; when the list lacks just one
             # row, the rule under the column titles gives it back. (More head
@@ -2880,7 +3002,7 @@ def _frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=()
                        else "  no snapshot has been read"]]
         body, at, top = _window(blocks, selected, state.job_top, rows - len(head) - 1)
         state = dataclasses.replace(state, job_top=top)
-        keys = " Enter commit | Esc cancel | Backspace edit" if state.editing in ('search', 'labels') else TAB_KEYS + " n next | p previous | Esc clear | / edit | L labels | P project" if state.query else LIST_KEYS
+        keys = LINE_KEYS if state.editing in ('search', 'labels') else TAB_KEYS + " n next | p previous | Esc clear | / edit | L labels | P project" if state.query else LIST_KEYS
     else:
         held = view.job(state.job_id)
         if held is None:
@@ -2925,7 +3047,8 @@ def _frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=()
     blinking = tuple(len(head) + row - top for row in pulsing
                      if top <= row < top + len(body)) if state.screen == LIST else ()
     return Frame(tuple(lines[:rows]), (len(head) + at if at is not None else None), state, highlights,
-                 blinking, keys=detail_keys, pulse=pulse, current=marked)
+                 blinking, keys=detail_keys, pulse=pulse, current=marked,
+                 cursor=cursor if cursor is not None and cursor[0] < rows - len(bottom) else None)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -3261,7 +3384,7 @@ class Session:
         return not self._closed and self._reader is None and (self.read_at is None or self.clock() - self.read_at >= self.interval)
 
     def key(self, name, *, page=10):
-        previous_screen = self.state.screen
+        previous_screen, was_editing = self.state.screen, self.state.editing
         if self.state.message and name is not None:
             # A command-line answer survives repaints and refreshes; the next
             # key returns the bottom row to the ordinary hints.
@@ -3282,13 +3405,13 @@ class Session:
                     self.filter(self.state.project)
             elif name == 'back':
                 self.state = dataclasses.replace(self.state, editing='', draft='')
-            elif name == 'erase':
-                self.state = dataclasses.replace(self.state, draft=self.state.draft[:-1])
             elif name == 'complete' and self.state.editing == 'command':
+                # 0IO: completion acts on the whole draft, as before; the cursor goes to its end.
                 draft, said = complete(self.state.draft)
-                self.state = dataclasses.replace(self.state, draft=draft, message=said)
-            elif name and name.startswith('text:'):
-                self.state = dataclasses.replace(self.state, draft=self.state.draft + name[5:])
+                self.state = dataclasses.replace(self.state, draft=draft, cursor=len(draft), message=said)
+            elif name and edit_line(self.state.draft, self.state.cursor, name) is not None:
+                draft, cursor = edit_line(self.state.draft, self.state.cursor, name)
+                self.state = dataclasses.replace(self.state, draft=draft, cursor=cursor)
         elif name == 'command':
             self.state = dataclasses.replace(self.state, editing='command', draft='')
         elif name == 'filter' and self.state.query and self.state.screen == LIST:
@@ -3306,6 +3429,9 @@ class Session:
             self.read()
         elif name is not None:
             self.state = self._step(name, page)
+        if (self.state.editing and not was_editing) or (self.state.cursor and not self.state.editing):
+            # 0IO: every typed line opens with its cursor at the end of what it starts with; a closed one keeps none.
+            self.state = dataclasses.replace(self.state, cursor=len(self.state.draft) if self.state.editing else 0)
         if self.state.screen == THREAD and previous_screen != THREAD:
             self.read()
         elif self.state.screen == DETAIL and previous_screen != DETAIL and (
@@ -3449,6 +3575,11 @@ def paint(screen, painted, columns, terminal):
                               | (terminal.A_REVERSE if any(one == row and first <= start < last for one, first, last in reversed_tabs) else 0))
             except terminal.error:
                 pass
+    if painted.cursor is not None:
+        try:
+            screen.move(*painted.cursor)     # 0IO: the typed line's cursor, where it edits
+        except terminal.error:
+            pass
     screen.refresh()
 
 
@@ -3483,7 +3614,7 @@ def run(place, *, interval=INTERVAL_SECONDS, source=None, project=None, archive=
         except curses.error:
             pass
         screen.timeout(200)
-        shown = None
+        shown, visible = None, False
         while not session.state.quit:
             session.poll()
             if session.due():
@@ -3491,9 +3622,15 @@ def run(place, *, interval=INTERVAL_SECONDS, source=None, project=None, archive=
             rows, columns = screen.getmaxyx()
             # THE REAL DIMENSIONS decide the layout; a 60-column terminal is 60 columns.
             painted = session.frame(rows, columns)
-            if (painted.lines, painted.selected, painted.highlights, painted.blinking, painted.tab, painted.keys, painted.pulse, painted.current) != shown:
+            if (painted.lines, painted.selected, painted.highlights, painted.blinking, painted.tab, painted.keys, painted.pulse, painted.current, painted.cursor) != shown:
+                if (painted.cursor is not None) != visible:
+                    visible = painted.cursor is not None
+                    try:
+                        curses.curs_set(1 if visible else 0)    # 0IO: the cursor shows only on a typed line
+                    except curses.error:
+                        pass
                 paint(screen, painted, columns, curses)
-                shown = (painted.lines, painted.selected, painted.highlights, painted.blinking, painted.tab, painted.keys, painted.pulse, painted.current)
+                shown = (painted.lines, painted.selected, painted.highlights, painted.blinking, painted.tab, painted.keys, painted.pulse, painted.current, painted.cursor)
             try:
                 code = screen.get_wch()
             except curses.error:
@@ -3503,8 +3640,8 @@ def run(place, *, interval=INTERVAL_SECONDS, source=None, project=None, archive=
                     session.key('text:' + code)
                     continue
                 code = ord(code)
-            if session.state.editing and code in (8, 127, curses.KEY_BACKSPACE):
-                session.key('erase')
+            if session.state.editing and line_key(code, curses):
+                session.key(line_key(code, curses))
                 continue
             if code in (-1, curses.KEY_RESIZE):
                 continue

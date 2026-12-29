@@ -3,7 +3,6 @@
 Never reads a real home or credential file, never contacts a provider.
 """
 import argparse
-import base64
 import contextlib
 import io
 import json
@@ -34,9 +33,7 @@ exit 0
 """
 
 
-def jwt(claims):
-    body = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
-    return f"h.{body}.s"
+from tests.tools import fixture_jwt as jwt  # noqa: E402  the one fixture encoder
 
 
 def claude_doc(expires):

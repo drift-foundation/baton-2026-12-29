@@ -87,6 +87,8 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
                     "tests.job_manager.test_projection_cache",
                     "tests.job_manager.test_accepted_offer_retirement",
                     "tests.tools.test_stack",
+                    # 0FB: force stop over real stores and a fake engine; one child `sleep` per boot-id case.
+                    "tests.tools.test_force_stop",
                     # W183883. The prepared-environment checks: the one command
                     # that reaches an index is injected, so they need no
                     # network, Docker, engine or serial resource either.
@@ -99,6 +101,8 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
                     # runtime of ordinary files, no build, no Docker, engine,
                     # network or serial resource.
                     "tests.tools.test_instance",
+                    # 0HR: the per-instance temp root; a stand-in runtime and the simulated top of /tmp.
+                    "tests.tools.test_temp_root",
                     "tests.tools.test_runtime_upgrade",
                     "tests.tools.test_instance_maintenance",
                     # Job 07S. `instance repository update`: fixture Git
@@ -111,10 +115,32 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
                     # or serial resource.
                     "tests.tools.test_release",
                     "tests.tools.test_deploy",
+                    # Job 0I7. The optional host /tmp TTL cleaner (v12/utils/), run by /bin/sh
+                    # on a temporary root; no Docker, engine, network or serial resource.
+                    "tests.tools.test_tmp_ttl_clean",
+                    # Job 0EZ. The content-refusal fallback utility (v12/utils), run as its own process against a
+                    # fake stack executable under a temporary root; no Docker, engine, network or serial resource.
+                    "tests.tools.test_content_refusal_fallback",
                     # The one-time Job store conversion (16 -> 17): a stand-in
                     # runtime of ordinary files and real SQLite stores; no
                     # Docker, engine, network or serial resource.
                     "tests.tools.test_job_store_conversion",
+                    # Job 0DY S1. The instance dump format: real SQLite stores, trees and
+                    # dump directories under a temporary root; no Docker, engine,
+                    # network or serial resource.
+                    "tests.tools.test_instance_dump",
+                    # Job 0DY S3. The converter: real SQLite stores and dump directories under a
+                    # temporary root, synthetic test-only step registries; no Docker, engine,
+                    # network or serial resource.
+                    "tests.tools.test_instance_convert",
+                    # Job 0DY S4a. `instance check-dump` (the modular dump check): real exports of
+                    # fixture instances and dump directories under a temporary root; no Docker,
+                    # engine, network or serial resource.
+                    "tests.tools.test_instance_check_dump",
+                    # Job 0DY S4b. `instance import`, end to end: real exports of fixture instances
+                    # imported, started (a simulated manager thread) and driven by installed
+                    # commands; no Docker, engine, network or serial resource.
+                    "tests.tools.test_instance_import",
                     "tests.tools.test_authority_conversion",
                     "tests.authority.test_run_selection",
                     "tests.authority.test_job_archive",
@@ -158,9 +184,14 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
                     "tests.tools.test_project_job_binding",
                     "tests.tools.test_project_source_scaling",
     "tests.tools.test_job_capture_command",
-    # 06C: job export / job load between two installed instances; the same fixture shape.
+    # 0ET: an instance installed with no worker, end to end through the installed commands; the same fixture shape.
+    "tests.tools.test_optional_workers",
+    # 06C, retired by Job 0DY S5: `job export` / `job load` refuse naming the whole-instance move; no instance.
     "tests.tools.test_job_export",
-    # 09K: the installed default instance and parked status rows; test_job_export's installed fixture shape.
+    # Job 0DY S2: `instance export` of a stopped instance (the owner-start fixture's stores, trees and provider
+    # homes, the installed fixture's Jobs); real SQLite and trees under temporary roots, no Docker or provider.
+    "tests.tools.test_instance_export",
+    # 09K: the installed default instance and parked status rows; the connected-creation installed fixture.
     "tests.tools.test_own_instance",
     "tests.tools.test_parked_work_nomination",
     "tests.tools.test_parked_work_dependencies",
@@ -398,7 +429,7 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
                     # `test_native_handoffs`' reason: one temporary root per case, no daemon or shared name.
                     "tests.tools.test_mail_running_job",
                     # 092 M6 (Job 0AA): mail between two installed fixture instances (their own stores, the real
-                    # `mail` and `job export|load` commands), and to a serving receiver over the same composed
+                    # `mail` commands, a move by `instance export|import`), and to a serving receiver over the same composed
                     # fixtures. PARALLEL as above: temporary roots and HOME per case, no daemon or shared name.
                     "tests.tools.test_mail_two_instances",
     # W110935: the integration worker's additive provider wrapper. PARALLEL:
@@ -558,6 +589,9 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
     "tests.tools.test_job_tui",
     # 0AX: `status --until-change` over fed documents, a test clock and case-owned temporary files; no engine.
     "tests.tools.test_status_wait",
+    # 0EY: the shipped watcher utility over fed `status --json` watch members, a test clock, case-owned temporary
+    # files and one child process running a fake stack executable; no engine, provider, network or shared resource.
+    "tests.tools.test_baton_watch",
     # 094: the rounds composer, the TUI Details over it and `job rounds`, over fed documents,
     # mocked instance reads and case-owned temporary files; no engine, provider, network or shared resource.
     "tests.tools.test_job_rounds",
@@ -725,7 +759,7 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
     "tests.tools.test_mail_envelope",
     "tests.tools.test_mail_send",
     # 092 M2: intake and routing (`mail receive`, the manager's hook) over the same installed fixture instance; a move
-    # is `job export` and `job load` into a second fixture instance under the case's root. PARALLEL as above.
+    # is `instance export` and `instance import` at its own destination. PARALLEL as above.
     "tests.tools.test_mail_intake",
     # 084B1a (SCH-1c tier map): `pool set-tier` over a minimal instance selector. PARALLEL: files under the case's
     # own disk-backed root; no store, service, engine or provider.
@@ -868,12 +902,10 @@ CONSUMED_INPUTS = (
                    "tests.tools.test_cli_help")},
     {"path": "AGENTS.md",
      "consumers": ("tests.tools.test_provider_selection",)},
-    # 061: the repository root's `just promote`, run by its test, and the v11
-    # justfile that root file imports, without which `just` cannot read it.
+    # 061: the repository root's `just promote`, run by its test; 0H8: its
+    # `just provider-checks` too. It forwards to v12/justfile and imports nothing.
     {"path": "justfile",
-     "consumers": ("tests.tools.test_environment",)},
-    {"path": "v11/justfile",
-     "consumers": ("tests.tools.test_environment",)},
+     "consumers": ("tests.tools.test_environment", "tests.tools.test_provider_checks")},
 )
 
 

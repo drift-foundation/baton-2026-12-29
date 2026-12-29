@@ -451,23 +451,6 @@ def governed(config, instance, roots):
             unknown()
 
 
-def root_pins(roots):
-    pins = []
-    for root in roots:
-        place = root
-        while not os.path.lexists(place):
-            parent = os.path.dirname(place)
-            if parent == place:
-                unknown()
-            place = parent
-        try:
-            info = os.stat(place)
-            pins.append(dict(device=info.st_dev, inode=info.st_ino, mode=info.st_mode, uid=info.st_uid, gid=info.st_gid))
-        except OSError:
-            unknown()
-    return pins
-
-
 class Proof:
     def __init__(self, adapter, config, metadata=None):
         self.adapter, self.config = adapter, config
@@ -501,7 +484,6 @@ class Proof:
         for root in roots:
             self.metadata.path(root)
         protected = [region for root in roots for region in prospective_regions(root)]
-        pins = root_pins(roots)
         before = self.metadata.observe(self.config)
         context = self.adapter.run([self.adapter.engine, 'context', 'inspect', '--format', '{{json .Endpoints.docker.Host}}'], seconds=5)
         try:
@@ -621,6 +603,6 @@ class Proof:
                 if outside:
                     skipped.append(runtime)
         after = self.metadata.observe(self.config)
-        if before != after or pins != root_pins(roots) or time.monotonic() - started > SECONDS or protected != [region for root in roots for region in prospective_regions(root)] or scope != [region for paths in self.config['managed_roots'].values() for path in paths for region in prospective_regions(path)]:
+        if before != after or time.monotonic() - started > SECONDS or protected != [region for root in roots for region in prospective_regions(root)] or scope != [region for paths in self.config['managed_roots'].values() for path in paths for region in prospective_regions(path)]:
             unknown()
-        return dict(schema='baton.writer-proof/1', outcome='absent', session=uuid.uuid4().hex, duration_ms=int((time.monotonic() - started) * 1000), root_identities=pins, trust=before, inventory=digest(inventories), classifications=classes, skipped_containers=skipped)
+        return dict(schema='baton.writer-proof/1', outcome='absent', session=uuid.uuid4().hex, duration_ms=int((time.monotonic() - started) * 1000), trust=before, inventory=digest(inventories), classifications=classes, skipped_containers=skipped)

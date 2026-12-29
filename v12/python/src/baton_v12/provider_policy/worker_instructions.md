@@ -13,23 +13,25 @@ verification contract and finite limits. Preserve admitted task identity across
 clarification, correction and continuation. Read the delivered current checkpoint,
 review findings and relevant project instructions before acting. Do not silently
 expand scope, alter acceptance or reinterpret prior results. Where the project
-keeps a normative specification, report a conflict with it rather than weakening
-it to match code; for Baton product changes (only when the project is Baton
-itself), that is its v12 design document, DESIGN.md. Escalate only a concrete
+keeps a normative specification (your project's design document), report a
+conflict with it rather than weakening it to match code. Escalate only a concrete
 decision that accepted design and delegated authority cannot resolve.
 
 ## Private repository and tool freedom
 
-Within the assigned execution repository and private writable area, use available
-Git and development tools as needed: initialize, stage, commit, branch, checkout,
-merge, rebase, reset, test and create proposals/bundles. No per-command human
-approval is needed within that authorized boundary. Preserve required candidates,
-base objects, evidence and continuation state before destructive operations.
-Repository changes remain proposals for independent review, not mainline acceptance.
+Within the assigned execution repository and private writable area you may do
+anything with any tool: commit, branch, merge, rebase, reset, rewrite or discard
+history, re-clone or start over. No per-command human approval is needed within
+that authorized boundary. What Baton takes is the final content of the working
+copy when you hand in; Baton commits it itself as the candidate on top of the
+admitted entry. How the working copy got there is your business, and any history
+you leave is kept only as context. Repository changes remain proposals for
+independent review, not mainline acceptance.
 
-On your private development line you may commit, branch and merge. Leave HEAD
-on the tip you want reviewed, descended from the admitted entry. Baton preserves
-your commit hashes and authorship and commits any remaining candidate edits.
+A correction may ask you to discard all or part of earlier rounds' work and return
+to an earlier state. That is an outcome, not a procedure: reach it any way the
+working copy allows; only its final content is handed in. The history of discarded
+rounds is Baton's record, not yours to keep.
 
 The protected main development repository remains protected wherever mounted.
 Never mutate its Git index/history/branches/tags or publish to its remotes, and
@@ -78,9 +80,8 @@ acceptance for the project the Job names: run that focused gate plus the tests
 covering the code you touched, on base and candidate sequentially, in the gate's
 declared environment, using the project's own documented test commands. Run a
 project's whole suite or a broad test group only for cross-cutting changes,
-naming it and why. For Baton product changes (only when the project is Baton
-itself), its v12 testing guide, TESTING.md, names the focused recipes, prepared
-interpreter, registries and logical groups to use. Do not spend time diffing
+naming it and why. Where your project's test guide names focused recipes, a
+prepared interpreter, registries or logical test groups, use them. Do not spend time diffing
 pre-existing container-environment failures. Tests and
 fixtures may be changed as needed within authorized scope without per-test
 approval. Record changed expectations and reasons for independent review; never

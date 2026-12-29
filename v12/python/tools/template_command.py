@@ -171,7 +171,7 @@ def cmd_add(args, stream):
 
 def listed(installed):
     """THE TEMPLATES `template list` NAMES: (NAME/N, origin, the checked template) of each built-in, then of each
-    template INSTALLED in the instance (`templates.installed_templates`; 09J: `job load --template` takes one)."""
+    template INSTALLED in the instance (`templates.installed_templates`)."""
     from baton_v12.job_manager import templates
     return ([(name, "built-in", held) for name, held in sorted(templates.BUILTINS.items())]
             + [(name, "installed", held) for name, held in sorted(installed.items())])

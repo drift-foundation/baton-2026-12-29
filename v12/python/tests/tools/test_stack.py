@@ -355,6 +355,122 @@ class Lifecycle(Fixture):
         self.assertTrue(stack.alive(stack.read_record(self.root, "manager")))
 
 
+class WorkersAreOptionalCapacity(Fixture):
+    """Job 0ET (owner ruling 2026-12-27, DESIGN DEP-0): `instance start` never refuses for a worker or a credential.
+    A configured worker whose broker login is absent is printed unavailable with its exits (`account add`, and
+    `account login` where the account's directory exists) and the instance starts. Real registry and resolver; the
+    two owned processes are this suite's stand-ins (`fake_spawn`). No credential exists to be read."""
+
+    def configure(self, *, account_directory):
+        from tools import account_command
+        instance_dir = Path(self.temp.name) / "instance"
+        (instance_dir / "db").mkdir(parents=True)
+        (instance_dir / "instance.json").write_text("{}")
+        self.environ["BATON_V12_JOB_STORE"] = str(instance_dir / "db" / "jobs.sqlite3")
+        broker = Path(self.temp.name) / "broker"
+        if account_directory:
+            (broker / "claude-team").mkdir(parents=True, mode=0o700)
+        registry = Path(self.temp.name) / "credential-sources.json"
+        account_command._publish_private(registry, {"schema": "baton.user-credential-sources/1", "broker_root": str(broker),
+                                                    "sources": [account_command._entry(broker, "claude-team")]})
+        self.config.write_text(json.dumps({"schema": "baton.v12.stage-execution-deployment/1", "workers": [
+            {"worker_id": "impl-1", "deployment": {"credential_sources": str(registry), "credential_profile": {
+                "claude": {"provider": "operator-file", "reference": "claude-team"}}}}]}))
+        return str(instance_dir / "instance.json")
+
+    def started(self):
+        spawned = []
+        with mock.patch.object(stack, "_spawn", self.fake_spawn(spawned)):
+            code, text = self.output(lambda s: stack.start(self.root, self.environ, stream=s))
+        self.assertEqual(code, 0, text)
+        self.assertEqual([name for name, _ in spawned], list(stack.PROCESSES))
+        return text
+
+    def test_a_worker_without_its_login_is_unavailable_with_its_exits_and_the_instance_starts(self):
+        import shlex
+        from tests.tools import test_cli_help as cli
+        selector = self.configure(account_directory=True)
+        text = self.started()
+        self.assertIn("worker    impl-1 unavailable: broker account claude-team has no saved login; the instance starts "
+                      "without it and the Jobs that need it wait", text)
+        commands = [shlex.split(line.split(": ", 1)[1]) for line in text.splitlines() if "Run exactly as shown: " in line]
+        self.assertEqual([command[1:4] for command in commands], [["account", "add", "claude-team"], ["account", "login", "claude-team"]])
+        for command in commands:
+            self.assertEqual(command[command.index("--instance") + 1], selector)
+            self.assertEqual(cli.invocation_problems(command[1:], cli.installed_leaves()), [])
+
+    def test_account_login_is_offered_only_where_the_account_directory_exists(self):
+        self.configure(account_directory=False)
+        text = self.started()
+        self.assertIn("impl-1 unavailable: broker account claude-team has no saved login", text)
+        self.assertIn(" account add claude-team ", text)
+        self.assertNotIn(" account login ", text)
+
+    def test_an_empty_pool_starts_and_says_nothing_of_workers(self):
+        self.config.write_text(json.dumps({"schema": "baton.v12.stage-execution-deployment/1", "workers": []}))
+        self.assertNotIn("unavailable", self.started())
+
+    def test_each_worker_is_judged_on_its_own_login_only(self):
+        """Review r1 finding 1: three workers share ONE registry. impl-1's login is absent, impl-2's exists but is mode
+        0644 (unusable: the launch reader refuses it), impl-3's is private. Only the first two are unavailable, each
+        with its own cause and exit (`chmod 600` for the public one); impl-3 is never marked by its neighbours."""
+        import shlex
+        from tools import account_command, account_identities
+        selector = self.configure(account_directory=True)
+        broker = Path(self.temp.name) / "broker"
+        entries = [account_command._entry(broker, name) for name in ("claude-team", "claude-open", "claude-good")]
+        public = Path(entries[1]["path"])
+        for entry, mode in ((entries[1], 0o644), (entries[2], 0o600)):
+            login = Path(entry["path"])
+            login.parent.mkdir(mode=0o700)
+            login.write_text("{}")
+            login.chmod(mode)
+        registry = Path(self.temp.name) / "credential-sources.json"
+        registry.unlink()
+        account_command._publish_private(registry, {"schema": "baton.user-credential-sources/1", "broker_root": str(broker),
+                                                    "sources": entries})
+        self.config.write_text(json.dumps({"schema": "baton.v12.stage-execution-deployment/1", "workers": [
+            {"worker_id": worker, "deployment": {"credential_sources": str(registry), "credential_profile": {
+                "claude": {"provider": "operator-file", "reference": name}}}}
+            for worker, name in (("impl-1", "claude-team"), ("impl-2", "claude-open"), ("impl-3", "claude-good"))]}))
+        text = self.started()
+        lines = [line for line in text.splitlines() if " unavailable: " in line]
+        self.assertEqual([line.split()[1] for line in lines], ["impl-1", "impl-2"])
+        self.assertIn("impl-1 unavailable: broker account claude-team has no saved login", lines[0])
+        self.assertIn(str(public) + "' is mode 0o644", lines[1])
+        commands = [shlex.split(line.split(": ", 1)[1]) for line in text.splitlines() if "Run exactly as shown: " in line]
+        self.assertIn("make it private with `chmod 600 " + str(public) + "`", text)
+        self.assertEqual([command[1:4] for command in commands], [["account", "add", "claude-team"], ["account", "login", "claude-team"]])
+        # The scheduler's frozen judgment is the same one: impl-3 is available, and `chmod 600` frees impl-2.
+        mapping = account_identities.of_workers(json.loads(self.config.read_text())["workers"], selector=selector)
+        self.assertEqual(sorted(worker for worker, one in mapping.items() if one.get("missing")), ["impl-1", "impl-2"])
+        public.chmod(0o600)
+        mapping = account_identities.of_workers(json.loads(self.config.read_text())["workers"], selector=selector)
+        self.assertEqual(sorted(worker for worker, one in mapping.items() if one.get("missing")), ["impl-1"])
+
+
+    def test_start_judges_every_provider_by_the_real_resolver(self):
+        """Review r2/r3 finding 1 (one rule): start asks the resolver a launch would use, the real one. A registry-backed
+        `claude=vault/team:token` source whose file is absent, and a `fixture:fixture/one` pair the registry does not
+        name, are both refusals of it, so both workers are unavailable; no provider is exempt."""
+        from tools import account_command
+        self.configure(account_directory=True)
+        registry = Path(self.temp.name) / "credential-sources.json"
+        registry.unlink()
+        gone = Path(self.temp.name) / "vault-team-token"
+        account_command._publish_private(registry, {"schema": "baton.user-credential-sources/1", "sources": [
+            {"provider": "claude", "reference": "vault/team:token", "path": str(gone)}]})
+        self.config.write_text(json.dumps({"schema": "baton.v12.stage-execution-deployment/1", "workers": [
+            {"worker_id": worker, "deployment": {"credential_sources": str(registry), "credential_profile": {
+                "claude": {"provider": provider, "reference": reference}}}}
+            for worker, provider, reference in (("impl-1", "claude", "vault/team:token"), ("impl-2", "fixture", "fixture/one"))]}))
+        lines = [line for line in self.started().splitlines() if " unavailable: " in line]
+        self.assertEqual(lines, ["worker    impl-1 unavailable: credential source " + repr(str(gone)) + " does not exist; the "
+                                 "instance starts without it and the Jobs that need it wait",
+                                 "worker    impl-2 unavailable: the registry " + str(registry) + " has no source "
+                                 "fixture:fixture/one; the instance starts without it and the Jobs that need it wait"])
+
+
 class SpawnedArgv(Fixture):
     """The argv `start` builds must be accepted by the parser it targets."""
 
@@ -1781,7 +1897,7 @@ class ServingAcknowledgement(Fixture):
         import fcntl
         import io
         from tools import runtime_upgrade
-        line = ("settled    carried attempt a-1 of Run job-a, phase implementation (never prepared on the host), at this "
+        line = ("settled    carried attempt a-1 of Run job-a, phase implementation (never started), at this "
                 "runtime's first start")
         with open(stack.log_path(self.root, stack.MANAGER), "a") as writing:
             writing.write(stack.FIRST_START + "settled    carried attempt attempt-old (a previous run)\n")
@@ -3138,6 +3254,30 @@ def runtime_row(control_path, runtime="running", attempt_id="attempt-live", ever
         store.close()
 
 
+def live_attempt(control_path, base, attempt_id, clock=lambda: "2026-12-14T18:00:00.000Z"):
+    """SIMULATED: one RUNNING attempt as a serving manager leaves it -- its control-store row (`runtime_row`), its
+    provider selection naming the log root `base/launch/logs` (`model_attribution.select`), its log room holding an
+    empty provider stream log and its exchange's events directory `base/launch/<attempt>/events` -- shared by the
+    publisher's (`ALiveAttemptsHeartbeatIsReRenderedAndItsFilesAreAMark`) and the scheduler's
+    (`test_projection_cache.ALiveAttemptIsOneMoreMark`, 0HI) live-attempt cases. Answers `(logs_root, room, events)`."""
+    from baton_v12.worker_manager import ControlStore, attempt_logs, model_attribution
+    base = Path(base)
+    logs_root = str(base / "launch" / "logs")
+    runtime_row(control_path, "not-started", attempt_id=attempt_id)
+    store = ControlStore.open(control_path, incarnation="worker", clock=clock)
+    try:
+        model_attribution.select(store, {"attempt_id": attempt_id}, phase="implementation", logs_root=logs_root)
+    finally:
+        store.close()
+    runtime_row(control_path, "running", every=True)
+    room = Path(attempt_logs.AttemptLogs(root=logs_root, attempt_id=attempt_id).log_root)
+    room.mkdir(parents=True)
+    (room / "provider.stream.log").write_bytes(b"")
+    events = base / "launch" / attempt_id / "events"
+    events.mkdir(parents=True)
+    return logs_root, room, events
+
+
 class _FakeRead:
     """048: a background status read the test finishes when it chooses."""
 
@@ -3167,21 +3307,7 @@ class ALiveAttemptsHeartbeatIsReRenderedAndItsFilesAreAMark(_PublisherStores):
 
     def setUp(self):
         super().setUp()
-        from baton_v12.worker_manager import ControlStore, attempt_logs, model_attribution
-        base = Path(self.temp.name)
-        self.logs_root = str(base / "launch" / "logs")
-        runtime_row(self.control_path, "not-started", attempt_id=self.ATTEMPT)
-        store = ControlStore.open(self.control_path, incarnation="worker", clock=lambda: "2026-12-14T18:00:00.000Z")
-        try:
-            model_attribution.select(store, {"attempt_id": self.ATTEMPT}, phase="implementation", logs_root=self.logs_root)
-        finally:
-            store.close()
-        runtime_row(self.control_path, "running", every=True)
-        self.room = Path(attempt_logs.AttemptLogs(root=self.logs_root, attempt_id=self.ATTEMPT).log_root)
-        self.room.mkdir(parents=True)
-        (self.room / "provider.stream.log").write_bytes(b"")
-        self.events = base / "launch" / self.ATTEMPT / "events"
-        self.events.mkdir(parents=True)
+        self.logs_root, self.room, self.events = live_attempt(self.control_path, self.temp.name, self.ATTEMPT)
 
     def child(self, *_args, **_kwargs):
         done = super().child()
@@ -3343,8 +3469,10 @@ class TheAuthorityStoreMovesTheMarkOnlyWithItsRows(unittest.TestCase):
         version = gate._connection(path).execute("PRAGMA data_version").fetchall()[0][0]
         for _ in range(3):
             Store.open(path, expected_authority_uuid=fixtures.UUID).close()
-        self.assertNotEqual(gate._connection(path).execute("PRAGMA data_version").fetchall()[0][0], version,
-                            "each open commits")
+        # 0EE: and a writable open that wrote nothing no longer folds an empty WAL, so it moves no reader's
+        # `data_version` either (it did, and made every reader read again).
+        self.assertEqual(gate._connection(path).execute("PRAGMA data_version").fetchall()[0][0], version,
+                         "an open that writes nothing moves no reader's version")
         self.assertEqual(gate.marks(paths), first, "and changes no row")
         store = Store.open(path, expected_authority_uuid=fixtures.UUID)
         store.run("INSERT INTO meta (key, value) VALUES ('schema_version', 'x') ON CONFLICT(key) DO NOTHING")
@@ -3664,7 +3792,9 @@ class TheFullReadRunsBesideTheCycle(_PublisherStores):
                    for _ in range(count)]
         for one in callers:
             one.start()
-        while len(os.listdir(stack.requests_path(self.root))) < count:
+        # 0H9 r2 (review r1 item 9): a caller creates the requests directory with its first request, so it may not
+        # exist yet when this looks: absent is "not down yet".
+        while not stack.requests_path(self.root).is_dir() or len(os.listdir(stack.requests_path(self.root))) < count:
             time.sleep(0.01)
         return callers, answers
 

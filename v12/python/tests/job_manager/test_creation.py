@@ -2415,7 +2415,8 @@ class ARequestRecordedForTheServingManager(CreationCase):
         # AND WHAT THE MANAGER IS HANDED IS A REQUEST THE CREATION ACCEPTS AS
         # THE SAME INTENT, with the place the operator named.
         self.assertEqual(creation.intent_of(held[0]["request"])["request_digest"], intent["request_digest"])
-        self.assertEqual(held[0]["place"], self.PLACE)
+        # Rule B (DB-9 item 6, Job 0EI slice 6): recorded logically -- the instance by its Authority UUID.
+        self.assertEqual(held[0]["place"], self.requests.logical_place(self.PLACE, self.jobs.authority_uuid))
         # NOTHING WAS CREATED BY RECORDING.
         self.assertEqual(creation.created_job_rows(self.jobs), [])
         self.assertEqual(creation.recorded_creation(self.jobs, request()), (False, None))
@@ -2456,7 +2457,8 @@ class ARequestRecordedForTheServingManager(CreationCase):
         self.assertEqual((second["request_id"], second["state"], second["attempts"], second["answer"]),
                          (first["request_id"], "pending", 2, None))
         # Repair the prerequisite, then retry the original operands.
-        self.assertEqual(self.requests.pending(self.jobs)[0]["place"], self.PLACE)
+        self.assertEqual(self.requests.pending(self.jobs)[0]["place"],
+                         self.requests.logical_place(self.PLACE, self.jobs.authority_uuid))
         # AND THE FIRST ATTEMPT'S ANSWER CANNOT BE WRITTEN OVER THE SECOND.
         with self.assertRaises(ContractRefusal):
             self.requests.settle(self.jobs, dict(first, attempts=3), "created", {"job_id": first["job_id"]})

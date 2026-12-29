@@ -16,6 +16,7 @@ from ..authority.catalog import _Owner
 from ..contracts import ContractRefusal
 from ..contracts.errors import refuse as _refuse
 from ..worker_manager import boundaries
+from .. import instance_paths
 from .store import job_signature
 
 KIND = "instance.execution-control"
@@ -33,6 +34,13 @@ def _owner(store, owner):
 
 def _records(connection, kind):
     return [json.loads(row[0]) for row in read_rows(connection, 'operations', columns=('result',), equal=(('kind', kind), ('state', 'committed'),), order=('rowid',))]
+
+
+def _this_instance(store, held, instance_id):
+    """Whether the recorded epoch HELD is INSTANCE_ID's: one an earlier build wrote names the instance by its directory
+    (rule B, DB-9 item 7; `instance_paths.is_instance`). HELD is not changed."""
+    return held["instance_id"] == instance_id or (instance_id == store.authority_uuid and instance_paths.is_instance(
+        held["instance_id"], instance_id, instance_paths.earlier_of(store)))
 
 
 def execution_state(store):
@@ -106,7 +114,7 @@ def resume_admissions(store, owner, *, operation_id, instance_id, epoch):
     operands = dict(action="resume", instance_id=instance_id, actor=actor, epoch=epoch)
     def perform(connection):
         held = drain_state(store)["open"]
-        if held is None or held["epoch"] != epoch or held["instance_id"] != instance_id:
+        if held is None or held["epoch"] != epoch or not _this_instance(store, held, instance_id):
             recorded = "closed" if any(item["action"] == "drain" and item["epoch"] == epoch
                                        for item in drain_state(store)["history"]) else "unknown"
             _refuse(f"admission drain epoch {epoch} is {recorded}")
@@ -193,7 +201,7 @@ def resume_execution(store, owner, *, operation_id, instance_id, epoch, again=No
     operands = dict(action="resume-execution", instance_id=instance_id, actor=actor, epoch=epoch)
     def perform(connection):
         held = execution_state(store)["open"]
-        if held is None or held["epoch"] != epoch or held["instance_id"] != instance_id:
+        if held is None or held["epoch"] != epoch or not _this_instance(store, held, instance_id):
             _refuse("stop epoch is closed, unknown or belongs to another instance")
         if pending_effects(store):
             raise pending_effects_refusal(store, pending_effects(store), again)
@@ -214,10 +222,20 @@ def _lossless_operands(store, owner, instance_id, epoch):
     return dict(instance_id=instance_id, epoch=epoch, actor=actor)
 
 
-def _require_epoch(store, instance_id, epoch):
+def _require_epoch(store, instance_id, epoch, what="lossless stop"):
+    """Refuse unless EPOCH is this instance's open prepare-stop epoch; WHAT names the act refused (0H4: shared)."""
     opened = execution_state(store)["open"]
-    if opened is None or opened["epoch"] != epoch or opened["instance_id"] != instance_id:
-        _refuse("lossless stop requires an open prepare-stop epoch for this instance")
+    if opened is None or opened["epoch"] != epoch or not _this_instance(store, opened, instance_id):
+        _refuse(what + " requires an open prepare-stop epoch for this instance")
+
+
+def prepare_stop_exit(argv, label="1. Prepare stop"):
+    """0CT, 0H4 (review r3 D): THE ONE "prepare a stop first" exit -- ARGV is the caller's `instance prepare-stop`
+    template in its own spelling (None: no instance to name), its words to fill are the owner's."""
+    from .. import command_line
+    from ..exits import exit
+    return exit(label, argv, "first fence every new stage reservation, the next phases of underway Runs included "
+                "(a drain holds only first dispatch); nothing running is cancelled", argv and command_line.fill_of(argv))
 
 
 def request_lossless_stop(store, owner, *, operation_id, instance_id, epoch):
@@ -281,7 +299,7 @@ def lossless_stop(store, control, owner, *, operation_id, instance_id, epoch, ow
         reconcile_effects(store, control)
         observed = safety(store, control)
         if not observed["safe_to_stop"]:
-            raise ContractRefusal("refused", "precondition", "lossless stop unsafe: " + "; ".join(observed["blockers"]))
+            raise unsafe_refusal(store, control, observed)
         # Runtime-owner I/O is outside the Job transaction. The instance guard
         # excludes its writers; the transaction below serializes resume and
         # all host-preparation/dispatch intents with the claim.
@@ -295,6 +313,40 @@ def lossless_stop(store, control, owner, *, operation_id, instance_id, epoch, ow
                         observed_at=observed["observed_at"], job_revision=observed["job_revision"],
                         runtime_revision=observed["runtime_revision"], **operands)
         return store.transact(operation_id, LOSSLESS_KIND, signature, perform)
+
+
+def unsafe_refusal(store, control, observed):
+    """The refusal of a lossless stop `safety` (OBSERVED) holds unsafe. 0H4 (Drift 2026-12-27, no dead ends): when a
+    blocker is an attempt reserved but never started that `instance release-unstarted` releases
+    (`owner_settlement.unstarted_holds` RELEASED), which would otherwise launch at resume-execution and keep this stop
+    waiting for its turn, it says so and carries that one command (`owner_settlement.release_exits`)."""
+    from ..exits import refusal
+    from . import owner_settlement
+    message = "lossless stop unsafe: " + "; ".join(observed["blockers"])
+    held = {one["attempt_id"] for one in observed["attempts"]}
+    unstarted = [one["attempt_id"] for one in owner_settlement.unstarted_holds(store, control)
+                 if one["hold"] in owner_settlement.RELEASED and one["attempt_id"] in held]
+    if not unstarted:
+        return ContractRefusal("refused", "precondition", message)
+    return refusal("refused", "precondition", message + ". Reserved but never started: " + ", ".join(unstarted)
+                   + "; release them (the command below), then run lossless-stop again", owner_settlement.release_exits(store))
+
+
+RELEASE_KIND = "instance.release-unstarted"
+
+
+def release_selection(store, owner, *, operation_id, instance_id, epoch, attempts):
+    """0H4 (review r1): journal what one `instance release-unstarted` request releases -- the open stop EPOCH and the
+    ATTEMPTS selected under it ({job_id, phase, attempt_id}, `owner_settlement.RELEASED` holds) -- once, under
+    its request id: a replay answers the recorded selection, so the same request never settles an attempt reserved
+    later; the same id under another epoch is another act and collides. Refused unless EPOCH is this instance's open
+    stop epoch."""
+    operands = dict(action="release-unstarted", instance_id=instance_id, actor=_owner(store, owner), epoch=epoch)
+    def perform(connection):
+        _require_epoch(store, instance_id, epoch, "release-unstarted")
+        return dict(schema="baton.v12.release-unstarted/1", operation_id=operation_id, attempts=attempts,
+                    at=store._now(), **operands)
+    return store.transact(operation_id, RELEASE_KIND, job_signature(RELEASE_KIND, operands), perform)
 
 
 def answer_lossless_refusal(store, request, refusal, *, kind=LOSSLESS_ANSWER):
@@ -353,7 +405,7 @@ def run_states(store, job_ids, operations=None):
     decided; every reader asks it (complete-run, owner closure, the close,
     satisfied-elsewhere, finish and archive gates and their exits, `job
     decisions`, worker pins, pool check, the producer check, activation). It
-    reads only these Runs' rows (`projection.materialized(job_ids=...)`), never
+    reads only these Runs' rows (`projection.materialized_runs`), never
     the whole store, and must be asked outside a transaction: pass its answer in.
 
     run_terminal: a final disposition -- owner closure or completion,
@@ -398,7 +450,9 @@ def run_states(store, job_ids, operations=None):
             open_ids.append(job_id)
     if not open_ids:
         return answer
-    snapshot = projection.materialized(store, job_ids=open_ids)
+    # 0H9: a detached snapshot is passed through by `materialized`'s loader unscoped, so only these Runs' stages are
+    # named to it -- not every stage of the store observed for a few Runs' answers (`projection.materialized_runs`).
+    snapshot = projection.materialized_runs(store, open_ids)
     by = {}
     for entry in projection.stage_states(store, operations or Unobserved(), snapshot=snapshot).values():
         by.setdefault(entry["stage"]["job_id"], []).append(entry)
@@ -452,7 +506,7 @@ def cancellation_report(store, job_id, operations=None):
     """I141: Run `job_id`'s cancellation report as `run_states` judges it (None: no cancellation)."""
     from . import projection
     from .delegation import Unobserved
-    snapshot = projection.materialized(store, job_ids=[job_id])
+    snapshot = projection.materialized_runs(store, [job_id])
     entries = [entry for entry in projection.stage_states(store, operations or Unobserved(), snapshot=snapshot).values()
                if entry["stage"]["job_id"] == job_id]
     return _reported(store, snapshot, job_id, entries, operations)
@@ -466,7 +520,13 @@ def observer(control):
 
 def terminal_runs(store, job_ids, operations=None):
     """07H: the Runs `run_states` calls terminal."""
-    return {job_id for job_id, (_live, terminal, _how) in run_states(store, job_ids, operations).items() if terminal}
+    return terminal_of(run_states(store, job_ids, operations))
+
+
+def terminal_of(states):
+    """07H: the Runs a `run_states` answer (0H9 r2: a fresh one, or one a warm reader kept, `reading.WarmReads.states`)
+    calls terminal."""
+    return {job_id for job_id, (_live, terminal, _how) in states.items() if terminal}
 
 
 def job_terminal(store, job_id, operations=None):
@@ -505,19 +565,8 @@ def live_allocations(store, worker_id=None, settled=None, operations=None):
     return [row for row in rows if runs.get(row["stage_id"]) not in settled]
 
 
-def _covered(pool, stage, worker, *, allocation=False):
-    from . import scheduler, profile_choices
-    change = pool.get("stage_image_upgrades", {}).get(stage["stage_id"], {})
-    applicable = change.get("kind") == stage["kind"] and ("worker_ids" in change or
-        (change.get("original_name"), change.get("original_digest")) == (stage["profile_name"], stage["profile_digest"]))
-    if allocation and not applicable:
-        return False
-    return (scheduler.upgrade_allows(change, worker["worker_id"], worker["profile_name"], worker["profile_digest"])
-            and profile_choices.matches(scheduler.effective_stage(stage, pool), worker["profile_name"], worker["profile_digest"]))
-
-
 def _pins(store, settled=None, operations=None):
-    """Every live pin: (retained worker row, blocker, its stages, is-allocation)."""
+    """Every live pin: (retained worker row, blocker, its stages)."""
     from . import scheduler, submission
     required = []
     for binding in outstanding_bindings(store, settled=settled, operations=operations):
@@ -527,36 +576,12 @@ def _pins(store, settled=None, operations=None):
             _refuse("outstanding binding has no retained worker: " + binding["job_id"] + "/" + binding["role"])
         stages = [stage for stage in submission.stages_of(store, binding["job_id"])
                   if scheduler.binding_role(store, binding["job_id"], stage["kind"]) == binding["role"]]
-        required.append((dict(rows[0]), binding["job_id"] + "/" + binding["role"], stages, False))
+        required.append((dict(rows[0]), binding["job_id"] + "/" + binding["role"], stages))
     for allocation in live_allocations(store, settled=settled, operations=operations):
         old = next(w for w in scheduler.pool_workers(store, allocation["generation"]) if w["worker_id"] == allocation["worker_id"])
         stages = [stage for stage in submission.stage_rows(store) if stage["stage_id"] == allocation["stage_id"]]
-        required.append((old, allocation["assignment_id"], stages, True))
+        required.append((old, allocation["assignment_id"], stages))
     return required
-
-
-def _profile_strands(pool, old, new, stages, allocation):
-    return (any(new[key] != old[key] for key in ("profile_name", "profile_digest"))
-            and (not stages or not all(_covered(pool, stage, new, allocation=allocation) for stage in stages)))
-
-
-def scheduler_inherited(store, pool):
-    from .scheduler import _inherited
-    return _inherited(store, pool)
-
-
-def recomposed_pins(store, pool, operations=None):
-    """W02X: pins a re-composed worker's new runtime profile would strand, READ-ONLY.
-
-    `pool` names `workers` (each `worker_id`, `profile_name`, `profile_digest`)
-    and optional `stage_image_upgrades`. Answers sorted `(worker_id, blocker)`
-    pairs for every live pin whose worker stays in `pool` under another profile
-    its stages cannot run; the same rule `validate_pool` refuses at activation.
-    """
-    proposed = {w["worker_id"]: w for w in pool["workers"]}
-    pool = scheduler_inherited(store, pool)
-    return sorted({(old["worker_id"], blocker) for old, blocker, stages, allocation in _pins(store, operations=operations)
-                   if old["worker_id"] in proposed and _profile_strands(pool, old, proposed[old["worker_id"]], stages, allocation)})
 
 
 def _serves_all(store, new, stages):
@@ -570,16 +595,15 @@ def validate_pool(store, pool, principals, settled=None):
     """Pure own-store checks, called inside the activation transaction with
     `settled` (`terminal_runs`, read before it: 07H, a terminal Run pins nothing)."""
     proposed = {w["worker_id"]: dict(w, canonical_principal=principals[w["participant"]]) for w in pool["workers"]}
-    pool = scheduler_inherited(store, pool)
     for worker_id in proposed:
         if worker_state(store, worker_id)["retired"]:
             _refuse("proposed pool contains retired worker " + worker_id)
-    for old, blocker, stages, allocation in _pins(store, settled):
+    for old, blocker, stages in _pins(store, settled):
         new = proposed.get(old["worker_id"])
-        incompatible = new is None or any(new[key] != old[key] for key in ("participant", "canonical_principal")) or not _serves_all(store, new, stages)
-        if not incompatible:
-            incompatible = _profile_strands(pool, old, new, stages, allocation)
-        if incompatible:
+        # Rule B (DB-9 item 1): a pin holds the worker by id, so a new runtime profile strands nothing; a live stage
+        # keeps running on its reserved worker. Only another participant or principal, or a worker that no longer
+        # serves the pinned stages, does.
+        if new is None or any(new[key] != old[key] for key in ("participant", "canonical_principal")) or not _serves_all(store, new, stages):
             _refuse("pool would strand worker " + old["worker_id"] + " bound to " + blocker + "; wait or explicitly reassign after settlement")
 
 
@@ -643,8 +667,13 @@ def effect(store, stage, action):
         _EFFECT_CALLS.active = active
 
 
+# 0H4 (review r2 9): the owed acts that start no container -- admission (reserve, offer) and claim -- whose intent is
+# settled by the positive absence of anything they could have left acting (`_unstarted_admit`).
+UNSTARTED_ACTS = ("admit", "claim")
+
+
 def _unstarted_admit(intent, runtimes, offered, preparing):
-    """D-r: an admit intent whose call created nothing that can still act.
+    """D-r: an admit (0H4: or claim) intent whose call created nothing that can still act.
 
     Admission only reserves and offers through the control store; it starts no
     container (that is the separate launch act). So an admit intent is settled
@@ -653,9 +682,11 @@ def _unstarted_admit(intent, runtimes, offered, preparing):
     Without this, an admit deferred by a busy worker or by the stop fence stays
     pending forever and blocks both safe-to-stop and execution resume.
     Launch and dispatch intents keep the strict runtime-settlement rule.
+    0H4 (review r2 9): a claim intent alike -- a claim starts no container either, and a refused one whose offer then
+    lapsed (no unsettled offer: `_unsettled_offers` keeps a claimed one until its runtime settles) left nothing.
     """
     attempt = intent["attempt_id"]
-    return (intent.get("action") == "admit" and attempt not in runtimes
+    return (intent.get("action") in UNSTARTED_ACTS and attempt not in runtimes
             and attempt not in offered and attempt not in preparing)
 
 
@@ -1028,13 +1059,14 @@ def safety(store, control):
         runtimes = attempts.runtime_recovery_inventory(control)
         live_offers = _unsettled_offers(control, runtimes)
         contexts = provider_context.contexts(control)
-        for item in workspaces.outstanding_preparations(control):
+        preparations = workspaces.outstanding_preparations(control)     # 0H9: read once for both uses below
+        for item in preparations:
             held("outstanding host preparation: " + item["attempt_id"], item["attempt_id"])
     unsettled = pending_effects(store)
     if control is not None:
         inventory = {item["attempt_id"]: item for item in runtimes}
         offered_now = {item["runtime_attempt_id"] for item in live_offers}
-        preparing_now = {item["attempt_id"] for item in workspaces.outstanding_preparations(control)}
+        preparing_now = {item["attempt_id"] for item in preparations}
         unsettled = [item for item in unsettled if not _unstarted_admit(item, inventory, offered_now, preparing_now)]
     for item in unsettled:
         held("unsettled dispatch: " + item["operation_id"], item["attempt_id"])
@@ -1061,7 +1093,7 @@ def safety(store, control):
     # An admit that ended (or is provably unstarted) leaves only a reservation,
     # which is exactly the held-unstarted case below; every other act keeps
     # counting, so a launched attempt is never mistaken for an unstarted one.
-    effects = {item["attempt_id"] for item in _records(store._connection, EFFECT_KIND) if item.get("action") != "admit"} | {item["attempt_id"] for item in unsettled}
+    effects = {item["attempt_id"] for item in _records(store._connection, EFFECT_KIND) if item.get("action") not in UNSTARTED_ACTS} | {item["attempt_id"] for item in unsettled}
     held_unstarted = []
     for row in scheduler.allocation_rows(store):
         if row["allocation_state"] == "released":
@@ -1075,18 +1107,28 @@ def safety(store, control):
         blockers.append("owner evidence changed during observation")
     return dict(safe_to_stop=not blockers, blockers=blockers, stop=stopped,
                 job_revision=before, runtime_revision=runtime_before, observed_at=store._now(),
-                held_unstarted=held_unstarted, contexts=contexts, attempts=_held_attempts(store, attempts_held))
+                held_unstarted=held_unstarted, contexts=contexts, attempts=_held_attempts(store, attempts_held, control))
 
 
-def _held_attempts(store, held):
+def _held_attempts(store, held, control=None):
     """0E5: each attempt `safety`'s blockers name, with its blockers and its Run, Job, stage and phase
     (`attempt_stage`; None when no phase reservation is recorded), so a deploy or upgrade refusal names it and its
-    exit -- every blocker drain-status lists, never only the phases a status read shows unsettled."""
+    exit -- every blocker drain-status lists, never only the phases a status read shows unsettled. 0EC (Drift 0E4:
+    views never hide information): and, with the control store, what classifies it (`facts`:
+    `owner_settlement.held_facts`), which every status view prints for its Run whatever the Run's headline, and for an
+    integration member with no reservation of its own the Run, phase and member phase it belongs to (`member_of`)."""
+    from .integration_capacity import membership_of
+    from .owner_settlement import held_facts
     found = []
     for attempt, blockers in held.items():
         stage = attempt_stage(store, attempt)
+        # 0EC: an integration's preparation worker has no reservation of its own (it runs under its root's): the
+        # views show it in its root's Run and phase (`member_of`), its own run/phase staying None for the exits.
+        member = membership_of(store, attempt) if stage is None else None
         found.append(dict(attempt_id=attempt, blockers=blockers, **({key: None for key in ("run", "work_id", "stage_id", "phase")} if stage is None else
-                          dict(run=stage["job_id"], work_id=stage["work_id"], stage_id=stage["stage_id"], phase=stage["kind"]))))
+                          dict(run=stage["job_id"], work_id=stage["work_id"], stage_id=stage["stage_id"], phase=stage["kind"])),
+                          **({} if member is None else {"member_of": dict(run=member[1]["job_id"], stage_id=member[1]["stage_id"], phase=member[0]["phase"])}),
+                          **({} if control is None else {"facts": held_facts(control, attempt)})))
     return found
 
 
@@ -1223,7 +1265,7 @@ def switch_readiness(store, control, authority, instance_id, *, target=None, aut
                 observed_at=observed["observed_at"], job_revision=observed["job_revision"], runtime_revision=observed["runtime_revision"])
 
 
-def report(store, control, authority, instance_id, *, target=None, authority_store=None, jobs=None, entries=None):
+def report(store, control, authority, instance_id, *, target=None, authority_store=None, jobs=None, entries=None, settled=None):
     from . import scheduler, request_acceptance, creation_requests, recovery_admission
     from .projection import status
     from .delegation import Unobserved
@@ -1236,7 +1278,7 @@ def report(store, control, authority, instance_id, *, target=None, authority_sto
     result = ({"jobs": jobs} if jobs is not None
               else status(store, Unobserved(), observed_at=store._now()))
     drain = drain_state(store)
-    permits = authority.admission_permits(instance_id)
+    permits = authority.admission_permits(store.authority_uuid)    # rule B: this instance's identity (DB-9 item 6)
     pending = request_acceptance.pending(store)
     observations = {row["request_id"]: row for row in _records(store._connection, recovery_admission.HOLD)}
     recovery = [dict(row, status=observations.get(row["operation_id"])) for row in recovery_admission.pending(store)]
@@ -1253,8 +1295,10 @@ def report(store, control, authority, instance_id, *, target=None, authority_sto
     pauses = account_pause.report(store, selector)
     logins = account_pause.login_report(store)  # owner ruling 2026-12-24: the workers that share one broker login
     # 0G2 r3: the bound Runs' terminality, read ONCE (`run_states` observes every bound Run) for every worker and
-    # the switch check -- not once per worker. Outside any transaction, as `run_states` requires.
-    settled = terminal_runs(store, bound_runs(store), observer(control))
+    # the switch check -- not once per worker. Outside any transaction, as `run_states` requires. 0H9: or handed in
+    # (`settled`) by a warm whole read, which keeps each reused Run's answer (`reading.WarmReads.states`).
+    if settled is None:
+        settled = terminal_runs(store, bound_runs(store), observer(control))
     held = safety(store, control)       # 0GW: likewise read ONCE for the report, every worker and the switch check
     return dict(locks=dict(workers=locks["workers"], accounts=shown), paused_accounts=pauses["accounts"], instance_id=instance_id, observed_at=store._now(), drain=drain,
                 stop=execution_state(store), pending_stops=pending_stops(store), safety=held,

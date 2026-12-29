@@ -1,4 +1,5 @@
 """Instance configuration adapter for the shared durable status API."""
+from baton_v12 import instance_paths
 import contextlib
 import datetime
 import json
@@ -63,7 +64,7 @@ def read(settings, *, clock=None, job_ids=None, warm=None, observe=None, incarna
 def _deployment(settings):
     """The deployment configuration `settings` names, or {} when they name none."""
     configured = settings.get('BATON_V12_STAGE_EXECUTION_CONFIG')
-    return json.loads(Path(configured).read_text()) if configured else {}
+    return instance_paths.load(configured) if configured else {}
 
 
 def _row_options(deployment):
@@ -111,7 +112,10 @@ def run_words(document, runs):
             from baton_v12 import exits as carried_exits
             exits += "".join("; " + line for one in job_observation.owed_actions(document, job) if type(one.get("exit")) is dict
                              for line in carried_exits.lines([one["exit"]]))
-            found[job["job_id"]] = (seen["headline"], seen["headline_reason"] + exits)
+            # Rule B (owner R1): a phase whose pin was relaxed says so beside the word.
+            # 0EC: and each held attempt's classification, whatever the headline (`held_attempt_facts`).
+            held = "".join("; " + line for line in job_observation.held_attempt_facts(document, job))
+            found[job["job_id"]] = (seen["headline"], seen["headline_reason"] + job_observation.pin_summary(job) + exits + held)
     return found
 
 
@@ -185,7 +189,7 @@ def _selected_stores(settings, incarnation):
     reader thread: THE opener of the selected-Job reads (`read_thread`, `read_objective`)."""
     from baton_v12.authority import Authority
     from baton_v12.job_manager import JobStore
-    document = json.loads(Path(settings['BATON_V12_STAGE_EXECUTION_CONFIG']).read_text())
+    document = instance_paths.load(settings['BATON_V12_STAGE_EXECUTION_CONFIG'])
     with JobStore.open_readonly(settings['BATON_V12_JOB_STORE'], authority_uuid=settings['BATON_V12_AUTHORITY_UUID'],
                                 incarnation=incarnation, clock=_utc_now) as jobs:
         with Authority.open_readonly(document['authority_store'], expected_authority_uuid=settings['BATON_V12_AUTHORITY_UUID']) as authority:

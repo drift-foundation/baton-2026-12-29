@@ -187,7 +187,7 @@ class StageCase(SingleWorkerCase):
 
     def setUp(self):
         super().setUp()
-        self.integration_store = os.path.join(self.root, "integration.sqlite3")
+        self.integration_store = self.fixture_place("integration.sqlite3")
         self.state_root = os.path.join(self.root, "state")
         # THE FIXTURE OWNS ITS OWN "CHECKOUT". This suite's disk-backed root
         # has to sit inside the distribution -- `/tmp` is a tmpfs and a
@@ -195,7 +195,7 @@ class StageCase(SingleWorkerCase):
         # repository root would be refused for the fixture's own reason rather
         # than the one it is asserting. The rule is proved against a checkout
         # this case controls, and `_checkout` is proved separately.
-        self.checkout = os.path.join(self.root, "checkout")
+        self.checkout = self.fixture_place("checkout")
         os.makedirs(self.checkout)
 
     INTEGRATION_ROUTE = "integration"
@@ -4861,7 +4861,7 @@ class ComposedOneJobCase(ServingCase):
         from baton_v12.contracts import digest
         from tools.single_worker import exchange, launch
 
-        credentials = os.path.join(self.root, "credential-" + attempt_id[:12])
+        credentials = self.outside_place("credential-" + attempt_id[:12])
         os.makedirs(credentials, exist_ok=True)
         # 05J: the attempt scratch the manager admitted and delivered, bound
         # where the container would see it (`worker_temp`, simulated mounts).
@@ -4899,7 +4899,7 @@ class ComposedOneJobCase(ServingCase):
         try:
             # A display prefix is not an exclusive namespace: judgment- leaves
             # only three hex digits in [:12], so unrelated turns can collide.
-            scratch = os.path.join(self.root, "scratch-" + attempt_id)
+            scratch = self.outside_place("scratch-" + attempt_id)
             os.makedirs(scratch, exist_ok=True)
             # W376586: THE CONTAINER DOCUMENT IS THE `/5` WRAPPER'S PAYLOAD,
             # and the fixture asks for it the way the product does -- through
@@ -4944,7 +4944,7 @@ class ComposedOneJobCase(ServingCase):
             return roots
         boundary = self.worker_of(self.composed_for(role),
                                   role).stage._prepared[attempt_id]["boundary"]
-        staged = os.path.join(self.root, "mounted-" + attempt_id[:12])
+        staged = self.outside_place("mounted-" + attempt_id[:12])
         os.makedirs(staged, exist_ok=True)
         return dict(roots, inputs=staged_review_inputs(staged, roots["inputs"], boundary["boundary"].source.place))
 
@@ -5347,8 +5347,12 @@ class CheckpointIdentityAtHostAdmission(ComposedOneJobCase):
         checkpoint = review_cycles.checkpoint_of(held.control, line["current_checkpoint_id"])
         identity_of = EveryHOSTPREPARATIONPHASEIsRecoveredOrHeld.identity_of
         def material(place):
+            # Rule B (Job 0EI slice 5): the review mount refills the checkout from Baton's line repository
+            # (`review_cycles.review_boundary`), and that `git checkout` writes git's own bookkeeping -- the index's
+            # stat cache and the HEAD reflog, exactly those two files; every tracked byte, ref and object stays the
+            # checkpoint's.
             return {name: (mode, content) for name, (mode, device, inode, content)
-                    in identity_of(place).items()}
+                    in identity_of(place).items() if name not in (".git/index", ".git/logs/HEAD")}
         candidate = material(line["line_path"])
         sibling = os.path.join(self.root, "hp6-sibling")
         os.mkdir(sibling)

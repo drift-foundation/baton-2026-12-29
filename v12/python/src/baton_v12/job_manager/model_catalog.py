@@ -368,14 +368,28 @@ def start_tier(catalog=None):
 
 def frozen(catalog, destination=None, tier_map=None):
     """05Q, 084T: what a pool generation freezes, so a reservation reads no file: the tier scale's version, the start
-    tier, where the instance's overlay and selector are and -- 084T -- the instance's TIER MAP (`owned_tier_map`) with
+    tier, where the instance's overlay and selector are (relative to the instance: `cost_tier.facts`) and -- 084T -- the instance's TIER MAP (`owned_tier_map`) with
     the tiers it serves (`tiers`). An empty or absent map freezes none: a generation without one runs each worker's
     own composed selection (084B1b makes the map mandatory)."""
     held = owned_tier_map(tier_map) if tier_map else {}
+    # Rule B (DB-9, Job 0EI slice 6): the instance's places are frozen relative to it, so a moved instance's pool
+    # generation is the same one; `cost_tier.facts` joins them with the instance its Job store belongs to.
     return {"version": version(catalog), "start_tier": start_tier(catalog), "tiers": map_tiers(held),
-            "instance": os.path.join(destination, INSTANCE_FILE) if destination else None,
-            "overlay": overlay_path(destination) if destination else None,
+            "instance": INSTANCE_FILE if destination else None,
+            "overlay": OVERLAY if destination else None,
             **({TIER_MAP: held} if held else {})}
+
+
+def logical(frozen_facts):
+    """FROZEN_FACTS (`frozen`) as this build freezes them: a generation an earlier build froze names the instance's
+    selector and overlay absolutely (`D/instance.json`, `D/config/model-catalog.json`); by what those members ARE, that
+    is the instance-relative `INSTANCE_FILE` and `OVERLAY` (rule B, DB-9 item 7: the record is kept as written and read
+    logically)."""
+    if type(frozen_facts) is not dict:
+        return frozen_facts
+    return dict(frozen_facts, **{key: name for key, name in (("instance", INSTANCE_FILE), ("overlay", OVERLAY))
+                                 if type(frozen_facts.get(key)) is str and os.path.isabs(frozen_facts[key])
+                                 and frozen_facts[key].endswith(os.sep + name)})
 
 
 def kinds(catalog=None):

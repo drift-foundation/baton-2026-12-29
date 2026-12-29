@@ -20,6 +20,7 @@ the bundle checkable without a second implementation to keep in step.
 """
 from tools import command_errors
 import argparse
+import contextlib
 import os
 from pathlib import Path
 import sys
@@ -383,7 +384,8 @@ def main(argv=None):
     argv = selected(argv)
     # 082 (review r1): every command an owner below names completes with THIS selector, as the operator typed it.
     end = argv.index("--") if "--" in argv else len(argv)
-    chosen = next((typed(word.split("=", 1)[1]) for word in argv[:end] if word.startswith(INSTANCE + "=")), None)
+    real = next((word.split("=", 1)[1] for word in argv[:end] if word.startswith(INSTANCE + "=")), None)
+    chosen = None if real is None else typed(real)
     resolved = []
     if chosen is None and not command_errors.flags_given(argv[:end], AUTHORITY_PAIR):
         # Review r2: with --instance omitted a verb runs on this command's own instance (`instance.own_selector`, 059),
@@ -402,7 +404,8 @@ def main(argv=None):
     from baton_v12 import command_line
     token, owned = command_line.SELECTED.set(chosen), command_line.OWN.set(handed)
     try:
-        return _selected_main(argv)
+        with _temp_root(real or (resolved[0] if resolved else None), chosen, argv):
+            return _selected_main(argv)
     except Exception as error:
         # 0DP review r2: a refusal's exits are printed after this invocation's selector is gone (`command_errors.run`);
         # each argv is put in its printed form now, while the typed selector is known.
@@ -414,6 +417,17 @@ def main(argv=None):
     finally:
         command_line.OWN.reset(owned)
         command_line.SELECTED.reset(token)
+
+
+def _temp_root(place, shown, argv):
+    """0HR: this invocation inside the temp root of its one instance PLACE -- a selector, or the instance directory
+    `run fresh-attempt` takes (`instance.installed`) -- printed as SHOWN (`instance.entered_temp_root`),
+    so every Baton process of an instance -- each is this command -- and its children put temporary files there. No
+    instance (a source run, an Authority pair), a selector the command will refuse in its own words, and `instance
+    set-temp-root` (the fix of a root refused here) run as they are."""
+    from tools import instance
+    document = None if place is None or (argv[:1] == ["instance"] and "set-temp-root" in argv) else instance.installed(place)
+    return contextlib.nullcontext() if document is None else instance.entered_temp_root(document, shown)
 
 
 # 05O: the Authority named by its store and UUID instead of --instance.

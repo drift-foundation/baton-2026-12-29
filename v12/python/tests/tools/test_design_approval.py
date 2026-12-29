@@ -1,6 +1,7 @@
 """SCH-2n deterministic joined acceptance; no Docker or live provider calls."""
 import copy
 import json
+from baton_v12 import instance_paths
 import os
 import unittest
 from pathlib import Path
@@ -120,7 +121,7 @@ class DesignApprovalCase(fixture.HandoffJobCase):
         created = creation.created_job_of(job, self.job_id)
         self.work = created['work_id']
         self.engine = self.quiescing()
-        self.created_configuration = json.loads(Path(self.places['deployment']).read_text())
+        self.created_configuration = instance_paths.load(self.places['deployment'])  # Rule B: joined with D
         composed = stage_execution.operations_from(self.created_configuration, job, control, engine_run=self.engine,
             credential_provider=lambda *_: self.secret, clock=lambda: fixture.fixtures.NOW, checkout=self.checkout)
         self.addCleanup(composed.close)
@@ -863,12 +864,12 @@ class ProviderPairingCase(DesignApprovalCase, providers.SelectedBase):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(job_manager.main(argv, clock=lambda: fixture.fixtures.NOW, stream=io.StringIO()), 0)
         self.work = creation.created_job_of(held.job, self.job_id)['work_id']
-        self.created_configuration = json.loads(Path(self.places['deployment']).read_text())
+        self.created_configuration = instance_paths.load(self.places['deployment'])  # Rule B: joined with D
         self.reconnected(held)
 
 class ProviderPairings(ProviderPairingCase):
     def test_two_unpinned_design_code_jobs_reverse_providers_and_keep_correction(self):
-        from baton_v12.job_manager import scheduler, submission, review_verdicts
+        from baton_v12.job_manager import profile_choices, scheduler, submission, review_verdicts
         held = self.started_design()
         pairs = []
         evidence = []
@@ -882,8 +883,10 @@ class ProviderPairings(ProviderPairingCase):
             self.actor = dict(authority_uuid=self.a.authority_uuid, participant=fixture.OWNER, principal=self.a.principal_of(fixture.OWNER), uid=os.getuid())
             for stage in submission.stages_of(held.job, self.job_id):
                 if stage['kind'] in ('implementation', 'review'):
-                    # 084L3 (owner Round 12): every configured worker's profile -- a configured role restricts nothing.
-                    self.assertEqual(len(stage['eligible_profiles']), 3)
+                    # 084L3 (owner Round 12): a configured role restricts nothing; rule B (DB-9 item 1): an
+                    # unpinned stage freezes no profile list, its eligibility is its requirements only.
+                    self.assertNotIn('eligible_profiles', stage)
+                    self.assertEqual(profile_choices.eligibility(held.job, stage), {})
             design = self.finish_turn(held, 'implementation', {'DESIGN.md': 'Reviewed design.\n', 'harness.py': "print('design')\n"})
             design_review = self.finish_turn(held, 'review', accepted)
             self.drive(held.job, held.composed, 'review', 'completed')
@@ -1040,29 +1043,24 @@ class NineWorkerCase(ProviderPairingCase, DedicatedDesignCase):
 
 
 class NineWorkerQualification(NineWorkerCase):
-    def test_upgrade_records_follow_the_design_and_review_workers(self):
-        from baton_v12.job_manager.submission import stages_of
+    def test_an_image_upgrade_of_the_design_and_review_workers_records_no_remap(self):
+        """0FD (DB-9 rule B): switching the shared producer and the reviewer to new images mid-design changes only
+        their configured profiles; no `stage_image_upgrades` remap is recorded for any of the Run's stages."""
         from tools import worker_image_upgrade as upgrade
         self.selection_args = ['--design-profile', 'producer-codex-default', '--implementation-profile', 'producer-codex-default', '--review-profile', 'review-claude']
-        held = self.started_design()
-        # 084B1c: the stage rows as `upgrade_stages` reads them, each with its Job's frozen record.
-        stages = upgrade.frozen_stages(held.job, self.job_id, stages_of(held.job, self.job_id))
+        self.started_design()
         document = self.created_configuration
-        inputs = json.loads(Path(self.places['install_inputs']).read_bytes())
-        # 084L: the shared producer's new image covers both producer stages it holds the binding for.
-        for worker_id, kinds in [('producer-codex-default', ['design', 'implementation']), ('review-claude', ['design-review', 'review'])]:
+        inputs = instance_paths.load(self.places['install_inputs'])
+        for worker_id in ('producer-codex-default', 'review-claude'):
             deployment = upgrade.worker_in(document, worker_id)['deployment']
             selected = dict(worker=worker_id, image='sha256:' + '8' * 64, from_image=deployment['image_digest'],
                             cli_build=deployment['provider_contract']['selection']['cli_build'])
-            inputs, document = upgrade.prepare(document, inputs, stages, selected)
-            for kind in kinds:
-                record = document['stage_image_upgrades'][self.job_id + '/' + kind]
-                self.assertEqual(record['kind'], kind)
-                self.assertEqual(record.get('worker_ids', [record.get('worker_id')]), [worker_id])
-            self.assertEqual(inputs['stage_image_upgrades'], document['stage_image_upgrades'])
+            inputs, document = upgrade.prepare(document, inputs, selected)
             updated = upgrade.worker_in(document, worker_id)['deployment']
+            self.assertNotEqual(updated['profile_digest'], deployment['profile_digest'])
             self.assertEqual(updated['provider_contract']['adapter'], deployment['provider_contract']['adapter'])
-        self.assertEqual(set(document['stage_image_upgrades']), {self.job_id + '/' + kind for kind in ('design', 'implementation', 'design-review', 'review')})
+            self.assertNotIn('stage_image_upgrades', document)
+            self.assertNotIn('stage_image_upgrades', inputs)
 
     def test_default_slots(self):
         self.selection_args = ['--design-profile', 'producer-codex-default', '--implementation-profile', 'producer-codex-default', '--review-profile', 'review-claude']

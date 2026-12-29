@@ -32,7 +32,7 @@ placeholder values for them here would put a fact in an operator's hands that
 nothing produced.
 """
 
-from ..records import read_rows
+from ..records import attributed, read_rows, tracked, used
 
 import contextlib
 import contextvars
@@ -46,7 +46,7 @@ from . import (cancellation, delegation, documents, ending, episodes, execution_
                job_control, native_handoffs, scheduler, schema,
                stage_roles, submission, cost_tier)
 
-__all__ = ["ACT_OUTCOMES", "EXCHANGE_OWED", "gates_of", "materialized",
+__all__ = ["ACT_OUTCOMES", "EXCHANGE_OWED", "gates_of", "materialized", "materialized_runs",
            "owed_acts",
            "deferral_of", "owed_exchange", "receipt_rows", "receipts_of",
            "replaceable",
@@ -541,6 +541,9 @@ _INTEGRATION_STATES = {"pending": "integrating", "answered": "answering",
 # reports one without an attached identity is describing a stage that cannot
 # be in the state it claims, and it fails closed rather than being projected.
 _INTEGRATION_QUIET = ("quiescent", "destroyed")
+# 0H9 r2: what `_integrating` answers from an integration observation that a later integration -- through the
+# coordinator and the Authority alone, no Job or control store row -- can still change; only `completed` is final.
+INTEGRATION_UNFINISHED = ("claimed", "answering", "integrating", "exceptional")
 
 
 def _integrating(integrated, runtime):
@@ -763,6 +766,18 @@ def _ending_owed(entry):
     return type(observed.get("output")) is dict
 
 
+def materialized_runs(store, job_ids):
+    """0J1 r2: `materialized` composing only the stages of the Runs `job_ids`, on a detached whole snapshot as on a
+    live store. A live store's view is scoped to them (`read_snapshot.load`); a detached snapshot is answered whole
+    (it is one read view already), so `job_ids` alone composed and observed every stage of the store -- every Run
+    the warm status reader's admission report asks about (`admission_drain.run_states`) cost the whole store. r3:
+    and only their per-Job metadata (`materialized`, given both): every stage composed reads its own Job itself."""
+    from ..records import Records
+    if not isinstance(store._connection, Records):
+        return materialized(store, job_ids=job_ids)
+    return materialized(store, [stage for job_id in dict.fromkeys(job_ids) for stage in submission.stages_of(store, job_id)], job_ids=job_ids)
+
+
 def materialized(store, stages=None, *, job_ids=None, holders=()):
     """Every JOB-OWNED row a derivation composes, read at ONE moment.
 
@@ -825,13 +840,18 @@ def materialized(store, stages=None, *, job_ids=None, holders=()):
         now = store._now()
         rows = stages if stages is not None else submission.stage_rows(store)
         jobs = submission.job_rows(store)
+        if stages is not None and job_ids is not None:
+            # 0J1 r3: a caller's own stages of the Runs `job_ids` (`materialized_runs`): only those Runs' metadata.
+            selected = set(job_ids)
+            jobs = [job for job in jobs if job["job_id"] in selected]
         owned = {}
-        pool = scheduler.active_pool_document(store)
         settlements = owner_settlement.cessation_proofs(store)
         # 02S: HELD endings a committed cancellation retired are not owed.
         cancelled_holds = {key for key, act in ending.superseded_holds(store).items()
                            if act.startswith("job.cancel:")}
-        for stage in rows:
+        # 0EZ: the Runs a review of which requires provider diversity, read once (`provider_exclusion` below).
+        diverse_runs = {one["job_id"] for one in rows if one.get("provider_diversity") == "required"}
+        for stage in attributed(store, rows, lambda stage: stage["job_id"]):     # 0H9 r4: each Run's own part
             stage_id = stage["stage_id"]
             # NOTHING CANONICAL IS READ FOR A STAGE THAT HAS NO LIVE EPISODE,
             # and that is not an optimization. Its identities belong to an
@@ -840,7 +860,7 @@ def materialized(store, stages=None, *, job_ids=None, holders=()):
             # as this stage's current one.
             live = episodes.live_of(store, stage_id)
             allocation = scheduler.allocation_of(store, live["attempt_id"]) if live is not None else None
-            stage = scheduler.effective_stage(stage, pool, allocation)
+            stage = scheduler.effective_stage(stage, allocation)
             reserved = scheduler.allocation_rows(store, stage_id)
             starts = owner_phase_start.selections(store, stage["job_id"])
             roles = _review_roles(store, stage)
@@ -957,6 +977,10 @@ def materialized(store, stages=None, *, job_ids=None, holders=()):
                 "allocation": allocation,
                 # 05C (SCH-3b): the configured identity of the allocated worker.
                 "worker_identity": scheduler.worker_identity_of(store, allocation),
+                # 0EZ: the scheduler's own required-diversity exclusion of this phase, read only for a live phase of a
+                # Run some review of which requires diversity (`diverse_runs`).
+                "provider_exclusion": (scheduler.diversity_exclusion(store, stage)
+                                       if live is not None and stage["job_id"] in diverse_runs else None),
                 # 083: the worker that last served the phase (its latest
                 # allocation, also after that attempt ended), so a review
                 # stays attributed while an implementation correction runs.
@@ -1640,6 +1664,18 @@ def _cost_tier(store, job_id, rows):
     return {**({"cost_tier": summary} if summary else {}), **({"fit": fit} if fit else {})}
 
 
+def _relaxed_pins(store, job_id):
+    """Owner ruling R1 (2026-12-27, rule B): `{"relaxed_pins": [...]}` naming each phase of this Run whose pin, frozen
+    by an earlier build, no record maps to a worker and is relaxed to its providers (`profile_choices.eligibility`);
+    nothing otherwise."""
+    from . import profile_choices
+    held = [{"phase": row["kind"], "profiles": one["profiles"], "providers": one["relaxed"],
+             "text": profile_choices.described(one)}
+            for row in submission.stages_of(store, job_id)
+            for one in (profile_choices.eligibility(store, row),) if "relaxed" in one]
+    return {"relaxed_pins": held} if held else {}
+
+
 def _correction_hold(snapshot, job_id):
     """Job 054: `{"correction_hold": ...}` for a held Run, else nothing."""
     from . import correction_hold
@@ -1669,8 +1705,8 @@ def _review_rounds(store, operations, job_id, stages, gathered):
         return None
     if "corrections" not in gathered:
         from .run_progress import corrections
-        gathered["corrections"] = corrections(store)
-    return operations.review_rounds(store, job_id, stages, gathered=gathered["corrections"])
+        gathered["corrections"] = tracked(store, corrections)     # 0H9 r4: counted for each Run using it
+    return operations.review_rounds(store, job_id, stages, gathered=used(store, gathered["corrections"]))
 
 
 def _superseded_attempts(store, operations, job_id, stages):
@@ -1817,9 +1853,16 @@ def unloaded_holders(document, store):
     if not isinstance(store._connection, Records):
         return []
     loaded = {row["job_id"] for row in store._connection.tables.get("jobs", ())}
-    return sorted({stage["capacity_wait"]["causes"][0]["busy"]["job_id"] for job in document.get("jobs", ())
-                   for stage in job.get("stages", ()) if _bound_only(stage.get("capacity_wait"))
-                   and stage["capacity_wait"]["causes"][0]["busy"].get("job_id") not in (None, *loaded)})
+    return sorted({one for job in document.get("jobs", ()) for one in bound_holders(job)} - loaded)
+
+
+def bound_holders(job):
+    """095: the Runs whose attempt holds the worker one of the Run `job`'s ready phases waits for (its bound-worker
+    causes, `bound_worker_wait`); 0H9 r2: a warm whole read reads it again when one of them changes
+    (`reading.WarmReads`)."""
+    return {stage["capacity_wait"]["causes"][0]["busy"]["job_id"] for stage in job.get("stages", ())
+            if isinstance(stage, dict) and _bound_only(stage.get("capacity_wait"))
+            and stage["capacity_wait"]["causes"][0]["busy"].get("job_id") is not None}
 
 
 def _bound_only(wait):
@@ -1888,7 +1931,7 @@ def temp_space_now(document):
     return document
 
 
-def at_instant(document, store, previous, now):
+def at_instant(document, store, previous, now, mappings=None):
     """0GW: THE one re-derivation at instant NOW of every member of a status document (or of a `{"jobs": [...]}`
     holding some of its Runs) that its read derived from the clock -- moved from the publisher's re-render
     (`tools/stack.PublisherGate.render`, 047c/0E3), which the warm reader's reused Runs now share
@@ -1896,36 +1939,61 @@ def at_instant(document, store, previous, now):
     control evaluation (deadlines, elapsed time, timing) and each MANUAL Run's wall budget re-read from the Job
     store's durable rows (`store`, a live read-only `JobStore`) at NOW; an unsettled cancellation's elapsed shutdown
     time; and every attempt token's `expired` (judged, or the clock at or past `expires_at`). Changed in place;
-    the Run summaries derived from these Runs are re-derived by `resummarized`."""
+    the Run summaries derived from these Runs are re-derived by `resummarized`.
+    0H9 r2: `mappings` (`each_mapping(document)` as a list, which the publisher's re-render walks ONCE for this and
+    `reactivate` and `resummarized`) gains the mappings of each member derived again here."""
     from . import job_control, manual
-    _restamp(document, previous, now)
+    mappings = list(each_mapping(document)) if mappings is None else mappings
+    _restamp(mappings, previous, now)
     for job in document.get("jobs") or ():
         if isinstance(job, dict) and isinstance(job.get("job_id"), str):
             if job.get("mode") == "MANUAL":
-                # 0E3: a MANUAL Job's wall budget at this instant, as the read derives it (`manual.snapshot_in`).
-                with store.read_snapshot():
-                    job["budget"] = manual.budget_in(store._connection, job["job_id"], now)
+                # 0E3: a MANUAL Job's wall budget at this instant, as the read derives it (`manual.snapshot_in`); 0H9:
+                # where the read derived one -- an archived MANUAL Run's entry (`job_archive`) carries none.
+                if "budget" in job:
+                    with store.read_snapshot():
+                        job["budget"] = manual.budget_in(store._connection, job["job_id"], now)
+                    mappings.extend(each_mapping(job["budget"]))
                 for stage in job.get("stages") or ():      # each phase's execution cancellation (`manual_status`)
                     if isinstance(stage, dict):
                         _recount_cancellation(stage.get("execution_cancellation"), now)
                 continue
             job["control"] = job_control.report(store, job["job_id"], now=now)
+            mappings.extend(each_mapping(job["control"]))
             _recount_cancellation(job.get("cancellation"), now)
-    _rejudge_tokens(document, now)
+    _rejudge_tokens(mappings, now)
     return document
 
 
-def _restamp(value, previous, now):
-    """Every observation instant equal to the read's own becomes `now`."""
-    if isinstance(value, dict):
-        for key, one in value.items():
-            if key in ("observed_at", "jobs_observed_at") and previous is not None and one == previous:
+def reactivate(document, control, attempt_ids, mappings=None):
+    """0GW: THE one re-read of each attempt's liveness heartbeat (`attempts.attempt_activity_of`: bytes observed and
+    their instant), of `attempt_ids`, from `control`, wherever the status document (or a `{"jobs": [...]}` holding
+    some of its Runs) carries that attempt's `activity` -- and the same two facts in its diagnostic's `execution`
+    (`failure_cause._activity_members`), one row for both, read in one snapshot; nothing else of it. Moved from the publisher's re-render
+    (`tools/stack.PublisherGate._reactivate`), which the warm reader's reused Runs now share (0H9,
+    `reading.WarmReads`). Changed in place; `mappings`, as `at_instant`'s."""
+    from ..worker_manager import attempts, failure_cause
+    with control.snapshot():
+        found = {one: attempts.attempt_activity_of(control, one) for one in attempt_ids}
+    for value in each_mapping(document) if mappings is None else mappings:
+        held = value.get("activity")
+        if isinstance(held, dict) and found.get(held.get("attempt_id")) is not None:
+            value["activity"] = dict(found[held["attempt_id"]])
+        execution, named = value.get("execution"), value.get("attempt_id")
+        now = found.get(named) if isinstance(named, str) else None
+        if isinstance(execution, dict) and "activity_bytes" in execution and now is not None:
+            execution.update(failure_cause._activity_members(now["bytes_observed"], now["observed_at"]))
+    return document
+
+
+def _restamp(mappings, previous, now):
+    """Every observation instant equal to the read's own becomes `now`, in each of a document's `mappings`."""
+    if previous is None:
+        return
+    for value in mappings:
+        for key in ("observed_at", "jobs_observed_at"):
+            if key in value and value[key] == previous:
                 value[key] = now
-            else:
-                _restamp(one, previous, now)
-    elif isinstance(value, list):
-        for one in value:
-            _restamp(one, previous, now)
 
 
 def _seconds_at(value):
@@ -1961,20 +2029,20 @@ def each_mapping(value):
             pending.extend(one)
 
 
-def resummarized(live):
+def resummarized(live, mappings=None):
     """0G2 review r1 C-c: every Run summary the document carries (`work_views.run_summary`: a Work's runs, its acting
     and unbound Runs) derived again from its re-rendered Run, so a recounted cancellation reads the same everywhere."""
     from . import work_views
     runs = {job["job_id"]: job for job in live.get("jobs") or () if isinstance(job, dict) and isinstance(job.get("job_id"), str)}
-    for value in each_mapping(live):
+    for value in each_mapping(live) if mappings is None else mappings:
         if value.get("reference") == "jobs" and value.get("job_id") in runs:
             value.update(work_views.run_summary(runs[value["job_id"]]))
     return live
 
 
-def _rejudge_tokens(value, now):
-    """`tokens.token_of`'s clock half: expired when judged or when `now >= expires_at`."""
-    for held in each_mapping(value):
+def _rejudge_tokens(mappings, now):
+    """`tokens.token_of`'s clock half: expired when judged or when `now >= expires_at`, in each of `mappings`."""
+    for held in mappings:
         expired, expires, judged = held.get("expired"), held.get("expires_at"), held.get("expiry_judged_at")
         if all(isinstance(one, dict) for one in (expired, expires, judged)) and expired.get("known") and expires.get("known"):
             ends, observed = _seconds_at(expires.get("value")), _seconds_at(now)
@@ -2030,7 +2098,8 @@ def _status(store, operations, *, observed_at, job_ids=None, holders=()):
         attempt_waits.setdefault(one["job_id"], []).append(one)
     delivered = {}
     assessed = {}  # 0G2: each temp-space assessment measured once per read (`scheduler.temp_space_wait`)
-    for job in snapshot["jobs"]:
+    # 0H9 r4: what each Run's own part selects is that Run's alone, for a warm reader (`records.attributed`).
+    for job in attributed(store, snapshot["jobs"], lambda job: job["job_id"]):
         stages = []
         # 084B2c (review r2 3/K): which stage is a review, and which delivers, is the one reader's (`review_roles`).
         delivered[job["job_id"]] = None
@@ -2213,6 +2282,7 @@ def _status(store, operations, *, observed_at, job_ids=None, holders=()):
             # history) when it is tiered, and the Job's reserved
             # task kind when one is recorded.
             **_cost_tier(store, job["job_id"], snapshot["stages_by_job"][job["job_id"]]),
+            **_relaxed_pins(store, job["job_id"]),
             # W383215: ADDITIVE, AND DERIVED. The request record and the
             # order records come from the same read view as the stages; the
             # runtime axes are the observations already acquired above.
@@ -2308,6 +2378,9 @@ def _status(store, operations, *, observed_at, job_ids=None, holders=()):
     # SCH-2h: host phases from their own journalled records; host Runs have no stages.
     from . import host_phases
     jobs = host_phases.attach(store, jobs)
+    # 0H9 r3: in THE order a status document lists its Runs (`run_order`), which a warm read shares.
+    position = {one: index for index, one in enumerate(run_order(store))}
+    jobs.sort(key=lambda job: position.get(job["job_id"], len(position)))
     if any(job.get("host") for job in jobs):
         version = documents.MANUAL_STATUS_SCHEMA
     # 023: completed shutdown ends unfinished phases for readers, without
@@ -2348,6 +2421,18 @@ def _document(store, jobs, work_archives, **members):
         incarnation=store.incarnation, jobs=jobs, **members, **({"work_archives": work_archives} if work_archives else {}),
         **({"temp_space_remainders": unattached} if unattached else {}),
         **({"temp_space_unstarted": unstarted} if unstarted else {}))
+
+
+def run_order(store):
+    """0H9 r3: THE order a status document lists its Runs in, of the Job store snapshot `store`: ordinary Runs as
+    `submission.job_rows` lists them but each MANUAL phase's execution (`manual.executions_of`, rendered inside its
+    MANUAL Run), the MANUAL Runs as `manual.job_rows` lists them, then each host-only Run (`host_phases.attach`).
+    The whole read (`_status`) and a warm read reusing some Runs (`reading._incremental`) both order by it."""
+    from . import host_phases, manual, submission
+    executions = manual.executions_of(store._connection)
+    found = [row["job_id"] for row in submission.job_rows(store) if row["job_id"] not in executions]
+    found += [row["job_id"] for row in manual.job_rows(store._connection)]
+    return list(dict.fromkeys(found + host_phases.host_run_ids(store)))
 
 
 def merged_status(scoped, store, jobs):
@@ -2607,6 +2692,9 @@ def _stage_status(entry, held):
                           and not any(record["state"] == "refused" for record in entry["receipts"].values()) else None),
         owner_start_history=entry.get("owner_start_history", []), owner_starts=entry.get("owner_starts", []), owner_start_pending=entry.get("owner_start_pending", []),
         stage_id=stage["stage_id"], job_id=stage["job_id"],
+        # 0EZ: the required provider diversity exclusion the scheduler applies to this phase (`scheduler.diversity_exclusion`),
+        # so a status reader knows which providers a Start may not name without recomputing it (the fallback utility).
+        **({"provider_exclusion": entry["provider_exclusion"]} if entry.get("provider_exclusion") else {}),
         kind=stage["kind"], state=entry["state"], work_id=stage["work_id"],
         profile_name=stage["profile_name"],
         profile_digest=stage["profile_digest"],
@@ -2664,7 +2752,7 @@ def _stage_status(entry, held):
         runtime={"runtime_id": runtime.get("runtime_id"),
                  **({"model_attribution": runtime["model_attribution"]} if "model_attribution" in runtime else {}),
                  **({"model_attribution_hold": runtime["model_attribution_hold"]} if "model_attribution_hold" in runtime else {}),
-                 **{key: runtime[key] for key in ("model_attribution_acceptance", "provider_failure", "provider_failure_detail", "model_identity", "kept_work") if key in runtime},
+                 **{key: runtime[key] for key in ("model_attribution_acceptance", "provider_failure", "provider_failure_detail", "model_identity", "kept_work", "interrupted") if key in runtime},
                  "execution_runtime": runtime.get("execution_runtime"),
                  "cleanup": runtime.get("cleanup"),
                  "assignment": runtime.get("assignment"),

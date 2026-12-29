@@ -36,6 +36,7 @@ import tempfile
 from . import durable, host_git
 from .contracts import digest
 from .contracts.errors import path_value
+from .source_profiles import candidate
 from .source_profiles.checkout import (GIT_PROFILE, ProfileRefusal,
                                        check_declared_base, clone_vector,
                                        detach_vector, verify_vector)
@@ -210,12 +211,12 @@ def ignored_paths(workspace):
     `.gitignore` file (review r1 item 3: capture copies every one, so staging
     in Baton's repository reads the same rules this answer was made from).
 
-    AN EMBEDDED REPOSITORY (a directory holding its own `.git`) is a directory
-    Git's listing does not enter; capture copies it as plain files (its `.git`
-    skipped). Review r1/r2 item 1: its entries are asked of the same Git, the
-    same work tree and so the same rules (the line root's and every nested
-    `.gitignore`), level by level with `check-ignore`; an ignored directory is
-    not entered, one holding a path Baton's commit tracks is entered instead.
+    AN EMBEDDED REPOSITORY (a directory holding its own `.git`) is entered
+    like any directory, its `.git` skipped; capture copies it as plain files.
+    0EK: the whole working copy is walked by `candidate.walk`, the one walk
+    the worker's turn measurement uses too, asking `check-ignore` level by
+    level; an ignored directory is not entered, one holding a path Baton's
+    commit tracks is entered instead.
 
     Answers a frozenset of workspace-relative paths; an empty one when the
     workspace has no Baton line repository or Git cannot answer, which is the
@@ -239,46 +240,14 @@ def ignored_paths(workspace):
             return None
         return [one for one in said.split("\0") if one and ".." not in one.split("/") and not one.startswith("/")]
 
-    found = git("ls-files", "--others", "--ignored", "--exclude-standard", "--directory")
-    others = git("ls-files", "--others", "--exclude-standard")
-    if found is None or others is None:
+    # 0EK: the one walk that decides a line's candidate (`candidate.walk`).
+    answered = candidate.walk(workspace, lambda entries: git(
+        "check-ignore", "--stdin", given=("\0".join(entries) + "\0").encode("utf-8", "surrogateescape")),
+        lambda: git("ls-files", "--cached") or [])
+    if answered is None:
         return frozenset()
-    found = set(found)
-    level = [one for one in others if one.endswith("/") and _embedded(workspace, one)]
-    held = None
-    for _depth in range(_EMBEDDED_DEPTH):
-        if not level:
-            break
-        if held is None:
-            tracked = git("ls-files", "--cached") or []
-            held = {one[:index + 1] for one in tracked for index, ch in enumerate(one) if ch == "/"}
-        entries = []
-        for directory in level:
-            with contextlib.suppress(OSError), os.scandir(os.path.join(workspace, directory)) as listing:
-                entries.extend(directory + one.name + ("/" if one.is_dir(follow_symlinks=False) else "")
-                               for one in listing if one.name != ".git")
-        if len(entries) > _EMBEDDED_ENTRIES:
-            break
-        asked = git("check-ignore", "--stdin", given=("\0".join(entries) + "\0").encode("utf-8", "surrogateescape"))
-        if asked is None:
-            break
-        hit = set(asked) - held
-        found |= hit
-        level = [one for one in entries if one.endswith("/") and one not in hit]
-    return frozenset(one for one in found if one.rstrip("/").rsplit("/", 1)[-1] != ".gitignore" and not any(
+    return frozenset(one for one in answered[1] if not any(
         fnmatch.fnmatchcase(one.rstrip("/").split("/", 1)[0], reserved) for reserved in PROTOCOL_RESERVED))
-
-
-# 09A: bounds on asking about embedded repositories; past either, the rest is
-# simply counted and copied (the behaviour before 09A), never refused here.
-_EMBEDDED_DEPTH = 64
-_EMBEDDED_ENTRIES = 200_000
-
-
-def _embedded(workspace, directory):
-    """Whether workspace-relative `directory` (ending in `/`) holds its own `.git`."""
-    place = os.path.join(workspace, directory.rstrip("/"))
-    return not os.path.islink(place) and os.path.lexists(os.path.join(place, ".git"))
 
 
 # 09A review r2 item 2: the attempt protocol's declared output paths this
@@ -466,6 +435,37 @@ def turn_author(attribution):
         return ("unattributed model", "unattributed@models.baton.invalid")
     name = f"{model} ({vendor})" if vendor else str(model)
     return (name, f"{_token(model)}@{_token(vendor or 'unknown').lower()}.models.baton.invalid")
+
+
+def model_label(attribution):
+    """0F4: `<model> (<Vendor>), level <level>` of one turn's attribution; a member its records lack is `unknown`."""
+    held = attribution or {}
+    return (f"{_token(held.get('model') or 'unknown')} ({_token(held.get('vendor') or 'unknown')}), "
+            f"level {_token(held.get('level') or 'unknown')}")
+
+
+def integration_trailers(job, run, implementers, reviewers):
+    """0F4 (owner 2026-12-27): the trailer block an integration commit carries for one accepted Run, built only from
+    Baton's records: Baton-Job, Baton-Run, one Co-Authored-By per distinct implementing model and one
+    Reviewed-By-Model per distinct reviewing model (`model_label`, record order). None recorded is one `unknown`
+    line, never a guess. A batch commit carries one such block per Job, the blocks one after another (one trailer
+    paragraph), so Git reads every line as a trailer."""
+    lines = [f"Baton-Job: {_token(job or 'unknown')}", f"Baton-Run: {_token(run or 'unknown')}"]
+    for trailer, held in (("Co-Authored-By", implementers), ("Reviewed-By-Model", reviewers)):
+        lines += [f"{trailer}: {label}" for label in dict.fromkeys([model_label(one) for one in held or ()] or [model_label(None)])]
+    return lines
+
+
+def trailers_lacking(block, trailers):
+    """0F4: the lines of `block` (`integration_trailers`) that its OWN Job's block in a commit's unfolded trailer lines
+    and Run's block in the commit does not carry. A block in the commit runs from its `Baton-Job` line to the next
+    `Baton-Job` line; only the one naming this Job and this `Baton-Run` is read, so another Job's or another Run's lines
+    in a batch never count."""
+    lines = [one.strip() for one in trailers]
+    starts = [at for at, one in enumerate(lines) if one.startswith("Baton-Job:")] + [len(lines)]
+    blocks = [lines[at:after] for at, after in zip(starts, starts[1:]) if lines[at] == block[0]]
+    own = next((one for one in blocks if block[1] in one), [])
+    return [one for one in block if one not in own]
 
 
 def _path(place, what):

@@ -105,53 +105,41 @@ class PoolDocuments(PoolCase):
         self.assertEqual(len(pool_workers(self.jobs, 1)), 4)
         self.assertEqual(len(pool_workers(self.jobs, 2)), 4)
 
-    def test_shared_image_upgrade_reserves_only_an_original_worker_and_replays_its_profile(self):
+    def test_a_recomposed_pool_serves_an_unpinned_stage_under_its_current_profile_and_replays_it(self):
+        """Rule B (DB-9 item 1): an unpinned stage is held to its requirements, never to the profile it froze. The
+        reservation reads the worker's CURRENT profile and replays it, and the attempt takes its profile from it."""
         attempt, = self.attempts([job("shared", stages=[stage("implementation", "work:shared")])])
         document = pool()
         other = worker("a-foreign", "implementation", "baton.foreign", ["implementation"])
         document["workers"].append(other)
         upgraded = "sha256:" + "6" * 64
         other["profile_digest"] = document["workers"][0]["profile_digest"] = upgraded
-        document["stage_image_upgrades"] = {attempt["stage_id"]: dict(kind="implementation",
-            original_name="reference", original_digest=PROFILE, worker_ids=["impl-a", "impl-b"])}
         self.activate(document)
         reservation = reserve(self.jobs, attempt)
-        self.assertEqual((reservation["worker_id"], reservation["worker_profile_digest"]), ("impl-a", upgraded))
+        self.assertEqual((reservation["worker_id"], reservation["worker_profile_digest"]), ("a-foreign", upgraded))
         document["workers"][0]["profile_digest"] = "sha256:" + "7" * 64
         self.activate(document)
         self.assertEqual(reserve(self.jobs, attempt), reservation)
-        self.assertEqual(scheduler.effective_stage(attempt, document, reservation)["profile_digest"], upgraded)
+        self.assertEqual(scheduler.effective_stage(attempt, reservation)["profile_digest"], upgraded)
 
-    def _successor_of_upgraded_predecessor(self, *, admitted=True):
-        # 03K: the predecessor Run's stage was upgraded to the workers' new image;
-        # its replacement carries the predecessor's frozen (original) profile.
+    def test_a_replacement_successor_of_a_recomposed_predecessor_needs_no_remap(self):
+        """0FD (DB-9 rule B): the predecessor Run's workers were recomposed onto a new image and its replacement carries
+        the predecessor's frozen (original) profile; with no remap record, inherited or its own, the successor is
+        admitted on the recomposed workers under their current profile, and its attempt takes that profile from its
+        reservation."""
         attempt, = self.attempts([job("succ", stages=[stage("implementation", "work:succ")])])
         document = pool()
         upgraded = "sha256:" + "6" * 64
         for one in document["workers"]:
             one["profile_digest"] = upgraded
-        document["stage_image_upgrades"] = {"pred/implementation": dict(kind="implementation",
-            original_name="reference", original_digest=PROFILE, worker_ids=["impl-a", "impl-b"])}
         self.activate(document)
-        if admitted:
-            binding = {"operation_id": "op-03k", "job_id": "succ", "predecessor": "pred", "work_id": "work:succ"}
-            self.jobs.transact("run-replacement.admitted:op-03k", "run-replacement.admitted", job_signature("run-replacement.admitted", binding), lambda connection: binding)
-        return attempt, document, upgraded
-
-    def test_replacement_successor_inherits_its_predecessors_stage_image_upgrade(self):
-        attempt, document, upgraded = self._successor_of_upgraded_predecessor()
+        binding = {"operation_id": "op-03k", "job_id": "succ", "predecessor": "pred", "work_id": "work:succ"}
+        self.jobs.transact("run-replacement.admitted:op-03k", "run-replacement.admitted", job_signature("run-replacement.admitted", binding), lambda connection: binding)
+        self.assertNotIn("stage_image_upgrades", scheduler.active_pool_document(self.jobs))
         reservation = reserve(self.jobs, attempt)
         self.assertIn(reservation["worker_id"], ("impl-a", "impl-b"))
         self.assertEqual(reservation["worker_profile_digest"], upgraded)
-        inherited = scheduler.active_pool_document(self.jobs)["stage_image_upgrades"]
-        self.assertEqual(inherited["succ/implementation"], inherited["pred/implementation"])
-        self.assertEqual(scheduler.effective_stage(attempt, scheduler.active_pool_document(self.jobs), reservation)["profile_digest"], upgraded)
-
-    def test_an_unrelated_job_does_not_inherit_another_runs_stage_image_upgrade(self):
-        attempt, document, upgraded = self._successor_of_upgraded_predecessor(admitted=False)
-        self.assertNotIn("succ/implementation", scheduler.active_pool_document(self.jobs)["stage_image_upgrades"])
-        with self.assertRaises(ContractRefusal):
-            reserve(self.jobs, attempt)
+        self.assertEqual(scheduler.effective_stage(attempt, reservation)["profile_digest"], upgraded)
 
     def test_upgraded_design_phase_preserves_attempts_and_limits_reassignment(self):
         from .fixtures import planned, successor
@@ -166,36 +154,32 @@ class PoolDocuments(PoolCase):
         self.activate(document)
         # 084C1: the Job's stages are design-code/2's chain, so the frozen stage lookup pairs each review with the
         # producer it depends on (a raw Job with no dependencies has no pair to reassign within).
+        # Rule B: the reviews are pinned to their two reviewers by id, which limits a reassignment (below).
+        pinned = {"eligible_profiles": [dict(profile_name="reference", profile_digest=PROFILE,
+                                             worker_ids=["review-a", "review-b"])]}
         submit(self.jobs, submission(jobs=[job("one", stages=[
-            stage(k, "work:one", depends_on=[{"job_id": "one", "kind": before} for before in kinds[:at][-1:]])
+            dict(stage(k, "work:one", depends_on=[{"job_id": "one", "kind": before} for before in kinds[:at][-1:]]),
+                 **(pinned if "review" in k else {}))
             for at, k in enumerate(kinds)])]))
         design = self.attempting(self.jobs, "one/design")
         review = self.attempting(self.jobs, "one/design-review")
         attempts = [(design, ["designer"]), (review, ["review-a", "review-b"])]
         receipts = []
         new_profile = "sha256:" + "6" * 64
-        updates = {}
-        for attempt, members in attempts:
+        for attempt, _ in attempts:
             receipts.append(reserve(self.jobs, planned(self.jobs, attempt)))
-            updates[attempt["stage_id"]] = dict(kind=attempt["kind"], original_name="reference",
-                                                original_digest=PROFILE, worker_ids=members)
-        updates["one/review"] = dict(kind="review", original_name="reference",
-                                    original_digest=PROFILE, worker_ids=["review-a", "review-b"])
-        # 084L: the designer holds the Run's one producer binding, so its new image covers the implementation stage too
-        # (without it the activation would strand the binding, as `validate_pool` refuses).
-        updates["one/implementation"] = dict(kind="implementation", original_name="reference",
-                                            original_digest=PROFILE, worker_ids=["designer"])
+        # 0FD: the workers are recomposed mid-Run with no remap record; each live attempt keeps its reservation.
         for w in document["workers"]:
             if w["worker_id"] in ("designer", "review-a", "review-b"):
                 w["profile_digest"] = new_profile
         foreign = worker("foreign", "review", "baton.foreign", ["design-review", "review"])
         foreign["profile_digest"] = new_profile
         document["workers"].append(foreign)
-        document["stage_image_upgrades"] = updates
         self.activate(document)
+        self.assertNotIn("stage_image_upgrades", scheduler.active_pool_document(self.jobs))
         for (attempt, _), receipt in zip(attempts, receipts):
             self.assertEqual(reserve(self.jobs, planned(self.jobs, attempt)), receipt)
-            self.assertEqual(scheduler.effective_stage(attempt, document, receipt)["profile_digest"], PROFILE)
+            self.assertEqual(scheduler.effective_stage(attempt, receipt)["profile_digest"], PROFILE)
             scheduler.release(self.jobs, attempt["attempt_id"], "completed")
             current = successor(self.jobs, attempt)
             reservation = reserve(self.jobs, planned(self.jobs, current))
@@ -214,14 +198,19 @@ class PoolDocuments(PoolCase):
                            **dict(request, role="design-review", expected_worker_id="review-b"))
         self.assertEqual(scheduler.role_assignment(self.jobs, "one", "review")["worker_id"], "review-a")
 
-    def test_a_stage_image_upgrade_kind_that_is_no_text_is_refused(self):
-        """084C1 review r1: a list or object kind is the same controlled refusal, never a TypeError."""
-        for kind in (["review"], {"kind": "review"}):
-            document = pool()
-            document["stage_image_upgrades"] = {"one/review": dict(kind=kind, original_name="reference",
-                                                                   original_digest=PROFILE, worker_id="review-a")}
-            with self.assertRaisesRegex(ContractRefusal, "does not name a worker for this role"):
-                scheduler.own_pool(document)
+    def test_a_legacy_stage_image_upgrade_member_is_accepted_and_ignored(self):
+        """0FD (DB-9 rule B): a pool document an earlier build wrote with `stage_image_upgrades`, well formed or not,
+        is owned without it: the same pool, the same digest, so it neither refuses nor mints a remap."""
+        from baton_v12.contracts import digest
+        plain = scheduler.own_pool(pool())
+        for entry in ({"one/review": dict(kind="review", original_name="reference", original_digest=PROFILE,
+                                          worker_id="review-a")},
+                      {"one/review": dict(kind=["review"], original_name="reference", original_digest=PROFILE,
+                                          worker_id="nobody")}, "not a mapping"):
+            with self.subTest(entry=entry):
+                owned = scheduler.own_pool(dict(pool(), stage_image_upgrades=entry))
+                self.assertEqual(owned, plain)
+                self.assertEqual(digest(owned), digest(plain))
 
     def test_cross_lane_eligibility_is_refused(self):
         document = pool(workers=[worker("wrong", "review", "baton.wrong",
@@ -229,8 +218,13 @@ class PoolDocuments(PoolCase):
         with self.assertRaises(ContractRefusal):
             self.activate(document)
 
-    def test_upgrade_mapping_must_cover_future_shared_review_role(self):
-        from baton_v12.job_manager import submission as submissions, profile_choices
+    def test_a_live_stage_recomposed_mid_run_keeps_running_with_no_remap_record(self):
+        """0FD (DB-9 rule B): the reviewers are recomposed onto a new image while one/design-review is live. The
+        recomposed pool activates with no remap record, the live attempt keeps its reservation and the profile that
+        reservation read until it is released; the stage's next attempt (a successor episode) is reserved on the same
+        recomposed worker under its new profile: reservation succession, not an execution. The Run's unreserved review stage stays as frozen (no remap)."""
+        from baton_v12.job_manager import submission as submissions
+        from .fixtures import planned, successor
         document = pool()
         for entry in document["workers"]:
             if entry["lane"] == "review":
@@ -241,24 +235,23 @@ class PoolDocuments(PoolCase):
         review = self.attempting(self.jobs, "one/design-review")
         allocation = reserve(self.jobs, review)
         old_rows = pool_workers(self.jobs)
+        upgraded = "sha256:" + "6" * 64
         for entry in document["workers"]:
             if entry["lane"] == "review":
-                entry["profile_digest"] = "sha256:" + "6" * 64
-        document["stage_image_upgrades"] = {"one/design-review": dict(kind="design-review",
-            original_name="reference", original_digest=PROFILE, worker_ids=["review-a", "review-b"])}
-        future = next(s for s in submissions.stages_of(self.jobs, "one") if s["kind"] == "review")
-        self.assertIsNotNone(episodes.live_of(self.jobs, future["stage_id"]))
-        self.assertEqual(allocation_rows(self.jobs, future["stage_id"]), [])
-        proposed_worker = next(w for w in document["workers"] if w["worker_id"] == allocation["worker_id"])
-        self.assertFalse(profile_choices.matches(scheduler.effective_stage(future, document), proposed_worker["profile_name"], proposed_worker["profile_digest"]))
-        with self.assertRaisesRegex(ContractRefusal, "review-a bound to one/review"):
-            self.activate(document)
-        self.assertEqual(pool_workers(self.jobs), old_rows)
-        document["stage_image_upgrades"][future["stage_id"]] = dict(kind="review",
-            original_name="reference", original_digest=PROFILE, worker_ids=["review-a", "review-b"])
+                entry["profile_digest"] = upgraded
         self.activate(document)
+        self.assertNotEqual(pool_workers(self.jobs), old_rows)
+        self.assertNotIn("stage_image_upgrades", scheduler.active_pool_document(self.jobs))
         self.assertEqual(allocation_of(self.jobs, review["attempt_id"]), allocation)
-        self.assertTrue(profile_choices.matches(scheduler.effective_stage(future, document), proposed_worker["profile_name"], proposed_worker["profile_digest"]))
+        self.assertEqual(scheduler.effective_stage(review, allocation)["profile_digest"], PROFILE)
+        future = next(s for s in submissions.stages_of(self.jobs, "one") if s["kind"] == "review")
+        self.assertEqual(allocation_rows(self.jobs, future["stage_id"]), [])
+        self.assertEqual(scheduler.effective_stage(future), future, "no reservation: the stage as frozen, never remapped")
+        scheduler.release(self.jobs, review["attempt_id"], "completed")
+        following = successor(self.jobs, review)
+        later = reserve(self.jobs, planned(self.jobs, following))
+        self.assertEqual((later["worker_id"], later["worker_profile_digest"]), (allocation["worker_id"], upgraded))
+        self.assertEqual(scheduler.effective_stage(following, later)["profile_digest"], upgraded)
 
 
 class Eligibility(unittest.TestCase):
@@ -506,6 +499,26 @@ class StageWorkers(PoolCase):
         with self.assertRaisesRegex(ContractRefusal, "pool would strand worker " + produced["worker_id"]):
             self.activate(swap(eligible_kinds=["integration"]))
 
+    def test_a_live_stage_whose_worker_is_recomposed_keeps_its_reservation_and_activation_strands_nothing(self):
+        """0F3 (DB-9 rule B): a pin holds its worker by id. A new runtime profile for the worker of a live allocation and
+        of a Run's binding, with no image-upgrade remap, activates; the live attempt keeps its reservation and the
+        profile it reserved, and its successor is bound to the same worker under the new one."""
+        from .fixtures import planned, successor
+        one = self.chain("one")
+        document = pool()
+        self.activate(document)
+        attempt = one("implementation")
+        held = reserve(self.jobs, attempt)
+        swapped = pool(workers=[dict(entry, profile_digest="sha256:" + "6" * 64) if entry["worker_id"] == held["worker_id"]
+                                else entry for entry in document["workers"]])
+        self.assertNotIn("stage_image_upgrades", swapped)
+        self.assertEqual(self.activate(swapped)["generation"], 2)
+        self.assertEqual(reserve(self.jobs, attempt), held)
+        self.assertEqual(scheduler.effective_stage(attempt, held)["profile_digest"], PROFILE)
+        scheduler.release(self.jobs, attempt["attempt_id"], "completed")
+        later = reserve(self.jobs, planned(self.jobs, successor(self.jobs, attempt)))
+        self.assertEqual((later["worker_id"], later["worker_profile_digest"]), (held["worker_id"], "sha256:" + "6" * 64))
+
     def test_one_producer_binding_runs_design_and_implementation_whatever_its_kinds(self):
         """084L (owner Round 12; was 084X review r1's binding conflict): a producer configured for design holds the
         Run's one producer binding through implementation -- its configured kinds restrict nothing in its lane."""
@@ -514,8 +527,12 @@ class StageWorkers(PoolCase):
         document["workers"].append(worker("designer", "implementation", "baton.designer", ["design"]))
         self.activate(document)
         kinds = ["design", "implementation"]
+        # Rule B: the reviews are pinned to their two reviewers by id, which limits a reassignment (below).
+        pinned = {"eligible_profiles": [dict(profile_name="reference", profile_digest=PROFILE,
+                                             worker_ids=["review-a", "review-b"])]}
         submit(self.jobs, submission(jobs=[job("one", stages=[
-            stage(k, "work:one", depends_on=[{"job_id": "one", "kind": before} for before in kinds[:at][-1:]])
+            dict(stage(k, "work:one", depends_on=[{"job_id": "one", "kind": before} for before in kinds[:at][-1:]]),
+                 **(pinned if "review" in k else {}))
             for at, k in enumerate(kinds)])]))
         design = reserve(self.jobs, planned(self.jobs, self.attempting(self.jobs, "one/design")))
         scheduler.release(self.jobs, design["assignment_id"], "completed")
@@ -560,7 +577,7 @@ class ATeamImageHoldIsNeverBound(PoolCase):
             reserve(self.jobs, stage_row)
         decision = scheduler.admission_impossible(self.jobs, stage_row)
         self.assertEqual((decision["state"], decision["filter"]), ("DECISION", "image-hold"))
-        self.assertRegex(decision["cause"], r"^every implementation worker carrying its frozen profile \([^)]+\) "
+        self.assertRegex(decision["cause"], r"^every eligible implementation worker "
                          r"is NOT READY: any-a: " + re.escape(self.REASON + "; any-b: " + self.REASON) + "$")
         self.assertEqual(decision["fixes"], [scheduler.HOLD_FIX, scheduler.CANCEL_FIX])
 

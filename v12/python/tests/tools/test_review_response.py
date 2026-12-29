@@ -455,6 +455,12 @@ class SourceEvidenceBoundary(unittest.TestCase):
             git('commit', '--quiet', '-m', 'candidate')
             head = git('rev-parse', 'HEAD')
             proposal = root / (kind + '-proposal')
+            # 0EK: the patch is read from the adapter's private baseline, taken
+            # at entry (here the committed candidate) on the attempt's temp space.
+            scratch = root / (kind + '-scratch')
+            scratch.mkdir()
+            agent._temp_parents = {str(scratch): str(scratch)}
+            agent._baseline_of(str(repository), str(scratch), head, base, set())
             # 06R: the worker publishes its files' patch against the base and
             # makes no bundle; Baton commits the files after the turn.
             if kind == 'archive':

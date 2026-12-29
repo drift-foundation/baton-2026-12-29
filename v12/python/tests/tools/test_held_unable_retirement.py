@@ -415,3 +415,113 @@ class CancelledHeldEnding(unittest.TestCase):
         """A COMPLETED implementation held on model attribution (01K field
         shape), outside `pending_unable_retirement`."""
         self.superseded('implementation')
+
+
+class CancelledUnableImplementationGate(unittest.TestCase):
+    """0JJ (Drift 01D, 2026-12-29): the implementation's provider turn failed at once (out on its login), so its
+    ending is `unable` with its attribution held and its exited container kept; the owner cancels the Run, whose
+    cleanup waits on the held-unable retirement (03U), and the owner's `run settle-attempt` removes the container
+    through the ordinary settlement (its custody retained). The cleanup then answered `released` without carrying
+    the cancellation fence's `runtime-quiescence` gate, so `job revise` and `job replace-run` refused for ever and
+    every later `run settle-attempt` answered its cleanup `done`. Now the cleanup carries the gate from that
+    settlement's absence proof. Real owners and commands; SIMULATED: the provider (the fixture's CLI double failing
+    the implementation turn) and the engine (the fixture's)."""
+    held_review_fixture = HeldUnableRetirement.held_review_fixture
+    REASON = 'Fable out on its login; rerun on tier 2'
+
+    def failed(self):
+        c = self.held_review_fixture()
+        original = c.provider
+
+        def failed_provider(**kwargs):
+            run = original(**kwargs)
+
+            def invoke(argv, **options):
+                if argv[0] == 'claude' and '--version' not in argv and c.current_role == 'implementation':
+                    os.write(options['stderr'], b"You've hit your usage limit (simulated)\n")
+                    return subprocess.CompletedProcess(argv, 1)
+                return run(argv, **options)
+            return invoke
+        with mock.patch.object(c, 'provider', failed_provider):
+            old = c.stopped_field(phase='implementation')
+        c.reconnect()
+        return c, old
+
+    def sweeps(self, c, rounds):
+        from baton_v12.job_manager import sweep
+        for _ in range(rounds):
+            sweep(c.job, c.ops, now=fixtures.NOW)
+
+    def work(self, c):
+        from baton_v12.authority import Authority
+        with Authority.open_readonly(c.authority_path, expected_authority_uuid=c.config['authority_uuid']) as authority:
+            return authority.project_work(c.work)
+
+    def cancelled_and_settled(self, c, old):
+        """Drift's order: the cancel; its cleanup waiting on 03U; the owner's settle-attempt (ordinary settlement)."""
+        from baton_v12.job_manager import cancellation
+        cancellation.request(c.job, job_id=c.JOB_ID, reason=self.REASON)
+        self.sweeps(c, 3)
+        self.assertEqual(frozen_output_of(c.control, old)['disposition'], 'unable')
+        self.assertEqual(model_attribution.assessment_of(c.control, old)['outcome'], 'held')
+        self.assertEqual(attempts.attempt_runtime_of(c.control, old)['cleanup'], 'pending')
+        self.assertEqual(self.work(c)['gate']['token'], 'runtime-quiescence:1')
+        self.assertIn((scheduler.GATE_HOLD, 'runtime-quiescence:1'), self.holds(c))
+        c.ops.close()
+        receipt = c.settle_exact(old, phase='implementation', operation='owner-settle-1')
+        self.assertIn('authority_ending', receipt)               # the ordinary settlement, as in Drift
+        self.assertEqual(attempts.attempt_runtime_of(c.control, old)['execution_runtime'], 'destroyed')
+        c.reconnect()
+
+    def holds(self, c):
+        """The replacement barrier `job revise` and `job replace-run` both stand on (`replace_run.require_ended`)."""
+        from baton_v12.authority import Authority
+        with Authority.open_readonly(c.authority_path, expected_authority_uuid=c.config['authority_uuid']) as authority:
+            return [(one['kind'], one['identity']) for one in scheduler.replacement_barrier(c.job, authority, c.control, dict(
+                work_id=c.work, predecessor=c.JOB_ID, job_id=c.JOB_ID))['holds']]
+
+    def assert_discharged(self, c, old):
+        """The gate is gone, and with it every hold of this attempt: the barrier keeps exactly one, `selection moved or
+        Job satisfied`, because this fixture's Job is no captured Job with a selected Run (the installed `job revise`
+        and `job replace-run` over a captured Job are `test_run_replacement_dispatch.CancelledUnableImplementation`'s)."""
+        from baton_v12.job_manager import cancellation
+        work = self.work(c)
+        self.assertEqual((work['status'], work['phase'], work['gate']), ('open', 'queued', None))
+        runtime = attempts.attempt_runtime_of(c.control, old)
+        self.assertEqual((runtime['execution_runtime'], runtime['cleanup']), ('destroyed', 'retained'))
+        # Through THE ONE crossing (`_carry_absence`), from the owner settlement's own committed record.
+        carried = c.control.operation_record(intake.SETTLED_KIND + ':' + old + ':discharge')
+        self.assertEqual((carried['state'], carried['kind']), ('committed', intake.SETTLED_KIND + '.discharge'))
+        report = cancellation.report(c.job, c.JOB_ID, now=fixtures.NOW, observed_of=lambda entry:
+                                     cancellation.observed_from(c.control, entry['attempt']['attempt_id']))
+        self.assertEqual(report['shutdown'], 'complete')
+        self.assertIsNotNone(cancellation.cleaned_of(c.job, old))
+        self.assertEqual(self.holds(c), [('selection moved or Job satisfied', c.work)])
+
+    def test_0JJ_owner_cancel_of_an_attempt_that_failed_after_start_discharges_its_gate(self):
+        c, old = self.failed()
+        self.cancelled_and_settled(c, old)
+        self.sweeps(c, 2)
+        self.assert_discharged(c, old)
+        # Idempotent: further passes and a later settle-attempt change nothing.
+        self.sweeps(c, 2)
+        c.ops.close()
+        self.assertEqual(c.settle_exact(old, phase='implementation', operation='owner-settle-2')['cancelled_cleanup'], 'done')
+        c.reconnect()
+        self.assert_discharged(c, old)
+
+    def test_0JJ_an_instance_upgraded_with_its_gate_stuck_is_discharged_by_the_first_pass(self):
+        """Existing stuck Runs (Drift's): an earlier release journalled the cleanup `released` under its record
+        identity while the gate stayed. SIMULATED: that identity, and its held-unable answer that carried nothing.
+        The upgraded serving manager's first pass asks that cleanup once more and discharges the gate."""
+        from baton_v12.job_manager import cancellation
+        c, old = self.failed()
+        self.cancelled_and_settled(c, old)
+        with mock.patch.object(cancellation, 'CLEANED_KIND', cancellation.RELEASED_KIND), \
+                mock.patch.object(intake, 'discharge_ended_quiescence_gate', return_value=None):
+            self.sweeps(c, 2)
+        self.assertIsNotNone(cancellation.cleaned_of(c.job, old, cancellation.RELEASED_KIND))
+        self.assertIsNone(cancellation.cleaned_of(c.job, old))
+        self.assertEqual(self.work(c)['gate']['token'], 'runtime-quiescence:1')
+        self.sweeps(c, 1)
+        self.assert_discharged(c, old)

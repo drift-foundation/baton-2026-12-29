@@ -226,7 +226,7 @@ def _slot_worker(store, job_id, target):
     bound = scheduler.slot_assignment(store, job_id, cost_tier.slot(target))
     if bound is not None:
         return bound['worker_id']
-    row = scheduler.effective_stage(dict(_stage_row(store, job_id, target)), scheduler.active_pool_document(store))
+    row = dict(_stage_row(store, job_id, target))
     found = worker_lock.reassign_target(store, row, set())
     if found is None:
         refuse(f"no worker can take {_named(target)} now: none is eligible, or every eligible one is locked or closed; "

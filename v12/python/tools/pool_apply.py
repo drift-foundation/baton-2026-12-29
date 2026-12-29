@@ -38,6 +38,12 @@ THE S3 DEFAULTS, each overridable by its explicit operand:
 
 An instance whose manager or publisher may be running refuses, naming
 `instance stop`: the repeat reconfigures what a running manager serves.
+0G8 (Drift 0G7): `add-worker` and `remove-worker` on an instance whose
+manager is serving are asked OF that manager instead (`requested`): it
+performs the same change between two sweeps, under `stack.admission` and
+its instance guard, keeps the receipt, and composes its operations again
+from the published configuration as for an adopted Job, which activates
+the new pool generation; live attempts keep running.
 `--request-id` (035): a successful request keeps a receipt under
 `<instance>/config/pool-requests/`; the same id with the same arguments
 replays it and changes nothing, with other arguments it refuses.
@@ -54,6 +60,10 @@ from tools import command_errors
 from tools import next_run_bindings
 
 PoolRefusal = bootstrap.BootstrapRefusal
+
+
+class Serving(PoolRefusal):
+    """0G8: the manager serves this instance, so the pool change is asked of it (`requested`), never made beside it."""
 
 RECEIPTS = "pool-requests"
 SETTINGS = "pool.json"
@@ -94,33 +104,45 @@ class Instance:
         self.config = self.destination / "config"
 
     def inputs(self):
-        from tools import pool, stage_execution
+        from tools import pool
 
-        return pool._read(self.places["install_inputs"], stage_execution.MAX_CONFIG_BYTES,
-                          "the instance's install-inputs document")
+        return pool.read_configuration(self.places["install_inputs"], "the instance's install-inputs document")
 
     def deployment(self):
         from tools import pool
 
         return pool.read_configuration(self.places["deployment"])
 
-    def stopped(self, verb):
-        from tools import instance, stack
+    def stopped(self, verb, *, through_manager=False):
+        """Refuses while the manager or publisher may run. 0G8: THROUGH_MANAGER (`pool add-worker` / `remove-worker`)
+        raises `Serving` instead while the manager is live, so the change is asked of that manager (`requested`); a
+        manager whose ownership is unknown, or a publisher with no manager, still refuses."""
+        from tools import stack
         from baton_v12.worker_manager.integration_retirement import _exit
 
-        for name in stack.PROCESSES:
-            held = stack.ownership(stack.read_record(self.state, name))
-            if held in (stack.LIVE, stack.UNKNOWN):
-                # 07Z: the instance's own lifecycle commands (`instance.lifecycle_argv`, by its channel), naming it as
-                # the operator did.
-                refusal = PoolRefusal(
-                    "the " + name + " of this instance is " + held + ", and `pool " + verb + "` reconfigures what it "
-                    "serves: stop it, rerun this command, then start it again. Nothing was changed.")
-                lifecycle = lambda step: instance.lifecycle_argv(  # noqa: E731
-                    self.places, step, instance.channel(self.held), self.held.get("identity"), self.selector)
-                refusal.exits = [_exit("stop", lifecycle("stop"), "stop the instance"),
-                                 _exit("then", lifecycle("start"), "start it again after this command")]
-                raise refusal
+        running = dict(stack.serving(self.state))
+        if through_manager and running.get(stack.MANAGER) == stack.LIVE:
+            raise Serving("the manager of this instance is serving it")
+        for name, held in running.items():
+            # 07Z: the instance's own lifecycle commands (`instance.lifecycle_argv`, by its channel), naming it as
+            # the operator did.
+            refusal = PoolRefusal(
+                "the " + name + " of this instance is " + held + ", and `pool " + verb + "` reconfigures what it "
+                "serves: stop it, rerun this command, then start it again. Nothing was changed.")
+            refusal.exits = [_exit("stop", self.lifecycle_argv("stop"), "stop the instance"),
+                             _exit("then", self.lifecycle_argv("start"), "start it again after this command")]
+            raise refusal
+
+    def lifecycle_argv(self, step):
+        """07Z: the instance's own lifecycle command STEP (`instance.lifecycle_argv`, by its channel), naming it as the
+        operator did."""
+        from tools import instance
+        return instance.lifecycle_argv(self.places, step, instance.channel(self.held), self.held.get("identity"),
+                                       self.selector)
+
+    def lifecycle_exit(self, step, text):
+        from baton_v12.worker_manager.integration_retirement import _exit
+        return _exit(step, self.lifecycle_argv(step), text)
 
     def settings(self):
         return settings_of(self.destination)
@@ -529,10 +551,11 @@ _RERUN = (("--role", "role"), ("--account", "account"), ("--images", "images"), 
           ("--template", "template"), ("--cpus", "cpus"), ("--memory", "memory"))
 
 
-def add_worker(selector, worker_id, args, *, stream, runner=None):
+def add_worker(selector, worker_id, args, *, stream, runner=None, served=False):
     """07R (P5): under `stack.admission` from the stopped check through the repeat, which records the workspace
-    group (`bootstrap.record_after_repeat`), so no start (which takes the same lock) comes between them."""
-    return _admitted(selector, _add_worker, worker_id, args, stream=stream, runner=runner)
+    group (`bootstrap.record_after_repeat`), so no start (which takes the same lock) comes between them. 0G8: SERVED
+    is the serving manager performing a queued request (`answer_requests`), which holds the instance guard."""
+    return _admitted(selector, _add_worker, worker_id, args, stream=stream, runner=runner, served=served)
 
 
 def _admitted(selector, change, *operands, **named):
@@ -552,11 +575,12 @@ def _admitted(selector, change, *operands, **named):
         return change(instance, *operands, **named)
 
 
-def _add_worker(instance, worker_id, args, *, stream, runner=None):
+def _add_worker(instance, worker_id, args, *, stream, runner=None, served=False):
     from tools import pool
 
     from baton_v12.job_manager import templates
-    instance.stopped("add-worker")
+    if not served:
+        instance.stopped("add-worker", through_manager=True)
     _settled(instance)
     bootstrap._safe_name(worker_id)
     document = instance.inputs()
@@ -678,7 +702,7 @@ def _add_worker(instance, worker_id, args, *, stream, runner=None):
 
 
 def _rebuilt(instance, worker_id, template, document, checkout=None, *, stream, runner=None,
-             resource_bounds=None, stages=(), account=None):
+             resource_bounds=None, account=None):
     """07U: `pool add-worker W --template T` on a configured worker W recomposes it IN PLACE for T from the
     selections its own document records (`pool.recorded_composition`: network, image, verifier layout, participant,
     account, record, task, policy; 09Y: a model and level an older worker records are kept as history, which the
@@ -687,12 +711,12 @@ def _rebuilt(instance, worker_id, template, document, checkout=None, *, stream, 
     its record is read again, like a fresh add's -- the instance's own from the instance, a repository record from
     the `checkout` the rebuild names (required: no old digest is copied).
     099: `pool set-resources` is the same recomposition with new `resource_bounds` and the worker's own template: its
-    runtime profile changes, so each live stage of `stages` (`worker_image_upgrade.upgrade_stages`) its old profile
-    serves is remapped onto the new one (`worker_image_upgrade.remap_stages`) and keeps its admitted caps.
+    runtime profile changes and no stage is remapped (0FD, DB-9 rule B): a live stage keeps its reservation and its
+    admitted caps, and a later reservation reads the new profile.
     0CO (owner 2026-12-25): `account` moves it onto that registered login of its own provider, which no other current
     worker delivers; nothing else changes."""
     from baton_v12.job_manager import templates
-    from tools import pool, worker_image_upgrade
+    from tools import pool
     workers = list(bootstrap.workers_of(document))
     at = next(index for index, one in enumerate(workers) if type(one) is dict and one.get("worker_id") == worker_id)
     composing = pool.recorded_composition(workers[at])
@@ -723,11 +747,6 @@ def _rebuilt(instance, worker_id, template, document, checkout=None, *, stream, 
         composing["resource_bounds"] = resource_bounds
     worker = pool.composed(instance.deployment(), **composing, template_version=template)["worker"]
     amended = dict(document, pool_generation=int(document.get("pool_generation") or 1) + 1)
-    if stages:
-        remapped = worker_image_upgrade.remap_stages(workers, workers[at], stages,
-                                                     dict(document.get("stage_image_upgrades") or {}))
-        if remapped:
-            amended["stage_image_upgrades"] = remapped
     before, workers[at] = workers[at], worker
     amended["workers"] = workers
     # AND WHAT `pool add-worker` ADDS ITSELF: the native handoff routing, given when the instance names none and an
@@ -770,10 +789,10 @@ def set_resources(selector, worker_id, cpus, memory, checkout=None, *, stream, r
 def _set_resources(instance, worker_id, cpus, memory, checkout, *, stream, runner=None):
     """099 (Drift 2026-12-22, owner: a team sets its own caps): one configured worker's CPU and memory caps, changed
     in place like `pool add-worker W --template T` rebuilds it (`_rebuilt`: every other selection kept, its template
-    its own) on a stopped instance with no attempt of the worker executing. Its runtime profile changes, so a live
-    stage its old profile serves is remapped onto the new one; each Job keeps the caps its phases were admitted with
-    (a Job's caps are frozen at admission and resolved against the worker's caps at each launch)."""
-    from tools import instance as instances, job_status, pool, runtime_upgrade, worker_image_upgrade
+    its own) on a stopped instance with no attempt of the worker executing. Its runtime profile changes; a live stage
+    keeps its reservation (no remap, 0FD), and each Job keeps the caps its phases were admitted with (a Job's caps are
+    frozen at admission and resolved against the worker's caps at each launch)."""
+    from tools import instance as instances, job_status, pool, runtime_upgrade
     if cpus is None and memory is None:
         raise _refusal("name the caps to change: --cpus N, --memory SIZE or both.",
                        ("fix", _resize_words(instance, worker_id, None, None), "name both"))
@@ -791,27 +810,26 @@ def _set_resources(instance, worker_id, cpus, memory, checkout, *, stream, runne
     if wanted == current:
         print("unchanged worker " + worker_id + " already has " + worker_resources.text(current), file=stream)
         return 0
-    held, stages = instances.read(instance.selector), []
+    held = instances.read(instance.selector)
     # NOT DURING A PENDING UPGRADE: its retry compares the configuration it recorded (`_publication`).
     with _publication(instance):
         if os.path.isfile(held["job_store"]):
-            # THE DURABLE READ `pool upgrade-image` TAKES: nothing of this worker is, or may be, executing, and the
-            # Jobs' stages whose pins the new profile must keep.
+            # THE DURABLE READ `pool upgrade-image` TAKES: nothing of this worker is, or may be, executing.
             try:
-                status = runtime_upgrade._quiet(held, job_status.read, worker_id=worker_id)
-                stages = worker_image_upgrade.upgrade_stages(held, status)
+                runtime_upgrade._quiet(held, job_status.read, worker_id=worker_id)
             except runtime_upgrade.UpgradeRefusal as refusal:
                 raise PoolRefusal(str(refusal)) from refusal
         return _rebuilt(instance, worker_id, pool.composed_for(found[0]), document, checkout, stream=stream,
-                        runner=runner, resource_bounds=wanted, stages=stages)
+                        runner=runner, resource_bounds=wanted)
 
 
-def remove_worker(selector, worker_id, *, stream, runner=None):
-    return _admitted(selector, _remove_worker, worker_id, stream=stream, runner=runner)
+def remove_worker(selector, worker_id, *, stream, runner=None, served=False):
+    return _admitted(selector, _remove_worker, worker_id, stream=stream, runner=runner, served=served)
 
 
-def _remove_worker(instance, worker_id, *, stream, runner=None):
-    instance.stopped("remove-worker")
+def _remove_worker(instance, worker_id, *, stream, runner=None, served=False):
+    if not served:
+        instance.stopped("remove-worker", through_manager=True)
     _settled(instance)
     document = instance.inputs()
     workers = list(bootstrap.workers_of(document))
@@ -819,7 +837,27 @@ def _remove_worker(instance, worker_id, *, stream, runner=None):
     if len(kept) == len(workers):
         print("worker " + worker_id + " is not configured in this instance; nothing changed", file=stream)
         return 0
+    if served and not kept:
+        # 0G8 (review r2 8): a manager composes no empty pool (a start refuses one too), so it would stop serving.
+        from tools import pool
+        refusal = _refusal("worker " + repr(worker_id) + " is this instance's last worker, and its serving manager "
+                           "cannot serve an empty pool: add another worker first, or stop the instance and remove it "
+                           "then (the commands below).", ("add", pool.add_worker_words(None, instance.selector),
+                                                            "add another worker first"))
+        refusal.exits.append(instance.lifecycle_exit("stop", "or stop the instance, then run this command again"))
+        raise refusal
     amended = dict(document, workers=kept, pool_generation=int(document.get("pool_generation") or 1) + 1)
+    # 0H6: the worker leaves every legacy stage image upgrade's worker set; a remap it leaves naming no worker is
+    # dropped once its stage has ended. Refused, naming each stage and Run: a live stage it leaves with no worker, and
+    # a legacy pin of an open Run no activation has recorded yet whose only evidence the pruning would destroy.
+    if "stage_image_upgrades" in document:
+        upgrades, emptied = bootstrap.upgrades_without(document["stage_image_upgrades"], worker_id)
+        live, lost = bootstrap.upgrade_holds(bootstrap.held(bootstrap.without_installer_members(document)), emptied, upgrades)
+        if live:
+            raise _stranded(instance, worker_id, live)
+        if lost:
+            raise _unrecorded(instance, worker_id, lost)
+        amended["stage_image_upgrades"] = upgrades
     routing = _routed(document, amended)
     _checked(amended)
     code = _applied(instance, amended, stream, runner)
@@ -859,6 +897,45 @@ def _exits(*steps):
     return held
 
 
+def _stranded(instance, worker_id, stages):
+    """0H6: removing WORKER_ID would leave the legacy stage image upgrade of each of STAGES (stage rows not ended,
+    `bootstrap.upgrade_holds`) naming no worker: a refusal naming each stage and its Run, closing the worker
+    until they end, or cancelling each Run (`status_words.cancel_run`)."""
+    from baton_v12.status_words import cancel_run
+    named = ", ".join("stage " + row["stage_id"] + " (Run " + row["job_id"] + ")" for row in stages)
+    return _refusal("worker " + repr(worker_id) + " cannot be removed: it is the only worker the stage image upgrade of "
+                    + named + " names, and " + ("that stage has" if len(stages) == 1 else "those stages have")
+                    + " not ended; close the worker until it ends, then remove it, or cancel the Run.",
+                    ("close", ["pool", "close-worker", worker_id, "--instance", instance.selector, "--request-id", _fresh(),
+                               "--reason", "<reason>"],
+                     "close the worker to new allocations until the stage ends"),
+                    *(("cancel", cancel_run(row["work_id"], row["job_id"], instance.selector, reason="<reason>"),
+                       "cancel Run " + row["job_id"]) for row in stages if row.get("work_id")))
+
+
+def _unrecorded(instance, worker_id, stages):
+    """0H6: removing WORKER_ID would prune the only evidence of the legacy eligibility of each of STAGES (stage rows
+    of open Runs whose pin no activation has recorded yet, `bootstrap.upgrade_holds`): a refusal naming each stage and
+    its Run, with the working exits -- start the instance once (its pool activation records the eligibility), stop
+    it, then remove the worker; or cancel each Run (`status_words.cancel_run`), then remove it."""
+    from baton_v12.status_words import cancel_run
+    from baton_v12.worker_manager.integration_retirement import _exit
+    named = ", ".join("stage " + row["stage_id"] + " (Run " + row["job_id"] + ")" for row in stages)
+    refusal = PoolRefusal("worker " + repr(worker_id) + " cannot be removed yet: the stage image upgrade it is named in "
+                          "is the only evidence of the eligibility an earlier build pinned " + named + " to, and no "
+                          "activation of this build has recorded it; removing the worker now would change it. Start the "
+                          "instance once (its activation records it) and stop it, or cancel the Run, then remove the "
+                          "worker. Nothing was changed.")
+    from baton_v12 import exits
+    return exits.attach(refusal, [
+        _exit("start", instance.lifecycle_argv("start"), "start the instance: its activation records the eligibility"),
+        _exit("stop", instance.lifecycle_argv("stop"), "then stop it")] + _exits(
+        *(("cancel", cancel_run(row["work_id"], row["job_id"], instance.selector, reason="<reason>"),
+           "or cancel Run " + row["job_id"]) for row in stages if row.get("work_id")),
+        ("then", ["pool", "remove-worker", worker_id, "--instance", instance.selector, "--request-id", _fresh()],
+         "then remove the worker")))
+
+
 def _refusal(message, *steps):
     refusal = PoolRefusal(message + " Nothing was changed.")
     refusal.exits = _exits(*steps)
@@ -867,8 +944,13 @@ def _refusal(message, *steps):
 
 def _said(stream, label, words, text):
     """A command a success names, through the same builder and renderer as a refusal's."""
+    _printed(stream, _exits((label, words, text)))
+
+
+def _printed(stream, exits):
+    """Built exits, printed by the renderer a refusal's are (`command_errors.exit_lines`)."""
     from types import SimpleNamespace
-    for line in command_errors.exit_lines(SimpleNamespace(exits=_exits((label, words, text)))):
+    for line in command_errors.exit_lines(SimpleNamespace(exits=exits)):
         print(line, file=stream)
 
 
@@ -882,6 +964,12 @@ def _task_of(worker):
     held = json.loads(pool._task_artifact(worker["deployment"]["task_document"])[0])
     held.pop("verification", None)
     return held
+
+
+def keeps_default_verification(selector):
+    """0EQ (review r2 EDGE): does the instance at `selector` hold a default verification (`_default_task`), which a
+    new first worker shares instead of naming its own?"""
+    return _default_task(Instance(selector))[1] is not None
 
 
 def _default_task(instance):
@@ -919,9 +1007,7 @@ def _onto(worker, place, body):
 def _first_worker(instance):
     from tools import pool
     return _refusal("this instance has no default verification yet: its first worker writes it from --verification.",
-                    ("fix", [*pool.add_worker_words("implementation", instance.selector), "--images", "<dir>",
-                             "--network", "<network>", "--workspace-group", "<group>", "--verification",
-                             "git diff --check"], "add the first worker, naming its verification"))
+                    ("fix", pool.first_worker_words(instance.selector), "add the first worker, naming its verification"))
 
 
 def _unsettled(instance, task):
@@ -1522,22 +1608,224 @@ def check_instance(selector, *, stream, read_image=None):
 # -- the request (035) ------------------------------------------------------------
 
 
-def requested(selector, request_id, selection, perform, stream):
-    """Replay a kept receipt, or perform and keep one when the request succeeded."""
+def requested(selector, request_id, selection, perform, stream, args=None):
+    """Replay a kept receipt, or perform and keep one when the request succeeded. 0G8: a change that finds the
+    manager serving (`Serving`) is asked of it (`_through_manager`, ARGS its operands), which keeps the receipt."""
     from tools import account_command
 
     instance = Instance(selector)
-    receipts = account_command.Receipts(SimpleContext(instance.destination), request_id,
-                                        dict(selection, instance=instance.selector), directory=RECEIPTS,
-                                        noun="pool")
-    replayed = receipts.replayed(stream)
-    if replayed is not None:
-        return replayed
-    tee = account_command._Tee(stream)
-    code = perform(tee)
-    if code == 0:
-        receipts.keep(code, tee.lines())
-    return code
+
+    def performed(tee):
+        # 0G8 (J15D: inside the one shared receipt facility, J15C/0EW): after the replay, before the change.
+        if args is not None:
+            _asked_before(instance, request_id, args)
+        try:
+            return perform(tee)
+        except Serving:
+            return _through_manager(instance, request_id, selection, args, tee)
+
+    return account_command.requested(instance.destination, request_id, dict(selection, instance=instance.selector), performed, stream,
+                                     directory=RECEIPTS, noun="pool")
+
+
+# -- 0G8: a pool change asked of the serving manager ----------------------------------------------------------------
+#
+# The command journals the request in the instance's Job store (`served_requests`); the manager performs it between
+# two sweeps through `requested` and the same change (`served=True`: no stopped check, the manager holds the instance
+# guard, `stack.admission` is taken as always), journals the printed lines and code as the answer, and composes its
+# operations again from the published configuration (`tools.job_manager._serve`), which activates the new pool
+# generation. A removal the configuration still pins is refused by `pool_change_faults`, as when stopped.
+
+KIND = "pool.change"
+# How long the command waits for the answer, then for the new generation's activation.
+ANSWER_SECONDS = 120
+ACTIVATION_SECONDS = 30
+# The add-worker operands that are paths, resolved where the command was typed before the manager reads them.
+_PATHS = ("images", "worker", "verifier_layout", "checkout")
+
+
+def _queue_id(request_id):
+    """The journal identity of the pool change asked under the owner's REQUEST_ID."""
+    from baton_v12.contracts import digest
+    return KIND + ":" + digest(request_id)[7:39]
+
+
+def _other_change(request_id):
+    """The refusal of REQUEST_ID reused for other operands; `pool.main` adds this same command under a fresh id."""
+    refusal = PoolRefusal("request " + repr(request_id) + " already asked the serving manager for another pool change; "
+                          "use a fresh --request-id (the command below). Nothing was changed.")
+    refusal.fresh = True
+    return refusal
+
+
+def _operands(args):
+    """The operands a pool change is asked with (ARGS, its parsed command), each path resolved where it was typed:
+    what the serving manager performs, and what a repeat under the same request id is compared by."""
+    return json.loads(json.dumps({name: os.path.abspath(value) if name in _PATHS and value is not None else value
+                                  for name, value in sorted(vars(args).items()) if name not in ("request_id", "instance")}))
+
+
+def _asked_before(instance, request_id, args):
+    """0G8 (review r1 9, r2 9): REQUEST_ID as asked of a serving manager, if it was. A request journalled with other
+    resolved operands (`_operands`) refuses, so no later command takes its receipt (a stopped one, typed elsewhere,
+    included); the same one goes on. The store is read by the one read-only opener (`instance.read_stores`): an
+    inaccessible store refuses, never reads as absent."""
+    from tools import instance as instances
+    try:
+        with instances.read_stores(instance.held, incarnation="pool-change") as (_authority, jobs):
+            record = None if jobs is None else jobs.operation_record(_queue_id(request_id))
+    except instances.InstanceRefusal as refusal:
+        raise PoolRefusal(str(refusal) + "; this pool change cannot tell whether its request id was asked of the "
+                          "serving manager. Nothing was changed.") from refusal
+    if record is not None and json.loads(record["result"]).get("operands") != _operands(args):
+        raise _other_change(request_id)
+
+
+def _through_manager(instance, request_id, selection, args, stream):
+    import time
+    from baton_v12.contracts import ContractRefusal
+    from baton_v12.job_manager import JobStore, scheduler, served_requests
+    from tools import stack
+    from tools.job_manager import _utc_clock
+    request = dict(request_id=_queue_id(request_id), instance=instance.selector,
+                   pool_request_id=request_id, selection=selection, operands=_operands(args))
+    held = instance.held
+    with JobStore.open(held["job_store"], authority_uuid=held["authority_uuid"], incarnation="pool-change",
+                       clock=_utc_clock()) as jobs:
+        try:
+            asked = served_requests.enqueue(jobs, KIND, request)
+        except ContractRefusal as refusal:
+            raise _other_change(request_id) from refusal
+        until = time.monotonic() + ANSWER_SECONDS
+        while (said := served_requests.answer_of(jobs, asked)) is None:
+            if time.monotonic() >= until:
+                refusal = PoolRefusal(
+                    "the serving manager has not answered pool request " + repr(request_id) + " yet; it stays queued "
+                    "and is performed once, at the manager's next pass. Run this same command again (the same "
+                    "--request-id) to read its answer; `status` shows whether the manager is serving.")
+                refusal.again = True
+                from baton_v12 import exits
+                raise exits.attach(refusal, [instance.lifecycle_exit("status", "check that the manager is serving")])
+            time.sleep(0.2)
+        for line in said.get("lines") or ():
+            print(line, file=stream)
+        if said.get("refusal"):
+            raise _answered_refusal(said["refusal"])
+        if said.get("code") != 0:
+            return said.get("code") or 2
+        # THIS REQUEST'S OWN GENERATION, as the manager answered it (none: nothing changed, or no worker is left).
+        generation = said.get("generation")
+        if generation is None:
+            return 0
+        # ACTIVATED IS RECORDED (review r2 7): generation N's row, whether it is still the active one or a later
+        # change's generation has superseded it since.
+        until = time.monotonic() + ACTIVATION_SECONDS
+        while scheduler.generation_row(jobs, generation) is None and time.monotonic() < until:
+            time.sleep(0.2)
+        if scheduler.generation_row(jobs, generation) is not None:
+            active = scheduler.active_generation(jobs)["generation"]
+            print("serving   generation " + str(generation) + ", activated by the serving manager without a stop"
+                  + ("" if active == generation else "; since superseded by generation " + str(active)), file=stream)
+        else:
+            print("pending   the serving manager has not activated generation " + str(generation) + " yet; its log "
+                  + str(stack.log_path(instance.state, stack.MANAGER)) + " says why", file=stream)
+    return 0
+
+
+def _answered_refusal(said):
+    """The refusal a served request was answered with, as the command raises it: its message and, as data, the exits,
+    `swap`, `missing` and `again` `pool.main` completes with the operator's own command line."""
+    refusal = PoolRefusal(said["message"])
+    for name in ("exits", "swap", "missing", "again", "fresh"):
+        if said.get(name):
+            setattr(refusal, name, said[name])
+    if "exits" not in said:
+        # The serving manager's acknowledgement fallback (`owner_phase_start.acknowledge`): this same command reads it.
+        refusal.again = True
+    return refusal
+
+
+def queued(store):
+    """The pool changes asked of the serving manager and not answered yet."""
+    from baton_v12.job_manager import served_requests
+    return served_requests.queued(store, KIND)
+
+
+def answer_requests(store, *, runner=None):
+    """THE SERVING MANAGER'S PASS (`tools.job_manager._serve`): perform every queued pool change, oldest first, and
+    journal its answer. Answers whether it changed the pool, so the manager composes its operations again. RUNNER:
+    the repeat's `git` runner (None: the real one). ONE CHANGE PER PASS (review r1 5): the manager activates each
+    changed pool before it performs the next, so every receipted generation is the one it activates."""
+    from baton_v12.job_manager import owner_phase_start, served_requests
+    from tools import instance as instances
+    for request in queued(store)[:1]:
+        said = _performed(instances.queued_selector(store, request), request, runner)
+        changed = said.pop("changed")
+        owner_phase_start.acknowledge(store, request, said, lambda store, request, said: served_requests.answer(
+            store, KIND, request, said), what="pool change")
+        return changed
+    return False
+
+
+def _performed(selector, request, runner=None):
+    """One queued pool change, performed as the command would (`requested`, served): its printed lines (at most
+    `LINES`; the receipt keeps them all), its code, the pool generation it configured when it changed the pool and
+    left a worker, and whether it changed the pool (`changed`, not journalled)."""
+    import argparse
+    import io
+    from tools import pool
+    from baton_v12.exits import exits_of
+    said = io.StringIO()
+    args = argparse.Namespace(**request["operands"])
+    worker_id = request["selection"]["worker_id"]
+    if request["selection"]["verb"] == pool.VERB:
+        perform = lambda tee: add_worker(selector, worker_id, args, stream=tee, runner=runner, served=True)  # noqa: E731
+    else:
+        perform = lambda tee: remove_worker(selector, worker_id, stream=tee, runner=runner, served=True)  # noqa: E731
+    lines = lambda: _bounded(said.getvalue().splitlines())  # noqa: E731
+    before = None
+    try:
+        before = Instance(selector).inputs()
+        # The repeat's refusal diagnostics are this answer's, not the manager's own stderr (review r2).
+        with command_errors.captured():
+            code = requested(selector, request["pool_request_id"], request["selection"], perform, said, args=args)
+        after = Instance(selector).inputs()
+    except (PoolRefusal, command_errors.CommandRefusal) as refusal:
+        # Journalled as plain JSON (review r1 C-b: `swap` is a tuple), so `pool.main` completes it with the owner's line.
+        held = {name: json.loads(json.dumps(getattr(refusal, name))) for name in ("swap", "missing", "fresh")
+                if getattr(refusal, name, None)}
+        return dict(code=2, lines=lines(), refusal=dict(message=str(refusal), exits=exits_of(refusal), **held),
+                    changed=False)
+    except Exception as fault:                                # noqa: BLE001 -- answered, never raised into the manager
+        import traceback
+        import sys
+        traceback.print_exc(file=sys.stderr)
+        return dict(code=2, lines=lines(), changed=before is not None and _inputs_or_none(selector) != before, refusal=dict(message=(
+            "the serving manager's pool change stopped on an unexpected fault (" + type(fault).__name__ + ": "
+            + str(fault)[:1024] + "); what it had already published remains, and its log has the traceback. Run "
+            "this same command again (the command below), which asks it once more."), exits=[], again=True))
+    changed = code == 0 and after != before
+    if code != 0:
+        return dict(code=code, lines=lines(), refusal=None, changed=False)
+    return dict(code=0, lines=lines(), changed=changed, generation=after.get("pool_generation")
+                if changed and bootstrap.workers_of(after) else None)
+
+
+def _inputs_or_none(selector):
+    try:
+        return Instance(selector).inputs()
+    except Exception:                                        # noqa: BLE001 -- unreadable: no change can be shown
+        return None
+
+
+# The most lines a journalled answer carries (the Job store bounds a document); the receipt keeps them all.
+LINES = 200
+
+
+def _bounded(lines):
+    if len(lines) <= LINES:
+        return lines
+    return lines[:LINES - 1] + ["... " + str(len(lines) - LINES + 1) + " more lines (the request's receipt keeps them)"]
 
 
 class SimpleContext:

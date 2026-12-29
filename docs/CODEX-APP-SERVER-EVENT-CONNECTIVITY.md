@@ -1,5 +1,12 @@
 # Codex app-server event connectivity
 
+> **Frozen v11 (0H8, owner 2026-12-27).** This page documents v11, which is
+> frozen; nothing should run it. The repository root `justfile` no longer
+> imports v11: its `just start`, `just stop`, `just status` and
+> `just provider-checks` are v12's ([v12/docs/STACK.md](../v12/docs/STACK.md),
+> [v12/docs/PROVIDER-CHECKS.md](../v12/docs/PROVIDER-CHECKS.md)), and the v11
+> commands below are history, not instructions.
+
 ## Purpose
 
 One generic event dispatcher routes external events to isolated, persistent
@@ -67,6 +74,9 @@ leaving lifecycle-owned context, render, and start-id references intact. The
 manifest is strict JSON and is the entire launch contract; the recipes infer
 no release, authority, participant, thread, socket, credential, or policy
 path.
+
+> Frozen v11 (0H8): not available from the repository root, whose `just start`,
+> `just stop` and `just status` are v12's ([v12/docs/STACK.md](../v12/docs/STACK.md)).
 
 ```bash
 just start /absolute/path/to/mailbox
@@ -151,6 +161,8 @@ gates. A manually launched process is deliberately not adopted by
 ```bash
 codex app-server --listen ws://127.0.0.1:4500
 ```
+
+> Frozen v11 (0H8): `codex-app-server` is no longer a recipe of the repository root.
 
 The repository's `just codex-app-server` recipe is a low-level convenience for
 this one process. It does not start the dispatcher or readiness producers.

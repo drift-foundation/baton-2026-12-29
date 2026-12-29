@@ -91,12 +91,15 @@ def of_operation(store, operation, *, selection):
     return store.replay(row['operation_id'], row['signature'], kind=KIND)[1]
 
 
-def current(store, line):
+def inputs_of(store, line_id):
+    """Every committed implementation-input record of line LINE_ID, newest first."""
     rows = read_rows(store._connection, 'operations', columns=('result',), equal=(('kind', KIND), ('state', 'committed')), order=('-rowid',))
-    for row in rows:
-        record = json.loads(row['result'])
-        if record['line_id'] == line['line_id']:
-            return record if record['checkpoint_id'] == line['current_checkpoint_id'] else None
+    return [record for record in (json.loads(row['result']) for row in rows) if record['line_id'] == line_id]
+
+
+def current(store, line):
+    for record in inputs_of(store, line['line_id']):
+        return record if record['checkpoint_id'] == line['current_checkpoint_id'] else None
     return None
 
 
@@ -152,7 +155,7 @@ def prepare(store, *, selection, failure, authorization, profile, adapter, reten
     if writer is None or writer['state'] != 'revoked':
         refuse('failed input requires the original released writer')
     line = review_cycles.line_of(store, writer['line_id'])
-    review_cycles._validate_line_object(line)
+    pinned = review_cycles._validate_line_object(line)
     if writer['based_checkpoint_id'] != line['current_checkpoint_id']:
         refuse('failed producer is based on another historical checkpoint')
     latest = store._connection.execute('SELECT writer_id FROM line_writers WHERE line_id=? ORDER BY rowid DESC LIMIT 1', (line['line_id'],)).fetchone()
@@ -219,17 +222,18 @@ def prepare(store, *, selection, failure, authorization, profile, adapter, reten
     evidence = profile.retain_recovery_input(line['line_path'], identity=digest(operation)[7:], base=line['declared_base'], head=head, residue=residue)
     record = dict(schema=kind, operation_id=selection['operation_id'], job_id=selection['job_id'], work_id=selection['work_id'],
         authority_uuid=failure['authority_uuid'], stage_id=selection['stage_id'], line_id=line['line_id'],
-        resource=list(review_cycles._line_object(line)), attempt_id=selection['attempt_id'], producer=writer,
+        attempt_id=selection['attempt_id'], producer=writer,
         checkpoint_id=line['current_checkpoint_id'], historical_checkpoint=checkpoint, evidence=evidence,
         failure=failure, authority_context=authorization, attribution=attribution, settlement=settlement, protocol_residue=residue,
         receipt=receipt, reason='owner-adopted-for-independent-review' if review else 'resume-verification-failed-producer', eligibility='manual-review-input' if review else 'implementation-only')
-    proved = review_cycles._proved_line_object(store, line)
+    # Rule B (DB-9, Job 0EI slice 5): the checkout measured at the start of this act must
+    # still be the object its access is proved on; nothing about it is recorded.
+    if review_cycles._proved_line_object(store, line) != pinned:
+        refuse('failed input line object changed')
 
     def commit(connection):
         if review_cycles.line_of(store, line['line_id']) != line or review_cycles.writer_of(store, writer['writer_id']) != writer:
             refuse('failed input custody changed during measurement')
-        if review_cycles._line_object(line) != proved:
-            refuse('failed input line object changed')
         latest = connection.execute('SELECT writer_id FROM line_writers WHERE line_id=? ORDER BY rowid DESC LIMIT 1', (line['line_id'],)).fetchone()
         if latest['writer_id'] != writer['writer_id'] or connection.execute("SELECT 1 FROM review_attachments WHERE line_id=? AND state='active'", (line['line_id'],)).fetchone():
             refuse('failed input acquired a competing consumer')

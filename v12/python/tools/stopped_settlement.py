@@ -1,4 +1,5 @@
 """Instance-addressed retained failure settlement; no serving composition."""
+from baton_v12 import instance_paths
 from tools import command_errors
 import argparse
 import hashlib
@@ -28,7 +29,7 @@ def _refuse(message):
 
 def _document(path):
     try:
-        return json.loads(Path(path).read_text())
+        return instance_paths.load(path)
     except (OSError, ValueError) as fault:
         _refuse("settlement document is unreadable: " + type(fault).__name__)
 

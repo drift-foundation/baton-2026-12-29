@@ -186,11 +186,16 @@ def untrusted(control, retained):
     """The line path holding `retained` when that line is not Baton-made,
     else None."""
     from baton_v12.checkpoint_profiles import baton_made
+    from baton_v12.worker_manager import review_cycles
     row = control._connection.execute(
-        "SELECT l.line_path FROM review_lines l JOIN line_writers w ON w.line_id=l.line_id WHERE w.runtime_attempt_id=?",
+        "SELECT l.line_id FROM review_lines l JOIN line_writers w ON w.line_id=l.line_id WHERE w.runtime_attempt_id=?",
         (retained["producing_attempt"],)).fetchone()
     # A producer whose line row is gone is left to the existing refusals.
-    return None if row is None or baton_made(row["line_path"]) else row["line_path"]
+    if row is None:
+        return None
+    # The line owner's reader places the line (rule B: the row stores its position).
+    place = review_cycles.line_of(control, row["line_id"])["line_path"]
+    return None if baton_made(place) else place
 
 
 def _retained_input(jobs, control, *, work_id, run, base):
@@ -405,7 +410,11 @@ def replace(selector_path, *, job, expect_run, request_id, reason, clock, tier=N
         if reserved is not None:
             # Exact replay: every operand comes back from the reservation; a
             # changed argument is refused by the reservation's own signature.
-            if (reserved["work_id"], reserved["predecessor"], reserved["reason"], reserved["instance_id"]) != (work_id, expect_run, reason, selector["destination"]):
+            # Rule B (DB-9 item 7): a reservation an earlier build kept names the instance by its directory.
+            from baton_v12 import instance_paths
+            if (reserved["work_id"], reserved["predecessor"], reserved["reason"]) != (work_id, expect_run, reason) \
+                    or not instance_paths.is_instance(reserved["instance_id"], jobs.authority_uuid,
+                                                      instance_paths.earlier_of(jobs)):
                 _refuse("request id " + request_id + " was used with different arguments")
             operands = _reserved_operands(reserved)
         else:
@@ -422,7 +431,7 @@ def replace(selector_path, *, job, expect_run, request_id, reason, clock, tier=N
             from tools import creation_ports
             try:
                 creation_ports.refuse_infeasible_run(jobs, expect_run, work_id, selector["destination"], selector_path,
-                                                     tier=tier, effect="nothing was replaced")
+                                                     tier=tier, effect="nothing was replaced", display=display)
             except creation_ports.BindingRefusal as refusal:
                 raise refused("refused", "precondition", str(refusal), exits_of(refusal)) from None
             runs, source = accepted["runs"], accepted["source"]
@@ -454,7 +463,7 @@ def replace(selector_path, *, job, expect_run, request_id, reason, clock, tier=N
             # request: a retry replays it, and an interrupted request keeps it.
             cost_tier.record_asked(jobs, dict(held.get("attached") or {}, work_id=work_id, request_id=request_id,
                                               origin="job replace-run", tier=tier, fit=None))
-        binding = run_replacement.replace_run(jobs, authority, owner, operation_id=request_id, instance_id=selector["destination"],
+        binding = run_replacement.replace_run(jobs, authority, owner, operation_id=request_id, instance_id=jobs.authority_uuid,
                                               work_id=work_id, expect_run=expect_run, reason=reason, **operands)
         waiting = cost_tier.awaited(jobs, work_id) if tier is not None else None
         waits = waiting is not None and waiting.get("request_id") == request_id

@@ -697,10 +697,12 @@ def validate(artifact, *, counted_reopen=False):
                       if one.get("execution") == revised["settlement"]["attempt_id"]]
         require(len(boundaries) == 1, "C1-token-boundary")
         if opening is not None and restored is not None and len(boundaries) == 1:
-            # ONE DOMAIN, DISTINCT GENERATIONS AND DISTINCT RESERVING OPERATIONS.
-            require(opening["domain"] == restored["domain"], "C1-token-domain")
-            require(opening["generation"] != restored["generation"]
-                    and opening["operation"] != restored["operation"], "C1-token-distinct")
+            # EACH EXECUTION'S OWN DOMAIN AND DISTINCT RESERVING OPERATIONS. Job 0EO (0EI slice 3, rule B): a
+            # workspace domain is named by its attempt, so two attempts never share one by name (the line's own
+            # single attachment serializes its successive writers); the restored token is therefore a new
+            # identity in another domain, reserved by another operation.
+            require(opening["domain"] != restored["domain"], "C1-token-domain")
+            require(opening["operation"] != restored["operation"], "C1-token-distinct")
 
             def identity(one):
                 return (one.get("domain"), one.get("generation"),

@@ -364,7 +364,8 @@ def unstarted_settlement_owed(observed, targets=(), pending_effect=False):
 
     The fence was recorded for this exact attempt and nothing is attached;
     the axis still carries the fence's `cancel-requested` with cleanup
-    `pending`, or the settlement is terminal and this store still holds the
+    `pending` (or `destroyed` with cleanup `pending`: its room still owed,
+    0F6), or the settlement is terminal and this store still holds the
     failed launch's in-flight dispatch intent (`pending_effect`), which the
     settlement's replay ends. The owner (`intake.settle_fenced_unstarted`)
     proves the rest.
@@ -374,7 +375,8 @@ def unstarted_settlement_owed(observed, targets=(), pending_effect=False):
         return False
     if _order_of(targets, axes["attempt_id"], FENCE_UNSTARTED) is None:
         return False
-    return ((axes["execution_runtime"] == "cancel-requested" and axes["cleanup"] == "pending")
+    # 0F6: `destroyed` with cleanup `pending` is a settlement whose room removal is still owed; its replay finishes it.
+    return ((axes["execution_runtime"] in ("cancel-requested", "destroyed") and axes["cleanup"] == "pending")
             or (pending_effect and axes["execution_runtime"] == "destroyed" and axes["cleanup"] == "complete"))
 
 
@@ -591,13 +593,16 @@ def _instant(value):
     return None
 
 
-CLEANED_KIND = "job.cancel.released"
+CLEANED_KIND = "job.cancel.carried"
 CLEANED_STATES = ("released",)
 # 0BF (PushCoin 01O): a cleanup journalled under this older identity (before the 0BF release) answered `released` while its
 # attempt's held ending still left its runtime-quiescence gate on the Work. It is not trusted to stop the asking: the
 # serving manager asks that attempt's cleanup once more (idempotent; it now carries the gate), and journals it under
 # CLEANED_KIND. Its `acted` is still read for the report.
 EARLIER_CLEANED_KIND = "job.cancel.cleaned"
+# 0JJ (Drift 01D): so is one journalled under this identity (0BF to 0JJ): a held-unable attempt's cleanup (03U)
+# answered `released` there without carrying its gate.
+RELEASED_KIND = "job.cancel.released"
 
 
 def record_cleaned(store, *, job_id, attempt_id, state, acted):
@@ -629,8 +634,8 @@ def cleaned_of(store, attempt_id, kind=CLEANED_KIND):
 
 
 def _cleanup_acted(store, attempt_id):
-    """Whether this cancellation's own cleanup ended the attempt, by either journalled cleanup record."""
-    return any((cleaned_of(store, attempt_id, kind) or {}).get("acted") for kind in (CLEANED_KIND, EARLIER_CLEANED_KIND))
+    """Whether this cancellation's own cleanup ended the attempt, by any journalled cleanup record."""
+    return any((cleaned_of(store, attempt_id, kind) or {}).get("acted") for kind in (CLEANED_KIND, RELEASED_KIND, EARLIER_CLEANED_KIND))
 
 
 TRIED_KIND = "job.cancel.cleanup-tried"

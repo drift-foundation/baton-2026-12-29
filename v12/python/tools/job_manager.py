@@ -693,7 +693,7 @@ def _after(candidates, attempt_id):
 
 
 def _governed_rows(control, governance):
-    """Every attempt row this manager recorded with a pinned boundary object.
+    """Every attempt row this manager recorded (each names its workspace domain).
 
     W275776: the ROW DISCOVERY both halves of recovery share, split out of
     `_governed_candidates` so the overdue half keeps its own eligibility question and the
@@ -703,7 +703,6 @@ def _governed_rows(control, governance):
     del governance
     return list(attempts._attempts(
         control,
-        "WHERE workspace_device IS NOT NULL AND workspace_inode IS NOT NULL "
         "ORDER BY runtime_attempt_id"))
 
 
@@ -718,12 +717,18 @@ def _governed_candidates(control, governance):
     may be writing right now.
 
     So the candidates are chosen by the TOKEN rather than by the runtime column: an
-    attempt is a candidate when its own generation is outstanding and unreturned. The
-    pinned boundary identity is required, because an attempt with no workspace object
-    names no resource; that is a refusal inside `workspace_identity` rather than a
-    silent skip, so it is asked here where the answer is a candidacy decision.
+    attempt is a candidate when its own generation is outstanding and unreturned. A
+    governance whose identity refuses for a row (a governed root that cannot be placed)
+    makes it no candidate; that is asked here where the answer is a candidacy decision.
     """
-    candidates = []
+    return [row for row, current in _governed_held(control, governance) if current["expired"]]
+
+
+def _governed_held(control, governance):
+    """`(row, token)` for each attempt whose governed token is unreturned (`Governance.held`): the reclaim's
+    candidates are the expired ones (`_governed_candidates`); 0HI r3: the serving gate wakes at the earliest
+    attempt's own token (`_token_expiries`)."""
+    held = []
     for row in _governed_rows(control, governance):
         # W275774 review 17:35:44Z: ONLY THE ABSENCE OF A RESOURCE IDENTITY IS
         # SWALLOWED HERE. `overdue` already answers `None` when this attempt reserved
@@ -733,18 +738,26 @@ def _governed_candidates(control, governance):
         try:
             identity = governance.identity(row)
         except ContractRefusal:
-            # No pinned workspace object: this attempt names no resource, so it is
-            # not a candidate and nothing is wrong.
+            # This attempt's resource cannot be named here, so it is not a
+            # candidate and nothing is wrong.
             continue
         del identity
-        outstanding = governance.overdue(
+        outstanding = governance.held(
             control, row, operation=attempts._start_operation_id(row))
         if outstanding is not None:
-            candidates.append(row)
+            held.append((row, outstanding))
     # EVERY CANDIDATE IS LISTED, and the CAP IS APPLIED AFTER ROTATION rather than by
     # stopping this scan. Listing is database reads over this manager's own attempts;
     # the expensive part of a tick is the engine, and that is what the cap bounds.
-    return candidates
+    return held
+
+
+def _token_expiries(control):
+    """0HI r4: EACH ATTEMPT'S OWN unreturned governed token (the native execution bound the reclaim pass enforces):
+    `{attempt_id: (expires_at, expired)}`. A renewal moves one attempt's `expires_at` later and no mark sees it, so
+    the serving gate compares each attempt with itself when its expiry is reached (`_sweep_gate`)."""
+    return {row["runtime_attempt_id"]: (current["expires_at"], current["expired"])
+            for row, current in _governed_held(control, tokens.workspace_governance())}
 
 
 def _emit(document, stream):
@@ -1009,7 +1022,8 @@ def _create(taken, clock, stream):
              "authority": os.path.realpath(str(taken.authority)),
              "route": taken.route}
     from tools.creation_ports import retain_request
-    request, retained = retain_request(request, path=taken.request_file, place=place)
+    logical = creation_requests.logical_place(place, taken.authority_uuid)
+    request, retained = retain_request(request, path=taken.request_file, place=place, logical=logical)
     print(f"Creation operands retained at {retained}", file=sys.stderr, flush=True)
     # BEFORE ANYTHING IS OPENED: a store that belongs to another deployment
     # is refused without being created, read or recorded into.
@@ -1059,7 +1073,7 @@ def _create(taken, clock, stream):
                           else deployment.source_binding(request["project_uuid"], admission.source))
             finally:
                 authorization.dispose()
-        held = dict(creation_requests.record(store, request, place, source=source), request=request)
+        held = dict(creation_requests.record(store, request, logical, source=source), request=request)
         try:
             with ControlStore.open_readonly(taken.control,
                                             incarnation=taken.incarnation,
@@ -1547,11 +1561,16 @@ STACK_SAMPLE_SECONDS = "BATON_V12_STACK_SAMPLE_SECONDS"
 def _serving_marks(store, control):
     """047b: both stores' change marks (`projection_cache.store_watermark`: the
     Job store's facts mark, 0E3), or `None` when either is unreadable or
-    inside a transaction."""
+    inside a transaction. 0HI: the control store's is its facts mark too
+    (`records.facts_mark`), which an attempt's liveness heartbeat does not
+    move (0GW); a store keeping none (no `meta` table) answers its
+    `store_watermark`."""
     from baton_v12.job_manager import projection_cache
+    from baton_v12.records import facts_mark
     if getattr(store._connection, "in_transaction", False) or getattr(control._connection, "in_transaction", False):
         return None
-    jobs, held = projection_cache.store_watermark(store), projection_cache.store_watermark(control)
+    held = facts_mark(control)
+    jobs, held = projection_cache.store_watermark(store), projection_cache.store_watermark(control) if held is None else held
     return None if jobs is None or held is None else (jobs, held)
 
 
@@ -1579,25 +1598,13 @@ def configured_engine(configuration):
     return engine if isinstance(engine, str) and engine else None
 
 
-# 0G2: the `oci.state_vector` state words of a container no process runs in. Nothing in it can write a file until it
-# is started again, and a start shows in that listing as another word.
-STOPPED_STATES = ("created", "exited", "dead")
+def composed_engine_run(operations):
+    """THE engine runner a composition (OPERATIONS) runs its containers with, or None when it has none (0DR, 0FB,
+    0G3: the serving loop's gate, the first start's passes and the image recheck ask Docker through it)."""
+    return getattr(getattr(operations, "deployment", None), "_engine_run", None)
 
 
-def none_running(digest):
-    """0G2: whether an `_engine_states` digest (`oci.state_vector`'s lines) shows no container of this instance that a
-    process runs in -- every line `ID STATE` with a `STOPPED_STATES` word, none at all included. An unknown answer
-    (None) or a line of any other shape is not: it fails toward "something may be running"."""
-    if digest is None:
-        return False
-    for line in digest:
-        words = line.split()
-        if words and (len(words) != 2 or words[1] not in STOPPED_STATES):
-            return False
-    return True
-
-
-def _sweep_gate(taken, store, control, operations, monotonic=None):
+def _sweep_gate(taken, store, control, operations, monotonic=None, clock=None):
     """0DR: the serving loop's gate. With `--idle-sweep-seconds 0` every tick
     sweeps, as before, through a gate that reads nothing (no marks, no engine)
     and whose fallback is always due, so a re-entry also runs the reclaim pass
@@ -1607,51 +1614,95 @@ def _sweep_gate(taken, store, control, operations, monotonic=None):
     containers with; a composition without one has no containers to ask about.
     The fallback never exceeds the configured seconds, early wakes included.
 
-    0G2: AN ATTEMPT WHOSE RUNTIME IS NOT QUIET ONLY KEEPS THE TICKS SWEEPING
-    WHILE A PROCESS MAY RUN IN ONE OF THIS INSTANCE'S CONTAINERS. Such an
-    observation is uncached because a runtime may write files no mark covers;
-    with the engine's last answer showing every container stopped
-    (`none_running`: a held `uncertain` attempt whose container exited),
-    nothing writes them, and a start, a restart or a new container changes that
-    answer, which sweeps. Then only the observations no container state
-    answers for (`uncached_beyond_engine`: integrations) count as live. The
-    count asks the engine itself when no answer of this tick is at hand (a
-    live count moved, so the next tick sweeps without the gate's own probe),
-    at most once per tick, only while such an observation exists, and never
-    when that probe could carry the next full tick past the ceiling
-    (`SweepGate.fallback_due(entry=True)`): then the last answer stands, so
-    the count does not move and the fallback sweep comes when it is due, not
-    earlier (review r2 finding 5)."""
-    import time
-    from baton_v12.job_manager import manager
+    0HI (0GW's shape; supersedes 0G2's engine answer): A LIVE ATTEMPT IS ONE
+    MORE MARK, NEVER A SWEEP EVERY TICK. While an attempt's runtime is live
+    (`attempts._live_attempt_ids`, kept for one control-store facts mark), what
+    it can change without a store write is its files, whose mark
+    (`attempts._live_attempts_mark`, the publisher's) is one more member of the
+    marks; its liveness heartbeat and lease renewals move none of them (the
+    control store is marked by its facts mark, `_serving_marks`). Its container
+    starting, stopping or going is the engine's digest. Only the observations
+    no mark covers (`uncached_beyond_engine`: integrations, an unreadable
+    observation, an exchange without a runtime) still count as live and sweep
+    every tick. 0HI r2: the instance's settings (`stack.settings_mark`: the
+    deployment configuration and its `config/` files) are one more mark; a
+    tick that does not sweep still runs the live attempts' runtime read
+    (`manager.refresh_live`: activity count, temp-space measurement and stop);
+    the next control deadline or MANUAL wall budget (`job_control.next_deadline`,
+    on `clock`, the Job store's by default) sweeps at the tick that reaches it;
+    0HI r3: so does a governed token expiry (`_token_expiries`, the native
+    execution bound; 0HI r4: each attempt's asked again, matched to that
+    attempt, when reached, since a renewal moves no mark), whose sweep runs
+    the reclaim pass, a re-entry's too; leases and
+    retries come at the fallback."""
+    import sqlite3
+    from baton_v12.job_manager import job_control, manager
+    from baton_v12.worker_manager import attempts
+    from tools import stack
     tick = max(1, taken.interval)                            # serve refuses a bad interval
     if taken.idle_sweep_seconds <= 0:
         return manager.SweepGate(lambda: None, ceiling=0, interval=tick, monotonic=monotonic)
-    clock = time.monotonic if monotonic is None else monotonic
-    probe = {"at": None, "stopped": False}                   # the engine's last answer: nothing running?
+    held = [None]                                            # (control facts mark, live attempt ids)
 
     def engine():
-        run = getattr(getattr(operations(), "deployment", None), "_engine_run", None)
+        run = composed_engine_run(operations())
         if run is None:
-            probe.update(at=None, stopped=False)
             return ()
-        digest = _engine_states(taken.engine, run, authority_uuid=store.authority_uuid, seconds=tick)
-        probe.update(at=clock(), stopped=none_running(digest))
-        return digest
+        return _engine_states(taken.engine, run, authority_uuid=store.authority_uuid, seconds=tick)
+
+    def marks():
+        found = _serving_marks(store, control)
+        if found is None:
+            return None
+        if held[0] is None or held[0][0] != found[1]:
+            try:
+                held[0] = (found[1], attempts._live_attempt_ids(control._connection))
+            except (sqlite3.Error, AttributeError):
+                held[0] = None
+                return None
+        files = attempts._live_attempts_mark(control, held[0][1]) if held[0][1] else []
+        settings = stack.settings_mark(os.environ.get(stack.CONFIG_ENV), getattr(operations(), "configuration", None) or {})
+        return None if files is None else found + (files, settings)
+
+    def between():
+        if held[0] is not None and held[0][1]:
+            manager.refresh_live(store, operations(), held[0][1])
+    now = store._now if clock is None else clock
 
     def live():
         cache = getattr(operations(), "observation_cache", None)
-        total = getattr(cache, "uncached", None)
-        beyond = getattr(cache, "uncached_beyond_engine", total)
-        if total is None or beyond is None or total == beyond:
-            return total
-        if (probe["at"] is None or clock() - probe["at"] >= tick) and not gate[0].fallback_due(entry=True):
-            engine()
-        return beyond if probe["stopped"] else total
-    gate = [manager.SweepGate(
-        lambda: _serving_marks(store, control), engine=engine, live=live,
-        ceiling=taken.idle_sweep_seconds, interval=tick, monotonic=monotonic)]
-    return gate[0]
+        return getattr(cache, "uncached_beyond_engine", getattr(cache, "uncached", None))
+
+    def deadline():
+        held = _expiries()
+        return [job_control.next_deadline(store, now()),
+                {} if held is None else {one: at for one, (at, expired) in held.items() if not expired}]
+
+    def _expiries():
+        try:
+            return _token_expiries(control)
+        except (ContractRefusal, sqlite3.Error):
+            return None                                      # the reclaim pass answers it
+
+    def reached(next_ones):
+        if job_control.reached(next_ones[0], now()):
+            return True
+        due = [one for one, at in next_ones[1].items() if job_control.reached(at, now())]
+        if not due:
+            return False
+        fresh = _expiries()                                  # renewed since? (no mark moves)
+        if fresh is None:
+            return True
+        for one in due:                                      # 0HI r4: each attempt against ITS OWN token
+            if one not in fresh:
+                del next_ones[1][one]                        # returned: a fact, which the marks see
+            elif fresh[one][1] or job_control.reached(fresh[one][0], now()):
+                return True                                  # this attempt's token expired: the reclaim's sweep
+            else:
+                next_ones[1][one] = fresh[one][0]            # renewed
+        return False
+    return manager.SweepGate(marks, engine=engine, live=live, ceiling=taken.idle_sweep_seconds, interval=tick,
+                             monotonic=monotonic, deadline=deadline, reached=reached, between=between)
 
 
 class _QuietPoll:
@@ -1809,6 +1860,24 @@ def _serve(taken, clock, stream):
                 # admits anything -- the stop epoch still open, execution not resumed -- this runtime settles each
                 # records-only attempt its upgrade carried, with its own code, under the lifecycle lock `instance
                 # start` has released; `instance start` waits for this pass and repeats its lines.
+                # 0FB (DEP-3a first rule): ANY first start records each attempt its records show running whose
+                # container Docker does not have as interrupted (a stop by an earlier release, or by hand), asked
+                # through the runner the composition runs its containers with; a composition with none has no
+                # containers to ask about.
+                from tools import force_stop, instance
+                engine_run = composed_engine_run(operations)
+                images = _ImageRecheck(store, lambda: operations, interval=max(1, taken.interval))   # 0G3
+                if engine_run is not None:
+                    configured = getattr(operations, "configuration", {})
+                    try:
+                        force_stop.first_start(control, run=engine_run, stream=sys.stderr, places=instance.layout(
+                            Path(configured["state_root"]).parent) if configured.get("state_root") else None)
+                    except Exception as failure:                 # noqa: BLE001 -- the pass never stops the manager
+                        print("first start: interrupted attempts not recorded (" + type(failure).__name__ + ": "
+                              + str(failure)[:400] + "); the next start asks again", file=sys.stderr, flush=True)
+                    # 0G3 (DEP-3a first rule): and each pool worker whose image Docker does not have is frozen
+                    # unavailable with its exits (`account_identities.judge_images`), never a start refusal.
+                    images.first(sys.stderr)
                 from tools import runtime_upgrade
                 runtime_upgrade.first_start(getattr(operations, "configuration", {}), store, control, clock=clock,
                                             stream=sys.stderr)
@@ -1845,7 +1914,8 @@ def _serve(taken, clock, stream):
 
                 def _asked():
                     from baton_v12.job_manager import admission_drain
-                    return bool(admission_drain.pending_execution_resumes(store)) or bool(admission_drain.pending_lossless_stops(store)) or bool(admission_drain.pending_stops(store)) or bool(start_withdrawal.queued(store)) or bool(manual_takeover.queued(store)) or admission_signal() != admission_seen[0] or bool(owner_phase_start.queued(store)) or bool(owner_settlement.queued(store))
+                    from tools import pool_apply
+                    return bool(admission_drain.pending_execution_resumes(store)) or bool(admission_drain.pending_lossless_stops(store)) or bool(admission_drain.pending_stops(store)) or bool(start_withdrawal.queued(store)) or bool(manual_takeover.queued(store)) or admission_signal() != admission_seen[0] or bool(owner_phase_start.queued(store)) or bool(owner_settlement.queued(store)) or bool(pool_apply.queued(store))
 
                 class Asked(Exception):
                     """A creation request arrived while the loop waited."""
@@ -1861,6 +1931,7 @@ def _serve(taken, clock, stream):
                     # in slices short enough to notice one or a stop.
                     ends = time.monotonic() + seconds
                     while running[0]:
+                        images()                     # 0G3: on its own clock, so an early wake never postpones it
                         left = ends - time.monotonic()
                         if left <= 0:
                             # 092 M2: AND MAIL WAITING (end of the interval only, never in the quick poll).
@@ -1877,7 +1948,7 @@ def _serve(taken, clock, stream):
                 report = {"observed_at": clock(), "acts": []}
                 left = [None]  # 047b: both stores' marks when the loop last left
                 reconcile_first = True
-                gate = _sweep_gate(taken, store, control, lambda: operations)  # 0DR
+                gate = _sweep_gate(taken, store, control, lambda: operations, clock=clock)  # 0DR
                 from baton_v12.job_manager.manager import require_interval
                 require_interval(taken.interval)  # 0GC: refused once here, never a fault on every pass
                 while True:
@@ -1901,8 +1972,10 @@ def _serve(taken, clock, stream):
                             reclaim=getattr(operations, "reclaim", None)
                             or _reclaiming(control, taken.engine,
                                            _engine_runner,
-                                           taken.custodian_image), gate=gate)
+                                           taken.custodian_image), gate=gate) or gate.report or report
                     except Asked:
+                        # 0EE: the last sweep's report, also when this run ended at its first wait (`quiet_entry`).
+                        report = gate.report or report
                         left[0] = _serving_marks(store, control)
                     except Exception as fault:                   # noqa: BLE001 -- 0GC: the loop never ends on one
                         _survived(fault, "a sweep")
@@ -1931,9 +2004,20 @@ def _serve(taken, clock, stream):
                         credential_sweep.serving_sweep(control, getattr(operations, "configuration", {}))
                         configuration = getattr(operations, "configuration", {})
                         root = str(Path(configuration["state_root"]).parent) if configuration.get("state_root") else None
+                        # 0G8: a pool change asked of this manager (`pool add-worker` / `remove-worker`) is performed
+                        # here, and a changed pool is adopted below like a created Job. The guard is the one the
+                        # configuration names BEFORE the change (review r1 8: removing the last worker leaves none to
+                        # name it), else after it (adding the first).
+                        from tools import pool_apply
+                        guarded = _guard_of(control, root) if root is not None and pool_apply.queued(store) else None
+                        pooled = pool_apply.answer_requests(store)
                         ownership = _answer_requests(taken, store, control, instance_id=root)
+                        if ownership is None and pooled and root is not None:
+                            ownership = guarded or _ownership_of(control, root)
                         # 092 M2: each waiting message recorded on its conversation Job (one transaction each).
-                        mail_intake.serving_intake(clock=clock)
+                        intake = mail_intake.serving_intake(clock=clock) or ()
+                        if any(kind == "in" and state == "recorded" for kind, _id, state, _said in intake):
+                            gate.forget()    # 0HI r2: a message recorded in the Authority, which no mark covers
                     except Exception as fault:                   # noqa: BLE001 -- 0GC: the loop never ends on one
                         _survived(fault, "answering the instance's requests")
                         faulted = True                       # a Job already created is still adopted below
@@ -1960,7 +2044,8 @@ def _serve(taken, clock, stream):
                     # -- while a borrow of the instance guard spans both, so
                     # the guard is never free in between. `operations` is
                     # cleared first: a composition that refuses leaves nothing
-                    # for the release below to close twice.
+                    # for the release below to close twice. 0G8: a pool change
+                    # the manager just performed is adopted the same way.
                     try:
                         with ownership.held():
                             held, operations = operations, None
@@ -1973,10 +2058,58 @@ def _serve(taken, clock, stream):
                     print(f"serving initialization complete: "
                           f"incarnation={taken.incarnation!r} "
                           f"operations={taken.operations!r} (adopted a "
-                          f"created Job)", file=sys.stderr, flush=True)
+                          f"created Job or a pool change)", file=sys.stderr, flush=True)
             finally:
                 if operations is not None:
                     _release(operations, stream)
+
+
+class _ImageRecheck:
+    """0G3 (DESIGN DEP-3a first rule): the serving manager's image judgment (`account_identities.judge_images`) through
+    the runner its composition (OPERATIONS, a getter: an adoption recomposes) runs containers with. `first`, at its
+    first start, asks about every pool worker and prints each one found lacking its image with its exits
+    (`stack.unavailable_lines`, after `stack.FIRST_START`, so `instance start` repeats them). Then each call -- from
+    every slice of the serving wait -- asks again about those workers alone once INTERVAL seconds have passed on its own
+    clock since it last asked (so early wakes never postpone it), only while one is still frozen lacking its image, so
+    a worker whose image `pool install-images` built is admitted with no restart; with none, or with no composed
+    runner to ask through (a recomposition that failed), it asks nothing and keeps what it is waiting for. A failure
+    is said and never stops the manager."""
+
+    def __init__(self, store, operations, *, interval=1, monotonic=None):
+        import time
+        self.store, self.operations, self.lacking = store, operations, {}
+        self.interval, self.monotonic, self.asked_at = interval, monotonic or time.monotonic, None
+
+    def _judged(self, only=None):
+        from tools import account_identities
+        held = self.operations()
+        run = composed_engine_run(held)
+        if run is None:
+            return self.lacking
+        self.asked_at = self.monotonic()
+        return account_identities.judge_images(self.store, getattr(held, "configuration", {}), run, only=only)
+
+    def first(self, stream):
+        from tools import stack
+        try:
+            self.lacking = self._judged()
+        except Exception as failure:                         # noqa: BLE001 -- the pass never stops the manager
+            print(stack.FIRST_START + "worker images not checked (" + type(failure).__name__ + ": " + str(failure)[:400]
+                  + "); the next start asks again", file=stream, flush=True)
+            return
+        for worker_id, entry in sorted(self.lacking.items()):
+            for line in stack.unavailable_lines(worker_id, [entry]):
+                print(stack.FIRST_START + line, file=stream, flush=True)
+
+    def __call__(self):
+        if not self.lacking or (self.asked_at is not None and self.monotonic() - self.asked_at < self.interval):
+            return
+        try:
+            self.lacking = self._judged(only=set(self.lacking))
+        except Exception as failure:                         # noqa: BLE001 -- asked again at the next interval
+            self.asked_at = self.monotonic()
+            print("worker images not checked again (" + type(failure).__name__ + ": " + str(failure)[:400] + ")",
+                  file=sys.stderr, flush=True)
 
 
 def _survived(fault, what):
@@ -2030,11 +2163,16 @@ def _answer_requests(taken, store, control, *, instance_id=None):
     the port answered here.
     """
     from baton_v12.job_manager import creation_requests
-    from tools.creation_ports import (BindingRefusal, InstanceOwnership,
-                                      NewJobBinding, instance_identity)
+    from tools.creation_ports import BindingRefusal
 
     adopted = None
+    from baton_v12 import instance_paths
     from baton_v12.job_manager import request_acceptance, recovery_admission
+    from tools import instance
+    # Rule B (DB-9 items 6-7, Job 0EI slice 6): a request recorded in this instance's own store is answered for the
+    # SERVING instance; the instance its record names (an Authority UUID, or an earlier build's destination) is never
+    # used as a path.
+    serving = instance_id or instance_paths.instance_of(store)
     queue = []
     for current in request_acceptance.pending(store):
         accepted = current["acceptance"]
@@ -2052,22 +2190,26 @@ def _answer_requests(taken, store, control, *, instance_id=None):
                 accepted = held["acceptance"]
                 answer = _document_request(taken, store, control, accepted["intent"], request_id=accepted["request_id"],
                     project_uuid=accepted["project_uuid"], source_commit=accepted["source_commit"],
-                    root=accepted["instance_id"], route=accepted["scope"]["route"],
+                    root=serving or accepted["instance_id"], route=accepted["scope"]["route"],
                     manual_container=accepted["workflow"] == request_acceptance.MANUAL_WORKFLOW)
                 if request_acceptance.status(store, request_id)["state"] == "admitted":
-                    adopted = dict(instance=accepted["instance_id"])
+                    adopted = dict(instance=serving or accepted["instance_id"])
             elif kind == "recovery":
                 association = recovery_admission.association_of(store, request_id)
                 if association is None:
                     if instance_id is None:
                         continue  # No declared host endpoint; retain the request.
                     association = dict(instance_id=instance_id)
+                if serving is not None:
+                    association = dict(association, instance_id=serving)
                 answer = _perform_recovery_request(taken, store, control, held, association)
                 if answer.get("state") != "held-association":
                     adopted = dict(instance=association["instance_id"])
             else:
-                if _performed(taken, store, control, held, held["place"]) is not None:
-                    adopted = held["place"]  # 0AK: a held `--source-base ready` request created nothing to adopt
+                place = held["place"] if serving is None else dict(
+                    held["place"], instance=serving, authority=instance.layout(serving)["authority_store"])
+                if _performed(taken, store, control, held, place) is not None:
+                    adopted = place  # 0AK: a held `--source-base ready` request created nothing to adopt
         except (ContractRefusal, BindingRefusal) as refusal:
             # An eligibility hold never consumes the acceptance or starves
             # another request. The owning admission retains any partial effect.
@@ -2093,9 +2235,24 @@ def _answer_requests(taken, store, control, *, instance_id=None):
                 recovery_admission.observe_hold(store, held, code="operation", message=message)
     if adopted is None:
         return None
-    identity = instance_identity(adopted["instance"])
-    return InstanceOwnership.of(control, NewJobBinding(adopted["instance"], stream=sys.stderr,
-        identity=identity).configuration(), identity=identity)
+    return _ownership_of(control, adopted["instance"])
+
+
+def _guard_of(control, root):
+    """`_ownership_of`, or None while the configuration names no workspace root (no worker yet)."""
+    from tools.creation_ports import BindingRefusal
+    try:
+        return _ownership_of(control, root)
+    except BindingRefusal:
+        return None
+
+
+def _ownership_of(control, root):
+    """The ownership port of the serving instance at ROOT, under which the loop composes its operations again."""
+    from tools.creation_ports import InstanceOwnership, NewJobBinding, instance_identity
+    identity = instance_identity(root)
+    return InstanceOwnership.of(control, NewJobBinding(root, stream=sys.stderr, identity=identity).configuration(),
+                                identity=identity)
 
 
 def _perform_recovery_request(taken, store, control, held, association):
@@ -2250,9 +2407,9 @@ def _serve_options(serving):
     serving.add_argument("--interval", type=int, default=5,
                          help="seconds between ticks")
     serving.add_argument("--idle-sweep-seconds", type=int, default=IDLE_SWEEP_SECONDS,
-                         help="0DR: a tick sweeps only when a store, this instance's containers or a live "
-                              "attempt moved, and otherwise at least this often (deadlines; every tick when "
-                              "shorter than --interval); 0 sweeps every tick")
+                         help="0DR: a tick sweeps only when a store, this instance's settings or containers or "
+                              "a live attempt's files moved or a control deadline fell due, and otherwise at least "
+                              "this often (leases, retries; every tick when shorter than --interval); 0 sweeps every tick")
     serving.add_argument("--once", action="store_true",
                          help="recover and sweep exactly once, then stop")
     serving.add_argument("--engine", default="docker",

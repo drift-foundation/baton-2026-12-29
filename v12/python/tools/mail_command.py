@@ -20,23 +20,29 @@ import argparse
 import hashlib
 import os
 import sys
+import time
 
 from baton_v12 import exits
 from tools import command_errors
 
 PROG = "baton-v12-stack mail"
 VERBS = {
-    "setup": "Give this instance's team a mailbox and register it, so other teams can send it mail.",
-    "send": "Send one message to another team, recorded on its conversation Job.",
+    "setup": "Give this instance's team a mailbox and register it, so other teams can send it mail. Needs a registered "
+             "project (`catalog register-project`; with no worker it registers on the instance's integration target).",
+    "send": "Send one message to another team, or (--to-all) the same message to every other registered team, recorded on "
+            "its conversation Job.",
     "receive": "Record the messages waiting for this team on their conversation Jobs (the serving manager does it too).",
-    "list": "List the registered teams and the messages this team sent.",
+    "list": "List the registered teams, each with its AWAY notice and when it last read its mail, and the messages this "
+            "team sent.",
     "show": "Print one message this team sent, with whether its publication is confirmed; or, with --job J, the Job's whole "
             "mail conversation.",
     "settle": "Settle a received message a Run did not handle, with your statement, so it no longer holds the Run.",
+    "away": "Set this team's AWAY notice (--message TEXT, optionally --until WHEN), which every sender sees verbatim at "
+            "send and in `mail list`; end it with --clear. Set it before your team goes down.",
 }
 VERB = "mail send"
 # One request id, one complete request (05Q): the canonical argument set of `mail send` and how a refusal names each.
-FLAGS = dict(to="--to", subject="--subject", body_sha256="--body-file/--body", reply_to="--reply-to", thread="--thread",
+FLAGS = dict(to="--to", to_all="--to-all", subject="--subject", body_sha256="--body-file/--body", reply_to="--reply-to", thread="--thread",
              job="--job", regarding="--regarding", closes="--closes", reply_required="--reply-required")
 # The recording act's own request (one Authority transaction: capture, thread, post), derived from the send's id.
 RECORD_VERB = "mail record"
@@ -62,7 +68,16 @@ def parser():
             one.add_argument("--project", help="the project new conversation Jobs belong to (UUID or name; omitted, "
                                                "the only registered one)")
         if verb == "send":
-            one.add_argument("--to", required=True, metavar="TEAM", help="the receiving team, as registered")
+            receiver = one.add_mutually_exclusive_group(required=True)
+            receiver.add_argument("--to", metavar="TEAM", help="the receiving team, as registered")
+            # 089 (owner 2026-12-27): instance-wide notices (a policy change, ...) to every team at once.
+            receiver.add_argument("--to-all", action="store_true",
+                                  help="broadcast: one copy to EVERY other team in the shared registry, each its own "
+                                  "message and thread on ONE new conversation Job here (each team's replies come back "
+                                  "to its thread there); each receiving team gets it on a Job of its own. Not with "
+                                  "--job, --thread, --reply-to or --closes. A team whose mailbox refuses is named with "
+                                  "its fix; rerunning the same command (the same request id) delivers to the teams "
+                                  "not yet delivered and to no other")
             one.add_argument("--subject", required=True, help="one line, at most 200 characters")
             given = one.add_mutually_exclusive_group(required=True)
             given.add_argument("--body-file", metavar="F", help="the message text, a UTF-8 file of at most 14800 bytes")
@@ -85,6 +100,14 @@ def parser():
             one.add_argument("message", metavar="MSG", nargs="?", help="the id of a message this team sent")
             one.add_argument("--job", metavar="J", help="instead: the Job's whole mail conversation, thread by thread, with "
                                                         "what is for us, what waits for the other team and what is closed")
+        if verb == "away":
+            # 0G9/0F8 (owner 2026-12-27): a team that cannot answer for a while says so; senders see it AWAY.
+            chosen = one.add_mutually_exclusive_group(required=True)
+            chosen.add_argument("--message", metavar="TEXT", help="set this team's AWAY notice: free text, shown to "
+                                "every sender verbatim (who to ask instead, when you are back, what is running, links)")
+            chosen.add_argument("--clear", action="store_true", help="end the AWAY notice: this team is back")
+            one.add_argument("--until", metavar="WHEN", help="with --message: until when, an absolute time with its "
+                             "zone (e.g. 2026-12-29T08:00Z); shown beside the notice")
         if verb == "settle":
             one.add_argument("message", metavar="MSG", help="the received message's id")
             one.add_argument("--job", required=True, metavar="J", help="the conversation Job holding the message")
@@ -193,7 +216,7 @@ def owner_notice(document, config):
     not name another installation (`instance.team_notice`). A missing entry is no ownership: only `mail setup` (its
     own explicit act) writes one."""
     from tools import instance
-    notice = instance.team_notice(document)
+    notice = instance.team_notice(document) or moved_aside(document, config)
     if notice is not None:
         return notice
     entry = registered(config, config["team"])
@@ -206,10 +229,27 @@ def owner_notice(document, config):
     return None
 
 
-def mailbox_state(destination):
+def moved_aside(document, config):
+    """None, or why this instance is a copy beside the one its team name names (review J15B r1, rule B): `instance
+    import`'s `.before-import` lies in the same project directory, so it reaches the same registry path through the
+    team name; the name must resolve to THIS instance. Ownership (`owner_notice`) and `mail setup` (`register`) both
+    ask it."""
+    from tools import instance
+    own, named = instance.layout(document["destination"])["instance"], owning_instance(document)
+    if os.path.realpath(named) == os.path.realpath(own):
+        return None
+    return ("moved aside: the team name of team " + config["team"] + " names the instance " + os.path.realpath(named)
+            + "; this instance (" + own + ") is kept as it was")
+
+
+def mailbox_state(destination, now=None):
     """092 M4: instance `destination`'s mailbox as the shared status read composes its `mail` member
     (`work_views.mail_member`): None when mail is not set up; `{team, waiting_intake, bad, unconfirmed}` while this
-    instance owns its team's mail (`owner_notice`); else `{team?, unavailable}` saying why it was not read."""
+    instance owns its team's mail (`owner_notice`); else `{team?, unavailable}` saying why it was not read.
+    0G9, each only when there is one: `away` while this team is AWAY (`own_away`); `teams_away` {team: why} of every
+    other registered team that is AWAY (`away`), which the shared read sets beside the messages waiting on it; and
+    `unreceived` while a reply-required message of ours is not received (`unreceived`). Every value is stable between
+    reads (no age), so the publisher's mark (`stack.mail_mark`) moves only when one of them does."""
     from baton_v12 import mail
     from tools import instance
     team = {}
@@ -218,14 +258,208 @@ def mailbox_state(destination):
         if config is None:
             return None
         team = {"team": config["team"]}
-        notice = owner_notice(instance.read(instance.layout(destination)["instance"]), config)
+        document = instance.read(instance.layout(destination)["instance"])
+        notice = owner_notice(document, config)
         if notice is not None:
             return dict(team, unavailable="mailbox not read here: " + notice)
-        return dict(team, waiting_intake=len(mail.entries(config["mailbox"], mail.NEW)),
+        held = dict(team, waiting_intake=len(mail.entries(config["mailbox"], mail.NEW)),
                     bad=len(mail.entries(config["mailbox"], mail.BAD)),
                     unconfirmed=len(mail.entries(config["mailbox"], mail.OUTGOING)))
+        away_now = own_away(document, config)
+        others = {name: why for name, entry in sorted(teams(config).items()) if name != config["team"]
+                  for why in (away(config, entry),) if why}
+        late = unreceived(config, time.time() if now is None else now, others)
+        return dict(held, **({"away": away_now} if away_now else {}), **({"teams_away": others} if others else {}),
+                    **({"unreceived": late} if late else {}))
     except (mail.MailRefusal, instance.InstanceRefusal, OSError, ValueError) as failure:
         return dict(team, unavailable="mailbox unreadable: " + str(failure))
+
+
+# -- AWAY and receipt (0G9, owner 2026-12-27) -------------------------------------------------------------------
+# A team that cannot receive -- its instance's manager is not running, or it declared itself away (`mail away`) --
+# shows as AWAY to every sender: at `mail send`, in `mail list`'s registered teams and in the sender's status beside a
+# message waiting on it; and on its own status, with the exits that end it. ONE classification (`away_causes`) serves
+# both sides, and keeps both causes when both hold.
+
+
+MANAGER_STOPPED = "its manager is not running, so nothing in its mailbox is received"
+
+
+def manager_stopped(destination):
+    """0G9: THE ONE "can this instance receive" read: whether instance `destination`'s manager (the serving manager,
+    which receives) is positively not running (`stack.manager_stopped` of its stack root)."""
+    from tools import instance, stack
+    return stack.manager_stopped(instance.layout(destination)["state"])
+
+
+def when(stamp, now):
+    """0F8: an absolute UTC time as a sender sees it, with its age (or how far ahead it is) at `now`, the display's own
+    time: `2026-12-27T10:00:00.000Z (2h05m ago)`, `... (in 3h00m)`; the time alone when `now` is None."""
+    from tools.job_observation import _duration, _elapsed
+    if now is None:
+        return stamp
+    ago, ahead = _elapsed(stamp, now, None), _elapsed(now, stamp, None)
+    return stamp + (" (" + _duration(ago) + " ago)" if ago is not None else " (in " + _duration(ahead) + ")" if ahead else "")
+
+
+def notice_words(held, now=None):
+    """0F8: one AWAY notice (`mail.declared_away`) in words: since when, until when when it says, then its message
+    verbatim. Ages only with `now` (a sender's display); status passes none, so its member stays stable."""
+    return ("away since " + when(held["set_at"], now) + (", until " + when(held["until"], now) if "until" in held else "")
+            + ": " + held["message"])
+
+
+def away_causes(mailbox, destination, now=None):
+    """0G9/0F8: THE ONE AWAY CLASSIFICATION of the team whose mailbox is `mailbox` and instance `destination`:
+    [(state, why)] of each cause that holds now (`mail.AWAY_STATES`), both kept -- it set an AWAY notice
+    (`mail.declared_away` in its mailbox; an unreadable notice says so), and its manager is not running
+    (`manager_stopped`). [] when it can receive; an instance that cannot be read proves nothing. `now` adds ages
+    (`notice_words`)."""
+    from baton_v12 import mail
+    causes = []
+    try:
+        held = mail.declared_away(mailbox, _team_name)
+        if held is not None:
+            causes.append((mail.AWAY_DECLARED, notice_words(held, now)))
+    except mail.MailRefusal as failure:
+        causes.append((mail.AWAY_DECLARED, "its AWAY notice is unreadable (" + str(failure) + ")"))
+    try:
+        if manager_stopped(destination):
+            causes.append((mail.AWAY_STOPPED, MANAGER_STOPPED))
+    except OSError:
+        pass
+    return causes
+
+
+def away(config, entry, now=None):
+    """0G9: why registered team `entry` (its registry entry in `config`'s registry) is AWAY now (`away_causes` of the
+    instance the entry names, joined), or None."""
+    return "; ".join(why for _, why in away_causes(entry["mailbox"], os.path.dirname(entry["instance"]), now)) or None
+
+
+def presence(entry, now):
+    """0F8: when registered team `entry` last read its mail (its entry's `last_read`), as a sender sees it at `now`:
+    `last read <time> (N ago)`, or `last read never`."""
+    return "last read " + (when(entry["last_read"], now) if "last_read" in entry else "never")
+
+
+CARRIED_AWAY, CARRIED_REGISTRY = "mail-away.json", "mail-registry.json"
+CARRIED = (CARRIED_AWAY, CARRIED_REGISTRY)
+
+
+def carried(destination):
+    """0F8: [(part name beside the instance, place)] of the team's mail documents an export carries from the shared mail
+    root -- its AWAY notice (`mail.away_path`) and its registry entry, which holds its last read -- each a regular
+    file when present; none when mail is not set up or its configuration cannot be read (check-dump names that)."""
+    from baton_v12 import mail
+    try:
+        config = configured(destination)
+    except mail.MailRefusal:
+        return []
+    if config is None:
+        return []
+    return [(name, place) for name, place in zip(CARRIED, (mail.away_path(config["mailbox"]), registry_place(config, config["team"])))
+            if os.path.isfile(place) and not os.path.islink(place)]
+
+
+def read_away(place):
+    """0F8: the AWAY notice at `place` (`mail.read_away`, this build's team names); check-dump's validator."""
+    from baton_v12 import mail
+    return mail.read_away(place, _team_name)
+
+
+def registry_file(place):
+    """0F8: the registry entry at `place` (`mail.registry_file`, this build's team names); check-dump's validator."""
+    from baton_v12 import mail
+    return mail.registry_file(place, _team_name)
+
+
+def record_read(document, clock):
+    """0F8: THE ONE RECORD that this instance's team read its mail now (`mail show`, `mail receive`, the serving
+    manager's intake): its registry entry rewritten, seen and read now (`register`, `read`), only while this instance
+    owns the team's mail (`owner_notice`). It never fails the read: a failure (an entry this build cannot read
+    included, which is then left as it is) is said on standard error."""
+    from baton_v12 import mail
+    try:
+        config = configured(document["destination"])
+        if config is None or owner_notice(document, config) is not None:
+            return None
+        return register(document, config, clock=clock, read=True)
+    except (mail.MailRefusal, OSError) as failure:
+        print("when this team last read its mail is not recorded: " + str(failure), file=sys.stderr, flush=True)
+        return None
+
+
+def own_away(document, config):
+    """0G9: this team's own AWAY as its status shows it (`away_causes`) -- `{states, why, exits}`, every cause kept,
+    the exits as data naming this instance's own command: for a stopped manager its lifecycle `start` and `mail
+    receive` (receiving by hand), for a notice `mail away --clear` -- or None."""
+    from baton_v12 import mail
+    from tools import instance
+    causes = away_causes(config["mailbox"], document["destination"])
+    if not causes:
+        return None
+    places, identity = instance.layout(document["destination"]), document.get("identity")
+    states = [state for state, _ in causes]
+    found = []
+    if mail.AWAY_STOPPED in states:
+        found += [exits.exit("start", instance.lifecycle_argv(places, "start", instance.channel(document), identity),
+                             "start this instance; its manager receives the waiting mail"),
+                  exits.exit("receive", instance.own_argv(places, ["mail", "receive"], identity),
+                             "or receive the waiting mail by hand now")]
+    if mail.AWAY_DECLARED in states:
+        found.append(exits.exit("clear", instance.own_argv(places, ["mail", "away", "--clear"], identity), "end the AWAY notice"))
+    return dict(states=states, why="; ".join(why for _, why in causes) + "; other teams see this team AWAY", exits=found)
+
+
+def unreceived(config, now, teams_away):
+    """0G9: our reply-required messages a registered team has not received -- each still in its mailbox's new/ and in
+    neither done/ nor bad/ (`mail.receipt`), addressed to that team -- once `mail.UNRECEIVED_SECONDS` passed since its
+    publication, or at once while that team is AWAY (`teams_away`, {team: why}): `{message_id, team, subject, sent_at,
+    away?}` each, by team then message; [] when none. Only names are listed there, and only our own copy is opened. A
+    team whose new/ cannot be listed is skipped (its receipt is unknown, not missing)."""
+    from baton_v12 import mail
+    sent = set(mail.entries(config["mailbox"], mail.SENT))
+    found = []
+    if not sent:
+        return found
+    for team, entry in sorted(teams(config).items()):
+        if team == config["team"]:
+            continue
+        try:
+            waiting = sorted(sent.intersection(mail.entries(entry["mailbox"], mail.NEW)))
+        except (mail.MailRefusal, OSError):
+            continue
+        why = teams_away.get(team)
+        for message_id in waiting:
+            try:
+                envelope = mail.parse_envelope(mail.read_file(os.path.join(config["mailbox"], mail.SENT, mail.message_file(message_id)),
+                                                              mail.MAX_ENVELOPE_BYTES) or b"", _team_name)
+                published = mail.written_at(entry["mailbox"], mail.NEW, message_id)
+            except (mail.MailRefusal, OSError):
+                continue
+            if (envelope["to"]["team"] != team or mail.kind(envelope) != mail.REPLY_NEEDED or published is None
+                    or mail.receipt(entry["mailbox"], message_id) != mail.NOT_RECEIVED
+                    or (why is None and now - published < mail.UNRECEIVED_SECONDS)):
+                continue
+            found.append(dict(message_id=message_id, team=team, subject=envelope["subject"],
+                              sent_at=envelope["created_at"], **({"away": why} if why else {})))
+    return found
+
+
+def receipt_of(config, team, message_id):
+    """0G9: what the sender knows of message `message_id` it published to `team`: its receipt in that team's mailbox
+    (`mail.receipt`), "not received yet" naming the team's AWAY when it is; the registry entry unreadable says so."""
+    from baton_v12 import mail
+    try:
+        entry = registered(config, team)
+    except mail.MailRefusal as failure:
+        return "receipt unknown: " + str(failure)
+    if entry is None:
+        return "receipt unknown: team " + team + " is no longer registered"
+    said = mail.receipt(entry["mailbox"], message_id)
+    why = away(config, entry) if said == mail.NOT_RECEIVED else None
+    return said + (" (team " + team + " is AWAY: " + why + ")" if why else "")
 
 
 def owning_instance(document):
@@ -251,41 +485,112 @@ def registered(config, team):
 
 
 def teams(config):
-    """Every registered team's entry, by team name; an unreadable entry is skipped."""
+    """Every registered team's entry, by team name; an unreadable entry is skipped (an unlistable registry: none)."""
+    from baton_v12 import mail
+    try:
+        return registry(config)[0]
+    except mail.MailRefusal:
+        return {}
+
+
+def registry(config):
+    """({team: entry} of every readable registry entry, {team: why} of each entry named like a team that cannot be
+    read), both by team name. `teams` skips the second; a broadcast (089) names each. An absent registry lists no team;
+    one that cannot be listed refuses (MailRefusal), never read as empty."""
     from baton_v12 import mail
     try:
         names = sorted(one[:-5] for one in os.listdir(config["registry"]) if one.endswith(".json")
                        and not one.startswith("."))
-    except OSError:
-        return {}
-    held = {}
+    except FileNotFoundError:
+        return {}, {}
+    except OSError as failure:
+        raise mail.MailRefusal("cannot list the registry " + config["registry"] + " ("
+                               + (failure.strerror or type(failure).__name__) + ")") from None
+    held, unreadable = {}, {}
     for name in names:
+        if not _team_name(name):
+            continue
         try:
-            one = registered(config, name) if _team_name(name) else None
-        except mail.MailRefusal:
-            one = None
+            one = registered(config, name)
+        except mail.MailRefusal as failure:
+            unreadable[name] = str(failure)
+            continue
         if one is not None:
             held[name] = one
-    return held
+    return held, unreadable
 
 
-def register(document, config, *, clock, take=False):
-    """Write this team's registry entry (seen now). A different mailbox already registered for the team refuses. Only
-    `mail setup` (`take`) may write over an entry another instance holds: a manager's registration or refresh never
-    takes the team back (review 09N r1 C-c)."""
+def register(document, config, *, clock, take=False, read=False):
+    """Write this team's registry entry (seen now; 0F8 `read`: read now too, else its last read kept). A different
+    mailbox already registered for the team refuses. Only `mail setup` (`take`) may write over an entry another
+    instance holds: a manager's registration or refresh never takes the team back (review 09N r1 C-c)."""
     from baton_v12 import mail
     from tools import instance
     notice = instance.team_notice(document) if take else owner_notice(document, config)
     if notice is not None:
         raise mail.MailRefusal("this instance does not own team " + str(document.get("team")) + "'s mail now (" + notice
                                + "), so it registers nothing")
+    return _entry_written(document, config, handover(document, config) if take else registered(config, config["team"]), clock,
+                          read=read)
+
+
+def handover(document, config, source=None):
+    """THE ONE DECISION whether team `config["team"]`'s registry entry may name DOCUMENT's instance (copilot rule,
+    J15B r4). Nothing is changed here. Returns the entry there (None when there is none) when it may; otherwise raises a
+    MailRefusal carrying the working exits: stop the current owner, or `mail setup` on the instance that should own it.
+      - a copy moved aside (`moved_aside`, the `.before-import` copy) never may;
+      - `mail setup` (SOURCE None) is the owner's explicit act and may, as before;
+      - an import (SOURCE: the dump's identity, its `destination` and `authority_uuid`) takes the entry ONLY from its
+        exact source: the owner the entry names, read through its selector, carries the dump's Authority UUID, lies at
+        the dump's own destination, and is stopped. Any other owner -- another Authority, another installation of
+        this one (a later move), a live one -- keeps it."""
+    from pathlib import Path
+    from baton_v12 import exits, mail
+    from tools import instance, stack
+    here = instance.layout(document["destination"])["instance"]
+    setup = _step("mail setup", _setup_words(here, **_taking(config), mailbox=config["mailbox"], registry=config["registry"]),
+                  "make this instance the team's mail owner, once its owner is stopped")
+
+    def refused(why, *found):
+        raise exits.attach(mail.MailRefusal("team " + config["team"] + "'s registry entry stays as it is: " + why), [*found, setup])
+    aside = moved_aside(document, config)
+    if aside is not None:
+        named = os.path.realpath(owning_instance(document))
+        raise exits.attach(mail.MailRefusal("this instance does not own team " + config["team"] + "'s mail now ("
+                                            + aside + "), so it registers nothing"),
+                           [_step("mail setup", _setup_words(named, **_taking(config)), "set up mail on the instance the team name names")])
     earlier = registered(config, config["team"])
+    if source is None or earlier is None or earlier["instance"] == owning_instance(document):
+        return earlier
+    try:
+        owner = instance.read(os.path.realpath(earlier["instance"]))
+    except instance.InstanceRefusal as failure:
+        refused("its owner " + earlier["instance"] + " cannot be identified (" + str(failure) + ")")
+    places = instance.layout(owner["destination"])
+    if owner.get("authority_uuid") != source.get("authority_uuid"):
+        refused("it is owned by " + owner["destination"] + ", another Authority than this dump's")
+    if os.path.realpath(owner["destination"]) != os.path.realpath(source.get("destination") or ""):
+        refused("it is owned by " + owner["destination"] + ", not by " + str(source.get("destination"))
+                + ", which this dump was exported from")
+    if stack.serving(Path(places["state"])):
+        refused("its owner " + owner["destination"] + " is serving", exits.exit(
+            "stop", instance.lifecycle_argv(places, "stop", instance.channel(owner), owner.get("identity")), "stop the team's current owner"))
+    return earlier
+
+
+def _entry_written(document, config, earlier, clock, read=False):
+    """Write team `config["team"]`'s registry entry for this instance, seen now; EARLIER, the entry there, must name the
+    same mailbox (one team has one mailbox). 0F8: its `last_read` is now when READ, else EARLIER's is kept, so no
+    registration, refresh or import loses it."""
+    from baton_v12 import mail
     if earlier is not None and earlier["mailbox"] != config["mailbox"]:
         raise mail.MailRefusal("team " + config["team"] + " is registered with the mailbox " + earlier["mailbox"]
                                + " (by " + earlier["instance"] + "), not " + config["mailbox"] + "; one team has one "
                                "mailbox")
+    now = clock()
     entry = mail.registry_entry(team=config["team"], mailbox=config["mailbox"], instance=owning_instance(document),
-                                seen_at=clock(), team_name=_team_name)
+                                seen_at=now, team_name=_team_name,
+                                last_read=now if read else (earlier or {}).get("last_read"))
     mail.make_private(config["registry"])
     mail.write_document(registry_place(config, config["team"]), entry)
     return entry
@@ -404,7 +709,7 @@ def cmd_setup(args, stream, clock):
 
 def _again(args, selector, **changed):
     """The words of this `mail send` with `changed` operands (None drops one)."""
-    given = dict(to=args.to, subject=args.subject, body_file=args.body_file, body=args.body, reply_to=args.reply_to,
+    given = dict(to=args.to, to_all=bool(getattr(args, "to_all", False)), subject=args.subject, body_file=args.body_file, body=args.body, reply_to=args.reply_to,
                  thread=args.thread, job=args.job, regarding=args.regarding, closes=args.closes,
                  reply_required=args.reply_required, request_id=args.request_id)
     given.update(changed)
@@ -643,18 +948,15 @@ def _closed(args, selector, said):
                                                 request_id="<new-uuid>"), "start a new conversation Job"))
 
 
-def cmd_send(args, stream, clock):
+def _operands(args, selector):
+    """THE CHECKS OF `mail send`'s operands, before anything is read or written: the request id, the body, the
+    subject, the replies, the thread, regarding and the kind. Returns (body, regarding)."""
     from uuid import UUID
     from baton_v12 import command_line, mail
-    from baton_v12.authority.identity import derived
-    from baton_v12.authority import Refusal
-    from tools import instance, job_capture_command, owner_request
-    selector = args.instance or instance.own_selector()
-    request_id = args.request_id
     try:
-        UUID(request_id)
+        UUID(args.request_id)
     except ValueError:
-        raise _refusal(command_line.operand("--request-id", request_id) + " is not a UUID (" + command_errors.REQUEST_ID_HELP + ")",
+        raise _refusal(command_line.operand("--request-id", args.request_id) + " is not a UUID (" + command_errors.REQUEST_ID_HELP + ")",
                        _step("again", _again(args, selector, request_id="<new-uuid>"), "send it under a fresh id")) from None
     body = _body(args, selector)
     def thread(value):
@@ -675,27 +977,163 @@ def cmd_send(args, stream, clock):
         raise _refusal(mail.CLOSING_ASKS_NOTHING + ": drop one. Nothing was sent.",
                        _step("closes", _again(args, selector, reply_required=False), "close the thread (FYI)"),
                        _step("ask", _again(args, selector, closes=False), "ask for a reply and keep the thread open"))
+    return body, regarding
+
+
+def _recorded_out(authority, message, args, selector):
+    """(Job, post body) of `message`'s `out` post when it is already recorded (`mail.recorded`), None when not; a
+    post of other content under its id refuses with the fresh-id exit."""
+    from baton_v12 import mail
+    from tools import owner_request
+    found = mail.recorded(authority, message["thread_id"], message["message_id"], "out")
+    if found is not None and found[1] != mail.post_text(message, "out"):
+        raise _refusal("message " + message["message_id"] + " is recorded on Job " + found[0] + " with other content "
+                       "than this request composes. " + owner_request.FRESH + ".", _fresh_step(args, selector))
+    return found
+
+
+def _post_out(authority, owner, work, message, request_id, *parts):
+    """THE ONE RECORDING of a sent message, inside its request's recording act: open its `mail-<thread>` on Job
+    `work` when absent, then post it as `out`; each operation id derived from the request (and `parts`, a broadcast's
+    receiving team)."""
+    from baton_v12 import mail
+    from baton_v12.authority.identity import derived
+    name = mail.thread_name(message["thread_id"])
+    if name not in {one["thread"] for one in authority.work_discussion(work)["threads"]}:
+        authority.open_work_thread(owner, work=work, thread=name, operation_id=derived(request_id, "thread", *parts))
+    return authority.post_work_discussion(owner, work=work, thread=name, body=mail.post_text(message, "out"),
+                                          operation_id=derived(request_id, "post", *parts))
+
+
+def _sender(selector):
+    """THE SENDER'S PREAMBLE of every `mail send` (one message or a broadcast): (owner, the opened Authority, this
+    instance's mail configuration), the instance owning its team's mail now and this team's mailbox proved a private
+    maildir, refused with its setup exit otherwise. Nothing is read or written beyond that."""
+    from baton_v12 import mail
+    from tools import instance, job_capture_command
+    selector_path, owner, opened = job_capture_command._open(selector)
+    config = _configured(selector, instance.read(selector_path))
+    try:
+        mail.check_mailbox(config["mailbox"], mail.DIRECTORIES)
+    except mail.MailRefusal as failure:
+        _relayed(failure, _setup_exit(selector, "repair this team's mailbox"))
+    return owner, opened, config
+
+
+def _request(args, body, regarding, **only):
+    """THE ONE REQUEST (05Q) of a `mail send`: its id bound to the operands every send has -- subject, body digest,
+    regarding and (0C1, only when asked, so a request an earlier build bound replays unchanged) the kind -- and
+    `only`, those of one message (receiver, Job, thread, replies, closing) or of a broadcast (`to_all`)."""
+    return dict(request_id=args.request_id, verb=VERB, flags=FLAGS, arguments=dict(
+        subject=args.subject, body_sha256=hashlib.sha256(body.encode("utf-8")).hexdigest(),
+        regarding=[one["team"] + "/" + one["job"] for one in regarding], **only,
+        **({"reply_required": True} if args.reply_required else {})))
+
+
+def _recorded(authority, owner, args, selector, mailbox, message, held, *, work_id, capture, closed, parts=()):
+    """THE DELIVERY SEQUENCE, steps 1 and 2, of one composed `message` (one send, or one broadcast copy; `parts` the
+    copy's team): this team's kept copy (`held`, `mail.held`) must be its bytes; 1. PERSIST it in outgoing/ unless it
+    is already sent; 2. RECORD the `out` post in ONE Authority transaction (its own request, derived from the send's
+    and `parts`), in which Job `work_id` is proved still open (an interrupted send never posts after the close; a
+    closed one discards this team's copy and raises `closed()`), or the Job is captured (`capture()`, `work_id`
+    None). A message already recorded (by an earlier run, or exported with its Job and loaded here) is found by its
+    record and never recorded twice (092 M2). Returns the Job holding the post (review 09N r1 EDGE: a capture on
+    another Authority after a move has its own id, whatever the envelope names)."""
+    from baton_v12 import mail
+    from baton_v12.authority import Refusal
+    from baton_v12.authority.identity import derived
+    from tools import owner_request
+    request_id, message_id = args.request_id, message["message_id"]
+    payload, name = mail.canonical(message), mail.thread_name(message["thread_id"])
+    state, kept = held
+    if kept is not None and kept != payload:
+        raise _other_bytes(args, selector, message_id, state, mailbox)
+    if state != mail.SENT:
+        try:
+            mail.persist_outgoing(mailbox, message_id, payload)
+        except (mail.MailRefusal, OSError) as failure:
+            # Review r2 EDGE 2: the request id is bound by now. Review r3 EDGE (092 M2): what was recorded is read
+            # from the records, so a retry of a message an earlier run recorded never says "nothing was recorded".
+            found = mail.recorded(authority, message["thread_id"], message_id, "out")
+            done = ("it is recorded on Job " + (authority.work_display_id(found[0]) or found[0]) + " (" + found[0]
+                    + ", thread " + name + "), and its publication is not confirmed") if found else (
+                    "nothing was recorded or published")
+            _relayed(mail.MailRefusal(str(failure) + ". Request " + request_id + " is bound to this message; " + done
+                                      + "; rerun this same command (the same request id) once that is repaired"),
+                     _step("again", _again(args, selector), "send it again once that is repaired"))
+    found = _recorded_out(authority, message, args, selector)
+    if found is not None:
+        return found[0]
+
+    def act():
+        job = work_id
+        if job is None:
+            job = capture()
+        elif authority.project_work(job)["status"] == "closed":
+            raise Refusal("Job " + job + " is closed")
+        return _post_out(authority, owner, job, message, request_id, *parts)
+    try:
+        _, _, recorded_on = owner_request.bound(authority, owner, request_id=derived(request_id, "record", *parts),
+                                                verb=RECORD_VERB, flags=RECORD_FLAGS,
+                                                arguments=dict(message_id=message_id, job=work_id, thread=name), act=act)
+    except Refusal:
+        if work_id is None or authority.project_work(work_id)["status"] != "closed":
+            raise
+        mail.discard_outgoing(mailbox, message_id)
+        raise closed() from None
+    return (recorded_on or {}).get("work_id") or message["from"]["job"]
+
+
+def _published(target, mailbox, message, state):
+    """THE DELIVERY SEQUENCE, step 3, of one recorded `message`: PUBLISH it ONCE into the receiver's new/ (`target`, its
+    registry entry), then move this team's copy to sent/; nothing when it is already sent. (published now, None), or
+    (whether it was published, what is not confirmed): a failed publication is "publication not confirmed", a failed
+    move after it says the receiver holds it."""
+    from baton_v12 import mail
+    if state == mail.SENT:
+        return False, None
+    message_id = message["message_id"]
+    try:
+        published = mail.publish(target["mailbox"], message_id, mail.canonical(message))
+    except (mail.MailRefusal, OSError) as failure:
+        return False, ("kept in " + os.path.join(mailbox, mail.OUTGOING) + ": publication not confirmed ("
+                       + str(failure) + ")")
+    try:
+        mail.settle_sent(mailbox, message_id)
+    except (mail.MailRefusal, OSError) as failure:
+        # The move may have happened before its directory sync failed: where this team's copy is now is not claimed.
+        return published, ("publication not confirmed: it is in team " + message["to"]["team"] + "'s new/, but the "
+                           "move of this team's copy from outgoing/ to sent/ is not confirmed (" + str(failure) + ")")
+    return published, None
+
+
+def _kept_line(message, job, shown_job, said):
+    """The words of a recorded message whose step 3 did not complete (`_published`'s `said`)."""
+    from baton_v12 import mail
+    return ("message " + message["message_id"] + " is recorded on Job " + shown_job + " (" + job + ", thread "
+            + mail.thread_name(message["thread_id"]) + "); " + said)
+
+
+def cmd_send(args, stream, clock):
+    from baton_v12 import mail
+    from baton_v12.authority.identity import derived
+    from tools import instance, job_capture_command, owner_request
+    if args.to_all:
+        return cmd_broadcast(args, stream, clock)
+    selector = args.instance or instance.own_selector()
+    request_id = args.request_id
+    body, regarding = _operands(args, selector)
     if (args.thread is not None or args.reply_to) and args.job is None:
         raise _refusal("--thread and --reply-to continue a conversation, so they name the Job holding it with --job. "
                        "Nothing was sent.", _step("job", _again(args, selector, job="<job>"), "name the conversation Job"))
-    selector_path, owner, opened = job_capture_command._open(selector)
-    document = instance.read(selector_path)
-    config = _configured(selector, document)
+    owner, opened, config = _sender(selector)
     target = _target(config, args.to, args, selector)
     mailbox = config["mailbox"]
-    try:
-        mail.check_mailbox(mailbox, mail.DIRECTORIES)
-    except mail.MailRefusal as failure:
-        _relayed(failure, _setup_exit(selector, "repair this team's mailbox"))
     message_id = derived(request_id, "mail")
     with opened as authority:
         work_id = authority.resolve_work(args.job) if args.job is not None else None
-        arguments = dict(to=args.to, subject=args.subject, body_sha256=hashlib.sha256(body.encode("utf-8")).hexdigest(),
-                         reply_to=list(args.reply_to), thread=args.thread, job=work_id,
-                         regarding=[one["team"] + "/" + one["job"] for one in regarding], closes=bool(args.closes),
-                         # 0C1: present only when asked, so a request bound by an earlier build replays unchanged.
-                         **({"reply_required": True} if args.reply_required else {}))
-        request = dict(request_id=request_id, verb=VERB, flags=FLAGS, arguments=arguments)
+        request = _request(args, body, regarding, to=args.to, reply_to=list(args.reply_to), thread=args.thread,
+                           job=work_id, closes=bool(args.closes))
         binding = owner_request.matched(authority, owner, **request)
         sender_job = work_id or job_capture_command._work_of(authority, derived(request_id, "capture"))
 
@@ -704,7 +1142,6 @@ def cmd_send(args, stream, clock):
                                  sender=config["team"], sender_job=sender_job, receiver=args.to, subject=args.subject,
                                  regarding=regarding, closes=args.closes, created_at=created_at, body=body,
                                  team_name=_team_name, reply_required=args.reply_required)
-        name = None
         captured = work_id is None
         state, kept = mail.held(mailbox, message_id)
         earlier = None
@@ -741,84 +1178,219 @@ def cmd_send(args, stream, clock):
         facts = binding.get("attached") or {}
         sender_job = facts.get("sender_job") or sender_job
         message = composed(facts["created_at"], facts["thread_id"], facts["in_reply_to"])
-        payload = mail.canonical(message)
         name = mail.thread_name(message["thread_id"])
-        if kept is not None and kept != payload:
-            raise _other_bytes(args, selector, message_id, state, mailbox)
-        # 1. PERSIST before the post and the publication: a rerun or the manager republishes exactly these bytes.
-        if state != mail.SENT:
-            try:
-                mail.persist_outgoing(mailbox, message_id, payload)
-            except (mail.MailRefusal, OSError) as failure:
-                # Review r2 EDGE 2: the request id is bound by now. Review r3 EDGE (092 M2): what was recorded is read
-                # from the records, so a retry of a message an earlier run recorded never says "nothing was recorded".
-                found = mail.recorded(authority, message["thread_id"], message_id, "out")
-                done = ("it is recorded on Job " + (authority.work_display_id(found[0]) or found[0]) + " (" + found[0]
-                        + ", thread " + name + "), and its publication is not confirmed") if found else (
-                        "nothing was recorded or published")
-                _relayed(mail.MailRefusal(str(failure) + ". Request " + request_id + " is bound to this message; "
-                                          + done + "; rerun this same command (the same request id) once that is "
-                                          "repaired"),
-                         _step("again", _again(args, selector), "send it again once that is repaired"))
-        # 2. RECORD the `out` post on the conversation Job in ONE Authority transaction (capture, thread, post), in
-        # which a named Job is proved still open (review r1 EDGE: an interrupted send never posts after its close).
-        # A message already recorded (by an earlier run, or exported with its Job and loaded here) is found by its
-        # record and never recorded twice (092 M2).
-        found = mail.recorded(authority, message["thread_id"], message_id, "out")
-        if found is not None and found[1] != mail.post_text(message, "out"):
-            raise _refusal("message " + message_id + " is recorded on Job " + found[0] + " with other content than this "
-                           "request composes. " + owner_request.FRESH + ".",
-                           _step("again", _again(args, selector, request_id="<new-uuid>"), "send it under a fresh id"))
-
-        def act():
-            job = work_id
-            if job is None:
-                job = authority.capture_work(owner, project_uuid=facts["project"], source=facts["source"], display_name=args.subject,
-                                             objective=mail.objective(message), labels=mail.LABELS,
-                                             operation_id=derived(request_id, "capture"))["work_id"]
-            elif authority.project_work(job)["status"] == "closed":
-                raise Refusal("Job " + job + " is closed")
-            if name not in {one["thread"] for one in authority.work_discussion(job)["threads"]}:
-                authority.open_work_thread(owner, work=job, thread=name, operation_id=derived(request_id, "thread"))
-            return authority.post_work_discussion(owner, work=job, thread=name, body=mail.post_text(message, "out"),
-                                                  operation_id=derived(request_id, "post"))
-        recorded_on = None
-        try:
-            if found is None:
-                _, _, recorded_on = owner_request.bound(authority, owner, request_id=derived(request_id, "record"), verb=RECORD_VERB,
-                                    flags=RECORD_FLAGS, arguments=dict(message_id=message_id, job=work_id, thread=name),
-                                    act=act)
-        except Refusal:
-            if work_id is None or authority.project_work(work_id)["status"] != "closed":
-                raise
-            mail.discard_outgoing(mailbox, message_id)
-            raise _closed(args, selector, "It closed before this message was recorded: nothing was recorded or "
-                                          "published, and this team's copy was removed from outgoing/.") from None
-        # Review 09N r1 EDGE: the Job actually holding the post (a capture on another Authority after a move has its
-        # own id, whatever the kept envelope names).
-        job = found[0] if found is not None else (recorded_on or {}).get("work_id") or sender_job
+        job = _recorded(authority, owner, args, selector, mailbox, message, (state, kept), work_id=work_id,
+                        capture=lambda: authority.capture_work(
+                            owner, project_uuid=facts["project"], source=facts["source"], display_name=args.subject,
+                            objective=mail.objective(message), labels=mail.LABELS,
+                            operation_id=derived(request_id, "capture"))["work_id"],
+                        closed=lambda: _closed(args, selector, "It closed before this message was recorded: nothing "
+                                               "was recorded or published, and this team's copy was removed from outgoing/."))
         shown_job = authority.work_display_id(job) or job
-    again = _step("again", _again(args, selector), "rerun it: the same request id publishes the same bytes")
-    # 3. PUBLISH ONCE into the receiver's new/, then move this team's copy to sent/.
-    if state == mail.SENT:
-        published = False
-    else:
-        try:
-            published = mail.publish(target["mailbox"], message_id, payload)
-            mail.settle_sent(mailbox, message_id)
-        except (mail.MailRefusal, OSError) as failure:
-            raise _refusal("message " + message_id + " is recorded on Job " + shown_job + " (" + job + ", thread " + name
-                           + ") and kept in " + os.path.join(mailbox, mail.OUTGOING) + ": publication not confirmed ("
-                           + str(failure) + "). Rerun this command; the same request id publishes the same bytes.",
-                           again) from None
+    published, said = _published(target, mailbox, message, state)
+    if said is not None:
+        raise _refusal(_kept_line(message, job, shown_job, said) + ". Rerun this command; the same request id "
+                       "publishes the same bytes.",
+                       _step("again", _again(args, selector), "rerun it: the same request id publishes the same bytes"))
     print(("sent" if published else "already sent") + " message " + message_id + " to " + args.to + " in thread "
           + message["thread_id"] + ", recorded on " + ("new parked Job " if captured else "Job ") + shown_job + " ("
           + job + ")" + (" labelled mail, later" if captured else ""), file=stream)
     print("Replies come back to Job " + shown_job + " in its thread " + name + ".", file=stream)
+    now = clock()
+    why = away(config, target, now)
+    if why:
+        # 0G9 (owner 2026-12-27): nobody waits on a team that cannot receive without being told; review r2 EDGE: a
+        # rerun of a message the team took before it went away says its receipt instead.
+        held = mail.receipt(target["mailbox"], message_id)
+        print("team " + args.to + " is AWAY: " + why + ("; the message waits in its mailbox until it is received"
+                                                        if held == mail.NOT_RECEIVED else "; this message: " + held), file=stream)
+    # 0F8: whether to expect a reply soon or ask elsewhere: when the team last read its mail.
+    print("team " + args.to + " " + presence(target, now), file=stream)
     # 0C1: the kind the sender chose, said plainly.
     print(mail.kind(message) + (": a reply from team " + args.to + " is asked; this message waits until one answers it"
                                 if message.get(mail.KIND) else ": no reply is asked (send with --reply-required to ask for one)"), file=stream)
     return 0
+
+
+# -- broadcast (089) --------------------------------------------------------------------------------------------
+
+
+def cmd_broadcast(args, stream, clock):
+    """089 (owner 2026-12-20, 2026-12-25, 2026-12-27): `mail send --to-all`, the same message to EVERY other team in
+    the shared registry, built on team mail. Its identity is this team's broadcast record (`mail.keep_broadcast`),
+    written once before anything is bound: the request, the instant, the conversation Job and the roster of receiving
+    teams as the registry held them, each with its copy's message and thread. The request id is then bound in the
+    Authority transaction that captures the broadcast's ONE conversation Job (parked, labelled mail and later). Each
+    team's copy -- its own message in its own thread on that Job -- goes through the one delivery sequence of `mail
+    send` (`_target`, `_recorded`, `_published`), so each team's replies come back to its thread there and each
+    receiver records it on a Job of its own. A team that cannot be delivered is named with the reason and its exit
+    while every other team is still delivered. A rerun under the same request id -- after a move too, where the record
+    and the copies travel but the binding does not -- composes the same bytes, delivers only what is not delivered yet,
+    to the recorded teams and no other, and prints the same receipt."""
+    from baton_v12 import mail
+    from baton_v12.authority.identity import derived
+    from tools import instance, job_capture_command, owner_request
+    selector = args.instance or instance.own_selector()
+    given = [flag for flag, value in (("--job", args.job), ("--thread", args.thread), ("--reply-to", args.reply_to),
+                                      ("--closes", args.closes)) if value]
+    if given:
+        raise _refusal("--to-all starts one new conversation with each registered team, so it continues no Job, thread "
+                       "or message and closes nothing; drop " + ", ".join(given) + ". Nothing was sent.",
+                       _step("again", _again(args, selector, job=None, thread=None, reply_to=[], closes=False),
+                             "broadcast it as a new conversation"))
+    body, regarding = _operands(args, selector)
+    request_id = args.request_id
+    owner, opened, config = _sender(selector)
+    mailbox = config["mailbox"]
+    request = _request(args, body, regarding, to_all=True)
+    capture = derived(request_id, "capture")
+    pending, refused = [], {}
+    with opened as authority:
+        binding = owner_request.matched(authority, owner, **request)
+        record = _broadcast_record(authority, config, args, selector, request, regarding, clock, bound=binding is not None)
+        copies = [(one["team"], mail.envelope(
+            message_id=one["message_id"], thread_id=one["thread_id"], in_reply_to=[], sender=config["team"],
+            sender_job=record["job"], receiver=one["team"], subject=args.subject, regarding=regarding, closes=False,
+            created_at=record["created_at"], body=body, team_name=_team_name, reply_required=args.reply_required))
+            for one in record["teams"]]
+        if binding is None:
+            # The record's Job, when this Authority holds it (`job load` keeps a Job's id, so after a move the
+            # exported Job is found even when no copy was recorded on it), is the conversation Job; else it is captured
+            # with the binding, in one transaction.
+            work = _held_work(authority, record["job"])
+            project, source = job_capture_command.select_project(authority, owner, config["project"])
+            binding, _, _ = owner_request.bound(
+                authority, owner, **request, attached=dict(broadcast_id=record["broadcast_id"], work=work),
+                act=None if work is not None else lambda: authority.capture_work(
+                    owner, project_uuid=project, source=source, display_name=args.subject,
+                    objective=mail.objective(copies[0][1], mail.TO_ALL), labels=mail.LABELS, operation_id=capture))
+        work = (binding.get("attached") or {}).get("work") or job_capture_command._work_of(authority, capture)
+        shown_job = authority.work_display_id(work) or work
+        for team, message in copies:
+            held = mail.held(mailbox, message["message_id"])
+            try:
+                # A copy already sent is never checked against its team's mailbox again: it is delivered.
+                target = _target(config, team, args, selector) if held[0] != mail.SENT else None
+                _recorded(authority, owner, args, selector, mailbox, message, held, work_id=work, capture=None,
+                          closed=lambda team=team: _closed_broadcast(args, selector, team, shown_job), parts=(team,))
+                pending.append((team, message, held[0], target))
+            except command_errors.CommandRefusal as failure:
+                # Its own exits only where rerunning cannot help (the Job closed); else the rerun below.
+                refused[team] = (str(failure), exits.carried(failure) if getattr(failure, "alone", False) else None)
+    # 0F8: each team's presence (its AWAY notice, when it last read its mail) from its registry entry, also for a copy
+    # a rerun replays without one, so the same request prints the same receipt.
+    known, now = teams(config), clock()
+    for team, message, state, target in pending:
+        _, said = _published(target, mailbox, message, state)
+        if said is not None:
+            refused[team] = (_kept_line(message, work, shown_job, said), None)
+            continue
+        entry = target if target is not None else known.get(team)
+        why = away(config, entry, now) if entry is not None else None
+        facts = (["is AWAY: " + why] if why else []) + ([presence(entry, now)] if entry is not None else [])
+        print("delivered message " + message["message_id"] + " to " + team + " in thread " + message["thread_id"]
+              + (" (team " + team + " " + "; ".join(facts) + ")" if facts else ""), file=stream)
+    roster = record["teams"]
+    print("Broadcast from team " + config["team"] + " to " + str(len(roster)) + " team(s): "
+          + str(len(roster) - len(refused)) + " delivered, recorded on Job " + shown_job + " (" + work + ") "
+          "labelled mail, later.", file=stream)
+    print("Replies come back to Job " + shown_job + ", each team's in its own thread.", file=stream)
+    print((mail.REPLY_NEEDED if args.reply_required else mail.FYI) + (": a reply from each team is asked; each copy waits "
+          "until its team answers it" if args.reply_required else ": no reply is asked (send with --reply-required to "
+          "ask for one)"), file=stream)
+    if refused:
+        stream.flush()
+        again = sorted(team for team in refused if refused[team][1] is None)
+        raise _refusal(str(len(refused)) + " of " + str(len(roster)) + " team(s) are not confirmed delivered: "
+                       + "; ".join("team " + team + ": " + refused[team][0] for team in sorted(refused)) + ". Every "
+                       "other team was delivered. " + ("Rerun this same command (the same request id) once that is "
+                       "repaired: it delivers to team " + ", ".join(again) + " and to no other. " if again else "")
+                       + ("Send it to team " + ", ".join(sorted(set(refused) - set(again))) + " alone (its exit): "
+                       "the broadcast's Job is closed. " if set(refused) - set(again) else ""),
+                       *[one for team in sorted(refused) for one in (refused[team][1] or [
+                           _step("again", _again(args, selector), "deliver it to team " + team + " once that is "
+                                 "repaired (the teams already delivered get nothing new)")])])
+    return 0
+
+
+def _broadcast_record(authority, config, args, selector, request, regarding, clock, *, bound):
+    """089: this request's broadcast record: the one this team keeps (an earlier run's, here or before a move), proved
+    to be this request's, else a new one -- the roster every other team the registry names now, the instant now, the
+    Job the capture will make -- kept before anything is bound. A registry that cannot be listed, or that names no
+    other team, or more than one record can name (`contracts.canonical.MAX_MEMBERS`; copilot 2026-12-27: a host has a
+    handful of teams), refuses: nothing is kept or sent. A request already `bound` without its record (a mailbox
+    restored without it) refuses too: its roster is never composed again from today's registry."""
+    from baton_v12 import mail
+    from baton_v12.authority.identity import derived
+    from tools import job_capture_command
+    mailbox, request_id = config["mailbox"], args.request_id
+    def composed(created_at, teams, job):
+        return mail.broadcast_record(request_id=request_id, team=config["team"], job=job, subject=args.subject,
+                                     body_sha256=request["arguments"]["body_sha256"], regarding=regarding,
+                                     created_at=created_at, teams=teams, team_name=_team_name,
+                                     reply_required=args.reply_required)
+    try:
+        kept = mail.read_broadcast(mailbox, derived(request_id, "broadcast"), _team_name)
+    except mail.MailRefusal as failure:
+        raise _refusal("this team's record of broadcast " + request_id + " is unreadable (" + str(failure) + "); it "
+                       "was left as it is. " + _fresh(), _fresh_step(args, selector)) from None
+    if kept is not None:
+        if composed(kept["created_at"], [one["team"] for one in kept["teams"]], kept["job"]) != kept:
+            raise _refusal("request " + request_id + " already composed broadcast \"" + kept["subject"] + "\" (kept in "
+                           + os.path.join(mailbox, mail.BROADCASTS) + "), and this command differs from it (subject, "
+                           "body, --regarding or --reply-required). Nothing was sent. Repeat it with the original "
+                           "values, or " + _fresh(), _fresh_step(args, selector))
+        return kept
+    if bound:
+        raise _refusal("request " + request_id + " is bound to a broadcast, but this team's record of it is missing from "
+                       + os.path.join(mailbox, mail.BROADCASTS) + ", so whom it went to is not known and nothing more "
+                       "is sent under it. Nothing was sent. See what each team was sent, then " + _fresh(),
+                       _step("list", ["mail", "list", "--instance", _shown(selector)], "list the messages sent"),
+                       _fresh_step(args, selector))
+    try:
+        entries, unreadable = registry(config)
+    except mail.MailRefusal as failure:
+        _relayed(mail.MailRefusal(str(failure) + ". Nothing was sent."),
+                 _step("list", ["mail", "list", "--instance", _shown(selector)], "list the registered teams"))
+    receivers = sorted((set(entries) | set(unreadable)) - {config["team"]})
+    if not receivers:
+        raise _refusal("no other team is registered in " + config["registry"] + ", so a broadcast reaches nobody. "
+                       "Another team runs `mail setup` on its instance. Nothing was sent.",
+                       _step("list", ["mail", "list", "--instance", _shown(selector)], "list the registered teams"))
+    from baton_v12.contracts.canonical import MAX_MEMBERS
+    if len(receivers) > MAX_MEMBERS:
+        raise _refusal(str(len(receivers)) + " other teams are registered in " + config["registry"] + ", more than the "
+                       + str(MAX_MEMBERS) + " one broadcast record can name, so --to-all is refused. Nothing was "
+                       "sent. Send it to the teams individually.",
+                       _step("to", _again(args, selector, to_all=False, to="<team>", request_id="<new-uuid>"),
+                             "send it to one team (repeat for each)"),
+                       _step("list", ["mail", "list", "--instance", _shown(selector)], "list the registered teams"))
+    try:
+        return mail.keep_broadcast(mailbox, composed(clock(), receivers, job_capture_command._work_of(
+            authority, derived(request_id, "capture"))), _team_name)
+    except (mail.MailRefusal, OSError) as failure:
+        _relayed(mail.MailRefusal(str(failure) + ". Nothing was sent."), _setup_exit(selector, "repair this team's mailbox"))
+
+
+def _held_work(authority, work_id):
+    """`work_id` when this Authority holds that Job, else None."""
+    from baton_v12.authority import Refusal
+    try:
+        authority.project_work(work_id)
+    except Refusal:
+        return None
+    return work_id
+
+
+def _closed_broadcast(args, selector, team, shown_job):
+    """089: a broadcast's Job closed before team `team`'s copy was recorded: nothing more is recorded on it; the exit
+    sends the message to that team alone as a new conversation."""
+    refusal = _refusal("the broadcast's Job " + shown_job + " is closed, and a closed Job never takes mail: nothing was "
+                       "recorded or published for team " + team + ", and this team's copy was removed from outgoing/",
+                       _step("to-" + team, _again(args, selector, to_all=False, to=team, request_id="<new-uuid>"),
+                             "send it to team " + team + " alone, as a new conversation"))
+    refusal.alone = True
+    return refusal
 
 
 # -- receive ----------------------------------------------------------------------------------------------------
@@ -882,9 +1454,12 @@ def cmd_list(args, stream, clock):
     config = _configured(selector, document)
     print("team " + config["team"] + "  mailbox " + config["mailbox"], file=stream)
     print("Registered teams (" + config["registry"] + "):", file=stream)
+    now = clock()
     for name, entry in teams(config).items():
-        print("  " + name + "  mailbox " + entry["mailbox"] + "  instance " + entry["instance"] + "  seen "
-              + entry["seen_at"] + "  reads " + ",".join(entry["reads"]), file=stream)
+        why = away(config, entry, now)
+        # 0F8: each team's presence: its AWAY notice, then when it last read its mail.
+        print("  " + name + ("  AWAY: " + why if why else "") + "  " + presence(entry, now) + "  mailbox " + entry["mailbox"]
+              + "  instance " + entry["instance"] + "  seen " + entry["seen_at"] + "  reads " + ",".join(entry["reads"]), file=stream)
     print("Messages sent:", file=stream)
     try:
         rows = _messages(config["mailbox"])
@@ -896,12 +1471,44 @@ def cmd_list(args, stream, clock):
         try:
             one = mail.parse_envelope(payload or b"", _team_name)
             said = "to " + one["to"]["team"] + "  thread " + one["thread_id"] + "  " + mail.kind(one) + "  " + one["subject"]
+            # 0G9: "sent" is published; whether the receiver took it is its receipt.
+            state = mail.SENDER_STATE[directory] + (", " + receipt_of(config, one["to"]["team"], message_id)
+                                                    if directory == mail.SENT else "")
         except mail.MailRefusal as failure:
-            said = "unreadable: " + str(failure)
-        print("  " + message_id + "  " + mail.SENDER_STATE[directory] + "  " + said, file=stream)
+            said, state = "unreadable: " + str(failure), mail.SENDER_STATE[directory]
+        print("  " + message_id + "  " + state + "  " + said, file=stream)
     if not rows:
         print("  none", file=stream)
+    # 089: each broadcast (`mail send --to-all`) from its record, with each recorded team's delivery.
+    found = _broadcasts(config["mailbox"], selector)
+    if found:
+        print("Broadcasts sent:", file=stream)
+    for broadcast_id, one in found:
+        if not isinstance(one, dict):
+            print("  " + broadcast_id + "  unreadable: " + str(one), file=stream)
+            continue
+        print("  " + broadcast_id + "  " + one["subject"] + "  on Job " + one["job"] + "  " + one["created_at"] + "  "
+              + mail.kind(one) + "  to " + str(len(one["teams"])) + " teams", file=stream)
+        for copy in _delivery(config, one):
+            print("    " + copy["team"] + "  " + copy["message_id"] + "  " + copy["state"]
+                  + (", " + copy["receipt"] if "receipt" in copy else ""), file=stream)
     return 0
+
+
+def _delivery(config, record):
+    """089 `mail.delivery` of broadcast `record`, each copy sent with its receipt (0G9, `receipt_of`)."""
+    from baton_v12 import mail
+    return [dict(one, receipt=receipt_of(config, one["team"], one["message_id"])) if one["state"] == mail.SENDER_STATE[mail.SENT]
+            else one for one in mail.delivery(config["mailbox"], record)]
+
+
+def _broadcasts(mailbox, selector):
+    """089: this team's broadcast records (`mail.broadcasts`), a mailbox that cannot be read refused with its repair."""
+    from baton_v12 import mail
+    try:
+        return mail.broadcasts(mailbox, _team_name)
+    except mail.MailRefusal as failure:
+        _relayed(failure, _setup_exit(selector, "repair this team's mailbox"))
 
 
 def cmd_show(args, stream, clock):
@@ -914,7 +1521,9 @@ def cmd_show(args, stream, clock):
                        _step("list", ["mail", "list", "--instance", _shown(selector)], "list the messages sent"),
                        _step("job", ["mail", "show", "--instance", _shown(selector), "--job", "<job>"], "show a Job's conversation"))
     if args.job is not None:
-        return _show_job(args, selector, stream)
+        code = _show_job(args, selector, stream)
+        record_read(document, clock)                    # 0F8: reading the mail is this team's presence
+        return code
     config = _configured(selector, document)
     if not mail.is_uuid(args.message):
         raise _refusal(repr(args.message) + " is not a message id (a lowercase UUIDv4); list them.",
@@ -924,9 +1533,19 @@ def cmd_show(args, stream, clock):
         raise _refusal("this team sent no message " + args.message + "; list them.",
                        _step("list", ["mail", "list", "--instance", _shown(selector)], "list the messages"))
     envelope = mail.parse_envelope(payload, _team_name)
-    return command_errors.say({"message_id": args.message, "kind": mail.kind(envelope), "state": mail.SENDER_STATE[directory],
+    # 089: a broadcast's copy is shown with the broadcast: every team's copy and whether its publication is confirmed.
+    found = [dict(one, teams=_delivery(config, one)) for _, one in _broadcasts(config["mailbox"], selector)
+             if isinstance(one, dict) and args.message in {copy["message_id"] for copy in one["teams"]}]
+    # 0G9: a sent message's receipt: received by the other team, or not yet (and why, when it is AWAY).
+    receipt = {"receipt": receipt_of(config, envelope["to"]["team"], args.message)} if directory == mail.SENT else {}
+    code = command_errors.say({"message_id": args.message, "kind": mail.kind(envelope), "state": mail.SENDER_STATE[directory], **receipt,
                                "file": os.path.join(config["mailbox"], directory, mail.message_file(args.message)),
-                               "envelope": envelope}, stream=stream, ensure_ascii=False)
+                               "envelope": envelope, **({"broadcast": found[0]} if found else {})},
+                              stream=stream, ensure_ascii=False)
+    # 0F8 (review r1 EDGE): written out first; a read whose output failed is no read.
+    stream.flush()
+    record_read(document, clock)
+    return code
 
 
 def _show_job(args, selector, stream):
@@ -952,6 +1571,64 @@ def _show_job(args, selector, stream):
         mail.mark_read(authority, owner, work_id, [one["record"]["message_id"] for thread in held
                                                    for one in thread["messages"] if one["record"]["dir"] == "in"])
     return code
+
+
+# -- away (0G9) ---------------------------------------------------------------------------------------------------
+
+
+def cmd_away(args, stream, clock):
+    """0G9/0F8 (owner 2026-12-27): `mail away --message TEXT [--until WHEN]` sets this team's AWAY notice -- one
+    document in the root of its mailbox (`mail.away_path`), replaced atomically, that every sender reads
+    (`away_causes`) at `mail send` and in `mail list` -- and `mail away --clear` removes it. Mail still arrives while
+    away; it is received as ever. Rerunning either is the same answer."""
+    from baton_v12 import command_line, durable, mail
+    from tools import instance
+    selector = args.instance or instance.own_selector()
+    document = instance.read(instance.selector_path(selector))
+    config = _configured(selector, document)
+    place = mail.away_path(config["mailbox"])
+    words = ["mail", "away", "--instance", _shown(selector)]
+    if args.clear:
+        if args.until is not None:
+            raise _refusal("--until goes with --message: a cleared notice has no end. Nothing was changed.",
+                           _step("clear", words + ["--clear"], "end the AWAY notice"))
+        try:
+            os.unlink(place)
+            durable.sync_directory(os.path.dirname(place))
+        except FileNotFoundError:
+            pass
+        except OSError as failure:
+            _relayed(mail.MailRefusal("the removal of " + place + " is not confirmed (" + (failure.strerror or type(failure).__name__)
+                                      + "); rerun it"), _step("again", words + ["--clear"], "end it again"))
+        print("team " + config["team"] + " is back: senders no longer see it AWAY (unless its manager is not running)",
+              file=stream)
+        return 0
+    # Review r1 #10: each value by the one option rule (`--message=--clear` stays a message); a message that is not
+    # one printable line (`command_line.verbatim`: a newline, a tab, a CR) is a fill, so the retry is printed.
+    again = (words + (command_errors.option("--message", args.message) if command_line.verbatim(args.message)
+                      else ["--message", "<text>"])
+             + (command_errors.option("--until", args.until) if args.until is not None else []))
+    try:
+        until = mail.utc_instant(args.until) if args.until is not None else None
+        notice = mail.away_document(message=args.message, set_at=clock(), set_by=config["team"], until=until,
+                                    team_name=_team_name)
+    except mail.MailRefusal as failure:
+        _relayed(mail.MailRefusal(str(failure) + ". Nothing was set."),
+                 _step("again", words + ["--message", "<text>"] + (["--until", "<when>"] if args.until is not None else []),
+                       "set it again"))
+    try:
+        mail.write_document(place, notice)
+    except (mail.MailRefusal, OSError) as failure:
+        # Review r1 EDGE: a failed sync may follow a replacement that happened, so nothing is claimed either way.
+        _relayed(mail.MailRefusal("the AWAY notice at " + place + " is not confirmed (" + str(failure) + "); rerun it"),
+                 _step("again", again, "set it again"))
+    # Review r2 EDGE: whether mail is received now is the manager's to say (`away_causes`), never assumed.
+    stopped = mail.AWAY_STOPPED in [state for state, _ in away_causes(config["mailbox"], document["destination"])]
+    print("team " + config["team"] + " is AWAY: every sender sees this notice at `mail send` and in `mail list` ("
+          + notice_words(notice) + "); " + ("its manager is not running either, so nothing is received until it starts. "
+                                             if stopped else "mail is still received. ")
+          + "End it with: " + command_errors.shown(words + ["--clear"]), file=stream)
+    return 0
 
 
 # -- settle (092 M3) ------------------------------------------------------------------------------------------
@@ -1029,7 +1706,7 @@ def main(argv=None, *, stream=None, clock=None):
     stream = stream or sys.stdout
     args = parser().parse_args(list(sys.argv[1:] if argv is None else argv))
     return {"setup": cmd_setup, "send": cmd_send, "receive": cmd_receive, "list": cmd_list, "show": cmd_show,
-            "settle": cmd_settle}[args.verb](
+            "settle": cmd_settle, "away": cmd_away}[args.verb](
         args, stream, clock or _clock())
 
 

@@ -21,7 +21,7 @@ from pathlib import Path
 from unittest import mock
 
 from baton_v12.authority.catalog import _Owner
-from baton_v12.contracts import ContractRefusal
+from baton_v12.contracts import ContractRefusal, errors
 from baton_v12.job_manager import (account_pause, admission_drain, episodes, read_snapshot, scheduler, status,
                                    submission, worker_lock)
 from baton_v12.job_manager import failure_analysis
@@ -334,10 +334,12 @@ class Visibility(_PauseCase):
         self.assertIn(said, lines)
         self.assertIn(" · PAUSED 2", job_observation.worker_header(document))
         self.assertIn(said, job_observation.admission_header(document, lines))
-        page = job_tui._worker_lines(document, 60)
+        # J15C: a narrow page that still fits the resume's longest shell word (`fixtures.command_page_columns`).
+        columns = fixtures.command_page_columns(resume)
+        page = job_tui._worker_lines(document, columns)
         self.assertTrue(any(line.startswith("impl-a") and line.endswith(" · PAUSED") for line in page), page)
         self.assertFalse(any(line.startswith("impl-c") and "PAUSED" in line for line in page))
-        self.assertTrue(all(len(line) <= 60 for line in page), page)
+        self.assertTrue(all(len(line) <= columns for line in page), page)
         joined = " ".join(line.strip() for line in page)
         self.assertIn("PAUSED (account claude-team) conserve the shared subscription · by fixture.owner at", joined)
         # Split only between shell words with ` \` continuations: pasting the lines runs it exactly.
@@ -345,6 +347,291 @@ class Visibility(_PauseCase):
         pasted = "\n".join(page[start + 1:start + 12])
         pasted = pasted[:pasted.index("\n      profile")]
         self.assertEqual(" ".join(part.strip() for part in pasted.split(" \\\n")), resume)
+
+
+class UnavailableWorkers(_PauseCase):
+    """Job 0ET (owner ruling 2026-12-27, DESIGN DEP-0): workers are optional capacity. A worker frozen without its
+    credential takes no new admission; a Job whose every candidate lacks one is WAITING (never DECISION, never a
+    refusal for good) with one cause per worker carrying its `account add` / `account login` exits as argv; a Job
+    other workers can serve uses them; and the next freeze that finds the login (what `account add`, `account remove`
+    and `account login` do) makes the worker available with no restart. Real Job store, scheduler and status."""
+
+    def missing(self, account):
+        return dict(reference=account, why="broker account " + account + " has no saved login", exits=[
+            dict(label="account add", text="register the login for " + account,
+                 command=["baton-v12-stack", "account", "add", account, "--instance", self.selector, "--request-id",
+                          worker_lock.request_id("account", "add", account, "missing-login")]),
+            dict(label="account login", text="log in account " + account + " again",
+                 command=["baton-v12-stack", "account", "login", account, "--instance", self.selector])])
+
+    def frozen(self, *lacking):
+        accounts = {"impl-a": "claude-team", "impl-b": "claude-team", "impl-c": "codex-solo", "review-a": "codex-solo"}
+        return {worker: dict(accounts=[account], unresolved=[], **({"missing": [self.missing(account)]} if worker in lacking else {}))
+                for worker, account in accounts.items()}
+
+    def test_only_workers_without_a_credential_is_waiting_naming_each_exit_and_a_freeze_frees_it_without_restart(self):
+        from tests.tools import test_cli_help as cli
+        from tools import job_observation
+        self.close_reviewer()
+        account_pause.record_identities(self.jobs, self.frozen("impl-a", "impl-b", "impl-c"), source="deployment")
+        self.assertEqual(sorted(account_pause.unavailable(self.jobs)), ["impl-a", "impl-b", "impl-c"])
+        self.assertEqual(account_pause.applying(self.jobs), {})  # unavailable is not paused
+        held = self.attempt("held")
+        with self.assertRaises(ContractRefusal) as caught:
+            scheduler.reserve(self.jobs, held)
+        self.assertFalse(caught.exception.durable)
+        self.assertIn("is waiting, not refused for good: every worker that could take it now lacks its credential: "
+                      "worker impl-a is unavailable: broker account claude-team has no saved login; account add: "
+                      "`baton-v12-stack account add claude-team --instance " + self.selector, caught.exception.message)
+        wait = scheduler.capacity_wait(self.jobs, held)
+        self.assertEqual((wait["state"], wait["reason"], wait["workers"]),
+                         ("WAITING", "worker impl-a has no credential; worker impl-b has no credential; worker impl-c has no credential",
+                          ["impl-a", "impl-b", "impl-c"]))
+        self.assertEqual([(one["kind"], [step["label"] for step in one["exits"]]) for one in wait["causes"]],
+                         [("worker-unavailable", ["account add", "account login"])] * 3)
+        # WAITING, never a DECISION: the login can be added. Every surface reads the same observation.
+        self.assertIsNone(scheduler.admission_impossible(self.jobs, held))
+        stage = self.stage_of("held")
+        self.assertEqual(stage["capacity_wait"], wait)
+        facts = job_observation.wait_facts(stage)
+        self.assertIn("WAITING: worker impl-a is unavailable: broker account claude-team has no saved login", facts)
+        commands = [shlex.split(fact.split(": ", 1)[1]) for fact in facts if fact.startswith(job_observation.COMMAND_FACT)]
+        self.assertIn(["baton-v12-stack", "account", "login", "claude-team", "--instance", self.selector], commands)
+        for command in commands:
+            self.assertEqual(cli.invocation_problems(command[1:], cli.installed_leaves()), [])
+        # impl-a's login now exists: the freeze `account add` / `account login` make, and no restart.
+        account_pause.record_identities(self.jobs, self.frozen("impl-b", "impl-c"), source="account registry change")
+        self.assertEqual(sorted(account_pause.unavailable(self.jobs)), ["impl-b", "impl-c"])
+        self.assertIsNone(scheduler.capacity_wait(self.jobs, held))
+        self.assertEqual(scheduler.reserve(self.jobs, held)["worker_id"], "impl-a")
+
+    def test_a_job_other_workers_can_serve_uses_them_and_never_waits(self):
+        self.close_reviewer()
+        account_pause.record_identities(self.jobs, self.frozen("impl-a"), source="deployment")
+        held = self.attempt("one")
+        self.assertIsNone(scheduler.capacity_wait(self.jobs, held))
+        self.assertEqual(scheduler.reserve(self.jobs, held)["worker_id"], "impl-b")  # impl-a would be first
+
+    def test_a_pause_and_a_missing_credential_are_each_their_own_cause(self):
+        self.close_reviewer()
+        account_pause.record_identities(self.jobs, self.frozen("impl-c"), source="deployment")
+        self.pause("pause-team", "claude-team")
+        held = self.attempt("held")
+        wait = scheduler.capacity_wait(self.jobs, held)
+        self.assertEqual(wait["reason"], "account claude-team is paused; worker impl-c has no credential")
+        self.assertEqual([one["kind"] for one in wait["causes"]], ["account-paused", "worker-unavailable"])
+        with self.assertRaises(ContractRefusal) as caught:
+            scheduler.reserve(self.jobs, held)
+        self.assertIn("delivers a paused account or lacks its credential", caught.exception.message)
+
+    def test_a_worker_whose_image_the_engine_lacks_waits_naming_its_image_exits_and_install_images_frees_it(self):
+        """Job 0G3 (DESIGN DEP-3a first rule): the serving manager (`job_manager._ImageRecheck`) asks the engine port
+        about each pool worker's image; Docker's exact `No such image` makes that worker unavailable through 0ET's one
+        entry, so a Job whose every candidate lacks its image (impl-a, impl-b; impl-c lacks its credential too) WAITS
+        naming `pool install-images` and is never refused for good. A credential freeze keeps the image entries; an
+        engine answer that is no proof (a near miss, another ID, a failure) changes nothing. Then the printed `pool
+        install-images` (the real installed command; SIMULATED: its `docker build`) builds the image, the recheck's
+        next interval finds it, and impl-a, whose credential is there, takes the Job with no restart. (The real serving
+        loop driving it: `test_creation_while_serving.AnImageBuiltWhileServing`.)"""
+        import tempfile
+        from types import SimpleNamespace
+        from tests.tools import worker_context_fixture
+        from tools import account_identities, job_manager
+        self.close_reviewer()
+        image = "sha256:" + "6" * 64
+        configuration = dict(workers=[dict(worker_id=worker, deployment=dict(engine="docker", image_digest=image))
+                                      for worker in ("impl-a", "impl-b", "impl-c", "review-a")])
+        present, asked = set(), []
+        answers = {"miss": {"status": 1, "stdout": "", "stderr": "Error: No such image: " + image + "\n"}}
+
+        def run(argv, *, seconds=None):
+            asked.append(argv)
+            self.assertEqual(argv, ["docker", "image", "inspect", "--format", "{{.Id}}", image])
+            return {"status": 0, "stdout": image + "\n", "stderr": ""} if image in present else answers["miss"]
+
+        clock, composed = [0.0], [SimpleNamespace(configuration=configuration, deployment=SimpleNamespace(_engine_run=run))]
+        serving = job_manager._ImageRecheck(self.jobs, lambda: composed[0], interval=5, monotonic=lambda: clock[0])
+
+        def interval():
+            clock[0] += 5
+            serving()
+
+        serving()                                            # nothing found lacking yet: nothing is asked
+        self.assertEqual(asked, [])
+        account_pause.record_identities(self.jobs, self.frozen("impl-c"), source="deployment")
+        said = io.StringIO()
+        serving.first(said)
+        self.assertEqual(sorted(serving.lacking), ["impl-a", "impl-b", "impl-c", "review-a"])
+        self.assertIn("first start: worker    impl-a unavailable: image " + image + " is not on this host; the instance "
+                      "starts without it", said.getvalue())
+        self.assertEqual(account_identities.judge_images(self.jobs, configuration, None), {})  # no runner: nothing asked
+        account_pause.record_identities(self.jobs, self.frozen("impl-c"), source="account registry change")
+        missing = account_pause.unavailable(self.jobs)
+        self.assertEqual({worker: [bool(one.get("image")) for one in entries] for worker, entries in missing.items()},
+                         {"impl-a": [True], "impl-b": [True], "impl-c": [False, True], "review-a": [True]})
+        held = self.attempt("held")
+        with self.assertRaises(ContractRefusal) as caught:
+            scheduler.reserve(self.jobs, held)
+        self.assertFalse(caught.exception.durable)
+        self.assertIn("every worker that could take it now lacks its credential or lacks its image: worker impl-a is "
+                      "unavailable: image " + image + " is not on this host; Build: ", caught.exception.message)
+        wait = scheduler.capacity_wait(self.jobs, held)
+        self.assertEqual(wait["state"], "WAITING")
+        self.assertTrue(wait["reason"].startswith("worker impl-a lacks its image; worker impl-b lacks its image; "
+                                                  "worker impl-c has no credential; worker impl-c lacks its image"), wait["reason"])
+        # No provider contract here, so no `upgrade-image` (it refuses such a worker): the build alone.
+        commands = [step["command"] for one in wait["causes"] if one["detail"].startswith("worker impl-a is unavailable: image")
+                    for step in one["exits"] if step["command"]]
+        self.assertEqual([command[1:3] for command in commands], [["pool", "install-images"]])
+        self.assertIsNone(scheduler.admission_impossible(self.jobs, held))
+        # No proof either way (a near miss of Docker's sentence, another image's ID, an engine that fails): it stands.
+        for answer in ({"status": 1, "stdout": "", "stderr": "Error: No such image: sha256:" + "7" * 64},
+                       {"status": 0, "stdout": "sha256:" + "7" * 64, "stderr": ""}):
+            answers["miss"] = answer
+            interval()
+            self.assertEqual(sorted(account_pause.unavailable(self.jobs)), ["impl-a", "impl-b", "impl-c", "review-a"])
+        self.assertEqual(sorted(account_identities.judge_images(self.jobs, configuration, lambda argv: 1 / 0)),
+                         ["impl-a", "impl-b", "impl-c", "review-a"])
+        # The printed build, then the serving manager's next interval: impl-a takes the Job; impl-c still lacks its
+        # credential; nothing more is asked once no worker lacks its image.
+        with tempfile.TemporaryDirectory() as root:
+            code, out, err = worker_context_fixture.install_images(root, image, present)
+        self.assertEqual(code, 0, err)
+        # Review r2 EDGES: a recomposition that failed leaves no runner, and the set is kept, not cleared; calls
+        # before the interval has passed on the recheck's own clock (early wakes of the serving wait) ask nothing.
+        composed[0], before = None, len(asked)
+        interval()
+        self.assertEqual(sorted(serving.lacking), ["impl-a", "impl-b", "impl-c", "review-a"])
+        composed[0] = SimpleNamespace(configuration=configuration, deployment=SimpleNamespace(_engine_run=run))
+        interval()
+        self.assertEqual(serving.lacking, {})
+        self.assertEqual(sorted(account_pause.unavailable(self.jobs)), ["impl-c"])
+        self.assertIsNone(scheduler.capacity_wait(self.jobs, held))
+        self.assertEqual(scheduler.reserve(self.jobs, held)["worker_id"], "impl-a")
+        before = len(asked)
+        interval()
+        self.assertEqual(len(asked), before)
+
+    def test_a_worker_upgrade_image_switches_is_offered_stop_switch_start_in_that_order(self):
+        """Job 0G3 review r1: a provider worker that serves template stages may also be switched to another image, with
+        the instance stopped, so its exits are the build, then stop, `pool upgrade-image`, start."""
+        from tools import worker_image_upgrade
+        worker = dict(worker_id="impl-a", role=None, deployment=dict(image_digest="sha256:" + "6" * 64,
+                                                                     provider_contract={"selection": {}}))
+        found = worker_image_upgrade.missing_image_exits(self.selector, worker)
+        self.assertEqual([(one["label"], (one["command"] or [None, None, None])[1:3]) for one in found],
+                         [("Build", ["pool", "install-images"]), ("Team image", [None, None]), ("stop", ["instance", "stop"]),
+                          ("Switch impl-a", ["pool", "upgrade-image"]), ("start", ["instance", "start"])])
+        self.assertFalse(worker_image_upgrade.switchable(dict(worker, deployment=dict(worker["deployment"], provider_contract=None))))
+
+    def test_a_pool_held_only_by_custody_faults_refuses_carrying_every_restore_and_stays_bounded(self):
+        """Review r2 (EDGE): commandless restore exits (the `chmod 600` advice) travel with the WAIT refusal and are said
+        in it; however long the causes, the refusal is bounded, never an assertion."""
+        self.close_reviewer()
+        long = "make " + "/very/long/path/" * 150 + " private"
+        frozen = {worker: dict(accounts=[account], unresolved=[], missing=[dict(reference=account, why="custody of " + worker,
+                                                                             exits=[dict(label="restore", text=long, command=None)])])
+                  for worker, account in (("impl-a", "claude-team"), ("impl-b", "claude-team"), ("impl-c", "codex-solo"),
+                                          ("review-a", "codex-solo"))}
+        account_pause.record_identities(self.jobs, frozen, source="deployment")
+        with self.assertRaises(ContractRefusal) as caught:
+            scheduler.reserve(self.jobs, self.attempt("held"))
+        self.assertLessEqual(len(caught.exception.message), errors.MESSAGE_LIMIT)
+        self.assertIn("worker impl-a is unavailable: custody of impl-a; restore: make /very/long", caught.exception.message)
+        self.assertEqual({one["text"] for one in caught.exception.exits}, {long})
+
+    def test_availability_is_the_composed_resolvers_and_an_injected_one_is_asked_through_the_same_predicate(self):
+        """Review r3 (one rule): a worker is available exactly when the resolver its launch uses would resolve it now.
+        Nothing composed: the real resolver, which refuses a worker naming no registry. Composed (`delivery`, the seam
+        `single_worker.worker_preflight` hands every provider through): an injected provider is that worker's resolver,
+        asked through the same read-only predicate (`unusable`) when it has one; one without it resolves by construction."""
+        from tools import account_identities
+        deployment = dict(credential_sources=None, credential_profile={"api": dict(provider="fixture", reference="fixture/one")})
+        configuration = dict(workers=[dict(worker_id="impl-a", deployment=deployment), dict(worker_id="impl-b", deployment=deployment)])
+        real = account_identities.of_configuration(configuration)
+        self.assertEqual([entry["why"] for entry in real["impl-a"]["missing"]], ["the worker names no credential registry"])
+
+        class Refusing:
+            def __call__(self, provider, reference):
+                raise AssertionError("availability never delivers")
+
+            def unusable(self, provider, reference):
+                return dict(kind="absent", why="the fixture's source is gone", path="/fixture/source", entry={"path": "/fixture/source"})
+        account_identities.delivery(lambda provider, reference: "a-secret", self.jobs, deployment, worker_id="impl-a",
+                                    role="pool worker", pooled=True)
+        account_identities.delivery(Refusing(), self.jobs, deployment, worker_id="impl-b", role="pool worker", pooled=True)
+        account_identities.freeze(self.jobs, configuration, source="deployment")
+        frozen = account_pause.identities(self.jobs)
+        self.assertNotIn("missing", frozen.get("impl-a", {}))
+        self.assertEqual([entry["why"] for entry in frozen["impl-b"]["missing"]], ["the fixture's source is gone"])
+        self.assertEqual(sorted(account_pause.unavailable(self.jobs)), ["impl-b"])
+        # Review r4 (EDGE): the record is the Job store's (its database path), so an `account` command's refresh of the
+        # same store in this process, through another handle, judges each worker by the same composed resolver.
+        from types import SimpleNamespace
+        self.assertEqual(sorted(account_identities.composed(SimpleNamespace(database=self.jobs.database))), ["impl-a", "impl-b"])
+
+    def test_a_seeded_retained_worker_is_never_predicted_up_front_and_a_plain_one_is_judged_now(self):
+        """Owner ruling 2026-12-27 (round 6, DESIGN DEP-0): up-front availability covers plain credentials only. A
+        `seeded-retained` worker (per-Run homes) is available whatever its source and whatever any home holds -- no
+        receipt is looked at -- and is judged per attempt at launch (`test_provider_selection`). A `seeded-refreshed`
+        worker reads its source every attempt, so the resolver judges it now."""
+        from tools import account_identities
+
+        def deployment(mode):
+            return dict(credential_sources=None, provider_home_root=str(Path(self.root, "no-homes-here")),
+                        provider_contract=dict(adapter=dict(credential=dict(mode=mode, path=".codex/auth.json"))),
+                        credential_profile={"codex": dict(provider="operator-file", reference="codex-solo")})
+        self.assertNotIn("missing", account_identities.of_deployment(deployment("seeded-retained"), worker_id="impl-a"))
+        judged = account_identities.of_deployment(deployment("seeded-refreshed"), worker_id="impl-a")
+        self.assertEqual([entry["why"] for entry in judged["missing"]], ["the worker names no credential registry"])
+
+    def test_a_store_replaced_at_the_same_path_never_reuses_a_previous_compositions_provider(self):
+        """Review r5 (EDGE): the composition record is keyed by the store file's identity, not its path alone."""
+        from types import SimpleNamespace
+        from tools import account_identities
+        place = Path(self.root, "replaced-jobs.sqlite3")
+        place.write_text("first")
+        store = SimpleNamespace(database=str(place))
+        account_identities.delivery(lambda provider, reference: "a-secret", store, {}, worker_id="impl-a", role="pool worker", pooled=True)
+        self.assertEqual(sorted(account_identities.composed(store)), ["impl-a"])
+        Path(self.root, "other").write_text("second")  # made while the first still exists: another inode
+        os.replace(Path(self.root, "other"), place)
+        self.assertEqual(account_identities.composed(SimpleNamespace(database=str(place))), {})
+
+    def test_a_blank_plain_source_is_unavailable_as_the_resolver_refuses_it(self):
+        """Review r4/r5 (EDGE): `resolve` refuses an empty plain source, so availability does too, by its size alone
+        (no credential byte is read: a whitespace-only one is refused at launch)."""
+        from baton_v12.worker_manager.credentials import MAX_BEARER
+        from tools import user_credentials
+        source, registry = Path(self.root, "bearer"), Path(self.root, "blank-registry.json")
+        registry.write_text(json.dumps({"schema": "baton.user-credential-sources/1", "sources": [
+            {"provider": "claude", "reference": "team", "path": str(source)}]}))
+        registry.chmod(0o600)
+        resolver = user_credentials.UserCredentialSources(str(registry), max_bearer=MAX_BEARER)
+        for body, kind in (("", "empty"), ("a-bearer\n", None)):
+            with self.subTest(body=body):
+                source.write_text(body)
+                source.chmod(0o600)
+                self.assertEqual((resolver.unusable("claude", "team") or {}).get("kind"), kind)
+
+    def test_status_and_the_workers_page_show_the_worker_unavailable_with_each_exit_whole(self):
+        from tools import job_observation, job_tui
+        account_pause.record_identities(self.jobs, self.frozen("impl-a"), source="deployment")
+        control, locks = self.control(), worker_lock.state(self.jobs)
+        held = dict(drain=dict(open=None), stop=dict(open=None), requests=[], creation_requests=[], recovery_requests=[],
+                    safety=dict(safe_to_stop=True), switch=dict(ready_to_switch=False), locks=dict(workers={}, accounts={}),
+                    paused_accounts=[], workers=[admission_drain.worker_safety(self.jobs, control, worker, locks=locks, selector=self.selector)
+                                                 for worker in ("impl-a", "impl-c")])
+        account_pause.publish_unavailable(held, self.jobs)
+        self.assertEqual([worker.get("no_credential") for worker in held["workers"]], [[self.missing("claude-team")], None])
+        document = dict(admission_control=held, jobs=[], works=[])
+        self.assertEqual([state for worker, state in job_observation.worker_states(document) if worker["worker_id"] == "impl-a"],
+                         ["unavailable"])
+        page = job_tui._worker_lines(document, 200)
+        self.assertIn("      NO CREDENTIAL: broker account claude-team has no saved login", page)
+        for step in self.missing("claude-team")["exits"]:
+            self.assertIn("        run: " + shlex.join(step["command"]), page)
+        self.assertFalse(any("NO CREDENTIAL" in line for line in page[page.index(next(line for line in page if line.startswith("impl-c"))):]))
 
 
 class ReservationEligibility(_PauseCase):
@@ -585,6 +872,32 @@ class CanonicalIdentities(_PauseCase):
         # Owner ruling 2026-12-24: each broker login's full source identity travels too (`logins`, its account first).
         self.assertEqual([login[0] for login in found["aliased"].pop("logins")], ["claude-team"])
         self.assertEqual([login[0] for login in found["both"].pop("logins")], ["claude-team", "codex-solo"])
+        # Job 0ET (DEP-0): each operator-file pair with no credential is `missing` with its exits as argv: a broker
+        # login that is absent names that account's `account add`; an unresolved pair its proven fix, or no command.
+        missing = {worker: one.pop("missing") for worker, one in found.items() if "missing" in one}
+        self.assertEqual(sorted(missing), ["aliased", "both", "damaged", "ghost", "odd", "unregistered"])
+        self.assertEqual([entry["why"] for entry in missing["both"]],
+                         ["broker account codex-solo has no saved login", "broker account claude-team has no saved login"])
+        # Review r2 (EDGE): a login registered under an alias never offers `account add` (it could replace whatever
+        # entry names the account); codex-solo, selected as operator-file:codex-solo, does.
+        aliased, = missing["aliased"][0]["exits"]
+        self.assertEqual((aliased["label"], aliased["command"]), ("restore", None))
+        self.assertIn("so `account add claude-team` would not restore it", aliased["text"])
+        self.assertEqual([[step["command"][1:4] if step["command"] else None for step in entry["exits"]] for entry in missing["both"]],
+                         [[["account", "add", "codex-solo"]], [None]])
+        ghost_exit, = missing["ghost"][0]["exits"]
+        self.assertEqual((ghost_exit["label"], ghost_exit["command"]), ("account add", shlex.split(found["ghost"]["unresolved"][0]["fix"])))
+        for one in ("odd", "unregistered", "damaged"):
+            *private, no_command = missing[one][0]["exits"]
+            self.assertEqual((no_command["command"], no_command["text"]), (None, found[one]["unresolved"][0]["advice"]))
+        # Review r1: a registry whose first fault is its mode (damaged.json is 0644) names `chmod 600` before the rest.
+        first, _rest = missing["damaged"][0]["exits"]
+        self.assertEqual((first["command"], first["text"].startswith("make it private with `chmod 600 " + str(damaged) + "`")), (None, True))
+        for entries in missing.values():
+            for entry in entries:
+                for step in entry["exits"]:
+                    if step["command"]:
+                        self.assertEqual(cli.invocation_problems(step["command"][1:], cli.installed_leaves()), [])
         self.assertEqual(found["aliased"], dict(accounts=["claude-team"], unresolved=[]))
         self.assertEqual(found["both"], dict(accounts=["claude-team", "codex-solo"], unresolved=[]))
         self.assertEqual(found["publication"], dict(accounts=[], unresolved=[]))
@@ -846,6 +1159,14 @@ class _DeliveryCase(_PauseCase):
         return account_identities.delivery(inner, self.jobs, self.deployment, worker_id="impl-a", role="pool worker", pooled=True)
 
     def reserved(self, name="one"):
+        """impl-a reserved while it was available. Job 0ET (DEP-0): a worker frozen without its login takes no new
+        reservation, so a reservation of impl-a was made while its login existed; this fixture's broker root is never
+        created (no credential is ever read), so the login is gone after the reservation, which is the case every
+        delivery gate here guards. The freeze the reservation saw names no missing credential."""
+        frozen = account_pause.identities(self.jobs).get("impl-a")
+        if frozen and frozen.get("missing"):
+            account_pause.record_identities(self.jobs, {"impl-a": {key: value for key, value in frozen.items() if key != "missing"}},
+                                            source="deployment")
         stage = self.attempt(name)
         self.assertEqual(scheduler.reserve(self.jobs, stage)["worker_id"], "impl-a")
         return stage
@@ -2684,7 +3005,9 @@ class TheExactCodexSourceIsBound(_ExactBrokerSource, _DeliveryCase):
                                               "reference": "team-alias"}],
                    "provider_contract": {"selection": {"provider": "codex"},
                                          "adapter": {"credential": {"mode": "seeded-refreshed", "path": "codex/auth.json"}}}},
-            credential_home=manager, credential_provider=provider, group=os.getgid(), _provider_mount=lambda launched: mount)
+            credential_home=manager, credential_provider=provider, group=os.getgid(), _provider_mount=lambda launched: mount,
+            # J15C: the launch reads the instance's import id (DB-9 item 2) through its control store, as `_SingleWorker` does.
+            control=self.control())
         worker._proved_provider = lambda attempt_id, ceiling: single_worker._SingleWorker._proved_provider(worker, attempt_id, ceiling)
 
         def launch():
@@ -3557,6 +3880,15 @@ class InstalledRoundTwo(_PauseCase):
         # Owner ruling 2026-12-24: each broker login's full source identity is frozen too, its account first.
         self.assertEqual({worker: [login[0] for login in one.pop("logins")] for worker, one in frozen.items()},
                          {"impl-a": ["claude-team"], "review-a": ["codex-solo"], "integ-a": ["codex-solo"]})
+        # Job 0ET (DEP-0): this fixture's broker root holds no login, so each worker is frozen unavailable, its exit the
+        # account's `account add` (no `account login`: the account's directory does not exist).
+        self.assertEqual({worker: [(entry["why"], [one["command"][1:4] if one["command"] else one["label"] for one in entry["exits"]])
+                                   for entry in one.pop("missing")] for worker, one in frozen.items()},
+                         # Review r2 (EDGE): impl-a selects claude-team through a legacy alias, so no `account add`
+                         # (it writes operator-file:claude-team, never impl-a's pair): what to restore, no command.
+                         {"impl-a": [("broker account claude-team has no saved login", ["restore"])],
+                          "review-a": [("broker account codex-solo has no saved login", [["account", "add", "codex-solo"]])],
+                          "integ-a": [("broker account codex-solo has no saved login", [["account", "add", "codex-solo"]])]})
         self.assertEqual(frozen, {"impl-a": dict(accounts=["claude-team"], unresolved=[]),
                                   "review-a": dict(accounts=["codex-solo"], unresolved=[]),
                                   "integ-a": dict(accounts=["codex-solo"], unresolved=[])})

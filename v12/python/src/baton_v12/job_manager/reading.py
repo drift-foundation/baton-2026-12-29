@@ -1,4 +1,6 @@
 """Durable Job status reads, independent of a serving manager or publisher."""
+import contextlib
+
 from baton_v12.contracts import ContractRefusal
 from baton_v12.contracts.errors import refuse_schema as refuse
 from baton_v12.worker_manager import ControlStore
@@ -30,30 +32,68 @@ class WarmReads:
     previous whole read's Runs and the store rows it was derived from. The
     next whole read compares its rows with those, row by row, and each changed
     row belongs to the Runs its ownership names (`run_scope.owners`, the one
-    rule a scoped read filters by). A Run that ENDED or is ARCHIVED
-    (`job_archive.run_ended`), rendered on its own (no MANUAL or host Run), no
-    row of which changed and none of whose related Runs (`read_snapshot._scope`:
-    dependencies, recovery ancestry, replacement lineage, MANUAL phases) did,
-    is not read again: its previous entry is reused, re-derived at the new
-    instant (`projection.at_instant`). Every other Run is read through the
-    scoped read (`job status J`'s, which renders a Run exactly as the whole
-    read does) and everything instance-wide (catalog, admission, mail) is read
-    whole, as before. A changed row that names no Run, or none this store
-    knows, a different deployment configuration or `<instance>/config/`
-    (`context`), or no previous read, makes the read whole. 0GW r2: nor is a
-    reused Run spared the file checks its ended attempts' derivations make
-    (`attempts._ended_memo`): each attempt's log room and custody identity
-    (`_files_of`) must equal the previous read's, else the Run is read again.
+    rule a scoped read filters by). Every Run that must be read again is read
+    through the scoped read (`job status J`'s, which renders a Run exactly as
+    the whole read does) and everything instance-wide (catalog, admission,
+    mail) is read whole, as before; every other Run's previous entry is reused,
+    re-derived at the new instant (`projection.at_instant`). A different
+    deployment configuration or `<instance>/config/` (`context`), or no
+    previous read, makes the read whole.
+
+    0H9 (owner 2026-12-28): EACH RUN IS KEYED ON ITS OWN ROWS. A changed row no
+    ownership names belongs to the Runs any identity of which it names at any
+    depth (`run_scope.atoms`; an attempt's identities include its runtime id,
+    which a resource token or memory observation names). A changed row no
+    ownership column names (whatever Runs it names inside) is also shared.
+    A Run is reused when no row of it changed, none of its related Runs'
+    (`read_snapshot._scope`: dependencies, recovery ancestry, replacement
+    lineage, MANUAL phases) nor (0H9 r2) of a Run holding the worker it waits
+    for (`projection.bound_holders`) did, and its attempts' files did not move
+    since before the read that derived it (`_files_of`: an ended runtime's log
+    room and custody, `attempts._ended_memo`'s gate; a live one's the mark the
+    publisher watches, `attempts.live_files_mark`) -- and, for an OPEN Run
+    (not settled: MANUAL, host, not ended, or with a runtime still live), no
+    shared row (unowned, or of a table a scoped read loads whole: capacity,
+    temp space) its own derivation selected changed (0H9 r3: `deriving` records
+    each pass's selections, `records.selected` matches them, the rule
+    `WarmScope.forget` keeps memos by). A SETTLED Run (ended or archived,
+    `job_archive.run_ended`) never reads those. A MANUAL Run's execution
+    attempts are its own (`manual.executions_of`). A Run still shutting down or
+    with an integration that can still change
+    (`projection.INTEGRATION_UNFINISHED`) is always read again.
+    0H9 r2: each kept ended-attempt derivation is keyed on the rows it selected
+    (`records.WarmScope.forget`), so a change it never read keeps it.
+    A liveness heartbeat (`attempts.observe_activity`'s two columns) is no
+    change: each reused Run's heartbeat is read again from this read's control
+    snapshot (`projection.reactivate`, the publisher's re-render's).
+    0H9 r3: a read where neither store committed since the bound one loads
+    neither snapshot (`rows_of`). THE ADMISSION REPORT'S TERMINALITY (`admission_drain.run_states`, asked
+    for every bound Run) is kept per Run likewise: a reused Run keeps its
+    answer, every other Run is asked again.
+
+    0J1 (2026-12-28, PushCoin live: the reader at a core whenever Runs started or ended): A RECORD NAMING ITS RUN
+    THROUGH ANOTHER IS THAT RUN'S: a token's later acts name only its acquisition's `owner`, a launch its runtime
+    start's operation id, a manifest, attachment, verdict, submission or creation request its own identity
+    (`_run_identities`, `ALIASES`). The Job store's kept Run derivations (`ending._pending_endings`) are keyed on
+    their own rows like the control store's (`_versions`), and an ended attempt's provider home moving reads its Run
+    again (`_files_of`).
     """
 
     def __init__(self):
         self._held = {}
         self._generation = 0
         self.scopes = {}
+        self._rows = {}                 # 0H9 r3: each store's tables as its latest bound read loaded them (`rows_of`)
         self.context = None             # 0GW: the deployment's own inputs a read depends on (`job_status.read`)
         self._previous = None           # 0GW: the previous whole read (`keep`)
         self._related = {}              # 0GW: each Run's related Runs (`read_snapshot._scope`), until its rows change
         self._files = {}                # 0GW r2: this read's `_files_of` per Run, computed once (`reusable`, `keep`)
+        self._states = self._prior = {}  # 0H9: this and the previous read's `admission_drain.run_states` per Run (`states`)
+        self._epoch = 0                 # 0H9: the version kept derivations of each Run's attempts are keyed on (`_versions`)
+        self._derived = {}              # 0H9 r3: this read's selections by store (`deriving`)
+        self._passes, self._pass_of = {}, {}   # 0H9 r3: each deriving read's selection index, and the one of each Run
+        self._runs, self._own = {}, {}  # 0H9 r4: this read's selections by Run (`records.attributed`); each Run's index
+        self._derivations = 0
         self.reused = self.reread = 0   # 0GW: what the latest whole read reused and read again
 
     def mark(self, path):
@@ -85,6 +125,7 @@ class WarmReads:
         if found is not None:
             found[1].close()
         self.scopes.pop(path, None)
+        self._rows.pop(path, None)
 
     def bind(self, store, path, before):
         """Mark `store`'s detached rows as the version `before` names, if proven."""
@@ -97,6 +138,14 @@ class WarmReads:
         records.warm = self.scopes.setdefault(path, WarmScope())
         records.warm_mark = before
         records.warm_quiet = (before[0], before[1], "facts", before[3]) if before[3] is not None else None
+        self._rows[path] = (before, dict(records.tables))   # 0H9 r3: as loaded, before any derivation (`rows_of`)
+
+    def rows_of(self, path, before):
+        """0H9 r3 (review r1 item 4): the tables of the store at `path` as the previous bound read loaded them, when its
+        version is still `before` (this read's mark, `mark`: no commit since); None: load them. The backstop's read
+        (nothing committed) loads neither store."""
+        held = self._rows.get(path)
+        return held[1] if before is not None and held is not None and held[0] == before else None
 
     def sweep(self):
         for scope in self.scopes.values():
@@ -106,67 +155,165 @@ class WarmReads:
         for path in list(self._held):
             self._drop(path)
 
-    def reusable(self, live_jobs, rows, runs, control=None, attempts_of=None):
+    def reusable(self, live_jobs, rows, runs, control=None, attempts_of=None, jobs=None):
         """0GW: `{Run: its previous entry}` for the Runs this whole read need not read again (see the class): `rows`
-        are this read's (`_owned_rows`), `runs` its Run identities (`_run_identities`); {} when every Run is read."""
+        are this read's (`_owned_rows`), `runs` its Run identities (`_run_identities`); {} when every Run is read.
+        0H9 r2: every Run's attempts' file identities are taken here, before this read derives anything (`keep`).
+        0J1 r3: `jobs`, this read's Job store snapshot, its kept Run derivations keyed likewise (`_versions`)."""
         from .. import run_scope
-        from . import job_archive
-        from .read_snapshot import _scope
+        from .projection import bound_holders
+        from .read_snapshot import TABLES, _scope
         previous, self._previous = self._previous, None
-        self._files = {}
+        # 0H9: the previous read's terminality answers serve this read only (`states`); one it did not ask, none.
+        self._prior, self._states = self._states, {}
         if previous is None or previous["context"] != self.context:
             self._related = {}
+            self._versions(control, None, attempts_of, jobs)
             return {}
         known = {one: previous["runs"].get(one, set()) | runs.get(one, set()) for one in set(previous["runs"]) | set(runs)}
-        touched = set()
-        for table, row in _changed(previous["rows"], rows):
-            named = [known[one] for one in run_scope.owners(table, row) if one in known]
-            if not named:
-                self._related = {}
-                return {}       # a change no Run owns, or one no Run this store knows: the read is whole
-            touched.update(*named)
-        found = {}
+        touched, shared, changed = set(), [], {}
+        for name, table, row in _changed(previous["rows"], rows):
+            changed.setdefault(name, {}).setdefault(table, []).append(row)
+            owned = [known[one] for one in run_scope.owners(table, row) if one in known]
+            # 0H9: what no ownership names belongs to the Runs it names at any depth; 0H9 r3 (review r2 C-f): and,
+            # like a row naming no Run and what a scoped read loads whole whatever it names (`read_snapshot.TABLES`
+            # are filtered by Run; capacity and temp space are not), it is read by any Run's view that selected it
+            # -- an account pause listing a running Job holds every ready Job of that account.
+            touched.update(*(owned or [known[one] for one in run_scope.atoms(row) if one in known]))
+            if not owned or (name == "jobs" and table not in TABLES):
+                shared.append((name, table, row))
+        self._versions(control, changed, attempts_of, jobs)
+        again, candidates = set(), {}
         for job_id, job in previous["jobs"].items():
-            if job_id in touched or job.get("mode") == "MANUAL" or job.get("host") is not None \
-                    or not (job.get("archived") or job_archive.run_ended(job)):
+            files = self._files.get(job_id, [])
+            kind = _reuse_kind(job, files)
+            if job_id in touched or kind is None or (kind == "open" and self._selected(job_id, shared)) \
+                    or files is None or files != previous["files"].get(job_id, []):
                 self._related.pop(job_id, None)
+                again.add(job_id)
                 continue
             if job_id not in self._related:
                 with live_jobs.read_snapshot():
                     self._related[job_id] = _scope(live_jobs._connection, {job_id})[0]
-            if self._related[job_id] & touched:
-                continue
-            if control is not None:
-                held = self._files[job_id] = _files_of(control, (attempts_of or {}).get(job_id, ()))
-                if held is None or held != previous["files"].get(job_id):
-                    continue
-            found[job_id] = job
-        return found
+            # Its related Runs' (`read_snapshot._scope`) and, 0H9 r2, the Runs holding a worker it waits for.
+            candidates[job_id] = self._related[job_id] | bound_holders(job)
+        # 0H9 r3 (review r2 concern): a related Run read again for any reason -- its files moved, it is integrating --
+        # reads this one again too (its gates read that Run's state), until none is left to add.
+        again |= touched
+        while True:
+            more = {job_id for job_id, related in candidates.items() if related & again}
+            if not more:
+                break
+            again |= more
+            candidates = {job_id: related for job_id, related in candidates.items() if job_id not in more}
+        return {job_id: previous["jobs"][job_id] for job_id in candidates}
 
-    def keep(self, document, rows, runs, control=None, attempts_of=None):
+    def _selected(self, job_id, shared):
+        """0H9 r3 (review r2 item 3): whether the read that derived the Run `job_id` (`deriving`) selected any of the
+        changed rows `shared` (`(store, table, row)`); a Run no tracked read derived, yes."""
+        from ..records import selected
+        index, own = self._passes.get(self._pass_of.get(job_id)), self._own.get(job_id, {})
+        # r4: the selections its own part made (`records.attributed`) and the ones made for every Run read with it.
+        return bool(shared) and (index is None or any(index.get(name) is None or selected(index[name], table, row)
+                                                      or (name in own and selected(own[name], table, row))
+                                                      for name, table, row in shared))
+
+    @contextlib.contextmanager
+    def deriving(self, jobs, control):
+        """0H9 r3: every row the status derivation over the detached snapshots `jobs` and `control` selects while this
+        is held (`records.selecting`, kept memos' included) counts for the Runs this read derives (`keep`)."""
+        from ..records import Records, selecting
+        from . import manual
+        executions = manual.executions_of(jobs._connection)
+        with contextlib.ExitStack() as held:
+            for name, store in (("jobs", jobs), ("control", control)):
+                records = getattr(store, "_connection", None)
+                if isinstance(records, Records):
+                    self._derived.setdefault(name, []).append(held.enter_context(selecting(records)))
+                    records.runs = {}
+                    held.callback(self._attribute, name, records, executions)
+            yield
+
+    def _attribute(self, name, records, executions):
+        """0H9 r4: the selections the snapshot `records` (of the store `name`) attributed to each Run
+        (`records.attributed`) for `keep`; a MANUAL phase's execution's are its MANUAL Run's (`_attempts_of`)."""
+        for job_id, selections in (records.runs or {}).items():
+            self._runs.setdefault(executions.get(job_id, job_id), {}).setdefault(name, set()).update(selections)
+        records.runs = None
+
+    def _versions(self, control, changed, attempts_of, jobs=None):
+        """0H9: what each Run's attempts' kept derivations in the control snapshot `control` are keyed on
+        (`watermark_memo(owner=...)`, r2: `Records.warm_rows`): the store's identity and an epoch, moved by every read
+        not compared with its predecessor (`changed` None); every other read drops each kept derivation that selected
+        a row it found changed (`WarmScope.forget`; `changed`: `{store: {table: [row, ...]}}`). Then every Run's
+        attempts' file identities, taken before this read derives anything (`keep`), on that version. 0J1 r3: the Job
+        store snapshot `jobs` likewise, for a Run's own derivations (`ending._pending_endings`)."""
+        from ..records import Records
+        stores = (("control", getattr(control, "_connection", None)), ("jobs", getattr(jobs, "_connection", None)))
+
+        def bound(held):
+            return isinstance(held, Records) and held.warm is not None and held.warm_mark is not None
+        # An unbound read's changes reach no kept entry: none is used again. J15G (review r2 item 5): either store's --
+        # a Job snapshot that missed its binding (a commit meanwhile) may hold a settlement no kept entry saw, and the
+        # next read, comparing with this one's rows, would never find it changed.
+        if changed is None or not all(bound(held) for name, held in stores if name == "control" or jobs is not None):
+            self._epoch += 1
+        for name, held in stores:
+            if bound(held):
+                if changed and changed.get(name):
+                    held.warm.forget(changed[name])
+                held.warm_rows = held.warm.rows_mark = (held.warm_mark[0], held.warm_mark[1], "rows", self._epoch)
+        self._files = {} if control is None else {job_id: _files_of(control, held) for job_id, held in (attempts_of or {}).items()}
+
+    def states(self, store, control, reuse):
+        """0H9: `admission_drain.run_states` for every bound Run (`admission_drain.bound_runs`): a Run this read
+        reused (`reuse`) keeps the previous read's answer, every other Run is asked again -- once, here."""
+        from . import admission_drain
+        bound = admission_drain.bound_runs(store)
+        kept = {one: self._prior[one] for one in bound if one in reuse and one in self._prior}
+        self._states = dict(kept, **admission_drain.run_states(store, [one for one in bound if one not in kept],
+                                                               admission_drain.observer(control)))
+        return self._states
+
+    def keep(self, document, rows, runs, control=None, attempts_of=None, reuse=()):
         """0GW: this whole read's Runs as it derived them (a copy, before any later step annotates them), and the
         rows and Run identities they were derived from, for the next whole read (`reusable`); r2: and each Run's
         attempts' file identities (`_files_of`) as of this read, for a Run the next read may reuse."""
         import json
-        from . import job_archive
         jobs = json.loads(json.dumps(document.get("jobs") or []))
-        files = {}
-        if control is not None:
-            for job in jobs:
-                if isinstance(job, dict) and (job.get("archived") or job_archive.run_ended(job)) and job.get("mode") != "MANUAL":
-                    files[job["job_id"]] = self._files.get(job["job_id"]) or _files_of(control, (attempts_of or {}).get(job["job_id"], ()))
+        # 0H9 r2: each Run's file identities as `reusable` took them BEFORE this read derived the Run, so a file a
+        # worker writes meanwhile moves the next read's identity and that Run is read again.
         self._previous = {"jobs": {job["job_id"]: job for job in jobs if isinstance(job, dict) and isinstance(job.get("job_id"), str)},
-                          "order": [job.get("job_id") for job in jobs if isinstance(job, dict)],
                           "observed_at": document.get("observed_at"), "rows": rows, "runs": runs, "context": self.context,
-                          "files": files}
+                          "members": {key: document.get(key) for key in ("schema", "canonical")},
+                          "files": self._files if control is not None else {}}
         self._files = {}
+        # 0H9 r3: what this read's derivations selected (`deriving`) is each Run's it derived; a reused Run keeps its own.
+        from ..records import selection_index
+        derived, self._derived = self._derived, {}
+        runs, self._runs = self._runs, {}
+        # r4: what each Run's own part selected (`records.attributed`) is that Run's alone; one of no Run this read
+        # lists counts for every Run read with it.
+        for job_id in set(runs) - set(self._previous["jobs"]):
+            for name, held in runs.pop(job_id).items():
+                derived.setdefault(name, []).append(held)
+        self._derivations += 1
+        self._pass_of = {job_id: self._pass_of.get(job_id) if job_id in reuse else self._derivations for job_id in self._previous["jobs"]}
+        if derived:
+            self._passes[self._derivations] = {name: selection_index(set().union(*held)) for name, held in derived.items()}
+        self._passes = {one: index for one, index in self._passes.items() if one in set(self._pass_of.values())}
+        self._own = {job_id: self._own.get(job_id, {}) if job_id in reuse else
+                     {name: selection_index(held) for name, held in runs.get(job_id, {}).items()} for job_id in self._previous["jobs"]}
 
 
 def _owned_rows(jobs, control):
     """0GW: every row of a whole read's two snapshots by `(store, table)` and row id (the whole row when it has
-    none), but each store's facts mark and the trusted-clock watermark (`records.FACTS_KEY`), which no view shows."""
+    none), but each store's facts mark and the trusted-clock watermark (`records.FACTS_KEY`), which no view shows;
+    0H9: and an attempt's liveness heartbeat (`store.ACTIVITY_COLUMNS`, which the facts mark ignores too), which a
+    reused Run reads again (`projection.reactivate`)."""
     import json
     from ..records import FACTS_KEY
+    from ..worker_manager.store import ACTIVITY_COLUMNS
     from .job_control import WATERMARK_KEY
     found = {}
     for name, store in (("jobs", jobs), ("control", control)):
@@ -175,49 +322,67 @@ def _owned_rows(jobs, control):
             for row in held:
                 if table == "meta" and row.get("key") in (FACTS_KEY, WATERMARK_KEY):
                     continue
+                if name == "control" and table == "attempts":
+                    row = {key: value for key, value in row.items() if key not in ACTIVITY_COLUMNS}
                 key = row.get("rowid")
                 place[key if key is not None else json.dumps(row, sort_keys=True, default=str)] = row
     return found
 
 
 def _changed(before, after):
-    """0GW: `(table, row)` of each row added, removed or changed between two `_owned_rows` (both forms of a changed
-    one, so the Runs it belonged to and belongs to are both named)."""
+    """0GW: `(store, table, row)` of each row added, removed or changed between two `_owned_rows` (both forms of a
+    changed one, so the Runs it belonged to and belongs to are both named)."""
     found = []
     for place in set(before) | set(after):
         old, new = before.get(place, {}), after.get(place, {})
         if old == new:
             continue
-        found.extend((place[1], row) for key, row in new.items() if old.get(key) != row)
-        found.extend((place[1], row) for key, row in old.items() if new.get(key) != row)
+        found.extend(place + (row,) for key, row in new.items() if old.get(key) != row)
+        found.extend(place + (row,) for key, row in old.items() if new.get(key) != row)
     return found
 
 
 def _attempts_of(jobs):
     """0GW r2: `{Run: [attempt id, ...]}` from a whole read's Job store snapshot (its episodes, by stage)."""
+    from . import manual
     tables = jobs._connection.tables
     stage_runs = {row["stage_id"]: row["job_id"] for row in tables.get("stages", ())}
     found = {}
     for row in tables.get("episodes", ()):
         if row.get("stage_id") in stage_runs and isinstance(row.get("attempt_id"), str):
             found.setdefault(stage_runs[row["stage_id"]], []).append(row["attempt_id"])
+    # 0H9 r3 (review r2 item 5): a MANUAL phase's execution is rendered inside its MANUAL Run (`manual_status.combine`),
+    # so its attempts are that Run's: their files and heartbeats are that Run's to check and read again.
+    for execution, owner in manual.executions_of(jobs._connection).items():
+        found.setdefault(owner, []).extend(found.get(execution, ()))
     return found
 
 
 def _files_of(control, attempt_ids):
-    """0GW r2: the identities an ended attempt's derivations are keyed on (`attempts._ended_identity`, the gate
-    `attempts._ended_memo` keys on), per attempt, as of now; a reused Run whose identities moved is read again,
-    exactly as a memo would derive again. None when one cannot be taken -- r3: an attempt whose runtime has not
-    ended (a Run can end, exceptional, with its worker still running: its exchange still moves) or whose files
-    cannot be marked (the memo's "derive fresh"): that Run is never reused."""
+    """0GW r2: the identities an attempt's derivations read beside the store, per attempt, as of now; a reused Run
+    whose identities moved is read again, exactly as a memo would derive again: an ended runtime's, the gate
+    `attempts._ended_memo` keys on (`attempts._ended_identity`: its log room, custody and activity); 0H9: a runtime
+    that has not ended (a Run can also end, exceptional, with its worker still running), the mark the publisher
+    reads again on (`attempts.live_files_mark`: its exchange and its log room's shape, through the room's no-follow
+    descriptor), which only a Run reused on a read where no row changed may stand on (`WarmReads.reusable`); 0J1 r3:
+    an ended runtime's also its provider home's (`model_attribution.home_identity_of`). None
+    when one cannot be taken (the memo's "derive fresh"): that Run is never reused."""
     from ..contracts import ContractRefusal
-    from ..worker_manager import attempts
+    from ..worker_manager import attempts, model_attribution
     found = []
     for attempt_id in sorted(set(attempt_ids)):
         try:
-            # No attempt row: no runtime ever existed, so no file of it moves.
-            held = ("no-attempt",) if attempts.runtime_axes_of(control, attempt_id) is None \
-                else attempts._ended_identity(control, attempt_id)
+            axes = attempts.runtime_axes_of(control, attempt_id)
+            if axes is None:
+                held = ("no-attempt",)      # No attempt row: no runtime ever existed, so no file of it moves.
+            elif axes["execution_runtime"] in attempts.ENDED_RUNTIMES:
+                # 0J1 r3: and the provider home its attribution line shows (`model_attribution.home_identity_of`): a
+                # moved holder reads the Run again.
+                held = attempts._ended_identity(control, attempt_id)
+                held = None if held is None else (held, model_attribution.home_identity_of(control, attempt_id))
+            else:
+                mark = attempts.live_files_mark(control, attempt_id)
+                held = None if mark is None else ("live", mark)
         except (ContractRefusal, OSError, ValueError, TypeError, KeyError):
             return None
         if held is None:
@@ -226,9 +391,33 @@ def _files_of(control, attempt_ids):
     return found
 
 
+def _reuse_kind(job, files):
+    """0H9: how a Run's previous entry may be reused (`WarmReads.reusable`), its attempts' file identities `files`
+    (`_files_of`) taken: "settled" -- ended or archived (`job_archive.run_ended`), not MANUAL nor host, no runtime of
+    it still live -- read again only for a change of its own or of a related Run's; "open" -- any other Run -- and
+    also for a change every Run's view reads; None -- a cancellation still shutting down (its cleanup is judged from
+    the Authority and the integration store, `projection.cleanup_readers`) or (0H9 r2) an integration whose
+    observation can still change (`projection.INTEGRATION_UNFINISHED`: it moves through the coordinator and the
+    Authority alone): read on every read."""
+    from . import job_archive
+    from .delegation import INTEGRATION_KIND
+    from .projection import INTEGRATION_UNFINISHED
+    shutdown = (job.get("cancellation") or {}).get("shutdown")
+    stages = [stage for stage in job.get("stages") or () if isinstance(stage, dict)]
+    if (job.get("cancellation") is not None and shutdown != "complete") or any(
+            stage.get("state") == "integrating" or (stage.get("kind") == INTEGRATION_KIND and stage.get("state") in INTEGRATION_UNFINISHED)
+            for stage in stages):
+        return None
+    if job.get("mode") != "MANUAL" and job.get("host") is None and (job.get("archived") or job_archive.run_ended(job)) \
+            and not any(held[0] == "live" for _attempt, held in files or ()):
+        return "settled"
+    return "open"
+
+
 def _run_identities(jobs, control):
     """0GW: `{identity: Runs}` for every Run identity the two snapshots know (`run_scope.OWNERSHIP`): a Run itself,
-    its stages, attempts and offers, its Work (every Run of it) and that Work's review lines."""
+    its stages, attempts and offers, its Work (every Run of it) and that Work's review lines; 0H9: and its attempts'
+    runtime ids."""
     runs = {}
 
     def add(identity, job):
@@ -250,27 +439,70 @@ def _run_identities(jobs, control):
     for row in control._connection.tables.get("review_lines", ()):
         for job in list(runs.get(row.get("work_id"), ())):
             add(row.get("line_id"), job)
+    # 0H9 r2: each host-only Run (`host_phases`: its records name it by `job_id`).
+    from . import host_phases
+    for job in host_phases.host_run_ids(jobs):
+        add(job, job)
+    # 0H9: and each attempt's runtime (its container), which the records of its runtime name instead of the attempt.
+    for row in control._connection.tables.get("attempts", ()):
+        for job in list(runs.get(row.get("runtime_attempt_id"), ())):
+            add(row.get("runtime_id"), job)
+    # 0J1: and every other identity a record names its Run THROUGH (`ALIASES`, `ALIASING_ACTS`): a token's later acts
+    # name only the acquisition's `owner`, a launch the runtime start's operation id.
+    held = {"jobs": tables, "control": control._connection.tables}
+    for name, table, column, identity in ALIASES:
+        for row in held[name].get(table, ()):
+            for job in list(runs.get(row.get(identity), ())):
+                add(row.get(column), job)
+    from .delegation import _operands
+    for row in held["control"].get("operations", ()):
+        if row.get("kind") not in ALIASING_ACTS:
+            continue
+        reference, identity = ALIASING_ACTS[row["kind"]]
+        try:
+            operands = _operands(row, row.get("operation_id"))
+        except ContractRefusal:
+            continue        # unreadable: it names no Run, so a record naming its reference is shared
+        for job in list(runs.get(operands.get(identity), ())):
+            add(row.get("operation_id") if reference is None else operands.get(reference), job)
     return runs
 
 
-def _incremental(reuse, previous, live_jobs, live_control, jobs, reader, instant):
+# 0J1: where a reference resolves: `(store, table, column, identity column)` -- the record of `table` whose `column`
+# holds the reference names the Run identity in its `identity column` (an attempt's runtime: `_run_identities`).
+ALIASES = (("control", "attempts", "input_digest", "runtime_attempt_id"),
+           ("control", "outputs", "manifest_digest", "runtime_attempt_id"), ("control", "intakes", "manifest_digest", "runtime_attempt_id"),
+           ("control", "review_attachments", "attachment_id", "runtime_attempt_id"), ("control", "checkpoint_verdicts", "verdict_id", "line_id"),
+           ("jobs", "jobs", "submission_id", "job_id"), ("jobs", "creation_requests", "request_id", "job_id"))
+# 0J1: and the journalled acts that introduce one: `kind: (reference member, identity member)` of their operands
+# (`None`: the act's own operation id).
+ALIASING_ACTS = {"resource-token.acquired": ("owner", "attempt"), "runtime.start": (None, "attempt_id")}
+
+
+def _incremental(reuse, previous, live_jobs, live_control, jobs, control, attempts_of, reader, instant, warm):
     """0GW: the whole status document with the Runs `reuse` names taken from the previous whole read (`previous`,
-    re-derived at `instant`: `projection.at_instant`) and every other Run read through the scoped read, beside the
-    members derived from the whole snapshot `jobs` (`projection.merged_status`)."""
+    re-derived at `instant`: `projection.at_instant`; 0H9: their attempts' heartbeats read again from this read's
+    control snapshot `control`, `projection.reactivate`) and every other Run read through the scoped read, beside
+    the members derived from the whole snapshot `jobs` (`projection.merged_status`)."""
     from .read_snapshot import load as load_jobs
     from ..worker_manager.read_snapshot import load as load_control
-    from .projection import at_instant, merged_status, read_with_holders
-    known = [row["job_id"] for table in ("jobs", "manual_jobs") for row in jobs._connection.tables.get(table, ())]
-    again = [one for one in dict.fromkeys(previous["order"] + known) if one not in reuse]
+    from .projection import at_instant, merged_status, reactivate, read_with_holders, run_order
+    order = run_order(jobs)
+    again = [one for one in dict.fromkeys(list(previous["jobs"]) + order) if one not in reuse]
 
     def read(holders):
         held = load_jobs(live_jobs, again, holders)
-        return status(held, reader(held, load_control(live_control, held)), observed_at=instant), held
-    scoped = read_with_holders(read, again)
+        controls = load_control(live_control, held)
+        with warm.deriving(held, controls):
+            return status(held, reader(held, controls), observed_at=instant), held
+    # 0H9: nothing to read again (the backstop's case): no scoped read, only the previous read's document members.
+    scoped = read_with_holders(read, again) if again else dict(previous["members"], observed_at=instant, jobs=[])
     kept = at_instant({"jobs": list(reuse.values())}, live_jobs, previous["observed_at"], instant)["jobs"]
+    reactivate({"jobs": kept}, control, sorted({one for job_id in reuse for one in attempts_of.get(job_id, ())}))
     found = dict({job["job_id"]: job for job in kept}, **{job["job_id"]: job for job in scoped["jobs"]})
-    order = [one for one in previous["order"] if one in found]
-    order += [job["job_id"] for job in scoped["jobs"] if job["job_id"] not in set(order)]
+    # 0H9 r3: in the whole read's order (`projection.run_order`), a new Run in its place.
+    order = [one for one in order if one in found]
+    order += [one for one in found if one not in set(order)]
     return merged_status(scoped, jobs, [found[one] for one in order])
 
 
@@ -309,7 +541,7 @@ def _read(job_store, *, authority_uuid, incarnation, clock, control_store, obser
         jobs = stack.enter_context(JobStore.open_readonly(job_store, authority_uuid=authority_uuid, incarnation=incarnation, clock=clock))
         live_jobs = jobs
         before = warm.mark(job_store) if warm is not None and job_ids is None else None
-        jobs = load_jobs(jobs, job_ids)
+        jobs = load_jobs(jobs, job_ids, rows=warm.rows_of(job_store, before) if before is not None else None)
         if before is not None:
             warm.bind(jobs, job_store, before)
         control = live_control = None
@@ -317,7 +549,7 @@ def _read(job_store, *, authority_uuid, incarnation, clock, control_store, obser
             control = stack.enter_context(ControlStore.open_readonly(control_store, incarnation=incarnation, clock=clock))
             live_control = control
             before = warm.mark(control_store) if warm is not None and job_ids is None else None
-            control = load_control(control, jobs, all_records=job_ids is None)
+            control = load_control(control, jobs, all_records=job_ids is None, rows=warm.rows_of(control_store, before) if before is not None else None)
             if before is not None:
                 warm.bind(control, control_store, before)
         # 0GC: this read's Authority snapshot is loaded BEFORE the status read, so a cancelled Run's cleanup is judged
@@ -347,21 +579,22 @@ def _read(job_store, *, authority_uuid, incarnation, clock, control_store, obser
             if holders:
                 jobs = load_jobs(live_jobs, job_ids, holders)
                 control = load_control(live_control, jobs) if live_control is not None else None
-            return status(jobs, reader(jobs, control), observed_at=instant), jobs
+            with warm.deriving(jobs, control) if rows is not None else contextlib.nullcontext():
+                return status(jobs, reader(jobs, control), observed_at=instant), jobs
         from .projection import read_with_holders
         rows = reuse = None
         if warm is not None and job_ids is None and live_control is not None:
             # 0GW: a whole warm read reads again only the Runs whose rows changed or that have not ended.
             rows, runs, attempts_of = _owned_rows(jobs, control), _run_identities(jobs, control), _attempts_of(jobs)
             previous = warm._previous
-            reuse = warm.reusable(live_jobs, rows, runs, control, attempts_of)
+            reuse = warm.reusable(live_jobs, rows, runs, control, attempts_of, jobs)
         if reuse:
-            document = _incremental(reuse, previous, live_jobs, live_control, jobs, reader, instant)
+            document = _incremental(reuse, previous, live_jobs, live_control, jobs, control, attempts_of, reader, instant, warm)
         else:
             document = read_with_holders(read, job_ids)
         if rows is not None:
             warm.reused, warm.reread = len(reuse), len(document.get("jobs") or ()) - len(reuse)
-            warm.keep(document, rows, runs, control, attempts_of)
+            warm.keep(document, rows, runs, control, attempts_of, reuse)
         if authority_store is None:
             return document
         # 05S round 4 (T1): the cancel and re-run pair of a verifier-directory
@@ -388,7 +621,13 @@ def _read(job_store, *, authority_uuid, incarnation, clock, control_store, obser
                     with live_control.snapshot():
                         entries = {one: found for one in live
                                    if (found := execution_entry_instants(live_control, one)) is not None}
-                document['admission_control'] = admission_drain.report(jobs, control, authority, instance_id, authority_store=authority_store, jobs=document['jobs'], entries=entries)
+                # 0H9: a warm whole read keeps each reused Run's terminality (`WarmReads.states`).
+                settled = None if rows is None else admission_drain.terminal_of(warm.states(jobs, control, reuse or {}))
+                document['admission_control'] = admission_drain.report(jobs, control, authority, instance_id, authority_store=authority_store, jobs=document['jobs'], entries=entries,
+                                                                       settled=settled)
+                # Job 0ET: each worker that lacks its credential says so, with its exits (`account_pause.unavailable`).
+                from . import account_pause
+                account_pause.publish_unavailable(document['admission_control'], jobs)
             except (OSError, Refusal, ContractRefusal) as exc:
                 document['admission_control'] = dict(instance_id=instance_id, unavailable=str(exc))
         return document
@@ -396,7 +635,7 @@ def _read(job_store, *, authority_uuid, incarnation, clock, control_store, obser
 
 def _recovery_evidence(document, control):
     """Compose bounded provider-home metadata from the detached selection."""
-    from ..worker_manager import model_attribution, provider_home
+    from ..worker_manager import model_attribution, provider_home, workspaces
     evidence = {}
     for run in document.get('jobs', []):
         for stage in run.get('stages', []):
@@ -409,7 +648,8 @@ def _recovery_evidence(document, control):
                 if selection is not None:
                     delivery = selection['delivery']
                     value = provider_home.recovery_evidence_of(selection['home_root'], delivery['home_identity'],
-                                                              delivery['contract']['adapter']['credential']['path'])
+                                                              delivery['contract']['adapter']['credential']['path'],
+                                                              import_id=workspaces.import_id(control))
             except (ContractRefusal, OSError, ValueError, TypeError, KeyError):
                 pass
             evidence[attempt] = value

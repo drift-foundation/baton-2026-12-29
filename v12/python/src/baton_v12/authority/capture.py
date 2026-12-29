@@ -89,6 +89,8 @@ def checked(core, owner, *, project_uuid, source, display_name, objective, label
     _uuid(project_uuid)
     _name(display_name)
     check_text(source, 'capture source')
+    from .catalog import logical_source
+    source = logical_source(core, source)    # rule B (DB-9, Job 0EI slice 6)
     check_objective(objective, 'capture objective', bounded=not carried)
     return dict(project_uuid=project_uuid, source=source, display_name=display_name,
                 objective=objective, labels=list(canonical_label_set(labels)))
@@ -112,6 +114,8 @@ def record(core, owner, *, work_id, project_uuid, source, display_name, objectiv
     06C `job load`: `display_id` keeps a loaded Job's three-character ID, and the
     receipt names the load (`load_request_id`) that recorded it."""
     actor = _owner(core, owner)
+    from .catalog import logical_source
+    source = logical_source(core, source)    # rule B (DB-9, Job 0EI slice 6)
     selected = select_project(core, owner, project_uuid, source)
     if core.work_creation(work_id) is not None:
         raise Refusal('capture cannot adopt an existing Job')

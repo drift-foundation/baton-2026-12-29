@@ -394,7 +394,9 @@ Owner ruling 2026-11-29, catalog slice of design checkpoint `03bd0ace`
 (design Run `abcdaf9e-2596-4071-92ea-e3ec7e705c39`): Authority owns the project
 catalog. Each project MUST have a UUIDv4 stable across rename and restart, a
 required nonblank display name (duplicates allowed), exactly one stable registered
-owning team assigned at registration, and an explicit allowed installed source.
+owning team assigned at registration, and an explicit allowed installed source
+(a configured worker's nominated source, or the deployment's integration target,
+which every worker source is cloned from and which an empty pool also has: DEP-0).
 Multiple projects MAY share both team and repository. Slawomir alone registers
 projects and performs audited rename by UUID, through authenticated owner authority,
 never a caller-supplied actor name. The host copilot MAY submit owner-approved Runs
@@ -507,7 +509,8 @@ is retained; each acceptance criterion stays at most 1024 characters and a Job
 at most 32 criteria. A longer text refuses with the bound, its length and the
 fix (shorten it; a new request id and request file). `job load` carries an
 exported objective as recorded; a longer one refuses only when scheduled, and
-`job revise` shortens it. The published status document and every live status
+`job revise` shortens it. (*Retired 2026-12-27, Job 0DY S5:* `job load` refuses;
+an imported instance carries every objective as recorded, under the same rule.) The published status document and every live status
 read (the Jobs list, `status --json`, the TUI list) carry only a summary of a
 longer objective: its first lines and a last line naming its length and
 `job status J`, with `objective_length`. `job status J` (its `text`), the TUI
@@ -783,8 +786,101 @@ item. Conversion validates before/after identity sets, receipt bytes/replay,
 associations, completion provenance and pending operations before cutover; it
 must not initialize new execution permission. Older formats remain readable
 through their retained build or explicit forward conversion, never silent
-migration on open. New schema numbers are selected by implementation, not guessed
+migration on open. *Job 0DY S5 (2026-12-27):* that forward conversion is DEP-3a's
+converter (`tools/convert_steps/`), the one module that reads an earlier store or
+document version; no opener or command reads one (a source scan enforces it). New schema numbers are selected by implementation, not guessed
 from this specification.
+
+**DB-9. A stored reference names a logical identity (rule B, owner 2026-12-27,
+Job 0EI).** Owner 2026-12-27: "every release hits a wall; relax the model." Every
+reference Baton stores (a store column, a journal field, a document member, an
+operation's operands or signature, a token's conflict domain, and every digest or
+identity that is stored, published or named by a receipt) names a LOGICAL identity:
+
+- a record id (Job, Run, attempt, operation, line, result, message);
+- a worker id (never the worker's profile, image or account);
+- a path relative to the instance directory `D` (or, for owner-registered
+  configuration outside `D`, the path the owner gave; item 5);
+- or the content digest of the bytes it means (a Git object id, a file's or a
+  tree's sha256, a Docker image ID as the digest of the image it names).
+
+Device and inode numbers, worker profile digests, image digests used to say *which
+worker* or *whether a record still applies*, and absolute paths are physical facts of
+this host. They are measured ON THE SPOT and compared in the same process with what
+that process measured moments before, or with the logical object's own content
+(same-host freshness, a TOCTOU guard against a swapped object), and then forgotten.
+They are never what a reference points to, never part of a published or durable
+identity, and never compared across a rebuild, a recomposition, a recreation of the
+object or a move. Therefore a rebuild (`pool upgrade-image`, `pool set-resources`,
+`pool add-worker` on another account, `job set-resources`) or a move (DEP-3a) needs
+NO remap: every referrer still finds its object by the same logical name, and
+whatever it checks it measures again where it stands.
+
+Consequences, binding on new code and on the fix slices of Job 0EI:
+
+1. A Job's retained resolution, a successor Run's candidate set and every
+   eligibility rule name workers by worker id and requirements (provider, vendor,
+   tier, independence), never by profile digest; a worker's current profile is read
+   from its current definition when the reservation is made. A profile digest may
+   still be recorded on an attempt as provenance (what it ran with), never compared
+   to select or refuse a worker.
+2. A workspace, attempt room, review line, restoration lock, integration result and
+   every token conflict domain is keyed by its record id or `D`-relative path. A
+   device and inode may be kept beside the record as a same-host hint, outside every
+   signature, operand set, identity and published proposal or receipt, stamped with
+   the instance's import id (`D/import-id`, a random id the importer writes once for
+   the instance it creates, absent for an instance never imported; local to the
+   installation and never carried, DEP-3a). A hint stamped with the CURRENT import
+   id that no longer matches is a replacement on this instance and refuses, as
+   today, even when the bytes are identical (Job 0EF: a byte-identical local swap
+   still refuses). A hint stamped with another import id or none (the object arrived
+   by an import, whose dump the importer verified) is not a refusal: the owning
+   module checks the object's content (digest or Git revision) and measures it afresh
+   under the current id. On an instance never imported every hint is current.
+3. The integration result identity is the result's record id with the prepared and
+   target revisions and the content digests already checked (owner ruling
+   2026-12-27, Job 0EF, option d); the storage it names is `D`-relative; device and
+   inode are a check on this host between preparation and import, recorded beside
+   the result and outside its identity and every published proposal or receipt, by
+   item 2's import-id rule. A result recorded by an earlier build keeps its identity
+   verbatim (its proposal and receipts name it); only its storage proof follows item 2.
+4. A spot check that compares a value only with one the same process read moments
+   earlier, or that guards a path only Baton's account or the owner can write after
+   Docker confirmed the writer stopped, protects nothing (owner 2026-12-18: trust
+   Docker, check once) and is dropped rather than generalized.
+5. Owner-supplied configuration that legitimately lives outside the instance (a
+   project's source repository, a broker root, a plain credential file) stays the
+   path the owner gave; it is configuration, not an internal reference, and changing
+   it is the owner's edit through its own command (DEP-3a: the normal path never edits a dump).
+6. A record names an instance by its Authority UUID, never by its destination: the
+   execution-stop and admission-drain epochs, their resume acts and the pending stop,
+   lossless-stop and resume requests the serving manager answers. Each of these lives
+   in the one instance's own Job store, so a pending request is answered against the
+   instance that holds it, and the destination is left out of their operands and
+   signatures. A record written by an earlier build with a destination follows item
+   7: it means its own instance, and a replay or a resume after a move is the same act.
+7. *Signed legacy records are never rewritten (owner 2026-12-27).* A record an
+   earlier build signed or digested (an operation's operands and signature, a
+   receipt, a proposal, a frozen resolution, an identity digest) is kept verbatim as
+   history: no conversion recomputes its signature or digest and no reader rewrites
+   it. Where it names a physical fact, its LOGICAL reference (record id, worker id or
+   worker requirement, `D`-relative path, Authority UUID) is recorded beside it once,
+   in a new record that names the original by its id, and every new use (a replay, a
+   resume, a reservation, a storage proof) reads the logical reference; a replay
+   compares the request's logical operands with the logical record beside the
+   original, and the original's own bytes still verify against its own signature. So
+   verbatim preservation and rule B both hold, by one rule for every signed legacy
+   record.
+
+*Supersedes (2026-12-27):* the "records hold absolute instance paths, so an instance
+never moves" sentence of *Instance location* (section 16); DEP-3a's *Absolute
+paths*, Q5 (a) (now (c)) and Q10 (a) (now (b)), and the importer's rebind table,
+which shrinks to nothing (section 16); every inode-, profile-digest- or
+absolute-path-keyed identity in the code (the Job 0EI inventory lists each with its
+fix slice). Until its slice lands a field keeps today's behaviour and, for a move,
+its interim row in the importer's rebind table; each slice deletes its row. DB-7's
+"complete canonical operands" are logical operands: a replay after a move or a
+recreation is the same operation.
 
 ## 5. The resource token: Baton's exclusive permission to act
 
@@ -807,6 +903,12 @@ generation, resource/conflict domain, exact authorized operation and limits,
 owner/principal, assignment and attempt where applicable, expiry and controlled
 runtime identity. Image digest is provenance; the exact container instance is the
 object that can be stopped. A Docker image name alone cannot fence a writer.
+*Rule B (DB-9, 2026-12-27):* the resource/conflict domain is named by the
+resource's logical identity (record id or `D`-relative path), never by the device
+and inode of the object; aliases meet in one domain because they resolve, checked on
+the spot, to one logical name. The controlled runtime identity (the container id) is
+Docker's live fact: acted on by inspected id while the runtime exists, history once
+Docker confirms it gone.
 
 The trusted host is the grant authority and enforcer; the bound container
 execution is the permission holder. Its inside-container manager may receive
@@ -1010,7 +1112,10 @@ this selection does not introduce a swap policy. A team sets its own worker
 ceilings (Job 099, owner 2026-12-22): `pool add-worker --cpus N --memory SIZE`
 (omitted: 2 CPUs / 4 GiB) and `pool set-resources` on a stopped instance, which
 recomposes the worker under a new runtime profile and pool generation, remaps
-live stages onto it and leaves every admitted Job's caps unchanged.
+live stages onto it and leaves every admitted Job's caps unchanged. *Superseded
+2026-12-27 (rule B, DB-9 item 1):* nothing is remapped; stages and resolutions name
+the worker by id, so the recomposed worker serves them under its new profile as it
+is read at the next reservation.
 
 Per-Job caps (Job 0DM, owner 2026-12-26, superseding "admitted caps are frozen
 per Job; a new Job is needed"): `job schedule` and `job create --schedule` take
@@ -2140,6 +2245,31 @@ Model-Level=<level>`, from the reviewer's records only. The commit itself is
 unchanged, so every recorded head stays valid. Direct integration with a
 writable target mount is removed separately (Job 06P).
 
+**FILE-8. Integration trailers (Job 0F4, owner 2026-12-27).** The owner's
+integration commit loses the turn commits' trailers, so `job candidate J`
+prints a ready block for the accepted Run, at column one so it pastes as Git
+trailers, composed from Baton's records alone and nothing asked of a model:
+`Baton-Job`, `Baton-Run`, one `Co-Authored-By: <model> (<vendor>), level
+<level>` per distinct implementing model (the writer of each frozen
+checkpoint up to the accepted one, and a failed producer whose retained
+changes a successor completed) and one `Reviewed-By-Model:` line per
+distinct reviewing model (each verdict on them), from each attempt's
+recorded provider selection; a member the records lack is `unknown`. A batch
+commit carries one block per Job, together in its trailer paragraph; each
+Job is checked against its own block (its `Baton-Job` line to the next).
+`job finish` and `job record-integration` (also on replay or when the
+closure is blocked) show the block and note the lines the integration commit
+lacks, or that it could not be read and is unchecked; the note is
+informational, never a refusal. A host Run carries the same block (one per
+host Run, each checked on its own) when its recorded notes name a model the
+release catalog places right after its role's words: the trailer word
+(`Co-Authored-By:`, `Reviewed-By-Model:`) or a plain phrase (`implemented by`,
+`landed by`, `authored by`, `written by`, `coded by`, `fixed by`; `reviewed
+by`, `accepted by`, `approved by`), as `MODEL[@LEVEL]` (no level: `unknown`).
+A model named without its role's words names nothing; the phase name never
+decides a role. A chain of failed producers whose retained changes a
+successor completed is credited whole.
+
 ## 9. Context reuse and correction continuity
 
 **CTX-1.** Provider conversation, process, container, attempt and writable workspace
@@ -2614,7 +2744,13 @@ role name.
   There is no converter from schema 19 and no in-place branch: the upgrade is
   export/load (DEP-3a); this release's `job export` reads a schema-19 instance
   read-only, and after a fresh install the team loads its Jobs, installs its templates,
-  rebuilds its pool and schedules explicitly.
+  rebuilds its pool and schedules explicitly. *Retired 2026-12-27 (Job 0DY S5):* no
+  opener reads schema 19 (`JobStore.EXPORT_READABLE` is gone); the move is DEP-3a's.
+  *Owner rulings 2026-12-26 (Job 0DY; supersede "there is no converter" and the
+  Jobs-only move above):* a release that bumps a store or document version ships the
+  one converter step from the previous release's version (DEP-3, DEP-3a *Converter*),
+  and an instance moves whole by export, convert and import (DEP-3a); nothing in that
+  move reads an earlier format except the converter's registered steps.
 - *Installation.* The six built-ins ship as read-only files packaged with the runtime.
   A team keeps its templates in its repository and installs each with `template add
   FILE --instance I` as an immutable file under `<instance>/config/templates/`, after
@@ -2733,7 +2869,9 @@ role name.
   OPEN Job whose entry has none (another T is refused, naming that list). Without
   `--template`, an open Job lacking one is still refused, and the refusal carries
   `--template T` as a structured exit. `job export`'s printed next step and the move
-  guide show the `--template` form.
+  guide show the `--template` form. *Retired 2026-12-27 (Job 0DY S5, Q8):* `job export`
+  and `job load` refuse; a whole-instance move (DEP-3a) carries each Run's frozen
+  template, so these load rules are history.
 - *Status.* Every surface shows the frozen stage name keyed by stage key, counts
   attempts per stage, shows the approval on its own line and intermediate
   checkpoints as not verified, and reads the declared delivery review.
@@ -2937,6 +3075,18 @@ epoch invalidation and exactly-once continuation across the phase boundary.
 
 **SCH-3a. First assignment and continuity (owner 2026-11-30).** Assignment stickiness is per Run. JR-4 governs fresh selection on a replacement Run and carries forward review history and independence obligations. At first assignment for a Run role, consider available project workers satisfying the Run’s allowed profiles and all hard independence requirements. For review, prefer a provider different from the implementer’s. Distinct subscriptions to the same provider count as one provider for this comparison. If only same-provider reviewers are available, select one when the Run permits it. A hard cross-provider requirement waits for a qualifying reviewer. Within the highest eligible rank, select the worker least recently given a new assignment, considering never-assigned workers first. Break an exact tie by ascending stable worker ID. Continuing an existing assignment does not count as a new assignment.
 *Owner ruling 2026-12-22 (Job 084, Round 12: "workers can fulfil any role, sticky context matters only"):* a "Run role" here is a binding slot (SCH-1c); every worker is a candidate for every slot, and "the Run's allowed profiles" are explicit pins, never a role lane. A cross-provider review is required only under `--provider-diversity required`.
+*Rule B (DB-9, 2026-12-27):* "allowed" and "eligible" profiles are frozen as
+requirements (provider, vendor, tier, independence) and, for an explicit owner pin,
+as worker ids; a profile name and digest are content-derived (`content_named`) and
+are recorded only as provenance, never matched. A resolution frozen by an earlier
+build is kept verbatim (DB-9 item 7) and its logical eligibility is recorded beside
+it once: an explicit pin maps to the worker ids that served that profile (from the
+stage's pool generation when it was activated, otherwise from the deployment's
+history of worker profiles: the completed `worker-image-<id>.json` receipts and pool
+records), so a proven worker selection is preserved exactly; an unpinned stage's
+frozen profiles become its requirements; and *owner ruling R1 (2026-12-27):* an
+explicit pin that no record maps relaxes to its provider's requirement, which the
+Run's `job status` states; no hold and no exit are needed.
 
 **SCH-3b. Ranking by worker identity (owner 2026-12-16; refines the provider comparison in SCH-3a).** Every worker profile declares an identity: vendor, model family and model. Account and worker ID come from the pool. The model is the model at its reasoning level, `model@level` (owner 2026-12-16, Job 05Q): the same model at two levels is two identities that differ in model. Each attempt records that identity as configured; a provider-reported actual model is recorded when available, and otherwise the attempt is labelled unconfirmed. Until its result is assessed it is pending instead, saying why: the provider has not started, the report is read when the Run hands in its result, or the handed-in result awaits assessment; a Run that ended without handing in a result is unconfirmed (Job 08A, PushCoin D50, 2026-12-21). For a fresh review assignment, rank each eligible reviewer by its first identity attribute that differs from the reviewed candidate's author, in this order: vendor, then family, then model, then account, then worker. A reviewer differing in vendor outranks one differing only in family, and so on, so the picker mixes identities as far as the pool allows. Within a rank, SCH-3a's least-recently-assigned rule and stable tie-break apply. Hard rules are unchanged: author exclusion, exact profile eligibility, context separation, and a required cross-provider review (`--provider-diversity required` is a floor at the vendor level). A same-vendor pairing is a lower rank, not forbidden, unless such a floor applies. Stickiness for context reuse is unchanged; ranking applies only to a fresh choice. Later work, not part of this rule: a configurable floor and rank, a deliberate exploration share and a pairings report judged by escaped defects (FINDING review-pairing, Job 05C).
 
@@ -3006,6 +3156,8 @@ not the Run's input: delivery and private line materialization MUST use the exac
 frozen project source and revision, never an unrelated checkout with matching
 profile or commit bytes. Different workers may serve that input in distinct
 private workspaces. Keep hard independence, provider diversity, and recovery holds.
+*2026-12-27:* "eligible role profiles" are frozen as SCH-3a's rule B note says
+(owner R1 relaxes an unmappable earlier pin to its provider).
 Multiple distinct workers in a project may use the same provider or subscription;
 neither identity substitutes for worker ID. A sticky role retains that exact
 worker's context; sibling workers MUST NOT inherit or share it. Provider identity
@@ -3178,6 +3330,31 @@ model and durable operation history. An identical close replays without another
 effect; conflicting replay refuses. Existing closure outcomes retain their
 behavior. This owner citation creates no review or integration receipt and does
 not itself establish a Run's canonical DONE or satisfy a Run prerequisite.
+
+### Integration result identity names storage, never a device or inode (owner ruling 2026-12-27, option d; Job 0EF)
+
+A device and an inode are host-local facts and are never part of a published
+identity. An integration result's identity is derived from its submission,
+its integration assignment and attempt, its profile, its pinned target
+revision and reference, and its storage named by the path relative to the
+instance root (the destination holding `db/` and `repo/`, which the deployment
+hands the coordinator store when it opens it), or by the nominated path where
+the storage lies outside it; its content is the prepared revision,
+the target revision and the digests the profile validates. The nominated
+path, device and inode are recorded beside the result as a check made on this
+host between preparation and import, stamped with the instance's import id under
+DB-9 item 2's rule: a check stamped with the current import id that no longer
+matches refuses as replaced storage, even at the same path with identical bytes;
+one stamped with another import id or none, on an imported instance, arrived by
+an import, is not compared: the profile's content proof stands and the places are
+measured afresh under the current import id, recorded once beside the result
+(outside its identity, operands and signatures), and every later proof under that
+id is held to that measurement. Neither
+appears in the identity, the derived proposal or any receipt, so a result
+prepared before a move imports after it. A result recorded by an earlier build
+(an identity over the whole place, inode included) keeps that identity verbatim
+and travels like any other (DB-9 item 3, *Export never refuses*); only its
+storage proof follows DB-9 item 2.
 
 ### Redoing work on a newer base (owner ruling D46, 2026-12-20)
 
@@ -3519,6 +3696,20 @@ whose inspected Mountpoint is exactly `<engine root>/volumes/<name>/_data` is
 judged lexically at that path; Docker's answer is trusted, and an engine root
 this operator cannot traverse does not hold. Binds, option volumes, other
 drivers and mismatched mountpoints keep the physical proof.
+
+Dated note 2026-12-27 (Job 0EI slice 9, DB-9 rule B): the proof no longer pins
+the protected roots' device, inode, mode or owner between its two
+observations, and its result carries no `root_identities`. Docker has already
+confirmed the container stopped, and the roots are Baton-owned, so the pin, a
+comparison of observations moments apart within one settlement, was a spot
+check that added no protection (a root replaced before settlement never
+tripped it).
+Region overlap, the trust metadata re-observation, the mount inventory and the
+classifications still decide. Likewise the managed next-run partial-evidence
+inventory records only each node's mode and content digest; an earlier
+build's `[device, inode, mode, digest]` entries stay verbatim and are compared
+by mode and digest, so a moved continuation retries instead of holding as
+evidence drift.
 
 The selected profile is a systemd-managed local Linux host Docker service.
 The manager UID MUST be able to observe bounded systemd MainPID, executable,
@@ -4541,6 +4732,30 @@ from its tip in the target repository itself, never in a source mirror.
 `job decisions J` takes only J and derives the due owner act from the same
 accepted state, so it agrees with the status headline.
 
+**OBS-J2e. Closing never archives (owner ruling 2026-12-27, Job 0G0, Drift 0FY).**
+Accepted, satisfied and integrated are good terminal outcomes, but reaching one
+never archives the Job. `job finish J`, `job record-integration` and every other
+close only CLOSE; archiving is always the owner's deliberate, separate `job
+archive J` (for example when a release is certified). This supersedes the
+"(and archives)" and "then archives" of OBS-J2b and 0A8: a closed Job stays in
+the default view (status, `job list`, TUI) under its closed headline until it is
+archived. A finish of a Job that is already closed, or whose Run the owner
+marked DONE, records nothing and archives nothing: it answers `already closed`
+(closed) or `already finished` (owner-marked DONE, left open: no close takes an
+owner DONE as its acceptance), `already finished and archived` once archived,
+and an exact replay answers the same; such a no-op reports no request id it
+generated. `job decisions` of an owner-marked DONE Job names `job archive J` as
+the owner's optional step, never a finish. `job list` takes the same
+`--archive visible|archived|all` filter as status (default visible). This also
+supersedes OBS-J2d's "a closed Job archives" and "then archives": with every Run
+terminal, finish closes and never archives.
+A Job closed `satisfying` on its recorded integration satisfies its dependents'
+prerequisites with no separate `job mark-done`: the integration receipt is its
+Run's canonical DONE (captured Job prerequisites, above), copied to Authority
+by the manager's next pass. A finish citing a commit or message
+(`satisfied-elsewhere`) still does not satisfy a prerequisite unless the owner
+marks the Run DONE; the finish names that step.
+
 **OBS-J2d. Every Run terminal before a Job closes; the owner completes a Run (owner RULINGS 2026-12-17, 2026-12-18, 2026-12-19, Job 07H).**
 ONE decider: `admission_drain.run_states(store, runs, observation)` answers
 `(live, terminal, disposition)` for exactly the Runs asked about (it reads only
@@ -4993,14 +5208,14 @@ router takes it.
 | `catalog register-team`, `catalog register-project`, `catalog rename-project` | Team/project registration or rename; UUID and O | `catalog register-team`, `catalog register-project`, `catalog rename-project`; same owner authorization |
 | `identity`, `--version`, `--help` (including delegated help) | Build/parser metadata; no item ID | `identity`, `--version`, `--help`; target vocabulary and ID types in every help surface |
 | Source recipe `just broker-accounts status` (retired, 04S) | Broker accounts of the instance's broker root; I | `account list --instance I`; read-only |
-| Source recipe `just provider-checks` (timing mode; retired, 04S) | The instance's registered sources; I, optional accounts | `account check --instance I`; read-only: broker contract, custody guard, timing; nonzero names each fix |
+| Source recipe `just provider-checks` (retired by 04S; restored by 0H8, owner 2026-12-27, as the source tool with its arguments) | The instance's registered sources; I, optional accounts | `account check --instance I`; read-only: broker contract, custody guard, timing; nonzero names each fix |
 | Hand-written registry entry and `mkdir` of the account (04S) | One account in the instance credential registry; ACCOUNT, I and O | `account add ACCOUNT --instance I --request-id O`; logs in only when the broker root lacks the account or it needs login |
 | Source recipe `just broker-accounts login` (retired, 04S) | Interactive provider login of one broker account; ACCOUNT and I, no O (owner 2026-12-15: an interactive login is not replayed) | `account login ACCOUNT --instance I` |
 | Source recipe `just broker-accounts refresh` (retired, 04S) | Threshold refresh of the instance's accounts; I, optional accounts and O | `account refresh --instance I --request-id O` |
 | Hand edit of the registry (04S) | One registry entry; ACCOUNT, I and O | `account remove ACCOUNT --instance I --request-id O`; refused while a configured worker maps the account; the broker root is untouched |
 | None: new (05U; before it, stopping the instance, removing each worker and `account remove`) | One instance's use of one account for new attempts; ACCOUNT, I and O | `account pause ACCOUNT --instance I --request-id O` and `account resume ACCOUNT --instance I --request-id O`; journalled in the instance's Job store with actor and time; the broker root, the registry and other instances are untouched (SCH-6b) |
-| `pool add-worker --deployment D --worker W` (04S S4; the deployment.json-only admit is `pool compose-worker --admit`) | Pool growth through install-inputs and the bootstrap repeat; worker ID W, I and O | `pool add-worker W --instance I --request-id O` with the S3 defaults (`--role`, `--account`, and for the first worker `--images DIR`, `--network`, `--workspace-group`, `--verification`), or `--worker DOC` for a precomposed document; a stopped instance only |
-| Manual install-inputs edit and bootstrap repeat (STACK.md, 04S S4) | Pool shrink; worker ID W, I and O | `pool remove-worker W --instance I --request-id O`; refused while a live Run pins the worker |
+| `pool add-worker --deployment D --worker W` (04S S4; the deployment.json-only admit is `pool compose-worker --admit`) | Pool growth through install-inputs and the bootstrap repeat; worker ID W, I and O | `pool add-worker W --instance I --request-id O` with the S3 defaults (`--role`, `--account`, and for the first worker `--images DIR`, `--network`, `--workspace-group`, `--verification`), or `--worker DOC` for a precomposed document; on a stopped instance, or (0G8, Drift 0G7) asked of the serving manager, which performs it between sweeps, keeps the receipt and composes again, activating the next pool generation with no stop |
+| Manual install-inputs edit and bootstrap repeat (STACK.md, 04S S4) | Pool shrink; worker ID W, I and O | `pool remove-worker W --instance I --request-id O`; refused while a live Run pins the worker; asked of the serving manager like `pool add-worker` (0G8) |
 | `pool check --inputs PATH` (04S S4 adds the instance form) | Pool-change preflight and readiness; I | `pool check --instance I`; read-only: today's faults plus readiness (an implementation and a review worker, distinct participants, every mapped account registered and not needing login) |
 | (none; 04S decision 8) | Minimal valid install-inputs document | `instance bootstrap --example-inputs` |
 
@@ -5118,9 +5333,9 @@ installed commands only, and every refusal names its fix.
   `account pause` and `account resume` (SCH-6b, Job 05U) are scheduling state,
   not registry or broker state: their receipt is the instance's Job store
   journal, and they read and write nothing under the broker root. The
-  source recipes `just broker-accounts` and `just provider-checks` are retired;
-  live checks of interactive homes stay source-only
-  (`python3 tools/provider_checks.py --live`).
+  source recipe `just broker-accounts` is retired. `just provider-checks` (0H8,
+  owner 2026-12-27) runs the source tool `python3 tools/provider_checks.py` with
+  its arguments; live checks of interactive homes stay source-only, as configured.
 - **Installed refusals (S1).** A refusal reachable from the installed bundle
   names the installed command line (the running executable when frozen), never
   a source-only recipe. Frozen, `instance bootstrap --project` installs the
@@ -5145,8 +5360,9 @@ installed commands only, and every refusal names its fix.
   composed this way; other roles use `pool compose-worker` and `--worker DOC`.
   The worker is appended to install-inputs, held to `pool check`'s faults and
   applied by the one-operand bootstrap repeat, which derives
-  `pool_generation`. Each worker is applied on its own (owner ruling below). A manager or publisher that
-  may be running refuses the change, naming `instance stop`. Receipts are kept
+  `pool_generation`. Each worker is applied on its own (owner ruling below). A serving manager is asked
+  to perform the change between sweeps, one change at a time, each activated before the next (0G8); a manager
+  whose state is unknown, or a publisher with no manager, refuses the change, naming `instance stop`. Receipts are kept
   under `config/pool-requests/`. `instance bootstrap --example-inputs` prints
   the minimal valid inputs document (an empty pool, naming `owner_participant`
   so catalog registration and owner decisions authenticate).
@@ -5283,7 +5499,7 @@ messages. [MAIL.md](MAIL.md) is the reference. The format has one owner, `baton_
     4. Publish once into the receiver's `new/`.
     5. Move the copy to `sent/`.
   - **Identities.** Message, thread and act ids are derived from the request id (`authority.identity.derived`,
-    shared with `job load`), so a rerun publishes the same bytes. The same id with other operands is refused.
+    shared with the retired `job load`), so a rerun publishes the same bytes. The same id with other operands is refused.
   - **Unconfirmed publication.** A copy left in `outgoing/` is "publication not confirmed", never "unpublished".
 - **MAIL-5. Receiving (Job 092 slice M2, owner rulings 2026-12-23).** The serving manager (between two sweeps,
   when the end-of-interval check finds mail) and `mail receive` run one intake under one mailbox lock. Only the
@@ -5298,7 +5514,8 @@ messages. [MAIL.md](MAIL.md) is the reference. The format has one owner, `baton_
 
   The destination is decided inside the transaction. Whether a message is recorded is read from the records (the
   thread name, `Authority.work_of_thread`, and line 1 of each post), never from a request binding, so a stop at any
-  step and a move (`job export`/`job load`) give one Job and one post; the same read lets a `mail send` rerun on a
+  step and a move (the whole-instance `instance export`/`instance import`; before Job 0DY S5, `job export`/`job
+  load`) give one Job and one post; the same read lets a `mail send` rerun on a
   new instance publish its kept bytes without recording twice. Invalid messages go to `bad/` with their reason.
   Identities (owner rules 2026-12-23): a sent message's is its kept envelope (a retry without a binding must reproduce
   every resolved operand, else it is refused before anything is bound); a received message's is its message id
@@ -5354,9 +5571,80 @@ messages. [MAIL.md](MAIL.md) is the reference. The format has one owner, `baton_
     turn and each attempt it
     reached (delivered at launch, published during a turn, handled by a catch-up); `mail show --job J` prints the
     conversation (`mail.threads`). MAIL.md, "Seeing the mail".
+  - **Nobody waits on a team that cannot receive (Job 0G9, owner 2026-12-27).** A team is AWAY while its instance's
+    manager (the serving manager, which receives) is positively not running, or while it set an AWAY notice (Job 0F8:
+    `mail away --message TEXT [--until WHEN]`, free text shown verbatim, a `baton.mail-away/1` document `away.json`
+    in the root of its mailbox; `mail away --clear` ends it); one classification keeps both causes. Presence needs no
+    action (0F8): each read of the mail (the manager's intake, `mail receive`, `mail show`) records `last_read` in the
+    team's registry entry, kept by every registration and refresh; `mail send` and `mail list` show each team's notice
+    and `last read <time> (N ago)` or `never`, read from the mail root, never through the instance. Every time is
+    absolute UTC, its age computed at display. Export carries both beside the instance; import writes each only where
+    the host has none. Its own `status` (and `--for-us`, `--json`) carries
+    `mail.away = {states, why, exits}` with the waiting intake and the exits as data (lifecycle `start`, `mail
+    receive`; `mail away --clear`); the TUI header says `AWAY: not receiving`, its Jobs list one bounded line, `:workers` the exits whole; a
+    `status --until-change` baseline whose manager is not running ends at once (exit 0) saying so. The sender reads a
+    receipt by name from the receiver's mailbox (`done/` received, `bad/` refused, else `new/` not received yet):
+    `mail list`/`mail show` say `sent, received` or `sent, not received yet`; `mail send`, `mail list`'s registered
+    teams and the sender's status say AWAY; the sender's member `mail.unreceived` names each reply-required message
+    still in a team's `new/` after `mail.UNRECEIVED_SECONDS` (at once while that team is AWAY), and `mail.waiting_away`
+    each AWAY team our reply-required messages wait on, received or not (`mail.turn`, each Job's `mail.waiting_on`);
+    a new one wakes a `status --until-change`. MAIL.md, "AWAY and receipts".
   - Transition receipts and the worker outbox come later (092 plan, round 3, section 6).
 
 ## 16. Deployment and compatibility
+
+**DEP-0. Workers are optional capacity (owner ruling 2026-12-27, Job 0ET).**
+Baton is a full Job manager for human-only workflows; workers are capacity an
+instance may add, never a precondition of the instance. An instance starts and
+works fully with no worker and no credential. Consequences:
+
+1. *Start.* `instance start` never refuses for a worker or a credential.
+   Owner ruling 2026-12-27 (round 6) splits availability by credential kind.
+   UP-FRONT availability (at start, in status and for admission) covers PLAIN
+   credentials only: a worker whose launch reads a source directly is
+   available exactly when the resolver its launch uses would resolve that
+   source now (the real credential source resolver, asked through its own
+   read-only predicate, or the provider a composition was given instead); no
+   provider is special. A SEEDED-RETAINED worker (per-Run homes, see the
+   seeded-retained credential rule) is never predicted up front: it is always
+   shown available, and each attempt is judged at its launch by the existing
+   launch preflight -- a fresh Run whose source is missing fails that attempt
+   with its recovery exits, and an initialized home whose credential is missing
+   is the explicit recovery condition that rule names, never reseeding; no
+   initialization receipt is consulted for availability. For a plain worker, every
+   refusal of that resolver -- no registry, a registry that names no such pair,
+   a registry or source that cannot be read or fails custody (for example mode
+   0644), a source or broker login that does not exist -- makes the worker
+   UNAVAILABLE with the matching exit: `account add` (it logs in first when the
+   broker needs it), `account login` where the account's directory exists, or
+   what to restore (`chmod 600 PATH` included). The instance starts without it.
+   Each worker is judged only on what IT reads; a fault in another worker's
+   source never marks it.
+   Bootstrap and the pool change preflights still refuse a custody fault in the
+   registries and sources they are given, but a registry or login that does
+   not exist is no fault there; a Job's binding never runs that preflight.
+2. *Availability is a frozen fact, cleared without a restart.* The serving
+   deployment freezes each worker's missing credentials in the Job store journal
+   with its canonical accounts (SCH-6b); `account add`, `account remove` and
+   `account login` freeze again, so the worker takes work as soon as its login
+   exists, with no restart.
+3. *Views.* Status (`no_credential` on the worker), the TUI workers page and its
+   header show the worker unavailable with why and each exit whole.
+4. *Scheduling.* An unavailable worker gets no new admission. A Job whose every
+   candidate is unavailable (or paused) is WAITING, never DECISION or refused,
+   with one cause per such worker (`worker <W> has no credential`) carrying its
+   exits; a Job that other workers can serve uses them under the unchanged rules.
+   A missing or unusable worker affects only the Jobs that need it.
+5. *Everything else needs no worker and no credential:* bootstrap with an empty
+   pool, team and project registration (an empty pool registers a project on the
+   instance's integration target, ID-5), mail setup and delivery, `job create`,
+   MANUAL host Runs and their phases and notes, owner decisions, labels, `job
+   close`, `job finish`, `job archive`, status and the TUI.
+
+*Supersedes (2026-12-27):* the start's credential preflight refusal (`stack
+start` called the bootstrap custody preflight and refused on its first fault)
+and the import-only statement of the same rule in DEP-3a, which now reads from
+this one.
 
 **DEP-1.** Separate installed code/images, mutable operational stores, managed
 workspace/context/custody and source checkouts. Select explicit absolute config
@@ -5458,6 +5746,24 @@ release's. `pool add-worker` (04S) reads these four fields as defaults. The comm
 refuses a context whose `CONTEXT.json` differs from the one its own runtime's record
 names. The clean-install gate is not yet part of `just release`.
 
+**Utilities (owner 2026-12-27, Job 0EZ).** Optional helpers a team may use are
+UTILITIES, not verbs: a separate tool shipped beside the runtime in the archive's
+`utils/` (the commit's `v12/utils/` byte for byte, each file's digest in BUILD.json).
+Owner ruling 2026-12-28 (14.15 join J15D): utilities ship one way, Job 0I7's -- the
+whole `v12/utils/` tree in the archive (each file's digest recorded in BUILD.json and
+MANIFEST.json) and unpacked read-only at `releases/<version>/utils/`; teams pick what
+they need. No per-utility allow-list and no second record format.
+A utility runs only supported public commands and reads only their supported JSON;
+it imports nothing of Baton and keys on typed fields, never on prose or logs. What a
+utility needs and the JSON lacks is added to the supported JSON, not read around it.
+The first, `content_refusal_fallback.py`, runs a content-refused attempt's own status
+exits (`job_rows[].next_actions`: Settle, then Start on the provider the team names)
+for a stage whose `runtime.provider_failure` is `content refusal`; anything else, a
+provider the scheduler excludes for that phase under required provider diversity (the
+published stage member `provider_exclusion`, `scheduler.diversity_exclusion`: either
+direction of the binding, the utility never recomputing it), and any Start Baton
+refuses, is left held and printed.
+
 A stopped, settled instance can upgrade its host runtime, selected provider images and
 adapter policies together. The installed build validates the prior pins and the
 incoming build qualifies every replacement before publication. An interrupted change
@@ -5482,6 +5788,20 @@ Run's earlier retained edit and prints one line per attempt it settled. It is
 idempotent across restarts. An attempt it cannot settle stays a visible held attempt
 with its exit and is never dropped. No old release's settlement defect may block the
 upgrade out of it. A new bundle still never drives an old instance (`instance.verify`).
+*Owner invariant 2026-12-27 (DEP-3a, first rule; refines this rule):* a live runtime
+is no longer a dead end: `instance stop --force` ends it, and after a clean or a
+forced stop a move refuses nothing because of Baton state. "Unsettled host state"
+travels as records (a workspace is a tree part; a carried or interrupted attempt is
+settled or offered its exits by the new runtime at its first start, as above).
+*A release carries its own deploy (owner Job 0HF, Drift 2026-12-28; refines decision C of 2026-12-17 for
+releases serving the same store schemas):* a team never enters Baton's source tree, so the certified release's
+own unpacked command upgrades an instance in place: `instance deploy --instance SEL --release DIR`, DIR the
+published release files. It is ONE implementation with the source `just deploy` (`tools/release.py` `_deploy`):
+it verifies SHA256SUMS, MANIFEST.json and the archive's digest, refuses as `just deploy` does (the same
+classifier and exits, its own rerun as the deploy-again exit, installed commands only), computes the worker
+image plan, runs stop, upgrade-runtime and start and checks the identity against the manifest. Its worker
+image builds are kept beside the instance directory. A release serving other store schemas still refuses and
+names the move (DEP-3a). INSTALL.md gives it as the team path and release mails name it.
 
 **Instance location (owner 2026-12-12, 2026-12-15, 2026-12-17; Job 061).** An
 instance is named by the project it serves and is installed directly at
@@ -5491,7 +5811,11 @@ timestamp in its name and no `current` link selecting it. Records hold absolute
 instance paths, so an instance never moves: an upgrade replaces the runtime in
 place (`just deploy`), and there is no instance directory per version. An
 installation made under an older directory name keeps that real path and is
-named by a `<project>` symlink beside it. **The destination of an installation
+named by a `<project>` symlink beside it. *Superseded 2026-12-27 (rule B, DB-9;
+Job 0EI):* records no longer hold absolute instance paths; they hold paths relative
+to the instance directory, so an instance may move (DEP-3a) and nothing rebases
+them. Until the path slice of Job 0EI lands, an import is placed at the dump's own
+destination (Q5 (a)). **The destination of an installation
 is the folder its project's directory is placed in** (owner 2026-12-17): the
 instances root (`BATON_INSTANCES_ROOT`, else `~/baton-instances`) unless
 `--destination <folder>` names another, and the instance is always
@@ -5526,6 +5850,28 @@ and the name and changes nothing, so the name is validated before the step runs.
 Every command Baton prints or writes into a generated script passes each operand
 as one quoted shell word.
 
+**Temporary files (host rule, owner 2026-12-28; Job 0HR).** Everything a team
+writes to `/tmp` goes under `/tmp/<team>/`; scratch goes under
+`/tmp/<team>/ttl/<15m|1h|4h|1d>/`, whose entries the host's cron deletes once
+unchanged for the bucket's time. Every Baton process of an instance (manager,
+publisher, scheduler, status readers, worker manager, supervisors and every CLI
+command) puts its temporary files under ONE per-instance temp root: by default
+`/tmp/<team>/` (the team of the instance's mail configuration, else its recorded
+team), for an instance with no team `/tmp/baton-<project>/`. It is configurable
+at installation (`bootstrap --temp-root DIR`) and later by `instance
+set-temp-root DIR|--default` (recorded in `instance.json` as `temp_root`; an
+installation's own fact, not a logical member, so `instance import` starts from
+the default). A configured root is absolute and never a ttl bucket: the root
+holds long-lived temporary state (the publisher's status reader room), which a
+sweep would delete; short-lived scratch may use a bucket. One function decides
+the root (`tools.instance.temp_root`); the one command entry makes it the
+process's `TMPDIR` (made `0700` when absent; a link, a non-directory or another
+user's directory is refused naming `instance set-temp-root`), so every child
+inherits it, host Git included. Worker containers keep their own `TMPDIR`
+(above). A test run (`just test-one|test-group|test-all`) defaults `TMPDIR` to a
+4h bucket of the running team, and fixture instances' default roots are made
+there.
+
 
 **DEP-3.** Store/document evolution has explicit compatibility and migration
 contracts. Refuse unsupported versions without silent repair. Preserve operation
@@ -5558,85 +5904,641 @@ converter, dual writing or post-cutover restore. Historical formats and their
 converters are retained as release records. Other stores keep their own
 contracts.
 
-**DEP-3a. Job export and load: the release upgrade path (owner rulings 2026-12-17
-and 2026-12-19; Job 06C).** A team on a release has no in-place upgrade. It
-moves by export, then a fresh install of the new release, then load: "if I can
-export/import then the rest is easy - some importer will be written or hand
-rolled" (2026-12-17); "export/import as THE upgrade path" (2026-12-19). After
-06C, legacy record handling lives only in an importer; new work adds no
-in-place legacy-compatibility branch without the owner's approval.
+*Owner rulings 2026-12-26 (Job 0DY; supersede DEP-3a's "no built-in conversion
+chain" and SCH-1c's "there is no converter from schema 19"):* version knowledge has
+exactly one home, the converter of DEP-3a. Every release owes the single converter step
+from the previous release's versions to its own ("we don't have to support N-versions
+back and it can fail fast if incompat. version found"), registers it beside the earlier
+steps and never edits an earlier step; skipped releases are crossed by chaining the
+registered steps. The serving engine and the importer still open exactly their own
+release's versions. A store step that a release also runs in place (`instance
+upgrade-runtime`, the 2026-12-26 N-1 in-place rule of Job 0CH; `release.IN_PLACE_STEPS`)
+is ONE implementation, applied to the live store there and to the dump's part here,
+never a second copy (open question Q7 in DEP-3a asks whether the in-place path stays).
+The per-store one-time converters above (`tools/authority_conversion.py`,
+`tools/job_store_conversion.py`, `release.CONVERTERS`) become release records once the
+converter ships.
 
-- **What is carried: Jobs only.** `job export --instance I --output FILE` writes
-  every Job of the instance (open, parked, closed and archived) to one JSON file.
-  Each Job carries its canonical ID and display ID, its title and objective at
-  the current revision, its owner tier and kind (`fit`), its labels, tags,
-  prerequisite Jobs (canonical IDs), its state (`open` or `closed`) with the
-  outcome and the owner's rationale prose, and its threads with every message
-  (thread, author, time, body) in one publication order across threads.
-  A satisfied-elsewhere closure keeps its typed evidence when it names the same
-  thing in every instance (a main commit, or a Job, whose ID is kept); receipt,
-  candidate and Run identities of the source are not carried, so an acceptance
-  line is dropped and a satisfied-elsewhere closure citing a Run is exported as
-  `satisfying` with its prose (review r1 C-c). A Job created with its first Run
-  takes its title and objective from that Run's creation receipt, or from its
-  retained request when the creation never committed. Runs, attempts, evidence
-  records, credentials, pool and catalog configuration, projects and earlier
-  objective revisions are not carried. Archive visibility is carried (owner
-  ruling 2026-12-21, Job 08Y): an archived Job carries its archive time
-  (`archived_at`, optional in export version 1), and load records it archived
-  at that time through the archive owner. Owner 2026-12-22 (Job 093, PushCoin
-  D57, superseding 08Y's "an open Job never loads archived"): the archive is
-  carried open or closed alike, and an archived open Job with a recorded
-  integration (an earlier finish archived it open) is exported closed
-  `satisfying` with the prose `job finish` closes it with. Export is
-  read-only: the Authority's read API and the Job store's readers, through the
-  one read-only instance opener (`instance.read_stores`).
-- **Export reads an earlier release's instance (owner ruling 2026-12-20,
-  option A).** `job export` is the one command allowed to cross versions, and
-  only to read: the NEW release's export is run against the OLD instance's
-  `instance.json`. It verifies no runtime, opens the stores read-only and
-  starts, stops, migrates and writes nothing there. A source is named by its
-  store formats, never by a release number: any instance whose stores are in
-  the formats this release reads (`source_formats` in `tools/job_export.py`,
-  printed by `job export --help`); a store it cannot read is refused, naming
-  why. Knowledge of older formats lives only in export and
-  load, never in another command.
-- **Schema and version.** The file is `baton.v12.job-export` with an integer
-  `export_version` (currently 1). It is stamped with the producing release's
-  `VERSION` (`app_version`), the source Authority UUID and the export instant;
-  only these stamps are instance-specific. The schema is published as
-  `v12/docs/job-export.schema.json` and described in `v12/docs/JOB-EXPORT.md`;
-  a release ships both under `docs/`, so an outside importer can be written
-  against it.
-- **Load.** `job load --instance I --input FILE --request-id O [--project P]`
-  reads a file of the current `export_version` only. Any other version is
-  refused, naming the version found, the version supported and that an importer
-  must convert the file first; Baton has no built-in conversion chain. The whole
-  file is checked first, then every new Job is recorded in one Authority
-  transaction under O, so no Job is half loaded. Each Job's tier and kind are
-  then journalled in the Job store, where they live; an interrupted load
-  completes them only when that same load (its O) is rerun; a later load
-  never adds a tier or kind to an existing Job. A Job keeps its canonical ID,
-  display ID, authors and message times. A loaded open Job is scheduled under
-  that full ID, whose prefix is another Authority's (owner 2026-12-22, Job
-  096): the Authority's own load record of the Job (its capture receipt's
-  `load_request_id`) is what makes it this Authority's Work. The prefix rule
-  is decided where the Authority is known (`authority.capture.relate_own_work`,
-  at nomination and for `pool compose-worker --job`), not in the pure manifest
-  checks, and still refuses, with its original message, a
-  foreign-prefixed Work id the Authority never recorded. A closed Job loads closed with its
-  outcome and rationale. An open Job loads parked, because no Run is carried.
-  All loaded Jobs belong to one project of the new instance.
-- **Idempotent by canonical ID.** A Job whose canonical ID already exists with
-  the same carried content is left unchanged, so loading a file twice creates
-  no duplicates. A Job whose canonical ID exists with different content, or
-  whose display ID is held by another Job, refuses the whole load. Nothing is
-  written, and the refusal names the Job and the fix: load into a fresh
-  instance, or remove that Job from the file. The same O with the same file
-  replays its first result. A file's null display ID asks the instance to
-  assign one and matches any ID on a later load.
-- **Round trip.** Export, load into a fresh instance and export again yields the
-  same Jobs: every carried field is equal, and only the stamps differ.
+**DEP-3a. Export, convert, import: an instance moves whole (owner rulings
+2026-12-26, Job 0DY; supersedes the Jobs-only `job export`/`job load` path of
+Jobs 06C, 08Y, 093, 084S and 09J).** Moving between releases is three separate
+pieces with one job each. The EXPORTER "doesn't care, just dumps data": it is
+version-agnostic and "needs to dump everything, so export -> import (no schema
+change) completely recreates the entire system". The IMPORTER "requires input data
+to comply with db schema of certain version, it doesn't adjust anything". The
+CONVERTER is "the inbetween step", the only flexible one: "it takes data verX ->
+verY". Export/import (with conversion when the versions differ) remains the path
+across releases; it replaces the earlier rulings' "export/import as THE upgrade
+path" for Jobs alone (2026-12-17, 2026-12-19), whose per-Job rules the retirement
+below lists. Commands named here (`instance export`, `instance convert`, `instance
+import`) are the proposed spelling; the slices of Job 0DY install them.
+Open owner questions are marked **Q1**-**Q11** and listed at the end; nothing that
+depends on one is decided here.
+
+- **FIRST RULE: an instance can always be stopped, exported, converted and imported
+  (owner invariant 2026-12-27, Job 0EI; normative, governs every rule below).** From
+  the release that adopts it on, there is NEVER a case where an instance cannot be
+  stopped (clean or forced), exported, converted and imported, and every refusal
+  that remains anywhere on that path is one the TEAM can act on itself, never "wait
+  for a release". Rule B (DB-9) is what makes this cheap: no record names a host
+  fact, so nothing has to be rebound.
+  - *Stop has two forms.* CLEAN is today's `instance prepare-stop` and drain: admit
+    nothing, wait for running attempts to end, stop. FORCE (`instance stop --force
+    --reason TEXT --request-id O`) always succeeds, in this order: (1) it journals a
+    force-stop epoch in the Job store that refuses EVERY dispatch from then on,
+    including the next episode of an underway Run (unlike `prepare-stop`, which lets
+    underway Runs continue, and like `lossless-stop` for dispatch); (2) it stops the
+    instance's serving manager, scheduler and publisher, acting only on processes
+    whose recorded incarnation (boot id and kernel start time) is of this boot, so a
+    record copied from another boot signals nothing; (3) it finds every container of
+    the instance by its labels and, for each by its inspected id, first saves what
+    only Docker holds (`docker logs`, appended to that attempt's log as evidence),
+    then removes it (`docker rm --force`); (4) it asks Docker again by label until
+    none is left, so a create that raced step (1) is found and removed too; (5) it
+    records each attempt that was running or whose start was journalled as
+    `interrupted` with the cause "operator force stop", the reason, the actor and its
+    evidence so far (attempt log, workspace as it is, provider transcript), and leaves
+    the instance stopped. Docker is the source of truth for "nothing runs". Nothing
+    after a forced stop may refuse because something was running. The only refusal
+    of either form is that Docker cannot be asked at all, whose exit is to start the
+    engine (`sudo systemctl start docker`) and rerun the same command; a replay of the
+    same request id continues from the first step not yet done. Independently of how
+    a runtime ended (a forced stop, a clean stop, or the owner removing a container by
+    hand), the first start of a runtime records every attempt that its records show
+    running or starting but whose container Docker does not have as `interrupted`
+    with the same exits, so an instance stopped by an earlier release (which has no
+    forced stop) reaches the same state.
+  - *Export never refuses because of Baton state, and never changes the instance.*
+    A stopped instance (clean or forced) is exported whatever its records say: held,
+    unsettled, half-cleaned, interrupted, pending and unfinished intents are records
+    and travel as records. `publication-staging/` travels as a tree part, so an
+    interrupted publication's staged files reach the new runtime's publication
+    recovery. A pending integration result travels too (Job 0EF): a result recorded
+    with a legacy identity (one whose digest covered device and inode) keeps that
+    identity verbatim (DB-9 item 7), since it is an opaque digest its proposal and the
+    Authority's receipts name; only its storage proof follows DB-9 item 2 (the
+    recorded place read as `D`-relative, a device or inode measured before the import
+    answered by the content check, a mismatch under the same import id still a
+    refusal). Secrets (provider-home credential leaves, broker account files,
+    `state/credentials/`, `credential-state/`) are never exported; that is a rule,
+    not a refusal (Q1): a credential slot is recreated at the next launch. An unknown
+    `sqlite_` object is recorded in the dump as skipped, never a refusal. A journal
+    whose lines carry different `schema` versions is legal: each line keeps its own
+    version and a converter step maps each line. Only unreadable or corrupt bytes, or
+    an input that is missing, refuse, naming the file, with the exit to restore it
+    from the instance's snapshot and export again. A serving stack is not refused
+    either: the export prints `instance stop` and `instance stop --force` as its two
+    exits and does nothing until one ran. An existing output is refused with the exit
+    to name a new `--output`. The export reads the instance read-only and writes
+    nothing under it, so the old instance is unchanged by it.
+  - *The dump is a sealed, deterministic archive (owner R5, R7, R10, 2026-12-27).*
+    Its format is S1's (`baton.v12.instance-dump/1`: the manifest, store parts as
+    typed JSON lines in rowid order, document and journal parts as their bytes, tree
+    parts as deterministic archives), sealed by its digests. The normal path never
+    edits a dump and no Baton command repairs one; but "there is always a way" (R10):
+    a team may transform a dump on purpose with its own tools (for example to take a
+    newer release's export into an older release's schema), and Baton supports that
+    while staying strict (below). Its ARTIFACTS (every part and the
+    manifest's `versions`, `parts` and `digest`) are a deterministic function of the
+    instance's content: stable ordering everywhere, no timestamp of the export itself,
+    no host name, no exporter run id, no release version and no absolute path.
+    *Owner R8 (2026-12-27):* the artifacts carry SCHEMA versions only (each part's
+    store kind and `schema_version`, or its in-band `schema`), never a release
+    version: a part with no in-band stamp gets one from its owner before the release
+    that adopts this rule ships (the exporter slice), and nothing takes the release
+    label as its version. Until its owner stamps it, the exporter versions such a part
+    `baton.v12.unstamped/1` (`instance_dump.UNSTAMPED`, Job 0GB r3), the same under
+    every release. So exporting with one release, importing into the next and
+    exporting again gives byte-identical artifacts when no schema changed (that
+    release's converter step is the identity), and the release history (exported by
+    one release, converted by these steps, imported by another) lives only in the
+    side-car. This supersedes Job 0DY S2/S4's comparison rule that release identity
+    is identity, never provenance: the release is provenance; schema versions are
+    data.
+    What varies between two exports of the same content (the export instant, the
+    host name, the exporting build, the instance's destination and the converter
+    chain applied) is either not recorded or written to an OPTIONAL side-car,
+    `PROVENANCE.json`, beside the artifacts: no comparison reads it, `instance import`
+    never needs or reads it, and a dump without it imports identically. Instance files
+    that only describe this installation are not artifacts and are not carried: the
+    import history `imports.jsonl` and the instance's import id (DB-9 item 2), and
+    `instance.json`, the selector each installation writes for its own runtime
+    through `instance.emit` (its logical members, the project and team names and the
+    Authority UUID, are carried as the deterministic part `instance-identity.json`;
+    the runtime binding and destination are written by the importing release). So the
+    comparison needs no identity fields and no exception. *Superseded 2026-12-27
+    (owner approved; see the modular rule below):* ~~The release ships its dump
+    schema in `distro/dump-schema/` (one schema per part version it writes or its
+    converter accepts, generated from the same store and document constants as its
+    acceptance table, never written by hand); per record kind and state it declares
+    every field and record kind, which fields are required and which references must
+    resolve, so a reference of an in-progress state (a `materializing` line's
+    checkout) may be absent.~~
+  - *The dump is a modular container (owner, 2026-12-27, approved; supersedes the
+    shipped dump schema above and the earlier R10 wording below).* No whole-dump
+    schema is maintained beside the per-module ones and none is shipped. Each part
+    is checked by its OWN owner's existing schema: a store by its DDL and its
+    `schema_version`, a JSON document by its owner's schema tag and the owner's
+    existing validator (the same code that reads it at startup), a tree by the dump
+    format's archive checks. Then the round trip (re-export what was read and compare
+    the bytes) catches anything no owner looks at. Where an owner has no validator,
+    its part is covered by the round trip only.
+  - *`instance check-dump DIR` checks the container and hands each part to its owner
+    (owner R10, amended 2026-12-27, owner approved).* Read-only by default: it checks
+    the container itself (the manifest, every digest, each part's version is one this
+    release reads, each part's kind) and hands each part to its owner's existing
+    schema as the modular rule above says, then runs the round trip. Each violation is
+    named plainly by part, record (line and rowid) and field; an owner's refusal is
+    reported against its part and record; a malformed value gives a violation, never
+    an exception; no repair suggestion. It prints one line per part: its name, the
+    version the manifest records, and what checked it (the store check, the owner's
+    validator by name, or "round trip only (no version recorded)"), with the same
+    facts in `--json`. `instance check-dump DIR --seal` is its one writing form: when
+    every check but the digests passes, it writes the dump's integrity digests, so a
+    deliberately transformed dump that the owners accept becomes importable; the
+    digests catch accidental corruption only and are not a lock against the
+    operator. `instance import` validates exactly as check-dump does, and `instance
+    convert` runs the same one check on its input against the table its first step
+    accepts.
+    *Superseded 2026-12-27:* ~~validates against THIS release's schema: integrity and
+    schema (every part's version is one this release reads; every record's fields and
+    types; no unknown field, record kind or part; every reference the schema requires
+    resolves), each violation one of "digest mismatch", "missing required field",
+    "wrong type", "unknown field", "unknown record kind", "unknown schema version",
+    "unknown worker id", "missing referenced path"; import refuses any unknown field.~~
+  - *Convert is pure, total and strict (owner R3).* A converter step is data in, data
+    out, total over every record shape the previous release can write. It never
+    silently ignores an unrecognized field or record: a step that meets a shape it
+    does not know refuses, and that is caught by the RELEASE's own tests (the step is
+    tested on the record shapes of the previous release's test scenarios and of the
+    maintainers' rehearsal, DEP-3b), never by the team. Losing anything is acceptable
+    only as a knowingly accepted deprecation: the step declares exactly which field or
+    record kind it drops, and its test proves exactly that and nothing more. Across
+    releases the round trip below holds against `convert(export-1)`.
+  - *Import is clean (owner R6, R7, 2026-12-27; this is DEP-3a's import rule).* The
+    imported instance is exactly what the dump describes, as if export and import
+    had simply run: the importer has NO rebinding, remapping, fix-up or repair step
+    (rule B makes them unnecessary; any left is a defect to remove, not a feature).
+    Its final check is the round trip and nothing looser: within one release,
+    export-1 -> import-2 -> export-3 gives export-3's artifacts byte for byte equal to
+    export-1's (across releases, equal to `convert(export-1)`); only the provenance
+    note differs. The importer exports the new destination before publishing and
+    compares those artifacts with its input; any difference, and any unrecognized
+    field, record or part, refuses (Q11 stands). An import that cannot reach that
+    state publishes nothing and leaves no partial instance and no temporary files
+    behind. Import does not refuse because of Baton state: every carried record is
+    imported as it is, and the new runtime's first start settles what was carried
+    (DEPLOY RULE: a records-only attempt is settled by its own code; an interrupted
+    attempt is shown held with the owner's exits: resume its session, replace the
+    Run, cancel), while each owning module completes or abandons its own in-progress
+    records (a review line recorded `materializing` whose checkout was never created)
+    by its ordinary recovery. Import works on ANY host (owner R2, 2026-12-27; Q6
+    superseded): the exported host name is provenance only. A worker whose image the
+    host lacks is not an import refusal: the imported instance shows that worker
+    unavailable with `pool install-images` and `pool upgrade-image` as its exits
+    (this replaces the importer's image refusal under *Docker images*). Likewise a
+    worker whose credential is absent (Q1: secrets never travel) is unavailable
+    under DEP-0, never a start refusal, so an imported instance starts with no
+    credential at all. An owner path outside `D`
+    that differs on the new host is changed after the import by its own command (DB-9
+    item 5). Import refuses only for: a dump that fails `instance check-dump`; an
+    occupied destination (exit: another `--destination`, or move the occupant aside);
+    until the path slice of Job 0EI lands, a destination other than the dump's own
+    (Q5 (a); exit: move the old instance aside and import at its destination); and a
+    round-trip difference.
+  - *Exits when a convert or import fails (owner R5).* A failed convert or import
+    changes neither the dump nor the old instance, so every such refusal (a
+    check-dump finding, an unknown shape, a missing converter step, a round-trip
+    difference) prints the same two team exits: start the old instance again on its
+    old release (`instance start` with that release's runtime, which the export left
+    untouched), and retry the move with a later release, mailing the maintainers the
+    refusal's output. When a step is missing only because the dump comes from an
+    older release than this release's chain starts at, the refusal also names the
+    release whose converter bridges it (`<that release's executable> instance convert
+    --input DUMP --output DUMP2`, then this release's `instance convert`). A team may
+    also take R10's way: transform the dump into this release's schema, `instance
+    check-dump DIR --seal`, and import. No exit on this path says "wait for a fix"
+    without a working instance.
+  - *Going back is the same pipeline (owner R9, 2026-12-27).* The importer's version
+    check compares SCHEMA versions only, never release order: a release imports any
+    dump whose schema versions all equal its own acceptance table, whichever release
+    exported it, older or NEWER. So if release B misbehaves and no schema changed
+    since release A, the team stops, exports with B and imports with A, and is back on
+    A with all the work done under B. When a schema did change, A refuses, naming
+    each part's schema version in the dump and the versions A reads (no downgrade
+    converters are planned); the team's exits are to stay on B, to import the last
+    dump A exported, or (R10) to transform B's export into A's schema, run `instance
+    check-dump DIR --seal` with A, and import with A.
+  - *Supersedes (2026-12-27):* the 0BN working order before an export (wait for or
+    settle the named attempts), *Preconditions*' "every attempt ended or held" and its
+    refusal of an unfinished intent, a credential slot or a nonempty
+    `publication-staging/`, S2's running-attempt refusal, the pending-integration-
+    result export refusal of Job 0DY S4 (results travel, Job 0EF), the export's
+    refusal of an unknown `sqlite_` object and of a journal whose lines disagree, the
+    importer's image refusal, the start's credential-preflight refusal, the
+    manifest's `identity`, `exported_at` and `exporter` members (moved to the
+    provenance note, R7), and the importer's rebind table (rule B, R6; each interim
+    row is deleted by its Job 0EI slice). Q2 is (b) for every attempt shape, including
+    interrupted ones. The owner rulings on Q1-Q11 (2026-12-27, Job 0DY S4 brief: each
+    approved as proposed; Q2 (b), Q3 keep the Authority UUID and move the team name
+    and mail, Q5 (a), Q6 (a), Q7 every release moves by export, convert and import,
+    Q10 (a), Q11 as proposed) stand except where this rule and rule B change them: Q5
+    becomes (c), Q6 is superseded by R2 (any host), Q10 becomes (b) (no rebinding;
+    DB-9 item 2), and Q11's comparison becomes R7's byte equality of the artifacts, which carry schema
+    versions only (R8).
+
+- **The dump.** A new directory outside every instance (mode 0700, files 0600; an
+  existing one is refused), holding `MANIFEST.json` and one entry per part:
+  - `MANIFEST.json` is `baton.v12.instance-dump/1`, the one format every converter
+    and importer reads first; it changes only by its own registered step. It holds
+    `versions` (each part's name and version: the dump's version, which is this map;
+    an optional part that is absent, such as `config/mail.json` without mail, is simply
+    not in it),
+    `parts` (per part: name, kind, source place, version, byte count, row counts for a
+    store and `sha256`, the raw integrity digest of its bytes), `digest` (sha256 of the
+    canonical JSON of `parts`: integrity of the whole dump, never a comparison),
+    `identity` (the declared instance identity fields: destination, instances root,
+    project name, team name, Authority UUID, host name, every other absolute root the
+    records name, every filesystem identity the records hold (**Q10**), `exported_at`;
+    *superseded 2026-12-27 (owner R7):* `identity`, `exported_at` and `exporter` leave
+    the manifest; anything that varies between exports of the same content is not
+    recorded or goes to the optional side-car `PROVENANCE.json`, which import never
+    reads; under rule B records hold no filesystem identity and no absolute path),
+    `converted` (the ids of the converter steps applied, empty from an exporter) and
+    `exporter` (the VERSION of the build that wrote it, a stamp read by the one VERSION
+    reader and never consulted for compatibility).
+  - *Store part* (each `db/*.sqlite3`): `schema.sql` (every `sqlite_master` entry
+    with SQL, in restoration order: tables, then indexes, then triggers, then views,
+    each kind in name order; SQLite's internal objects are never entries: autoindexes
+    carry no SQL, and `sqlite_sequence`, which SQLite creates itself for an
+    `AUTOINCREMENT` table such as the Authority's and refuses to have created, is
+    restored separately below), `sqlite_sequence.jsonl` (its rows, restored after every
+    table's rows so each counter is the source's, never one a replayed insert advanced),
+    and one `<table>.jsonl` per table, rows in rowid order, each its rowid
+    and its columns with typed values (integer, real, text, null, base64 blob), so the
+    importer recreates every rowid and with it every journal order, and two dumps of
+    the same rows are the same bytes (a page copy is neither). Its version is the
+    store's own `meta` stamp: store kind and `schema_version`. `sqlite_stat*` tables
+    (ANALYZE statistics) are derived and not carried; any other `sqlite_` object
+    refuses the export, naming it (*2026-12-27, first rule:* recorded as skipped).
+  - *Document and journal parts* (JSON, JSON lines, text): the file's bytes unchanged.
+    The version is the document's in-band `schema` member (every line of a journal
+    agreeing; a disagreement refuses the export, naming the file; *2026-12-27,
+    first rule:* each line keeps its own version, no refusal).
+  - *Tree parts* (workspaces, review lines, attempt rooms and logs, integration
+    bundles, managed results, provider transcripts, `repo/`): a deterministic archive
+    (names sorted; mode, size and modification time kept; owners numeric) of the tree
+    as it is, git repositories included byte for byte (a bundle loses reflogs,
+    uncommitted workspace state and retained refs). The version is the tree's layout
+    stamp (for example `baton.workspace-authority/1`). *2026-12-27 (owner R5, R7):*
+    the archive stays; the dump is sealed and the normal path never edits it (a
+    deliberate transform is resealed with `instance check-dump DIR --seal`, R10), and
+    the archive is deterministic (no timestamp of the export itself).
+  - *Superseded 2026-12-27 (owner R8): artifacts carry schema versions only; every
+    part gets an in-band stamp from its owner and no part takes the release label;
+    the release is provenance in the optional side-car (first rule).* A part with no in-band stamp takes the instance's release label
+    (`distro/release.json`) as its version, so any change still shows as a version
+    change; the exporter slice gives each authoritative file the inventory marks
+    unstamped an in-band stamp, after which the fallback reads only older instances.
+    Nothing is dumped without a version.
+- **What "everything" is** (inventory of the 2026-12-26 tree; `D` is the instance
+  directory, every owner path under `v12/python/`). *Carried* parts:
+
+  | Part | Owner |
+  | --- | --- |
+  | `instance.json` (`baton.v12.stack-instance/1`) | `tools/instance.py` `emit`, `create` |
+  | `install-inputs.json`, `bootstrap.json`, `authority-identity.json` | `tools/bootstrap.py` |
+  | `deployment.json`: stage execution, worker definitions with their image IDs | `tools/bootstrap.py` `configuration`, `tools/pool_apply.py`, `tools/single_worker.py` |
+  | `db/authority.sqlite3`: Work, threads, messages, receipts, rulings, archive, mail posts | `src/baton_v12/authority/schema.py` |
+  | `db/jobs.sqlite3`: Jobs' Runs, stages, attempts (held included), pool generations, creation requests, journals | `src/baton_v12/job_manager/schema.py` |
+  | `db/control.sqlite3`: worker manager attempts, allocations, operations journal, launched images | `src/baton_v12/worker_manager/schema.py` |
+  | `db/integration.sqlite3`: integration coordinator | `src/baton_v12/integration/schema.py` |
+  | `config/pool.json`, `config/pool-requests/`, `config/pool-record/`, `config/task.json` and every `config/task-<digest>.json` (`pool set-verification`) | `tools/pool_apply.py` |
+  | `config/account-requests/`, `config/credential-sources.json` (account registrations: references only) | `tools/account_command.py`, `tools/user_credentials.py` |
+  | `config/templates/` (installed team templates) | `tools/template_command.py`, `src/baton_v12/job_manager/templates.py` |
+  | `config/mail.json` | `src/baton_v12/mail.py`, `tools/mail_command.py` |
+  | `config/model-catalog.json`, `config/worker-temp-space.json` | `src/baton_v12/job_manager/model_catalog.py`, `src/baton_v12/worker_manager/temp_space.py` |
+  | `config/image-holds.json`, `config/baton-images.json`, `config/image-switches/` | `tools/installed_worker.py`, `tools/worker_image_upgrade.py` |
+  | `accepted-bases/` | `tools/accepted_base.py` |
+  | `state/integration-repository.json` | `tools/job_finish.py` |
+  | `state/workspaces/` (retained candidates, mutable review lines, workspace authority) | `src/baton_v12/worker_manager/workspaces.py`, `tools/pool.py`, `src/baton_v12/worker_manager/review_cycles.py` |
+  | `state/launch/<worker>/` (attempt rooms, attempt logs: evidence) | `src/baton_v12/worker_manager/launch.py`, `src/baton_v12/worker_manager/attempt_logs.py` |
+  | `state/job-work/` (provider home records, sessions and transcripts, without the credential leaf) and the provider context storage | `src/baton_v12/worker_manager/provider_home.py`, `src/baton_v12/worker_manager/session_continuity.py`, `src/baton_v12/worker_manager/context_delivery.py`, `tools/next_run_bindings.py` |
+  | `deployment-state/` (integration bundles, managed results, result judgments: evidence) | `tools/stage_execution.py`, `tools/integration_bundle.py` |
+  | `repo/` (integration target mirror, workspace, source clones), `workers/<id>/storage` | `tools/bootstrap.py` `repository_plan` |
+  | History: `runtime-upgrades.jsonl`, `job-store-conversions.jsonl`, conversion records, completed receipts `worker-image-<id>.json` and `pool-policy-<digest>.json` | `tools/runtime_upgrade.py`, `tools/job_store_conversion.py`, `tools/authority_conversion.py`, `tools/worker_image_upgrade.py`, `tools/pool_policy.py` |
+  | Provenance (carried, never compared; see *Round-trip acceptance*): `imports.jsonl` (`baton.v12.instance-import/1`, one record per import: the input manifest's `digest` and `converted`) | the importer (`tools/instance_import.py`, Job 0DY S4) |
+  | Beside or outside `D`: the team name (an identity field), retained creation requests under `$XDG_STATE_HOME/baton-v12/creation-requests/<instance>/`, the images state directory's `worker-images.json` | `tools/instance_name.py`, `tools/creation_ports.py`, `tools/worker_image_install.py` |
+
+  *Not carried*, each by a stated rule: the runtime (`distro/`, its retired and staged
+  copies, `justfile`), because the importing release installs its own; derived and
+  process state (`state/manager.json`, `publisher.json`, logs, `status.json`,
+  `status-requests/`, locks, `logs/`), rebuilt by the importing release; transient
+  inputs (`publication-staging/`, `state/credentials/`, `credential-state/`; *2026-12-27,
+  first rule:* `publication-staging/` is carried as a tree part and the other two are
+  secrets, never exported and never refused), which a
+  settled instance holds empty and the export refuses otherwise; secrets (the
+  provider-home credential leaf, broker account files; **Q1**); Docker images (below);
+  snapshots and the mailbox and registry (**Q3**, **Q9**). An unfinished intent
+  (`runtime-upgrade.json`, `upgrade.json`, `worker-image-upgrade.json`,
+  `pool-policy-transition.json`, a conversion's partial file) refuses the export,
+  naming its resume command (*2026-12-27, first rule, Job 0FE:* carried as a document
+  part, never refused). A file under `D` the exporter's list does not classify
+  refuses the export, naming it, so "everything" cannot silently shrink; the list is
+  one table in the exporter whose rows are name patterns (`config/task-*.json`, not one
+  file), and a slice adding state adds its row.
+- **Preconditions: stopped and settled.** *Superseded 2026-12-27 (first rule):*
+  stopped (clean or forced) is the only precondition; "settled", the held-attempt,
+  unfinished-intent and credential-slot refusals and the 0BN working order below no
+  longer apply (credential slots and secrets are simply not exported). *2026-12-27,
+  Job 0FE (DEP-3b step 3):* "stopped" is read from the stack's own records only (no
+  manager or publisher live); an attempt whose records show it running is carried as
+  recorded and named on the export's output, never refused, so a read-only copy IS
+  the stop; the destination's first start records it interrupted with its exits. The
+  one refusal left (a live stack) numbers its steps and offers `instance stop
+  --force`. The digest
+  before/after consistency proof stays: its exit is to rerun the export with no owner
+  write running. The four stores and the files have no
+  common transaction, so only a stopped instance gives one consistent cut; a live
+  attempt's state is in its container, which Docker owns and no file carries. The
+  export runs under the stack's admission lock with the manager and publisher not
+  serving, every attempt ended or held (**Q2**), no unfinished intent and no
+  credential slot. A stopped stack still accepts owner writes (for example `mail
+  settle`), so the operator runs none during the export, and the export proves it: it
+  records each store's and file's digest before reading and again after writing the
+  dump, and any difference refuses the dump as inconsistent (nothing kept), naming the
+  rerun. A refusal gives the working order of 0BN (`instance prepare-stop`,
+  wait for or settle the named attempts, `instance stop`) as structured exits. The
+  export verifies no runtime and reads an instance of any release: it opens each store
+  read-only (`mode=ro`, a clean stop's WAL read, never folded) and writes nothing under
+  the instance.
+- **Absolute paths.** *Superseded 2026-12-27 by rule B (DB-9): records hold
+  `D`-relative paths and record ids; Q5 is (c), with (a) until the path slice lands;
+  device and inode are never rebound (Q10 (b)).* Records hold absolute paths ("an instance never moves"). The
+  exporter rewrites nothing and declares every root the records name in `identity`.
+  How an import at another destination treats them is **Q5**; until it is decided an
+  import is refused at any destination other than the dump's own. Records also hold
+  filesystem identities (a review line's `line_device` and `line_inode`, checked by
+  `review_cycles._validate_line_object`); a recreated file has a new inode even at the
+  same path, so how they are rebound is **Q10**.
+- **Runtime binding.** `instance.json` records the runtime it was prepared with (its
+  `command` and `runtime` digest, checked by `instance.verify`), and the importer
+  installs its OWN runtime. So the importer does not restore those members: it
+  produces them for the runtime it installed through `instance.emit`, the function
+  that writes them at install, and they are declared identity fields (as is any other
+  member that names the runtime, such as `bootstrap.json`'s). Every other member is
+  restored as dumped. The importer's final comparison includes this prospective
+  `instance.json`, read from its unpublished place, in comparison form (below), so the
+  regenerated members are normalized there while every other member must match.
+- **Docker images: referenced, never copied.** Records name images by ID (worker
+  definitions, pool generations, attempts, launched-image receipts). The dump carries
+  those IDs and no image. The importer asks the engine (inspect by ID) for each image
+  its current workers name; a missing one refuses the import, naming `pool
+  install-images` and `pool upgrade-image`. Historical IDs (ended attempts,
+  receipts) stay history and are not checked. *Superseded 2026-12-27 (first rule):*
+  a missing image no longer refuses the import; the imported instance shows that
+  worker unavailable with the same two exits. An image ID in a worker's current
+  definition is that worker's configuration (rule B: the content digest of the image
+  it runs); in an attempt it is provenance; neither selects a worker. Image IDs are local build results
+  (**Q6**).
+- **Converter: one command, iterative.** "The converter is just iterative process,
+  keep converting between versions until you arrive at final A...Z" (owner
+  2026-12-26). A dump's `versions` is instance-specific (optional parts, and parts a
+  release writes in more than one current variant, such as `deployment.json` as
+  `baton.v12.stage-execution-deployment/1` or `/2` by `bootstrap.variant`), so
+  compatibility is judged against a release's *acceptance table*, never one build-wide
+  map: per part name, the exact versions that release writes and reads, and whether the
+  part is required. The table is computed from the build's store and document
+  constants, never written by hand. A dump fits a table when every present part's
+  version is one the table accepts for that part and every required part is present.
+  Each release registers exactly one step, from its predecessor's table to its own, and
+  never edits an earlier one; when the two tables are equal its step is the identity,
+  still registered and tested, so the ruling holds without exception. Each step names
+  the release it comes from and the release it belongs to, and the registry is one
+  unbroken chain: every step's `from` release is the previous step's release and its
+  input table that step's output table, and the last step's output is the build's own
+  table. The build refuses a registry that breaks this (Job 0DY S3's release check),
+  and the converter checks the same before applying anything, so a missing hop (an
+  identity step included) refuses, naming the two releases it lies between, even when
+  the final table would match. A store's DDL never changes under a released version
+  (Job 0GB, 2026-12-27): each step freezes the DDL digest of every store version its
+  input table accepts, and the same check refuses a build whose store is still at such
+  a version with another DDL, naming the store, the version to raise and the step to
+  register; a step accepting a store version without its digest refuses too, and
+  convert holds an input store with no owner DDL in this build to that digest. A step maps each
+  accepted input version of each part it changes and is a pure function of the dump
+  (data in, data out), testable alone; the chain is their composition.
+  `instance convert --input DUMP --output NEW` finds the earliest registered step
+  whose input table the dump fits, applies it and every later step in registration
+  order (A->B, B->C, ... ->Z), checks every intermediate result fits the next step's
+  input table and the last fits the importing release's table,
+  then writes a NEW dump with fresh digests and `converted` extended; the input is
+  only read. A dump no registered step's input table fits fails fast, naming each part
+  whose version no table accepts, the nearest registered table and the release that
+  would bridge them; nothing is written. A store step runs on the part loaded into a private scratch
+  database and dumped again, so the same implementation serves the in-place path
+  (DEP-3). The first registered step is the Job store's 20 -> 21 (Job 0CH:
+  `conclude_refusals`, empty).
+- **Importer: exactly its own versions.** `instance import --input DUMP --project P`
+  checks the manifest, every digest and that the dump fits its own acceptance table
+  before anything is written; a dump that does not fit refuses, carrying `instance convert` with the
+  dump's path as a structured exit (or naming the gap when no chain exists). It
+  creates the instance at a fresh destination under bootstrap's custody rules (an
+  occupied one is refused), installs its own runtime, writes every part as dumped
+  (stores from `schema.sql`, then rows with their rowids, then `sqlite_sequence`, then their `meta`), checks
+  the images, exports the new destination (read by path, before any selector exists)
+  and compares the result with its input; a difference refuses, naming the part, and
+  nothing is published (*2026-12-27, owner R3, R5, R7:* byte equality of the
+  artifacts, naming part, record and field; no accepted difference; the exits are to
+  start the old instance on its old release and retry with a later release). Only then does it publish `instance.json`, last, so an
+  interrupted or refused import leaves no selectable instance and rerunning the same
+  command continues it. It changes no record except the declared identity fields
+  (**Q3**, **Q5**, **Q10**, *Runtime binding*; *superseded 2026-12-27, owner R6, R7:*
+  the import is clean and changes no record at all; `instance.json` and the import
+  history are installation files, not artifacts, first rule). It appends the input manifest's
+  `digest` and `converted` to `D/imports.jsonl` (the provenance row of the inventory).
+  Import never starts the stack.
+- **Comparison: one rule for every identity field.** Integrity and equality are two
+  different digests. Integrity is always the raw `sha256` of each part and the
+  manifest's `digest`, checked on every read of a dump, whatever is compared. Equality
+  is judged on the *comparison set* in *comparison form*: the comparison set is every
+  part except provenance parts (`imports.jsonl`), and a part's comparison form is its
+  content with each declared identity field replaced by the field's name. Where each
+  identity field occurs (a document member, a store column, a tree path) is declared
+  per release beside its acceptance table (`identity_fields`), because only a
+  version-exact reader knows it; the exporter, which reads no schema, records only the
+  values in `identity`. The comparison digest is the sha256 of the canonical list of
+  (part name, version, sha256 of comparison form) over the comparison set; it is
+  computed by the reader that compares (the importer's final check, the acceptance
+  tests), never stored by the exporter. Of the manifest, `versions` is compared over
+  the comparison set; `identity`, `exporter`, `converted` and `digest` are not (the
+  last because it covers provenance). Every regenerated or rebound value (*Runtime
+  binding*, **Q5**, **Q10**) is an identity field, so it falls under this one rule and
+  never needs its own exception. *Superseded 2026-12-27 (owner R6, R7; Q11's
+  comparison revised):* the comparison is byte equality of the artifacts: within one
+  release export-1 -> import-2 -> export-3 gives export-3's artifacts equal to
+  export-1's byte for byte, across releases equal to `convert(export-1)`; there is no
+  comparison form, no `identity_fields` and no provenance exception, because nothing
+  variable is inside the artifacts. The importer's rebind table (Job 0DY S4 rule C:
+  attempt preparations and pins, token workspace domains, review line objects,
+  creation signatures, restoration locks, integration results) is a defect to remove
+  (rule B); each Job 0EI slice removes its row.
+- **Round-trip acceptance.** *Superseded 2026-12-27 (owner R6, R7, R8):* byte
+  equality of the artifacts (first rule); no comparison digest over a comparison form. Export, import (no version change) and export again
+  yields equal comparison digests, and every raw `sha256` verifies. A converted dump's
+  chain survives in `imports.jsonl`, since an exporter writes `converted` empty; this
+  comparison set is a proposed exception for the owner to approve (**Q11**). `status --json`,
+  `job decisions` and `job status` of every Job are identical before and after,
+  apart from the same identity fields and the read instant. With a step between,
+  the converted dump imports and the same holds against the converted dump. A
+  deliberately altered part (one row, one byte) fails the digest check; a dump with a
+  part one version off refuses, naming `instance convert`; a gap refuses naming it.
+- **What retires.** Version reading leaves `job export` and `job load`:
+  `job_export.source_formats`, `JobStore.EXPORT_READABLE` and the `readable` option of
+  `instance.read_stores` (the exporter reads stores generically), and the move's
+  refusal text "an importer must convert the file". The load's translations become
+  converter steps or retire: `RETIRED_TEMPLATES` (design-code/1 as design-code/2) and
+  093's archived-open-integrated repair are history of older dumps, and the
+  template-null rule needs nothing, since a whole dump carries every Run's frozen
+  template. `release.CONVERTERS` and the per-store converters stay as release records.
+  Whether `job export`/`job load` survive as a same-release Jobs-only transfer is
+  **Q8**. INSTALL "Move to a later release", DEPLOYMENT and `docs/JOB-EXPORT.md`
+  change with the slice that ships the importer, not before. *Done 2026-12-27 (Job
+  0DY S5, Q8 ruled "retire"):* both verbs refuse, naming `instance export`, `instance
+  convert` and `instance import` as exits (`command_line.move_exits`, the one set
+  every move refusal carries); `source_formats`, `EXPORT_READABLE`, `read_stores(readable=)`,
+  `RETIRED_TEMPLATES`, the 093 repair, `Authority.load_works` and the Jobs-only
+  export format and its pages are deleted; INSTALL's move is the three commands.
+  *Done 2026-12-27, review r1 (Q7, R8):* every in-place store step is retired -- the
+  Authority's 10 -> 11 -> 12 step in `instance upgrade-runtime`, the control store's
+  19 -> 20 verdict step and read of 19, the integration coordinator's 5 -> 6
+  `upgrade_store` and read of 5 -- so every opener reads its own schema only, and
+  `just deploy` treats any other schema of any store as a move, carrying the three
+  commands as exits. An unstamped part is at the one version `baton.v12.unstamped/1`
+  (`instance_dump.UNSTAMPED`; the 14.15 join took Job 0GB r3's spelling), never at a
+  release label. `test_source_boundary.OnlyTheConverterReadsAnEarlierVersion`
+  inventories what still names an earlier version outside `tools/convert_steps/`: the
+  per-store converters kept as release records with `instance upgrade`, and the wire
+  and record document generations current components still read (owner decisions).
+  *Review r2:* the Authority 7 -> 9 copy and the `/1` credential receipt read are
+  deleted; every store opener's schema refusal carries the three commands as exits;
+  a completed worker-image or pool-policy receipt written before its stamp is
+  stamped by the release's converter step (`0GB-control-21`, which replaced the
+  identity step that held it; 14.15 join), never accepted unstamped as current.
+- **Open owner questions.** Each needs an owner ruling before the slice it gates.
+  - **Q1 Credentials** (secrets never land in an ordinary file): (a) excluded; after
+    import the owner re-adds each account (`account add`, `account login`) and the
+    import's next step lists them; or (b) an owner-only encrypted part (passphrase,
+    never in a log) the importer decrypts. Proposed: (a). Under (a) each provider home's
+    retained initialization receipt (`credential.json`, `baton.home-credential/2`)
+    still says `ready` while its credential leaf is absent, which `provider_home`
+    refuses as "credential recovery required"; so (a) includes the recovery: the
+    importer records each home's credential as not carried through `provider_home`'s
+    own owner, and the next launch initializes it from the re-added account. The owner
+    decides that recovery together with (a).
+  - **Q2 Held attempts and live runtimes** (*ruled 2026-12-27: (b), for every shape,
+    interrupted by a forced stop included; first rule*): (a) the export refuses while any attempt
+    is held, naming each one's owner exits; or (b) held attempts are carried as
+    records without their runtime (container, credential slot), and the importer
+    keeps them held with the cause "runtime not carried" and the exits that need no
+    container (resume fresh, reassign, cancel). Live containers are never carried
+    either way.
+  - **Q3 Identity: Authority UUID, team name and mail:** keep the Authority UUID (one
+    system, the old instance retired and never served again) or mint a new one (Work
+    IDs then foreign-prefixed, as `job load` does today); the team name moves to the
+    new instance (refused while the old one serves, as today) or not; the mailbox and
+    registry (outside the instance, possibly shared between teams) are re-pointed like
+    `mail setup` or carried as parts.
+  - **Q4 Size of evidence:** workspaces, git repositories, transcripts and attempt
+    logs may be gigabytes: (a) always everything (the export prints the size first);
+    (b) a same-host import that references parts in place by digest instead of
+    copying; (c) an owner-selected evidence cut-off, which is no longer a complete
+    recreation and says so.
+  - **Q5 Absolute paths** (*ruled (a) 2026-12-27; superseded the same day by rule B:
+    (c), with (a) until Job 0EI's path slice lands*): (a) import only at the dump's own destination (the old
+    instance moved aside or retired); (b) the importer rebases the declared roots in
+    the path fields its own version declares, refusing any absolute path under no
+    declared root; or (c) records stop holding absolute instance paths (a separate
+    Job, removing the question). Proposed: (a) now, (c) later.
+  - **Q6 Another host** (*ruled (a) 2026-12-27; superseded the same day by owner
+    R2: import works on any host, the exported host name is provenance only*): image IDs are local, so another host's import finds none.
+    (a) same host only for now; or (b) the importer maps each worker to an image the
+    new host built for the same provider recipe (`worker-images.json` reference and
+    CLI build), recording the switch as `pool upgrade-image` does.
+  - **Q7 In-place steps:** with the converter in place, does `instance
+    upgrade-runtime` keep running N-1 steps in place (one shared step implementation,
+    proposed), or does every release move by export, convert and import?
+  - **Q8 `job export`/`job load`** (*ruled 2026-12-26: retire both, the refusal
+    naming `instance export`; done in Job 0DY S5*): retire both (a refusal naming `instance export`),
+    or keep them as a same-release Jobs-only transfer between instances with no
+    version reading.
+  - **Q9 Snapshots and history:** snapshots (`<project>/snapshots/`) are excluded as
+    copies of earlier states; the history journals are carried. Confirm, or carry
+    snapshots too.
+  - **Q10 Filesystem identities** (*ruled (a) 2026-12-27; superseded the same day by
+    rule B: (b), and nothing is rebound*): records hold device and inode of objects (review
+    lines), and a recreated object has new ones even at the original path. (a) The
+    importer rebinds each such identity through its owning module (`review_cycles` for
+    lines) and declares it an identity field; (b) the checks move to an identity that
+    survives recreation (a separate Job); or (c) only lines of ended Runs are carried, as
+    history, and a live line is materialized again. Proposed: (a).
+  - **Q11 Round-trip comparison:** approve the comparison set and comparison form
+    above (provenance `imports.jsonl` and the manifest's `identity`, `exporter`,
+    `converted` and `digest` not compared; `converted` preserved in `imports.jsonl`),
+    or require the next export to carry the chain in its manifest.
+
+**DEP-3b. Release rehearsal (rule A; owner R4, 2026-12-27, Job 0EI).** The
+rehearsal is the maintainers' own pre-release practice, never a requirement placed on
+a team, and it runs on this same host (no second machine). Before a release is
+mailed to any team, the maintainers do, for each team instance:
+
+1. *Copy without credentials into a scratch destination.* Read the team's instance
+   only (nothing is written to it, and it keeps serving): its files are copied as
+   files into a scratch destination under the maintainers' scratch area, EXCLUDING
+   every provider-home credential leaf and every temporary seed credential file
+   (`.seed-*`) beside it, broker account files, `state/credentials/`,
+   `credential-state/`, and the derived process state DEP-3a does not carry
+   (`state/manager.json`, `publisher.json`, locks, `status-requests/`), so no
+   recorded process of the team's is ever signalled; each store (`db/*.sqlite3`) is
+   copied by SQLite's online backup from a read-only connection (`sqlite3
+   'file:STORE?mode=ro' ".backup COPY"`), never as raw database and WAL files; the
+   state DEP-3a keeps beside or outside `D` (retained creation requests,
+   `worker-images.json`) is copied beside the copy. The stores have no common
+   transaction, so the copy is what a crash at that moment leaves; a failure that
+   could come from that skew is checked on a second copy taken at another moment
+   before it is called a release defect. The copy is a STOPPED instance: nothing of
+   it runs.
+2. *A Docker endpoint of its own.* The copy carries the team's Authority UUID, and
+   Baton finds containers by that label, so every command run on the copy uses a
+   scratch Docker daemon on this host (the copy's configured engine endpoint, e.g. a
+   rootless daemon of the maintainers' account selected by `DOCKER_HOST`), never the
+   engine serving the team: a forced stop or a manager sweep of the copy then cannot
+   see or remove a team container.
+3. *Stop, export, convert, import with the new release.* `instance stop --force`
+   (it finds nothing on the scratch engine and records what its records show
+   running as `interrupted`), `instance export`, `instance convert`, `instance
+   check-dump` and `instance import` into a second scratch destination, all with the
+   new release (the exporter is version-agnostic and reads an instance of any
+   release read-only). For the FIRST release that adopts DEP-3a's first rule, whose
+   predecessor has neither a forced stop nor a whole-instance export, step 1's
+   read-only file copy IS the stop (a copy runs nothing), and the new release's
+   exporter reads the copy's files directly; the new runtime's first start records
+   the attempts the copy shows running as `interrupted`. Importing into a scratch
+   destination needs the path slice of Job 0EI (Q5 (c)) in the release being
+   rehearsed.
+4. *Check.* The round trip holds (DEP-3a: export of the imported instance equals
+   the rehearsed dump byte for byte, or `convert` of it across releases). Then
+   `instance start` with no provider credentials (workers shown unavailable) and
+   the scheduler paused; check that the first start settles each carried attempt or
+   shows it held with its exits; then exercise `job revise`, `job replace-run` and
+   `job schedule` on carried Jobs and see them succeed.
+5. *Pass, block, delete.* Any refusal, difference or failed command is a release
+   blocker fixed in the release, and the rehearsal runs again. A record shape that a
+   converter step did not know becomes a converter test fixture reduced to its SHAPE
+   (field names, types and state values; every content value replaced by a
+   placeholder): no transcript, workspace, message or log text of a team enters the
+   repository. The copies, dumps and imported instances are deleted when the
+   rehearsal ends.
 
 **DEP-4.** Rollout and authority cutover are explicit operational decisions.
 This v12 design neither prescribes the running v11 architecture nor authorizes

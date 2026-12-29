@@ -9,11 +9,14 @@ v12/docs/RELEASING.md, "Installation and releases", is the target this implement
         BUILD.json         commit, tree, identity, runtime digest, store schema
                            versions, broker contract version, worker images and context
         INSTALL.md, docs/  the user documentation the commit ships (04Z, SHIPPED_DOCS)
+        utils/             the commit's optional host utilities, v12/utils/ (0I7)
         build.log, SHA256SUMS
     <root>/releases/<version>/                   `just release <version>`, read-only
-        baton-<version>-linux-x86_64.tar.gz      distro/, worker-context/, INSTALL.md, docs/;
+        baton-<version>-linux-x86_64.tar.gz      distro/, worker-context/, INSTALL.md, docs/, utils/;
                                                  sorted entries, fixed mtimes
         MANIFEST.json, evidence.json, SHA256SUMS
+        utils/                                   the archive's utils/ unpacked (0I7: a host's cron runs
+                                                 them through releases/current/utils/)
     <root>/releases/current -> <version>         the highest certified version
     <root>/evidence/<tree>.json                  one green `just test-all` of that tree
     <root>/evidence/runs/<tree>-<ts>/            that run's log, ledger and source identity
@@ -30,6 +33,7 @@ EVERY REFUSAL NAMES ITS FIX: the exact command that clears it.
 """
 import argparse
 import ast
+import collections
 import datetime
 import functools
 import gzip
@@ -78,31 +82,34 @@ STORE_SOURCES = {
     "integration_store": ("v12/python/src/baton_v12/integration/schema.py", "SCHEMA_VERSION"),
 }
 BROKER_SOURCE = ("v12/python/tools/broker_contract.py", "BROKER_CONTRACT_VERSION")
-# The stores whose format changes need a one-time converter; the other two are
-# migrated in place when the new runtime opens them. 061 (owner ruling
-# 2026-12-17): no upgrade in place crosses such a conversion, so `just deploy`
-# refuses it and names the ruled path (job export, job load; Job 06C).
+# The per-store converters, kept as release records (DEP-3a). No store of any kind is stepped in place (Q7, Job 0DY
+# S5): a deploy whose release serves another schema of any store refuses and names the move (instance export, convert,
+# import; `command_line.move_exits`).
 CONVERTERS = {"authority_store": "tools.authority_conversion (authority-store)",
               "job_store": "tools.job_store_conversion (job-store)"}
-# Job 015: store steps the NEW runtime's `instance upgrade-runtime` performs
-# in place, so `just deploy` runs them with no separate conversion.
-# 05N: and 11 -> 12 (the progress status table), the same way.
-IN_PLACE_STEPS = {"authority_store": ((10, 11), (11, 12))}
 WORKER_IMAGES = (("codex", "worker/Dockerfile.codex"), ("claude", "worker/Dockerfile.claude"))
 # 04T: what a release archive carries beside the runtime. `pool install-images`
 # builds WORKER_CONTEXT; INSTALL.md is the commit's own installation guide.
 WORKER_CONTEXT = "worker-context"
 INSTALL = "INSTALL.md"
 DOCS = "docs"
-ARCHIVED = ("distro", WORKER_CONTEXT, INSTALL, DOCS)
+# 0I7 (Drift owner 2026-12-28): optional host utilities (v12/utils/, e.g. the /tmp TTL cleaner), shipped in the
+# archive AND unpacked read-only in releases/<version>/utils/, so a host's cron names releases/current/utils/...;
+# never part of the runtime, its installation or any dependency.
+UTILS = "utils"
+UTILS_SOURCE = "v12/utils"
+ARCHIVED = ("distro", WORKER_CONTEXT, INSTALL, DOCS, UTILS)
 # 04Z: A RELEASE IS SELF-CONTAINED. The user documentation it ships, as (page in
 # the commit, place in the archive). Read from the BUILT commit's own copy of
 # this file by `ast`, like STORE_SOURCES; `just build` copies these pages and
 # rewrites their relative links to the archive's layout, and `just release`
 # refuses a page whose link leaves the archive or that names Baton's source tree
-# (`check_docs`). INSTALL.md lists them for the user, the copilot guide first.
+# (`check_docs`). INSTALL.md lists them for the user, the copilot page first.
 SHIPPED_DOCS = (
     ("v12/INSTALL.md", "INSTALL.md"),
+    # 0EL: the one page a joining team's copilot is handed, and the mail reference it links.
+    ("v12/docs/COPILOT.md", "docs/COPILOT.md"),
+    ("v12/docs/MAIL.md", "docs/MAIL.md"),
     ("v12/docs/EFFECTIVE-BATON.md", "docs/EFFECTIVE-BATON.md"),
     ("v12/docs/effective_baton/README.md", "docs/effective_baton/README.md"),
     # 085: the pages the index links (a Job's brief, and redoing work in a new Job).
@@ -113,11 +120,13 @@ SHIPPED_DOCS = (
     ("v12/docs/effective_baton/take-manual-control.md", "docs/effective_baton/take-manual-control.md"),
     ("v12/docs/effective_baton/finish-and-archive.md", "docs/effective_baton/finish-and-archive.md"),
     ("v12/docs/effective_baton/stay-in-the-loop.md", "docs/effective_baton/stay-in-the-loop.md"),
+    # 0EQ: the standard planning page the index and Effective Baton's labels link.
+    ("v12/docs/effective_baton/plan-by-horizon.md", "docs/effective_baton/plan-by-horizon.md"),
     ("v12/README.md", "docs/README.md"),
     ("v12/docs/BROKER-ACCOUNTS.md", "docs/BROKER-ACCOUNTS.md"),
     # 06C: the Job export file's page and its JSON Schema, for a team writing an importer.
-    ("v12/docs/JOB-EXPORT.md", "docs/JOB-EXPORT.md"),
-    ("v12/docs/job-export.schema.json", "docs/job-export.schema.json"),
+    # 0DY: the instance dump's format page, for anyone reading or converting a dump.
+    ("v12/docs/INSTANCE-DUMP.md", "docs/INSTANCE-DUMP.md"),
     ("docs/V12-WORKER-INSTRUCTIONS.md", "docs/V12-WORKER-INSTRUCTIONS.md"),
 )
 # Shipped byte for byte: the instruction text every worker adapter embeds (its
@@ -138,9 +147,19 @@ HOST_PATHS = (
         r"tests/(tools|manager|job_manager|integration|authority|scenarios)/|-m tools\.|PYTHONPATH=)")),
     ("a source-only recipe", re.compile(r"\bjust (setup|build|release|deploy|releases|channel|test[a-z-]*|"
                                         r"bootstrap|promote|batch-evidence)\b")),
+    # 0FG (owner 2026-12-27): Baton's development records and design document are internal; a shipped page
+    # states the rule itself. No exemptions (copilot ruling 2026-12-27): a page that must speak generically names
+    # no file ("your project's design document").
+    ("Baton's development records", re.compile(r"\bwork/records\b|\brecords/(YYYY|[0-9]{4})/|(?<![\w-])findings/|"
+                                               r"(?<![\w-])finding-")),
+    ("Baton's design document", re.compile(r"\bDESIGN\b(?!\.md)")),  # `DESIGN.md`: the page-name rule
 )
+# 0FG: a page named in plain text (`name.md`, wherever it appears) must be one the release ships.
+DOC_NAME = re.compile(r"(?<![\w./-])[\w./-]+\.md\b")
 # A commit's own worker-context writer; a commit without it predates 04T.
 CONTEXT_WRITER = "v12/python/tools/worker_image_context.py"
+# 0DY S3 (DEP-3a *Converter*): a commit's own converter; a commit without it predates the converter registry.
+CONVERTER = "v12/python/tools/instance_convert.py"
 
 # 07J (owner 2026-12-19): a NEW release is numeric, 12.<release>.<patch>, no
 # leading zeros (`NEW`); there are no more rc cuts. The 12.0.0-rc.N releases
@@ -164,6 +183,14 @@ def _now():
 
 def _stamp(now):
     return now.strftime("%Y%m%dT%H%M%SZ")
+
+
+# A staged build's id, `<ts>-baton-<sha8>` (`staged_id`); `release_label.stated` says `staged <id>` of it.
+BUILD_ID = re.compile(r"[0-9]{8}T[0-9]{6}Z-baton-[0-9a-f]{8}")
+
+
+def staged_id(now, commit):
+    return _stamp(now) + "-baton-" + commit[:8]
 
 
 def _write_json(path, value):
@@ -288,8 +315,9 @@ def _sums(directory, names):
     (Path(directory) / "SHA256SUMS").write_text("".join(lines))
 
 
-def verify_sums(directory):
-    """Every line of SHA256SUMS holds; the names it covers are returned."""
+def verify_sums(directory, damaged=None):
+    """Every line of SHA256SUMS holds; the names it covers are returned. DAMAGED: what a damaged copy's refusal names
+    as its fix (0HF: a team's release deploy gets its release files again); by default the build that made it."""
     directory = Path(directory)
     try:
         lines = (directory / "SHA256SUMS").read_text().splitlines()
@@ -303,9 +331,9 @@ def verify_sums(directory):
         place = directory / name
         if not place.is_file() or source_identity.digest_file(place) != digest:
             raise ReleaseRefusal(
-                str(place) + " does not match its SHA256SUMS entry; the copy is damaged. Rebuild it with "
-                "the command that made it (" + _just("build", _fill("<sha>")) + ", or " + _just("release")
-                + " into a fresh root) and deploy that.")
+                str(place) + " does not match its SHA256SUMS entry; the copy is damaged. " + (damaged or (
+                    "Rebuild it with the command that made it (" + _just("build", _fill("<sha>")) + ", or "
+                    + _just("release") + " into a fresh root) and deploy that.")))
         covered.append(name)
     return covered
 
@@ -313,7 +341,8 @@ def verify_sums(directory):
 def _make_readonly(directory):
     for place in sorted(Path(directory).rglob("*"), reverse=True):
         if not place.is_symlink():
-            os.chmod(place, 0o555 if place.is_dir() else 0o444)
+            # 0I7: an executable (a shipped utility) stays executable.
+            os.chmod(place, 0o555 if place.is_dir() or place.stat().st_mode & 0o111 else 0o444)
     os.chmod(directory, 0o555)
 
 
@@ -364,7 +393,8 @@ def _doc_target(page, target):
 def ship_docs(checkout, into, shipped=None):
     """04Z: the commit's shipped pages under `into`, links rewritten to the archive; {archive path: sha256}.
 
-    A link to another shipped page is rewritten to that page's place in the
+    A link to another shipped page -- or (0EY/0EZ) a file of the commit's
+    v12/utils/, which ships whole (`shipped_utility`) -- is rewritten to its place in the
     archive; any other relative link is rewritten to `source-tree-only/<its page
     in the commit>`, which no archive holds, so `check_docs` refuses it by name. A page listed but missing refuses, naming it.
     """
@@ -383,10 +413,11 @@ def ship_docs(checkout, into, shipped=None):
             target = _doc_target(page, found.group(2))
             if target is None:
                 return found.group(0)
-            if target[0] not in places:
+            held = places.get(target[0]) or shipped_utility(target[0])
+            if held is None:
                 # Not shipped: named by its place in the source tree, which no archive holds.
                 return found.group(1) + "source-tree-only/" + target[0] + found.group(3)
-            rewritten = os.path.relpath(places[target[0]], os.path.dirname(place) or ".")
+            rewritten = os.path.relpath(held, os.path.dirname(place) or ".")
             return found.group(1) + rewritten + ("#" + target[1] if target[1] else "") + found.group(3)
         if place not in VERBATIM_DOCS:
             text = LINK.sub(moved, text)
@@ -396,19 +427,84 @@ def ship_docs(checkout, into, shipped=None):
     return written
 
 
+def shipped_utility(page):
+    """0EY/0EZ (owner ruling 2026-12-28: utilities ship 0I7's way): the archive place of a file of the commit's
+    v12/utils/ tree (`ship_utils` ships it whole), so a page's link to it resolves in the release; None otherwise."""
+    prefix = UTILS_SOURCE + "/"
+    return UTILS + "/" + page[len(prefix):] if page.startswith(prefix) and os.pardir not in page.split("/") else None
+
+
+def ship_utils(checkout, into):
+    """0I7: the commit's v12/utils/ copied to `into`/utils, modes kept; {archive path: {"sha256", "executable"}}
+    ({} without one). `changed_files` checks a copy against it."""
+    source, written = Path(checkout) / UTILS_SOURCE, {}
+    if source.is_symlink():
+        # J15D review r2 (0EZ's rule): a linked utils/ could ship files from outside the commit.
+        raise ReleaseRefusal(UTILS_SOURCE + " in the commit is a link, so its utilities could come from outside the "
+                             "checkout; nothing was built. Commit " + UTILS_SOURCE + " as a directory, then run "
+                             + _just("build", _fill("<sha>")))
+    if source.is_dir():
+        shutil.copytree(source, Path(into) / UTILS, symlinks=True)
+        for place in sorted((Path(into) / UTILS).rglob("*")):
+            if place.is_file() and not place.is_symlink():
+                written[place.relative_to(into).as_posix()] = {"sha256": source_identity.digest_file(place),
+                                                               "executable": _executable(place)}
+    return written
+
+
+def _executable(place):
+    return bool(os.lstat(place).st_mode & 0o111)
+
+
+def changed_files(directory, docs, utils):
+    """The shipped files under `directory` that are not what their record says: a page of `docs`
+    ({place: sha256}) by its bytes, a utility of `utils` (`ship_utils`) by its bytes and executable bit (0I7), and
+    (J15D review r1 C-b) any entry under `directory`/utils that `utils` does not record -- an added file or a link, to
+    a directory too -- so the archive and the unpacked utils/ carry exactly the recorded utilities."""
+    expected = {place: (digest, None) for place, digest in (docs or {}).items()}
+    expected.update({place: (held.get("sha256"), held.get("executable")) for place, held in (utils or {}).items()})
+    changed = []
+    for place, (digest, executable) in expected.items():
+        held = Path(directory) / place
+        if held.is_symlink() or not held.is_file() or source_identity.digest_file(held) != digest \
+                or (executable is not None and _executable(held) != executable):
+            changed.append(place)
+    return changed + unrecorded_utils(directory, utils)
+
+
+def unrecorded_utils(directory, utils):
+    """J15D review r1 C-b: every entry under `directory`/utils that `utils` (`ship_utils`) does not record -- an added
+    file, or a link (to a directory too; utils/ itself a link included) -- sorted."""
+    held = Path(directory) / UTILS
+    if held.is_symlink():
+        return [UTILS]
+    if not os.path.lexists(held):
+        return []
+    return sorted(place for place in (entry.relative_to(directory).as_posix() for entry in held.rglob("*")
+                                      if entry.is_symlink() or not entry.is_dir())
+                  if place not in (utils or {}))
+
+
 def check_docs(root):
     """04Z: every problem of the shipped documentation under `root` (an unpacked or staged release), as text.
 
     Every relative link of INSTALL.md and every page under docs/ must name a file
     inside `root`; no page may name a host path, a clone of Baton, a path into the
-    source tree or a source-only recipe.
+    source tree, a source-only recipe, Baton's development records or, in plain
+    text, a Baton page the release does not ship (0FG).
     """
     root = Path(root).resolve()
-    pages = ([root / INSTALL] if (root / INSTALL).is_file() else []) + sorted((root / DOCS).rglob("*.md"))
+    pages = ([root / INSTALL] if (root / INSTALL).is_file() else []) + sorted(
+        p for p in (root / DOCS).rglob("*") if p.suffix in (".md", ".json") and p.is_file())
+    shipped = {p.name for p in pages}
     problems = []
     for page in pages:
         name = page.relative_to(root).as_posix()
         for number, line in enumerate(page.read_text().splitlines(), 1):
+            for found in DOC_NAME.finditer(LINK.sub("", line)):
+                if found.group(0).rsplit("/", 1)[-1] not in shipped:
+                    problems.append(name + ":" + str(number) + ": names " + found.group(0) + ", a page the release "
+                                    + "does not ship; state its rule in one line here, or link a shipped page")
             for found in LINK.finditer(line):
                 target = _doc_target(name, found.group(2))
                 if target is None:
@@ -444,7 +540,7 @@ def build(sha, *, base, repository, stream, run=_run, now=_now, images=True):
     tree = _git(repository, "rev-parse", commit + "^{tree}", run=run)
     commit_time = int(_git(repository, "show", "-s", "--format=%ct", commit, run=run) or 0)
     places = layout(base)
-    build_id = _stamp(now()) + "-baton-" + commit[:8]
+    build_id = staged_id(now(), commit)
     target = places["staged"] / build_id
     if os.path.lexists(target):
         raise ReleaseRefusal(str(target) + " already exists; rerun " + _just("build", _fill("<sha>")) + " in a second")
@@ -456,6 +552,11 @@ def build(sha, *, base, repository, stream, run=_run, now=_now, images=True):
         # A DISPOSABLE CLONE, checked out there. The protected repository is
         # only read; `--no-hardlinks` shares no object file with it.
         clone = _clone(repository, commit, work, log, run=run)
+        # 0DY S3: the commit's converter registry is checked BEFORE packaging (whose freeze checks it again), so a
+        # broken registry is refused by this check, naming its releases.
+        conversion = _conversion(clone, commit, log, run=run)
+        newest = releases_in(base)
+        check_conversion(conversion, newest[-1] if newest else None, commit=commit)
         out = work / "out"
         done = run(["just", "--justfile", str(clone / "v12" / "justfile"), "build", str(out)], log=log, timeout=3600)
         distro = out / "out" / "distro"
@@ -478,7 +579,7 @@ def build(sha, *, base, repository, stream, run=_run, now=_now, images=True):
         record = {"schema": BUILD_SCHEMA, "id": build_id, "commit": commit, "tree": tree,
                   "commit_time": commit_time, "built_at": now().isoformat(timespec="seconds"),
                   "identity": said, "runtime": {"files": runtime["files"], "digest": runtime["digest"]},
-                  "store_schema_versions": schemas, "broker_contract_version": broker,
+                  "store_schema_versions": schemas, "broker_contract_version": broker, "conversion": conversion,
                   "worker_images": images_record["providers"] if images else None,
                   "worker_context": None if images_record is None
                   else {"context_sha256": images_record["context_sha256"]}}
@@ -496,6 +597,7 @@ def build(sha, *, base, repository, stream, run=_run, now=_now, images=True):
         elif (clone / "v12" / INSTALL).is_file():
             shutil.copyfile(clone / "v12" / INSTALL, assembling / INSTALL)
             sums.append(INSTALL)
+        record["utils"] = ship_utils(clone, assembling)
         shutil.copyfile(log, assembling / "build.log")
         _write_json(assembling / "BUILD.json", record)
         _sums(assembling, sums)
@@ -567,7 +669,106 @@ def _worker_images(clone, commit, work, log, *, run=_run, images=True):
                                          for provider in manifest["providers"]}}
 
 
-def _identity(command, run=_run):
+def _conversion(clone, commit, log, *, run=_run):
+    """0DY S3: the commit's converter registry record (`tools.instance_convert.registry_record`), or None for a
+    commit from before the converter. THE COMMIT CHECKS ITS OWN REGISTRY: its `tools.instance_convert registry` runs
+    in the disposable clone, on the clone's own sources, so no code of the built commit runs in this process, and a
+    registry that is not one unbroken chain of frozen steps ending at the commit's own acceptance table refuses."""
+    if not (clone / CONVERTER).is_file():
+        return None
+    python = clone / "v12" / "python"
+    done = run([sys.executable, "-B", "-m", "tools.instance_convert", "registry"], cwd=str(python),
+               env=dict(os.environ, PYTHONPATH=str(python / "src")), log=log, timeout=600)
+    try:
+        record = json.loads(done.stdout) if done.returncode == 0 else None
+    except ValueError:
+        record = None
+    if type(record) is not dict or type(record.get("steps")) is not list or not record["steps"] \
+            or any(type(one) is not dict or type(one.get("id")) is not str for one in record["steps"]):
+        raise ReleaseRefusal("the converter registry of " + commit[:8] + " is refused (" + ((done.stderr or done.stdout)
+                             .strip()[-1200:] or "exit " + str(done.returncode)) + "). Register "
+                             "the missing or edited step in v12/python/tools/convert_steps (each release registers "
+                             "exactly one, an identity step when its tables are unchanged), commit it, and rerun `"
+                             + _just("build", _fill("<sha>")) + "`.")
+    return record
+
+
+def check_conversion(conversion, newest, *, commit=None):
+    """0DY S3 (DEP-3a): the build check that THIS release registers exactly one converter step, from the newest
+    release's tables to its own (the identity when they are equal). `conversion` is the build's registry record (None:
+    the commit predates the converter, so nothing is checked); `newest` is (version, manifest) of the newest release in
+    the root, or None (a first release); `commit` the commit being built (a REBUILD of the newest release's own
+    commit registers no further step: its registry is exactly the one that release recorded).
+
+    RELEASE CONTINUITY IS COUNTED, NOT INFERRED FROM STEP IDS: each release records, beside its registry, the release
+    each of its steps belongs to (`releases`, one per step, `released_conversion`). So the newest release's steps must
+    all still be registered at the same places with the same frozen sha256 (never edited, moved or removed), each
+    bound to one release, and this build registers exactly one more. A newest release from before the converter records
+    only its store versions: each must be one the first step accepts, and this build's registry is that one step."""
+    if conversion is None or newest is None:
+        return
+    version, manifest = newest
+    fix = (" Register exactly one step for this release in v12/python/tools/convert_steps (the identity when its "
+           "tables are unchanged), commit it, and rerun `" + _just("build", _fill("<sha>")) + "`.")
+    prior = manifest.get("conversion")
+    steps = conversion["steps"]
+    if commit is not None and manifest.get("commit") == commit:
+        if not isinstance(prior, dict) or prior.get("steps") != steps:
+            raise ReleaseRefusal("commit " + commit[:12] + " is the newest release " + version + ", whose recorded converter "
+                                 "registry is not this build's; its release manifest is not one this tool wrote. "
+                                 "Restore it from the release archive.")
+        return
+    if not isinstance(prior, dict):
+        layout = instance.layout("")
+        for store, held in sorted((manifest.get("store_schema_versions") or {}).items()):
+            row = conversion.get("first_accepts", {}).get(layout.get(store, ""))
+            if held is not None and row is not None and not any(one.rsplit("/", 1)[-1] == str(held) for one in row["versions"]):
+                raise ReleaseRefusal("the newest release " + version + " serves " + store + " " + str(held) + ", which "
+                                     "the first registered converter step (" + steps[0]["id"] + ") does not accept "
+                                     "(it accepts " + ", ".join(row["versions"]) + "), so a dump of it could not be "
+                                     "converted." + fix)
+        if len(steps) != 1:
+            raise ReleaseRefusal("the newest release " + version + " predates the converter, so this release registers "
+                                 "its first step alone, and this build registers " + str(len(steps)) + "." + fix)
+        return
+    recorded = prior.get("steps") or []
+    bound = [one[1] for one in prior.get("releases") or []]
+    if bound != [one.get("id") for one in recorded]:
+        raise ReleaseRefusal("the newest release " + version + " records its converter steps "
+                             + ", ".join(str(one.get("id")) for one in recorded) + " as belonging to the releases "
+                             + ", ".join(str(one) for one in prior.get("releases") or []) + ", not one step to each "
+                             "release; its manifest is not one this tool wrote. Restore it from the release archive.")
+    for at, one in enumerate(recorded):
+        held = steps[at] if at < len(steps) else None
+        if held != one:
+            raise ReleaseRefusal("the newest release " + version + " was built with the converter step " + str(one.get("id"))
+                                 + " (sha256 " + str(one.get("sha256")) + ") at place " + str(at + 1) + ", and this "
+                                 "build registers " + ("no step there" if held is None else "the step " + held["id"]
+                                                        + " (sha256 " + str(held.get("sha256")) + ")") + ": a registered "
+                                 "step is never edited, moved or removed. Restore it and register any change as a "
+                                 "new step after " + str(prior.get("last")) + ", then rerun `" + _just("build", _fill("<sha>"))
+                                 + "`.")
+    if len(steps) != len(recorded) + 1:
+        raise ReleaseRefusal("the newest release " + version + " ends at the converter step " + str(prior.get("last"))
+                             + ", and this build registers " + str(len(steps) - len(recorded)) + " step(s) after it, "
+                             "not exactly one: each release registers one, so every release between two dumps' "
+                             "releases is a step of the chain." + fix)
+
+
+def released_conversion(conversion, version, newest):
+    """0DY S3: the registry record a release's manifest keeps: the build's, with `releases` -- the release each step
+    belongs to, [version, step id] per step: the newest release's list and this release at its last step."""
+    if conversion is None:
+        return None
+    prior = (newest[1].get("conversion") if newest else None) or {}
+    known = list(prior.get("releases") or [])
+    # Steps registered before any release this root holds (a fresh root) belong to releases cut elsewhere: unnamed.
+    earlier = [[None, one["id"]] for one in conversion["steps"][len(known):-1]]
+    return dict(conversion, releases=known + earlier + [[version, conversion["last"]]])
+
+
+def _identity(command, run=_run, fix=None):
+    """`command identity`, one document; FIX: what its refusal names (0HF), by default the build of a runtime."""
     done = run([str(command), "identity"], env=_distro_env(), timeout=120)
     try:
         said = json.loads(done.stdout) if done.returncode == 0 else None
@@ -575,8 +776,8 @@ def _identity(command, run=_run):
         said = None
     if type(said) is not dict:
         raise ReleaseRefusal(str(command) + " identity did not answer with one document: "
-                             + (done.stderr or done.stdout)[-400:]
-                             + ". Rebuild the runtime with `" + _just("build", _fill("<sha>")) + "`.")
+                             + (done.stderr or done.stdout)[-400:] + ". "
+                             + (fix or "Rebuild the runtime with `" + _just("build", _fill("<sha>")) + "`."))
     return said
 
 
@@ -592,9 +793,9 @@ def verify_staged(directory):
     if held["digest"] != record["runtime"]["digest"]:
         raise ReleaseRefusal(str(directory / "distro") + " no longer digests as BUILD.json records; it was "
                              "changed after the build. Rebuild commit " + str(record.get("commit")) + " with `" + _just("build", _fill("<sha>")) + "`.")
-    for place, digest in (record.get("docs") or {}).items():
-        if not (directory / place).is_file() or source_identity.digest_file(directory / place) != digest:
-            raise ReleaseRefusal(str(directory / place) + " is not the page BUILD.json records; it was changed after "
+    changed = changed_files(directory, record.get("docs"), record.get("utils"))
+    if changed:
+        raise ReleaseRefusal(str(directory / changed[0]) + " is not the file BUILD.json records; it was changed after "
                                  "the build. Rebuild commit " + str(record.get("commit")) + " with `" + _just("build", _fill("<sha>")) + "`.")
     if record.get("worker_context") is not None:
         try:
@@ -960,6 +1161,12 @@ def release(*, base, repository, stream, run=_run, retest=False, images=True, no
         held = _read_json(target / "MANIFEST.json", "release manifest")
         if held.get("commit") == commit:
             verify_sums(target)
+            # 0I7: the unpacked utilities a host's cron runs are checked too (SHA256SUMS covers the top level only).
+            changed = changed_files(target, None, held.get("utils"))
+            if changed:
+                raise ReleaseRefusal(str(target / changed[0]) + " is not the file MANIFEST.json records; the release is "
+                                     "damaged. Re-release it into a fresh root: BATON_RELEASE_ROOT=<fresh root> "
+                                     + _just("release") + " with main at " + commit)
             print("released " + version + " already, from " + commit + " at " + str(target), file=stream)
             print("tag it (owner): " + _tag_command(repository, version, commit), file=stream)
             return target
@@ -974,13 +1181,29 @@ def release(*, base, repository, stream, run=_run, retest=False, images=True, no
         try:
             record = verify_staged(places["staged"] / candidate)
         except ReleaseRefusal:
+            # 0EY (review r1/r2): a staged build whose utils/ holds a file or link its BUILD.json does not record is
+            # refused, never silently replaced by a rebuild; any other damage (0I7: a changed utility) is rebuilt.
+            staged = places["staged"] / candidate
+            try:
+                held = _read_json(staged / "BUILD.json", "build record")
+            except ReleaseRefusal:
+                continue                                    # an unreadable record: rebuilt
+            # A build from before 0I7 records no utilities (not even {}): rebuilt, below.
+            extra = unrecorded_utils(staged, held["utils"]) if "utils" in held else []
+            if extra:
+                raise ReleaseRefusal(str(staged / UTILS) + " holds " + ", ".join(extra) + ", which BUILD.json does not "
+                                     "record; rebuild commit " + commit + " with " + _just("build", _fill("<sha>"))
+                                     + " and release that build") from None
             continue
         stamp = (record.get("identity") or {}).get("build_stamp") or {}
         # A build from before 04T carries no worker-context, so a release cannot ship one: rebuild.
         # 07J: and it embeds this version, so the released executable prints it (a pre-07J build does not).
         if record.get("tree") == tree and stamp.get("commit") == commit and stamp.get("dirty") is False \
                 and stamp.get("version") == version \
-                and record.get("worker_context") is not None and record.get("docs") is not None:
+                and record.get("worker_context") is not None and record.get("docs") is not None \
+                and "conversion" in record and "utils" in record:
+            # 0DY S3: a build from before the converter check recorded no registry (not even None): rebuild it.
+            # 0I7: likewise a build from before the shipped utilities.
             build_id = candidate
             print("reusing  staged build " + build_id, file=stream)
             break
@@ -992,6 +1215,8 @@ def release(*, base, repository, stream, run=_run, retest=False, images=True, no
             raise ReleaseRefusal("commit " + commit[:8] + " predates the worker-context (04T), so a release of it "
                                  "cannot ship worker images; release a commit that has " + CONTEXT_WRITER
                                  + ", or build this one with that commit's release tool")
+    # 0DY S3: and against the newest release now in the root, which may be newer than the one the build saw.
+    check_conversion(record.get("conversion"), existing[-1] if existing else None)
     stamp = (record.get("identity") or {}).get("build_stamp") or {}
     if stamp.get("version") != version:
         raise ReleaseRefusal("staged build " + build_id + " embeds version " + repr(stamp.get("version")) + ", not "
@@ -1014,6 +1239,9 @@ def release(*, base, repository, stream, run=_run, retest=False, images=True, no
             members[INSTALL] = staged / INSTALL
         if (staged / DOCS).is_dir():
             members[DOCS] = staged / DOCS
+        if (staged / UTILS).is_dir():
+            members[UTILS] = staged / UTILS
+            shutil.copytree(staged / UTILS, assembling / UTILS, symlinks=True)
         # 04Z: certification refuses documentation that leaves the archive or names the source tree.
         _refuse_docs(staged, commit)
         _deterministic_tar(members, assembling / archive, int(record.get("commit_time") or 0))
@@ -1033,8 +1261,12 @@ def release(*, base, repository, stream, run=_run, retest=False, images=True, no
                 "source_after": proof["source_after"], "optional_skips": proof["optional_skips"]},
             "broker_contract_version": record.get("broker_contract_version"),
             "store_schema_versions": record.get("store_schema_versions"),
+            # 0DY S3: the converter registry this release ends at, each step bound to its release; the next
+            # release's build checks against it.
+            "conversion": released_conversion(record.get("conversion"), version, existing[-1] if existing else None),
             "worker_images": record.get("worker_images"),
             "worker_context": dict(record["worker_context"], directory=WORKER_CONTEXT),
+            "utils": record.get("utils"),
         }
         _write_json(assembling / "MANIFEST.json", manifest)
         _sums(assembling, [archive, "MANIFEST.json", "evidence.json"])
@@ -1113,22 +1345,19 @@ def store_versions(document):
 def compatibility(stores, serves):
     """How a build serving `serves` relates to stores at `stores`.
 
-    ("ok" | "converts" | "too-old", detail): "converts" needs a one-time
-    converter, which no deploy runs (061); "too-old" cannot open the stores at all.
+    ("ok" | "converts" | "too-old", detail): "converts" is any store at an earlier schema, which only the move
+    converts (Q7: no deploy steps a store in place); "too-old" cannot open the stores at all.
     """
     older, converts = [], []
     for store, version in sorted(stores.items()):
         wanted = (serves or {}).get(store)
         if version is None or wanted is None:
             continue
-        steps = [(one, one + 1) for one in range(min(version, wanted), max(version, wanted))]
-        in_place = bool(steps) and all(step in IN_PLACE_STEPS.get(store, ()) for step in steps)
         if version > wanted:
-            older.append("%s is at schema %d, written by a newer runtime's %s, and this build serves %d" % (
-                store, version, "in-place upgrade-runtime step" if in_place or store not in CONVERTERS
-                else CONVERTERS[store], wanted))
-        elif version < wanted and store in CONVERTERS and not in_place:
-            converts.append("%s %d -> %d by %s" % (store, version, wanted, CONVERTERS[store]))
+            older.append("%s is at schema %d, written by a newer release, and this build serves %d" % (
+                store, version, wanted))
+        elif version < wanted:
+            converts.append("%s %d -> %d" % (store, version, wanted))
     if older:
         return "too-old", "; ".join(older)
     if converts:
@@ -1143,6 +1372,11 @@ def _just(*words):
     (`_fill`), never what the operator typed and never a value read from disk, so a printed command is the
     recipe's fixed form and no retry is rebuilt. tests/tools/test_deploy.py holds every call to that."""
     return instance_name.command(words)
+
+
+def _recipe(label, text, *words):
+    """`_just`'s recipe as a Form, to be carried as an exit (`instance_name.form_exit`); the same rule for its words."""
+    return instance_name.Form(label, instance_name.recipe_argv(list(words)), text)
 
 
 def _form(recipe):
@@ -1179,20 +1413,45 @@ def resolve_instance(chosen, environ=None, **named):
     return Path(select_instance(chosen, environ, **named).place)
 
 
+def _refetched(refusal, refetch_exits):
+    """0HF review r2: a refusal whose fix is a new copy of the release files carries the deploy from that copy as its
+    exit (`refetch_exits`, the team entry's), never inside the prose; the release root's own refusals carry none."""
+    from baton_v12 import exits
+    return exits.attach(refusal, refetch_exits) if refetch_exits else refusal
+
+
+def release_target(directory, version=None, refetch=None, refetch_exits=()):
+    """The deploy target a certified release DIRECTORY (MANIFEST.json, SHA256SUMS, the archive) is, verified: every
+    checksum, the manifest's schema and the archive's digest -- and its VERSION when one was named. REFETCH: the fix a
+    team's copy names (0HF: get the release files again), with REFETCH_EXITS its commands (`_refetched`); None: the
+    release root's own, re-releasing it."""
+    try:
+        return _release_target(Path(directory), version, refetch, list(refetch_exits))
+    except ReleaseRefusal as refusal:
+        raise _refetched(refusal, list(refetch_exits)) from None
+
+
+def _release_target(directory, version, refetch, refetch_exits):
+    covered = verify_sums(directory, refetch)
+    held = _read_json(directory / "MANIFEST.json", "release manifest")
+    archive = held.get("archive")
+    # Review r1 #2: the checksums prove the manifest and the archive only when SHA256SUMS names both.
+    if "MANIFEST.json" not in covered or archive not in covered or held.get("schema") != MANIFEST_SCHEMA or type(held.get("version")) is not str \
+            or version is not None and held.get("version") != version or type(archive) is not str \
+            or "/" in archive or not (directory / archive).is_file() \
+            or source_identity.digest_file(directory / archive) != held.get("archive_sha256"):
+        raise ReleaseRefusal(str(directory) + " is not a consistent release; " + (refetch or (
+            "re-release it into a fresh root: BATON_RELEASE_ROOT=<fresh root> " + _just("release") + " with main at "
+            + str(held.get("commit")))))
+    return {"kind": "release", "name": held["version"], "directory": directory, "commit": held["commit"],
+            "runtime": held["runtime"], "label": held["version"], "serves": held.get("store_schema_versions"),
+            "archive": directory / archive, "refetch": refetch, "refetch_exits": refetch_exits}
+
+
 def _target(base, chosen):
     places = layout(base)
     if version_key(chosen) is not None and (places["releases"] / chosen / "MANIFEST.json").is_file():
-        directory = places["releases"] / chosen
-        verify_sums(directory)
-        held = _read_json(directory / "MANIFEST.json", "release manifest")
-        if held.get("schema") != MANIFEST_SCHEMA or held.get("version") != chosen \
-                or source_identity.digest_file(directory / held["archive"]) != held.get("archive_sha256"):
-            raise ReleaseRefusal(str(directory) + " is not a consistent release; re-release it into a fresh root: "
-                                 "BATON_RELEASE_ROOT=<fresh root> " + _just("release") + " with main at "
-                                 + str(held.get("commit")))
-        return {"kind": "release", "name": chosen, "directory": directory, "commit": held["commit"],
-                "runtime": held["runtime"], "label": chosen, "serves": held.get("store_schema_versions"),
-                "archive": directory / held["archive"]}
+        return release_target(places["releases"] / chosen, chosen)
     directory = places["staged"] / chosen
     if not chosen.startswith(".") and "/" not in chosen and (directory / "BUILD.json").is_file():
         held = verify_staged(directory)
@@ -1211,17 +1470,20 @@ def _unpack(target, into):
             for member in archive.getmembers():
                 top = member.name.split("/")[0]
                 if top not in ARCHIVED or (top == INSTALL and not (member.name == INSTALL and member.isfile())):
-                    raise ReleaseRefusal(str(target["archive"]) + " carries " + member.name + " outside "
-                                         + ", ".join(ARCHIVED) + "; "
-                                         "re-release it into a fresh root: BATON_RELEASE_ROOT=<fresh root> "
-                                         + _just("release") + " for version " + target["name"] + ", with main at " + target["commit"])
+                    raise _refetched(ReleaseRefusal(
+                        str(target["archive"]) + " carries " + member.name + " outside " + ", ".join(ARCHIVED) + "; "
+                        + (target.get("refetch") or ("re-release it into a fresh root: BATON_RELEASE_ROOT=<fresh root> "
+                                                     + _just("release") + " for version " + target["name"]
+                                                     + ", with main at " + target["commit"]))), target.get("refetch_exits"))
             archive.extractall(into, filter="data")
     else:
         shutil.copytree(target["distro"], distro, symlinks=True)
     held = instance.manifest(distro)
     if held["digest"] != target["runtime"]["digest"]:
-        raise ReleaseRefusal("the unpacked runtime does not digest as " + target["name"] + " records; nothing was "
-                             "stopped. Rebuild commit " + target["commit"] + " (" + _just("build", _fill("<sha>")) + ") and deploy again.")
+        raise _refetched(ReleaseRefusal(
+            "the unpacked runtime does not digest as " + target["name"] + " records; nothing was stopped. "
+            + (target.get("refetch") or "Rebuild commit " + target["commit"] + " (" + _just("build", _fill("<sha>"))
+               + ") and deploy again.")), target.get("refetch_exits"))
     return distro
 
 
@@ -1230,8 +1492,9 @@ def _shown(argv):
     return re.sub(r"'(<[^'<>]*>[^' ]*)'", r"\1", shlex.join([str(a) for a in argv]))
 
 
-def _by_hand(place, unpack, distro, context, build, rows, spoken_old, spoken_new):
-    """04X: the exact commands of a worker-image runtime upgrade, numbered, as an owner runs them."""
+def _by_hand(place, unpack, distro, context, build, rows, spoken_old, spoken_new, start):
+    """04X: the exact commands of a worker-image runtime upgrade, numbered, as an owner runs them; START: the line that
+    starts the instance afterwards (`Entry.start`)."""
     plan = "<plan.json>"
     common = ["--instance", str(place)]
     lines = (([unpack] if unpack else []) + build + [
@@ -1239,11 +1502,11 @@ def _by_hand(place, unpack, distro, context, build, rows, spoken_old, spoken_new
         _shown(spoken_old(["stop", *common])),
         _shown(spoken_new([distro + "/" + COMMAND, "upgrade-runtime", *common, "--distro", distro,
                            "--worker-images", plan])),
-        _form("start")])
+        start])
     return " ".join("(" + str(n) + ") " + line for n, line in enumerate(lines, 1))
 
 
-def _worker_plan(document, place, target, distro, coming, recorded, *, base, stream, run, retry, spoken, read_image=None):
+def _worker_plan(document, place, target, distro, coming, recorded, *, entry, stream, run, retry, spoken, read_image=None):
     """04X: the `--worker-images` plan this deploy passes, or None when no worker's adapter or worker code changes.
 
     Before anything stops, the target build's own `provider_policy` (the one its
@@ -1285,7 +1548,7 @@ def _worker_plan(document, place, target, distro, coming, recorded, *, base, str
                                            "<dir>/distro", "<dir>/" + WORKER_CONTEXT)
     else:
         unpack, new_distro, new_context = None, str(target["directory"] / "distro"), str(context)
-    state = layout(base)["images"]
+    state = Path(entry.images)
     # 0AS round 3: THE ONE CLASSIFICATION (`installed_worker.images_of`), over the records upgrade-runtime reads for
     # this plan's source (`installed_worker.builds_of`): a team image is kept on every path, fallbacks included.
     from tools import installed_worker
@@ -1295,7 +1558,7 @@ def _worker_plan(document, place, target, distro, coming, recorded, *, base, str
     def by_hand(build, rows, source=new_context):
         return _by_hand(place, unpack, new_distro, source, build, rows,
                         lambda argv: spoken(document["identity"], [old_command, *argv]),
-                        lambda argv: spoken(coming, argv))
+                        lambda argv: spoken(coming, argv), entry.start())
 
     def rows(image):
         # 0AS: a worker on a team image (`kept`) is selected at its own image (`policy.kept`), never Baton's.
@@ -1311,7 +1574,7 @@ def _worker_plan(document, place, target, distro, coming, recorded, *, base, str
             target["label"] + " carries no " + WORKER_CONTEXT + " (commit " + commit[:8] + " predates 04T), so "
             "whether it realizes the stored adapters of " + ", ".join(w["worker_id"] for w in workers) + " cannot "
             "be checked before stopping; nothing was stopped. Deploy a build that carries one ("
-            + _just("build", _fill("<sha>")) + " of a commit after 04T, then " + _form("deploy") + "), or "
+            + _just("build", _fill("<sha>")) + " of a commit after 04T, then " + instance_name.joined(entry.other.words) + "), or "
             "upgrade by hand with that commit's worker images: "
             + by_hand(build, rows(lambda provider: "<image ID in " + provider + ".iid>"),
                       source="<that checkout>/v12"))
@@ -1321,13 +1584,13 @@ def _worker_plan(document, place, target, distro, coming, recorded, *, base, str
     def realize(operand):
         if operand in answers:
             return answers[operand]
-        done = run([sys.executable, "-I", "-B", "-c", policy.probe(root), operand], timeout=600)
-        if done.returncode != 0:
+        try:
+            answers[operand] = policy.realized(root, operand)
+        except Exception as failure:                     # noqa: BLE001 -- the target's own code refused or broke
             raise ReleaseRefusal(
                 target["label"] + "'s provider policy refuses a stored worker selection " + operand[:300] + " ("
-                + (done.stderr or done.stdout)[-400:].strip() + "); nothing was stopped. Select a provider build "
-                "it supports for that worker on the installed runtime (pool upgrade-image), then " + retry)
-        answers[operand] = done.stdout.strip()
+                + (type(failure).__name__ + ": " + str(failure))[-400:] + "); nothing was stopped. Select a provider "
+                "build it supports for that worker on the installed runtime (pool upgrade-image), then " + retry) from failure
         return answers[operand]
     changed = policy.changed_adapters(deployment, realize)
     # 0AD (field defect 2026-12-24): AND WHAT EACH IMAGE CARRIES. A release changed worker code its images COPY with
@@ -1424,6 +1687,17 @@ def _kept_context(context, state):
     return kept
 
 
+# 0HF (Drift 2026-12-28): THE ONE DEPLOY HAS TWO ENTRIES. `just deploy <project> <version|staged-id>` reads a release
+# root and names source recipes; a certified release's own `instance deploy --instance SEL --release DIR` (`installed`)
+# reads that one release directory and names installed commands only, so a team never enters Baton's source tree.
+# An Entry is all that differs between them: the deploy again (`again`, a Form), the deploy of another target (`other`,
+# a Form with its words to fill in, carried as an exit), the start line (`start()`), the fix of a release older than the stores
+# (`newer(stores)`: (prose, Forms)), the end of the conversion refusal (`releases`), the command the
+# move's exits run (`mover`; None: this one), and where it unpacks (`work`) and keeps worker image builds (`images`).
+# The checks, the one classifier, the steps and every exit are `_deploy`'s, once.
+Entry = collections.namedtuple("Entry", "again other start newer releases mover work images")
+
+
 def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None, read_image=None):
     """Replace one instance's runtime with a release or staged build. `read_image` reads one worker image's Baton
     files (`installed_worker.installed` from the engine by default)."""
@@ -1431,13 +1705,63 @@ def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None, rea
     # Nothing the operator typed is put back into one, so there is no retry to get wrong.
     place = Path(select_instance(chosen_instance, environ, verb="deploy").place)
     document = instance.read(place)
-    retry = _form("deploy")
     target = _target(base, chosen)
     channel = instance.channel(document)
     if target["kind"] == "staged" and channel == "release":
         raise ReleaseRefusal(str(place) + " is a release-channel instance and " + chosen + " is a staged build. "
                              "Certify it first and deploy the version: with main at " + target["commit"]
                              + ", " + _just("release") + " && " + _form("deploy"))
+
+    def newer(stores):
+        # Review r2 (EDGE): only a release serving exactly these schemas deploys over them; one that would convert
+        # them needs the move, so it is never named here as deployable.
+        serving = [v for v, m in releases_in(base) if compatibility(stores, m.get("store_schema_versions"))[0] == "ok"]
+        if serving:
+            return "deploy a version that serves them, which " + serving[-1] + " does", [instance_name.form_of("deploy")]
+        return ("deploy a build of a newer commit: build it, then deploy it",
+                [_recipe("build", "build the commit, replacing <sha>", "build", _fill("<sha>")),
+                 instance_name.form_of("deploy")])
+    entry = Entry(instance_name.form_of("deploy"), instance_name.form_of("deploy"), lambda: _form("start"), newer,
+                  ". Those are marked deployable in: " + _just("releases"),
+                  target.get("distro", Path("<" + chosen + ">") / "distro") / COMMAND,
+                  layout(base)["work"], layout(base)["images"])
+    return _deploy(place, document, target, entry, stream=stream, run=run, read_image=read_image)
+
+
+def installed(selector, directory, *, stream, run=_run, read_image=None):
+    """0HF: `instance deploy --instance SEL --release DIR`, a certified release's own deploy, run by that release's
+    unpacked command. DIR holds the release files as published (the archive, MANIFEST.json, SHA256SUMS); it is
+    verified exactly as `just deploy` verifies a release, then deployed by the same `_deploy`. What it unpacks and the
+    worker images it builds are kept beside the instance directory (`<instance>/../worker-images`), never in the
+    release directory, which may be read-only."""
+    from tools import command_errors
+    place = Path(os.path.abspath(selector))
+    directory = Path(os.path.abspath(directory))
+    document = instance.read(place)
+    again = command_errors.installed_argv(["instance", "deploy", "--instance", str(place), "--release", str(directory)])
+    other = instance_name.Form("deploy", [*command_errors.installed_argv(["instance", "deploy", "--instance", str(place),
+                                                                          "--release"]),
+                                          instance_name.Blank("<release-directory>")],
+                               "the release's own command, replacing <release-directory>")
+    target = release_target(directory, refetch="Get the release files again into a new directory and deploy from it "
+                            "with the command below.", refetch_exits=[instance_name.form_exit(other)])
+    places = instance.layout(document["destination"])
+    beside = Path(document["destination"]).parent
+
+    def start():
+        return instance_name.joined(instance.own_argv(places, ["start"], instance.read(place)["identity"], str(place)))
+
+    def newer(stores):
+        return "deploy the release this instance runs now, or a later one, with that release's own command", [other]
+    entry = Entry(instance_name.Form("deploy", again, "the command"), other, start, newer, ".", None,
+                  beside, beside / "worker-images")
+    return _deploy(place, document, target, entry, stream=stream, run=run, read_image=read_image)
+
+
+def _deploy(place, document, target, entry, *, stream, run=_run, read_image=None):
+    """THE ONE DEPLOY of `target` onto the instance at `place` (`document`), with ENTRY's commands (`Entry`)."""
+    retry = instance_name.joined(entry.again.words)
+    chosen = target["name"]
     from tools import bootstrap, cli_renames, runtime_upgrade
 
     # 01L S6d: AN INTERRUPTED UPGRADE IS FINISHED, NOT STATUS-READ. A runtime
@@ -1470,10 +1794,10 @@ def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None, rea
                 str(intent_place) + " records an interrupted runtime upgrade to runtime " + to[:16] + ", and "
                 + chosen + " is runtime " + target["runtime"]["digest"][:16] + "; nothing was stopped or changed. "
                 "Finish the recorded one first, with the version or staged build of that runtime: "
-                + _form("deploy")
+                + instance_name.joined(entry.other.words)
                 + ", or run that runtime's own "
                 + shlex.join(["<distro>/" + COMMAND, "instance", "upgrade-runtime", "--instance", str(place),
-                              "--distro", "<distro>"]) + " and then " + _form("start"))
+                              "--distro", "<distro>"]) + " and then " + entry.start())
         print("resuming the runtime upgrade recorded at " + str(intent_place)
               + "; the stack stays stopped until it is finished", file=stream)
     elif document["runtime"]["digest"] == target["runtime"]["digest"]:
@@ -1483,30 +1807,34 @@ def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None, rea
     stores = store_versions(document)
     verdict, detail = compatibility(stores, target["serves"])
     if verdict == "too-old":
-        newer = [v for v, m in releases_in(base) if compatibility(stores, m.get("store_schema_versions"))[0] != "too-old"]
-        fix = ("deploy a version that serves them, which " + newer[-1] + " does: " + _form("deploy")
-               if newer else "deploy a build of a newer commit: " + _just("build", _fill("<sha>")) + " && "
-               + _form("deploy"))
-        raise ReleaseRefusal(chosen + " is older than this instance's stores (" + detail + "); no converter "
-                             "goes back. Nothing was stopped; " + fix)
+        # Review r1 C-c: the remedy's commands travel as exits (data), never inside the prose.
+        from baton_v12 import exits
+        prose, forms = entry.newer(stores)
+        raise exits.attach(ReleaseRefusal(chosen + " is older than this instance's stores (" + detail + "); no "
+                                          "converter goes back. Nothing was stopped; " + prose + "."),
+                           [instance_name.form_exit(one) for one in forms])
     if verdict == "converts":
         # 061 (owner ruling 2026-12-17): NO UPGRADE IN PLACE CROSSES A STORE CONVERSION, and none is offered. This
         # used to print the new runtime's `upgrade`, which never reached its snapshot (review r3).
-        raise ReleaseRefusal(chosen + " needs a one-time store conversion (" + detail + "), and no upgrade in place "
-                             "crosses one (owner ruling 2026-12-17). Nothing was stopped or changed. This instance's "
-                             "Jobs move to a fresh instance of " + chosen + " by `job export` and `job load` (INSTALL.md, "
-                             "\"Move to a later release\"); otherwise it stays on a version that serves its "
-                             "stores. Those are marked deployable in: " + _just("releases"))
+        from baton_v12 import exits
+        from baton_v12.command_line import move_exits
+        raise exits.attach(ReleaseRefusal(
+            chosen + " serves another schema (" + detail + "), and no deploy converts a store in place (DEP-3a, Q7). "
+            "Nothing was stopped or changed. This instance moves to " + chosen + " by `instance export`, `instance "
+            "convert` and `instance import` with " + chosen + "'s own command (INSTALL.md, \"Move to a later release\"); "
+            "otherwise it stays on a version that serves its stores" + entry.releases),
+            move_exits(entry.mover, str(place)))
     old_command = document["command"]
     common = ["--instance", str(place)]
-
     # 01L S6e: EACH RUNTIME IS ADDRESSED IN THE SPELLING IT SERVES. The
     # installed one by the identity the selector recorded for exactly these
     # runtime bytes; the target by asking it, before anything stops.
+
     def spoken(identity, argv):
         return [argv[0], *cli_renames.spoken_by(identity, argv[1:])]
     # A resumed upgrade has already found the stack settled and stopped it;
     # `runtime_upgrade` rechecks both under its own lock.
+
     def read_status():
         """The installed runtime's own status read: (the document or None, the completed process)."""
         done = run([old_command, "status", *common, "--json"], env=_distro_env(), timeout=600)
@@ -1524,21 +1852,24 @@ def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None, rea
     # new runtime settles it at its first start (`runtime_upgrade.settle_carried`).
     carried = runtime_upgrade.carried_reader(document)
     unsettled = not resuming and runtime_upgrade.unresolved(status, carried=carried)
-    layout(base)["work"].mkdir(parents=True, exist_ok=True)
-    unpacked = Path(tempfile.mkdtemp(prefix="deploy-", dir=layout(base)["work"]))
+    Path(entry.work).mkdir(parents=True, exist_ok=True)
+    unpacked = Path(tempfile.mkdtemp(prefix="deploy-", dir=entry.work))
     try:
         distro = _unpack(target, unpacked)
         print("verified " + target["name"] + " runtime " + target["runtime"]["digest"][:16], file=stream)
-        coming = _identity(distro / COMMAND, run=run)
+        try:
+            coming = _identity(distro / COMMAND, run=run, fix=target.get("refetch"))
+        except ReleaseRefusal as refusal:
+            raise _refetched(refusal, target.get("refetch_exits")) from None
 
         def unsettled_refusal(found, why):
             # 0BN (field report 2026-12-25): a drain is no stop fence; the working order is prepare-stop, each running
-            # attempt waited for or moved off, this deploy again (the recipe: never the unpacked runtime cleanup
+            # attempt waited for or moved off, this deploy again (the entry's: never the unpacked runtime cleanup
             # deletes), then resume -- the one `settle_refusal`, as exits, the resumes in the spelling of the runtime
             # that serves after the deploy (`coming`).
             # 0BBJ (review r1): the exits are carried as data only; the CLI prints them once (`print_exits`).
             from baton_v12 import exits
-            again = instance_name.form_of("deploy")
+            again = entry.again
             prose, order = runtime_upgrade.settle_refusal(
                 found, instance.layout(document["destination"]), identity=instance.read(place)["identity"],
                 after_identity=coming, why=why,
@@ -1548,7 +1879,7 @@ def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None, rea
             raise unsettled_refusal(status, "A runtime is replaced only while nothing is executing; nothing was stopped.")
         # 04X: BEFORE ANYTHING STOPS, a changed worker adapter selects the
         # release's own worker images, passed to upgrade-runtime as its plan.
-        plan = _worker_plan(document, place, target, distro, coming, recorded, base=base, stream=stream, run=run,
+        plan = _worker_plan(document, place, target, distro, coming, recorded, entry=entry, stream=stream, run=run,
                             retry=retry, spoken=spoken, read_image=read_image)
         images = ["--worker-images", str(plan)] if plan is not None else []
         steps = ((() if resuming else (("stop", spoken(document["identity"], [old_command, "stop", *common])),))
@@ -1592,30 +1923,32 @@ def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None, rea
                                     "provider worker (pool install-images from its worker-context, then the plan "
                                     "{source, workers: [{worker, from_image, image, cli_build}]})")
                     after = ("the installed runtime was started again. The cause is above; "
-                             "to run the failing step by hand and read it in full: " + by_hand + " ; then `" + _form("start") + "`. Or, once it is resolved, rerun " + retry
+                             "to run the failing step by hand and read it in full: " + by_hand + " ; then `" + entry.start() + "`. Or, once it is resolved, rerun " + retry
                              if restarted.returncode == 0 else
                              "restarting the installed runtime also failed (" + (restarted.stderr or "")[-300:].strip()
                              + "); the stack is stopped. " + retry + " resumes a recorded upgrade, or start it: "
-                             + _form("start"))
+                             + entry.start())
                 elif name == "start":
-                    after = ("the new runtime is installed and the stack is stopped; start it with "
-                             + _form("start") + " or rerun " + retry)
+                    # Review r1 C-e: a rerun finds the runtime installed and starts nothing, so only start is named.
+                    after = "the new runtime is installed and the stack is stopped; start it with " + entry.start()
                 raise ReleaseRefusal(name + " failed (" + (done.stderr or done.stdout)[-600:].strip() + "); " + after)
             print(name + " done", file=stream)
     finally:
         shutil.rmtree(unpacked, ignore_errors=True)
-    installed = instance.read(place)
-    said = _identity(installed["command"], run=run)
+    installed_now = instance.read(place)
+    said = _identity(installed_now["command"], run=run, fix=target.get("refetch"))
     stamp = said.get("build_stamp") or {}
-    if installed["runtime"]["digest"] != target["runtime"]["digest"] or said.get("release") != target["label"] \
+    if installed_now["runtime"]["digest"] != target["runtime"]["digest"] or said.get("release") != target["label"] \
             or stamp.get("commit") != target["commit"]:
         raise ReleaseRefusal("after deploy the instance reports release " + repr(said.get("release")) + ", commit "
-                             + str(stamp.get("commit")) + " and runtime " + installed["runtime"]["digest"][:16]
+                             + str(stamp.get("commit")) + " and runtime " + installed_now["runtime"]["digest"][:16]
                              + "; expected " + target["label"] + ", " + target["commit"] + ", "
-                             + target["runtime"]["digest"][:16] + ". Deploy again, or roll back by deploying the previous version: " + retry)
+                             + target["runtime"]["digest"][:16] + ". Nothing reran or rolled back; a deploy of the "
+                             "same runtime again would change nothing. Roll back by deploying the previous version: "
+                             + instance_name.joined(entry.other.words))
     # AND THE DEPLOYED JUSTFILE DRIVES THE RUNTIME NOW INSTALLED, whichever
     # way this deploy went (a rollback to a runtime older than 01L S6e too).
-    bootstrap.rewrite_justfile(instance.layout(installed["destination"]), said, stream)
+    bootstrap.rewrite_justfile(instance.layout(installed_now["destination"]), said, stream)
     print("deployed " + target["label"] + " (" + target["commit"][:8] + ") to " + str(place.parent), file=stream)
     _login_notice(place, stream)
     return 0
@@ -1815,12 +2148,37 @@ def main(argv=None, *, stream=sys.stdout, run=_run, environ=None):
         elif taken.verb == "channel":
             set_channel(taken.instance, taken.channel, stream=stream, environ=environ)
     except (ReleaseRefusal, instance.InstanceRefusal) as refusal:
-        print("refused: " + str(refusal), file=sys.stderr)
-        # R144/0BB: the commands a refusal carries as data, each on its own line.
-        from tools import command_errors
-        command_errors.print_exits(refusal)
-        return 2
+        return _refused(refusal)
     return 0
+
+
+def _refused(refusal):
+    """A deploy's refusal as both entries print it: its prose, then each command it carries as data on its own line
+    (R144/0BB); exit status 2."""
+    from tools import command_errors
+    code = command_errors.refused(str(refusal), code=2)
+    command_errors.print_exits(refusal)
+    return code
+
+
+def installed_main(argv, *, prog=None, stream=None, run=_run, read_image=None):
+    """0HF: the installed entry `instance deploy --instance SEL --release DIR` (`installed`)."""
+    from tools import cli_renames, command_errors
+    parser = command_errors.ArgumentParser(
+        prog=prog or cli_renames.spelled(["instance", "deploy"]),
+        description="Upgrade an instance in place to the certified release in DIR, run by that release's own unpacked "
+        "command: verifies the release files (SHA256SUMS, MANIFEST.json, the archive), refuses while anything the "
+        "move could lose is executing, builds the release's worker images when a worker needs them, then stop, "
+        "upgrade-runtime and start, and checks the identity against the manifest.")
+    parser.add_argument("--instance", required=True, help="the instance.json of the instance to upgrade")
+    parser.add_argument("--release", required=True, metavar="DIR",
+                        help="the directory holding the release files as published: the archive, MANIFEST.json and "
+                        "SHA256SUMS")
+    taken = parser.parse_args(argv)
+    try:
+        return installed(taken.instance, taken.release, stream=stream or sys.stdout, run=run, read_image=read_image)
+    except (ReleaseRefusal, instance.InstanceRefusal) as refusal:
+        return _refused(refusal)
 
 
 if __name__ == "__main__":                                  # pragma: no cover

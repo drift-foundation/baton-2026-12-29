@@ -326,6 +326,10 @@ class InstalledErrors(CommandAssertions, unittest.TestCase):
                        '--request-id', '<new-uuid>', '--outcome', '<outcome>', '--rationale', '<text>']
             with self.subTest(old=row.old):
                 self.refused(self.invoke(old), 'use `' + cli_renames.spelled(new) + '`')
+                if row.old == ('manager', 'close-job') or any(word.startswith('<Job-of-Run-') for word in new):
+                    # 0E8 (0DZ review r5): the fallback listing names the operator's selector, never the blank.
+                    self.refused(self.invoke(old), 'list Jobs with their Runs with `'
+                                 + cli_renames.spelled(['status', '--instance', '/missing/i.json']) + '`')
                 code, out, err = self.invoke(old + ['--help'])
                 self.assertEqual(code, 2, (row.old, out, err))
                 self.assertIn('is now `' + ' '.join(row.new) + cli_renames._item(row) + '`', err)
@@ -570,15 +574,14 @@ class RefusalExitsReachTheOwner(unittest.TestCase):
         self.assertEqual(command_errors.exit_lines(error), text.splitlines()[1:])
 
     def test_a_refusal_relayed_from_another_owners_message_prints_the_causes_exits(self):
-        """job_export.py:374-376, replace_run.py:291-292 and every handler that re-raises a caught refusal's message:
+        """replace_run.py:291-292 and every handler that re-raises a caught refusal's message:
         the cause's exits travel with the chain (`exits.carried`), whatever the relaying owner's refusal type."""
         from baton_v12.contracts import ContractRefusal
-        from tools import job_export, replace_run
+        from tools import replace_run
         cause = self.unserved()
         def relayed(message):
             raise command_errors.relayed(cause, message)
-        for relay in (lambda message: replace_run._refuse(message + '; nothing was replaced'),
-                      job_export._refuse, relayed):
+        for relay in (lambda message: replace_run._refuse(message + '; nothing was replaced'), relayed):
             def command(argv, relay=relay):
                 try:
                     raise cause

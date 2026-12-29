@@ -1464,6 +1464,11 @@ SYNTHETIC_RECORD_PATHS = {
     "work/records/2026/08/finding-v12-first-useful-dogfood-task/evidence/first-task.md",
     # a retired-record supervisor locator this module's cases prove is refused
     "work/records/2026/09/finding-example/engine-gate.py",
+    # 0FG: release.HOST_PATHS' development-records pattern and the shipped-page texts
+    # test_release feeds it, which it proves are refused; never opened.
+    r"work/records\b|\brecords/(YYYY|[0-9]{4})/|(?<![\w-])findings/|(?<![\w-])finding-",
+    "work/records/2026/09/notes.",
+    "work/records/2026/11/notes>.\nThe finding-request-recovery/FINDING.md folder.\n",
 }
 
 

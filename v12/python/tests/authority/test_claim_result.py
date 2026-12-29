@@ -310,7 +310,7 @@ class SchemaFourIsACleanInitializationBoundary(unittest.TestCase):
             Authority.open(path)
         message = str(caught.exception)
         self.assertIn("does not migrate", message)
-        self.assertIn("explicit forward conversion first", message)
+        self.assertIn("`instance export`, `instance convert` and `instance import`", message)  # Job 0DY S5
         self.assertIn("has not read, changed or removed one byte", message)
 
     def test_the_refusal_changes_not_one_byte(self):

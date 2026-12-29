@@ -18,7 +18,7 @@ from ..contracts import ContractRefusal, canonical_text, check_no_durable_secret
 from ..contracts.errors import refuse
 from ..job_manager import ending, episodes, stage_roles, submission
 from ..job_manager.store import job_signature
-from .. import worker_response
+from .. import provider_policy, worker_response
 from . import attempts, boundaries, intake, manifests, output, review_cycles
 from .store import manager_signature
 
@@ -36,12 +36,16 @@ from ..provider_policy import CLAUDE_ARGV_POLICY as ARGV_POLICY  # noqa: E402  0
 ENVIRONMENT_POLICY = {"cwd": "/output", "home": "/run/baton/context/home", "keys": ["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "HOME", "PATH", "PYTHONPYCACHEPREFIX", "TMPDIR", "XDG_CACHE_HOME"], "ephemera": "fresh-per-child", "fixed": {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"}}
 REASONS = frozenset(("runtime-unknown", "invocation-unknown", "receipt-invalid", "custody-invalid", "generation-damaged", "retired"))
 _ACTION_KEYS = {
-    "admit": ("identity", "attempt_id", "writer_id", "assignment", "stage_id", "episode", "profile_digest", "job_digest", "limits_digest", "repo_pin", "source_pin", "input_digest", "policy_digest", "generation", "conversation_id", "mode", "predecessor", "qualification_run"),
-    "deliver": ("delivery_digest", "pins"),
-    "finalize": ("generation", "manifest_digest", "generation_pins", "receipt_digest", "checkpoint_id", "checkpoint_digest", "exclusion_digest"),
+    "admit": ("identity", "attempt_id", "writer_id", "assignment", "stage_id", "episode", "profile_digest", "job_digest", "limits_digest", "input_digest", "policy_digest", "generation", "conversation_id", "mode", "predecessor", "qualification_run"),
+    "deliver": ("delivery_digest",),
+    "finalize": ("generation", "manifest_digest", "receipt_digest", "checkpoint_id", "checkpoint_digest", "exclusion_digest"),
     "hold": ("reason", "evidence_refs"),
     "retire": ("reason", "evidence_refs"),
 }
+# Rule B (DB-9, Job 0EI slice 4): device and inode pins an earlier build signed into its transitions. Read only as
+# that record's legacy same-host hint (`context_delivery._hinted`, DB-9 items 2 and 7), recorded once as this
+# instance's hint; this build writes none into a transition.
+_LEGACY_KEYS = {"admit": ("repo_pin", "source_pin"), "deliver": ("pins",), "finalize": ("generation_pins",)}
 
 
 def _refuse(reason, *, durable=False):
@@ -49,9 +53,9 @@ def _refuse(reason, *, durable=False):
     refuse("provider context: " + reason, durable=durable)
 
 
-def _document(value, required):
+def _document(value, required, optional=()):
     check_no_durable_secret(value, what="provider context metadata")
-    return boundaries.document(value, "provider context metadata", required=required)
+    return boundaries.document(value, "provider context metadata", required=required, optional=optional)
 
 
 def _id(prefix, value):
@@ -77,8 +81,11 @@ def _hash(value):
     return value
 
 
+PROFILE_MEMBERS = ("schema", "qualification", "evidence_digest", "cli_build", "image_digest", "adapter_digest", "runtime_profile_digest", "argv_policy_digest", "environment_policy_digest", "layout_version", "reported_model", "model", "cwd", "state_paths", "max_entries", "max_bytes", "retention_policy_digest")
+
+
 def _profile(value):
-    held = _document(value, ("schema", "qualification", "evidence_digest", "cli_build", "image_digest", "adapter_digest", "runtime_profile_digest", "argv_policy_digest", "environment_policy_digest", "layout_version", "reported_model", "model", "cwd", "state_paths", "max_entries", "max_bytes", "retention_policy_digest"))
+    held = _document(value, PROFILE_MEMBERS)
     # W177936 QUALIFICATION-CONTRACT-232133 (as corrected by review232154):
     # THREE VOCABULARY VALUES. `deterministic` is the composed fixtures'
     # world, unchanged in every consumer. `candidate` exists so the one
@@ -114,10 +121,8 @@ def _profile(value):
 def certify_context_profile(control, profile):
     held = _profile(profile)
     key = digest(held)
-    if held["qualification"] == "production":
-        record = control.operation_record(_id("context-certification", key))
-        if record is None or record["kind"] != CERTIFICATION_KIND or record["state"] != "committed":
-            _refuse("production profile lacks recorded certification")
+    if held["qualification"] == "production" and not _certifications(control):
+        _refuse("production profile lacks recorded certification")
     signature = manager_signature(PROFILE_KIND, held)
     return control.transact(_id("context-profile", key), PROFILE_KIND, signature, lambda connection: {"profile_digest": key, "profile": held})
 
@@ -139,16 +144,110 @@ CERTIFICATION_KIND = "provider-context.production-certification"
 
 
 def qualification_deployment(control, authority_uuid):
-    """Bind the authority and both configured directory objects, not just names."""
+    """The LOGICAL deployment a grant names (rule B, DB-9; Job 0EI slice 4): the Authority UUID and the configured
+    context and workspace storage, named `D`-relative. Both directory objects are still bound, as same-host hints
+    by DB-9 item 2: the context storage's by `configured_context_storage`, the workspace storage's here, where an
+    earlier build's grants (their `workspace_pins`) are its legacy hint and their logical operands are recorded
+    beside them (`_logical_grant`). Acting, outside every transaction."""
     from . import context_delivery, workspaces
     _text(authority_uuid)
     storage = context_delivery.configured_context_storage(control)
     workspace = workspaces.configured_workspace_storage(control).place
     descriptor, pins = context_delivery._open_absolute(workspace)
     os.close(descriptor)
-    return {"authority_uuid": authority_uuid, "context_path": storage.path,
-            "context_pins": [list(one) for one in storage.pins],
-            "workspace_path": workspace, "workspace_pins": pins}
+    legacy = []
+    for grant in _grants(control):
+        held = grant.get("deployment")
+        if type(held) is dict and "workspace_pins" in held:
+            _logical_grant(control, grant)
+            legacy.append(held["workspace_pins"])
+    # Earlier grants measured one object on this installation; two that disagree cannot both match it. After an
+    # import they describe another host and are not compared (DB-9 item 2).
+    if workspaces.import_id(control) is None and any(one != legacy[0] for one in legacy):
+        _refuse("qualification workspace storage object changed")
+    context_delivery._hinted(control, "workspace-storage", pins, legacy[0] if legacy else None, "qualification workspace storage object changed")
+    return {"authority_uuid": authority_uuid, "context_path": workspaces._instance_named(control, storage.path),
+            "workspace_path": workspaces._instance_named(control, workspace)}
+
+
+def _logical_grant(control, grant, *, record=True):
+    """GRANT's operands as LOGICAL facts, whichever build recorded it (DB-9 item 7, `context_delivery._beside`): an
+    earlier build's names its storage and deployment places absolute, binds `context_pins` / `workspace_pins` and
+    names no provider; its places named `D`-relative and its provider (`CONTEXT_PROVIDER`, the one a context profile
+    can name) are recorded once beside it. A deployment that is no deployment reads as None.
+    RECORD False inside a transaction or a view."""
+    from . import context_delivery, workspaces
+    held = grant.get("deployment")
+
+    def derive():
+        found = None
+        if type(held) is dict and {"authority_uuid", "context_path", "workspace_path"} <= set(held):
+            found = {"authority_uuid": held["authority_uuid"],
+                     "context_path": workspaces._instance_named(control, held["context_path"]),
+                     "workspace_path": workspaces._instance_named(control, held["workspace_path"])}
+        return dict(grant, storage_path=workspaces._instance_named(control, grant["storage_path"]), deployment=found,
+                    provider=grant.get("provider", CONTEXT_PROVIDER))
+    legacy = (type(held) is dict and "workspace_pins" in held) or "provider" not in grant
+    return context_delivery._beside(control, _id("context-qualification", grant["run_id"]), legacy, derive, record=record)
+
+
+# DB-9 item 1: the one provider a context profile can name -- its layout is Claude's (`.claude/projects/` state,
+# `context_delivery.CREDENTIAL_PATH`).
+CONTEXT_PROVIDER = "claude"
+
+
+def _grant_key(worker_id, provider, session):
+    """THE identity of a provider-context grant (rule B, DB-9 item 1; Job 0EI slice 4): exactly the worker id of the
+    writer it serves, the provider, and the session record -- the context -- it serves. A profile digest is
+    provenance: a grant stores the one it was asked with and nothing ever compares it, so a recomposed worker
+    (`pool set-resources`) keeps its grant and its context. Every reader and writer of a grant's identity builds it
+    here: `_use_key` for an admission, `_spent_key` for a grant."""
+    return {"worker_id": worker_id, "provider": provider, "session": session}
+
+
+def _use_key(control, writer_id, context_id):
+    """The `_grant_key` an admission of WRITER_ID into CONTEXT_ID asks for."""
+    return _grant_key(review_cycles.writer_of(control, writer_id)["worker_id"], CONTEXT_PROVIDER, context_id)
+
+
+def _spent_key(control, grant):
+    """GRANT's `_grant_key`: its provider, and the worker and session of the opening admission that consumed it (both
+    None while it is unconsumed). Consumption commits with that admission, so the key is fixed exactly once."""
+    consumer = _grant_consumer(control, grant["run_id"])
+    worker = None
+    if consumer is not None:
+        opening = next(one for one in _history(control, consumer) if one["action"] == "admit")
+        worker = review_cycles.writer_of(control, opening["payload"]["writer_id"])["worker_id"]
+    return _grant_key(worker, _logical_grant(control, grant, record=False)["provider"], consumer)
+
+
+def _production_key(control, grant, context_id):
+    """A certified GRANT's `_grant_key` for a production admission into CONTEXT_ID (Job 0GY): the worker and provider
+    of the qualification run that spent it, and the PRODUCTION session record -- CONTEXT_ID itself. The qualification
+    session that run spent it in is retired by certification and never serves production (`_qualified`)."""
+    spent = _spent_key(control, grant)
+    return _grant_key(spent["worker_id"], spent["provider"], context_id)
+
+
+def _certifications(control):
+    """Every committed production certification, each verified against its own signature and identity."""
+    found = []
+    for operation in control.operation_ids(CERTIFICATION_KIND):
+        record = control.operation_record(operation)
+        if record["state"] != "committed":
+            continue
+        certified = json.loads(record["result"])
+        operands = {"profile": certified["profile"], "evidence": certified["evidence"]}
+        if record["signature"] != manager_signature(CERTIFICATION_KIND, operands) or certified["profile_digest"] != digest(certified["profile"]) or operation != _id("context-certification", certified["profile_digest"]):
+            _refuse("production certification journal disagrees")
+        found.append(certified)
+    return found
+
+
+def _in_scope(control, grant, deployment, job_id):
+    """Whether GRANT was authorized for this logical DEPLOYMENT and JOB_ID. Inside a transaction: nothing recorded."""
+    logical = _logical_grant(control, grant, record=False)
+    return logical["deployment"] == deployment and logical["job_id"] == job_id
 
 
 def authorize_qualification_run(control, *, run_id, profile_digest,
@@ -173,12 +272,21 @@ def authorize_qualification_run(control, *, run_id, profile_digest,
     profile = context_profile_of(control, profile_digest)
     if profile["qualification"] != "candidate":
         _refuse("a qualification run authorizes a candidate profile only")
+    from . import workspaces
     deployment = qualification_deployment(control, authority_uuid)
+    storage_path = workspaces._instance_named(control, storage_path)
     if deployment["context_path"] != storage_path:
         _refuse("qualification storage differs from configured deployment")
-    operands = {"run_id": run_id, "profile_digest": profile_digest,
+    # Rule B: the grant names its provider (`_grant_key`); the profile digest it was asked with is provenance.
+    operands = {"run_id": run_id, "profile_digest": profile_digest, "provider": CONTEXT_PROVIDER,
                 "storage_path": storage_path, "job_id": job_id,
                 "deployment": deployment, "note": note}
+    # DB-9 item 7: a grant an earlier build recorded (absolute places, pins, no provider) is kept verbatim; asking for
+    # the same logical grant again is the same act, whatever profile digest it is asked with (provenance, never
+    # compared).
+    held = qualification_grant_of(control, run_id)
+    if held is not None and dict(_logical_grant(control, held), profile_digest=profile_digest) == operands:
+        return held
     return control.transact(
         _id("context-qualification", run_id), QUALIFICATION_KIND,
         manager_signature(QUALIFICATION_KIND, operands),
@@ -195,6 +303,27 @@ def qualification_grant_of(control, run_id):
     if record["signature"] != manager_signature(QUALIFICATION_KIND, grant):
         _refuse("qualification authorization journal disagrees")
     return grant
+
+
+def _grants(control):
+    """Every committed qualification grant (`control.operation_ids`), verified whole.
+
+    W384870 stage C (review 2026-10-31T03:05:05Z): THE LISTED ROW IS A LOOKUP KEY,
+    not the grant. The grant is what `qualification_grant_of` verifies whole against
+    its signature under the identity this key derives; a listing whose key reaches
+    no committed grant is a journal that disagrees with itself, refused rather than
+    dereferenced (it escaped as a TypeError before this guard).
+    """
+    for operation in control.operation_ids(QUALIFICATION_KIND):
+        row = control.operation_record(operation)
+        if row["state"] != "committed":
+            continue
+        listed = json.loads(row["result"])
+        grant = qualification_grant_of(control, listed["run_id"]) \
+            if type(listed) is dict and type(listed.get("run_id")) is str else None
+        if grant is None:
+            _refuse("a listed qualification row names no committed grant")
+        yield grant
 
 
 def _grant_consumer(control, run_id):
@@ -239,19 +368,31 @@ def _qualified(control, jobs, facts, profile, generation, context_id, deployment
     if profile["qualification"] == "deterministic":
         return None
     if profile["qualification"] == "production":
-        record = control.operation_record(
-            _id("context-certification", facts["profile_digest"]))
-        if record is None or record["state"] != "committed" \
-                or record["kind"] != CERTIFICATION_KIND:
+        # The certification earned by a qualification run whose grant has exactly this admission's key
+        # (`_production_key`: worker, provider and the production session). The session is the one the production
+        # identity derives, never the context a caller names; its worker is the one its recorded opening admission
+        # fixed (this admission's own writer only when it IS the opening). A qualification session never serves.
+        session = _id("context", facts["identity"])
+        if context_id != session:
+            _refuse("production admission names another session than its identity's")
+        chain = _history(control, session)
+        if any(one["action"] == "admit" and one["payload"].get("qualification_run") is not None for one in chain):
+            _refuse("a qualification session never serves production")
+        opening = next((one["payload"] for one in chain if one["action"] == "admit"), None)
+        if opening is None and generation:
+            _refuse("production restore has no recorded opening admission")
+        wanted = _use_key(control, opening["writer_id"] if opening is not None else facts["writer_id"], session)
+        if _use_key(control, facts["writer_id"], session) != wanted:
+            _refuse("production session belongs to another worker")
+        grants = [qualification_grant_of(control, certified["evidence"]["run_id"]) for certified in _certifications(control)]
+        if not grants:
             _refuse("production profile lacks recorded certification")
-        certified = json.loads(record["result"])
-        operands = {"profile": certified["profile"], "evidence": certified["evidence"]}
-        if certified["profile"] != profile or certified["profile_digest"] != facts["profile_digest"] or record["signature"] != manager_signature(CERTIFICATION_KIND, operands):
-            _refuse("production certification journal disagrees")
-        grant = qualification_grant_of(control, certified["evidence"]["run_id"])
+        grants = [grant for grant in grants if grant is not None and _production_key(control, grant, session) == wanted]
+        if not grants:
+            _refuse("production certification belongs to another worker, provider or session")
         held = deployment if deployment is not None else qualification_deployment(
             control, facts["identity"]["authority_uuid"])
-        if grant is None or grant.get("deployment") != held:
+        if not any(_logical_grant(control, grant, record=False)["deployment"] == held for grant in grants):
             _refuse("production certification belongs to another deployment")
         return None
     # candidate
@@ -273,36 +414,16 @@ def _qualified(control, jobs, facts, profile, generation, context_id, deployment
         # This context already consumed a grant at its opening admission;
         # the restore rides the same one.
         grant = qualification_grant_of(control, granted)
-        if grant is None or grant.get("deployment") != deployment or grant["profile_digest"] != facts["profile_digest"] or grant["job_id"] != identity["job_id"]:
+        if grant is None or not _in_scope(control, grant, deployment, identity["job_id"]):
             _refuse("consumed qualification grant no longer matches deployment or Job")
+        if _spent_key(control, grant) != _use_key(control, facts["writer_id"], context_id):
+            _refuse("consumed qualification grant belongs to another worker, provider or session")
         return granted
-    # An OPENING admission: find one live, unconsumed grant for exactly
-    # this profile, storage and job. Only this owner reads its journal
-    # family, exactly as `_history` reads the transitions.
-    candidates = []
-    rows = control._connection.execute(
-        "SELECT operation_id FROM operations WHERE kind = ? ORDER BY rowid",
-        (QUALIFICATION_KIND,)).fetchall()
-    for row_id in rows:
-        row = control.operation_record(row_id["operation_id"])
-        if row["state"] != "committed":
-            continue
-        listed = json.loads(row["result"])
-        # W384870 stage C (review 2026-10-31T03:05:05Z): THE LISTED ROW IS A LOOKUP KEY,
-        # not the grant. The grant is what `qualification_grant_of` verifies whole against
-        # its signature under the identity this key derives; a listing whose key reaches
-        # no committed grant is a journal that disagrees with itself, refused rather than
-        # dereferenced (it escaped as a TypeError before this guard).
-        grant = qualification_grant_of(control, listed["run_id"]) \
-            if type(listed) is dict and type(listed.get("run_id")) is str else None
-        if grant is None:
-            _refuse("a listed qualification row names no committed grant")
-        if grant["profile_digest"] != facts["profile_digest"] \
-                or grant.get("deployment") != deployment \
-                or grant["job_id"] != identity["job_id"]:
-            continue
-        if _grant_consumer(control, grant["run_id"]) is None:
-            candidates.append(grant)
+    # An OPENING admission: find one live, unconsumed grant (`_grant_key`: this provider, no worker or session yet)
+    # for this storage and job. Only this owner reads its journal family, exactly as `_history` reads the
+    # transitions.
+    unspent = _grant_key(None, CONTEXT_PROVIDER, None)
+    candidates = [grant for grant in _grants(control) if _in_scope(control, grant, deployment, identity["job_id"]) and _spent_key(control, grant) == unspent]
     if not candidates:
         _refuse("candidate profile has no live qualification grant for "
                 "this deployment and Job")
@@ -336,7 +457,9 @@ def certify_production_profile(control, profile, evidence):
         _refuse("certification's grant was not consumed by the named "
                 "context")
     candidate = context_profile_of(control, grant["profile_digest"])
-    for key in set(held) - {"qualification"}:
+    # Rule B (DB-9 item 1): the worker's runtime profile digest is provenance, never compared -- a resource-only
+    # recomposition (`pool set-resources`) between the qualification run and its certification changes nothing.
+    for key in set(held) - {"qualification", "runtime_profile_digest"}:
         if held[key] != candidate[key]:
             _refuse(f"production profile diverges from the qualified "
                     f"candidate at {key}")
@@ -351,7 +474,7 @@ def certify_production_profile(control, profile, evidence):
     # generations and strict serving receipts, including after retirement.
     from . import context_delivery, workspaces
     storage = context_delivery.configured_context_storage(control)
-    if grant.get("deployment") != qualification_deployment(control, chain[0]["payload"]["identity"]["authority_uuid"]):
+    if _logical_grant(control, grant)["deployment"] != qualification_deployment(control, chain[0]["payload"]["identity"]["authority_uuid"]):
         _refuse("certification deployment differs from authorization")
     admits = [one for one in chain if one["action"] == "admit"]
     if len(admits) != 2 or len(finalized) != 2 or [one["payload"]["mode"] for one in admits] != ["open", "restore"]:
@@ -511,11 +634,6 @@ def prove_context_execution(control, attempt_id):
     selected = _qualified(control, None, facts, profile, facts["generation"], admitted["context_id"])
     if selected != facts.get("qualification_run"):
         _refuse("execution qualification grant differs from admission")
-    if profile["qualification"] == "production":
-        record = control.operation_record(
-            _id("context-certification", facts["profile_digest"]))
-        if record is None or record["state"] != "committed":
-            _refuse("production profile lacks recorded certification")
     return ExecutionGrant(_MINT_GRANT, admitted["context_id"],
                           admitted["use_id"], profile["qualification"])
 
@@ -538,7 +656,7 @@ def _payload(action, payload):
     # bind the old bytes. Only new non-deterministic uses require a grant.
     if action == "admit" and type(payload) is dict and "qualification_run" not in payload:
         keys = tuple(key for key in keys if key != "qualification_run")
-    held = _document(payload, keys)
+    held = _document(payload, keys, _LEGACY_KEYS.get(action, ()))
     if action == "admit":
         identity = _document(held["identity"], ("authority_uuid", "job_id", "work_id", "line_id", "participant", "principal", "purpose"))
         for value in identity.values():
@@ -555,21 +673,23 @@ def _payload(action, payload):
             _refuse("admitted assignment identity disagrees")
         if held["conversation_id"] != str(uuid.uuid5(uuid.NAMESPACE_OID, _id("context", identity))):
             _refuse("admitted conversation identity disagrees")
-        _pins(held["repo_pin"]); _pins(held["source_pin"])
+        for key in _LEGACY_KEYS["admit"]:
+            if key in held:
+                _pins(held[key])
         if held["predecessor"] is not None:
             _hash(held["predecessor"])
         if held.get("qualification_run") is not None:
             _text(held["qualification_run"])
     elif action == "deliver":
         _hash(held["delivery_digest"])
-        for pin in _document(held["pins"], ("owner", "use", "home")).values():
+        for pin in _document(held["pins"], ("owner", "use", "home")).values() if "pins" in held else ():
             _pins([pin])
     elif action == "finalize":
         _integer(held["generation"], 1)
         for key in ("manifest_digest", "receipt_digest", "checkpoint_digest", "exclusion_digest"):
             _hash(held[key])
         _text(held["checkpoint_id"])
-        for pin in _document(held["generation_pins"], ("owner", "generation", "state")).values():
+        for pin in _document(held["generation_pins"], ("owner", "generation", "state")).values() if "generation_pins" in held else ():
             _pins([pin])
     else:
         if type(held["reason"]) is not str or held["reason"] not in REASONS or type(held["evidence_refs"]) is not list or len(held["evidence_refs"]) > 16:
@@ -711,9 +831,10 @@ def _journal_use(control, attempt_id):
 def context_use_of(control, attempt_id):
     result, admitted, owned = _journal_use(control, attempt_id)
     if owned[-1]["action"] == "finalize":
-        from .context_delivery import configured_context_storage, validate_generation
+        from .context_delivery import _configured_context_storage, _validate_generation
         try:
-            validate_generation(control, configured_context_storage(control), admitted["context_id"], owned[-1]["payload"])
+            # A view records nothing (DB-9 item 2's re-measurement is recorded by the acting paths).
+            _validate_generation(control, _configured_context_storage(control, record=False), admitted["context_id"], owned[-1]["payload"], record=False)
         except ContractRefusal:
             result.update(status="held", reason="generation-damaged")
     return result
@@ -754,61 +875,105 @@ def _facts(control, jobs, authority, attempt_id, writer_id, profile_digest, *, l
     line = review_cycles.line_of(control, writer["line_id"])
     if assignment["authority_uuid"] != jobs.authority_uuid or stage["work_id"] != assignment["work_id"] or line["work_id"] != assignment["work_id"] or line["authority_uuid"] != jobs.authority_uuid or writer["participant"] != assignment["participant"] or writer["principal"] != assignment["principal"]:
         _refuse("assignment, Job and line disagree")
-    if stage["profile_digest"] != profile["runtime_profile_digest"]:
-        _refuse("runtime profile changed")
+    # Rule B (DB-9 item 1, Job 0EI slice 4): the worker's runtime profile digest is provenance, never compared, so a
+    # recomposed worker (`pool set-resources`) keeps its context; what the profile certifies is the image and the
+    # adapter that run it, both content.
     runtime = attempts._require_attempt(control, attempt_id)
-    if runtime["profile_digest"] != profile["runtime_profile_digest"] or runtime["adapter_digest"] != profile["adapter_digest"] or runtime["image_digest"] != profile["image_digest"]:
-        _refuse("actual runtime profile or adapter changed")
+    if runtime["adapter_digest"] != profile["adapter_digest"] or runtime["image_digest"] != profile["image_digest"]:
+        _refuse("actual runtime image or adapter changed")
     expected = {"work_ref": {"authority_uuid": assignment["authority_uuid"], "work_id": assignment["work_id"]}, "participant": assignment["participant"], "generation": assignment["generation"]}
     if live and (episode["ended_state"] is not None or writer["state"] != "active" or authority.assignment_of(assignment["work_id"], jobs.authority_uuid) != expected):
         _refuse("implementation assignment is no longer live")
-    # The private repository object is pinned by the line owner. Open its entire
-    # ancestry without links, then compare the final descriptor to that pin.
-    from .context_delivery import _open_absolute
-    fd, pins = _open_absolute(line["line_path"])
-    try:
-        info = os.fstat(fd)
-        if [info.st_dev, info.st_ino] != [line["line_device"], line["line_inode"]]:
-            _refuse("private repository object changed")
-    finally:
-        os.close(fd)
-    source_fd, source_pins = _open_absolute(line["source_path"])
-    os.close(source_fd)
-    if source_pins[-1] != [line["source_device"], line["source_inode"]]:
-        _refuse("source object changed")
+    _line_hinted(control, line)
     identity = {"authority_uuid": jobs.authority_uuid, "job_id": job["job_id"], "work_id": assignment["work_id"], "line_id": line["line_id"], "participant": assignment["participant"], "principal": assignment["principal"], "purpose": CONTEXT_PURPOSE}
-    return {"identity": identity, "attempt_id": attempt_id, "writer_id": writer_id, "assignment": assignment, "stage_id": stage["stage_id"], "episode": episode["episode"], "profile_digest": profile_digest, "job_digest": digest(job), "limits_digest": digest(submission.admitted_execution_limits_of(jobs, job["job_id"])), "repo_pin": pins, "source_pin": source_pins, "input_digest": runtime["input_digest"], "policy_digest": runtime["policy_digest"]}
+    return {"identity": identity, "attempt_id": attempt_id, "writer_id": writer_id, "assignment": assignment, "stage_id": stage["stage_id"], "episode": episode["episode"], "profile_digest": profile_digest, "job_digest": digest(job), "limits_digest": digest(submission.admitted_execution_limits_of(jobs, job["job_id"])), "input_digest": runtime["input_digest"], "policy_digest": runtime["policy_digest"]}
+
+
+def _writer_line(control, writer_id):
+    """The private line WRITER_ID writes."""
+    return review_cycles.line_of(control, review_cycles.writer_of(control, writer_id)["line_id"])
+
+
+ADMISSION_REQUEST_KIND = "provider-context.admission-request"
+
+
+def _admission_requests(control):
+    """Every committed admission request's document, as `admit_context_use` binds it."""
+    return [json.loads(row["result"]) for row in map(control.operation_record, control.operation_ids(ADMISSION_REQUEST_KIND)) if row["state"] == "committed"]
+
+
+def _line_hinted(control, line):
+    """LINE's repository and source, bound to their same-host hint by DB-9 item 2 (Job 0EI slice 4): the context
+    names its line by id, and a replacement of either object on this instance refuses its admission, replay and
+    correction as the pins an earlier build signed into its admissions and pending admission requests did
+    (`repo_pin` / `source_pin`, the legacy hint)."""
+    from . import context_delivery
+    payloads = [one["payload"] for chain in _history(control).values() for one in chain if one["action"] == "admit"]
+    payloads += [request["payload"] for request in _admission_requests(control)]
+    legacy = next(([one["repo_pin"], one["source_pin"]] for one in payloads
+                   if one["identity"]["line_id"] == line["line_id"] and "repo_pin" in one), None)
+    context_delivery._hinted(control, "line:" + line["line_id"], _line_ancestry(line), legacy, "context line or source object changed")
+
+
+def _line_ancestry(line):
+    """LINE's private repository's and source's entire ancestry, opened without links and measured ON THE SPOT
+    (rule B, DB-9; Job 0EI slices 4 and 5). Answers [line pins, source pins]."""
+    from .context_delivery import _open_absolute
+    found = []
+    for place in (line["line_path"], line["source_path"]):
+        fd, pins = _open_absolute(place)
+        os.close(fd)
+        found.append(pins)
+    return found
 
 
 def admit_context_use(control, jobs, authority, *, attempt_id, writer_id, profile_digest):
     _text(attempt_id); _text(writer_id); _hash(profile_digest)
-    request_kind = "provider-context.admission-request"
+    request_kind = ADMISSION_REQUEST_KIND
     request_id = _id("context-admission-request", attempt_id)
-    request_operands = {"attempt_id": attempt_id, "writer_id": writer_id, "profile_digest": profile_digest}
+    # Rule B (DB-9 item 1): the request is the attempt's and its writer's; the profile digest is stored in its
+    # payload, never part of what a replay compares. One an earlier build recorded also signed its profile digest;
+    # it is read under that signature, the digest taken from its own payload (DB-9 item 7).
+    request_operands = {"attempt_id": attempt_id, "writer_id": writer_id}
     request_signature = manager_signature(request_kind, request_operands)
-    request_found, request = control.replay(request_id, request_signature, kind=request_kind)
-    if request_found:
+    signature, row = request_signature, control.operation_record(request_id)
+    if row is not None and row["signature"] != signature:
+        found, request = control.replay(request_id, row["signature"], kind=request_kind)
+        if found and type(request) is dict and type(request.get("payload")) is dict and row["signature"] == manager_signature(request_kind, dict(request_operands, profile_digest=request["payload"].get("profile_digest"))):
+            signature = row["signature"]
+    found, request = control.replay(request_id, signature, kind=request_kind)
+    if found:
         request = _document(request, ("context_id", "use_id", "revision", "payload"))
         _payload("admit", request["payload"])
         if any(request["payload"][key] != value for key, value in request_operands.items()):
             _refuse("admission request journal disagrees")
-        operands = {"action": "admit", "context_id": request["context_id"], "use_id": request["use_id"], "expected_revision": request["revision"], "previous_digest": request["payload"]["predecessor"], "payload": request["payload"]}
-        found, unused = control.replay(_operation("admit", request["context_id"], request["use_id"], request["revision"]), manager_signature(TRANSITION_KIND, operands), kind=TRANSITION_KIND)
+        # DB-9 item 2: the line is the same-host object on every path, a replay's too.
+        _line_hinted(control, _writer_line(control, writer_id))
+        # DB-9 item 7: pins an earlier build signed into a request still pending are its legacy hint (`_line_hinted`),
+        # never signed into a transition this build commits; one it committed with them replays as recorded.
+        payload = {key: value for key, value in request["payload"].items() if key not in _LEGACY_KEYS["admit"]}
+        operation = _operation("admit", request["context_id"], request["use_id"], request["revision"])
+        operands = {"action": "admit", "context_id": request["context_id"], "use_id": request["use_id"], "expected_revision": request["revision"], "previous_digest": request["payload"]["predecessor"], "payload": payload}
+        row = control.operation_record(operation)
+        if row is not None and row["signature"] == manager_signature(TRANSITION_KIND, dict(operands, payload=request["payload"])):
+            operands["payload"] = request["payload"]
+        found, unused = control.replay(operation, manager_signature(TRANSITION_KIND, operands), kind=TRANSITION_KIND)
         if found:
             return context_use_of(control, attempt_id)
         # A crash between request binding and transition retains that exact
         # expected predecessor; a later head cannot silently mint another use.
-        facts = _facts(control, jobs, authority, attempt_id, writer_id, profile_digest, live=True)
+        facts = _facts(control, jobs, authority, attempt_id, writer_id, request["payload"]["profile_digest"], live=True)
         if any(facts[key] != request["payload"][key] for key in facts):
             _refuse("admission request owner facts changed")
         admitting = _owner_facts(control, jobs, authority, request["payload"])
-        _transition(control, action="admit", context_id=request["context_id"], use_id=request["use_id"], expected_revision=request["revision"], payload=request["payload"], check=lambda: _check_admission(control, jobs, authority, request["context_id"], request["payload"], facts=admitting))
+        _transition(control, action="admit", context_id=request["context_id"], use_id=request["use_id"], expected_revision=request["revision"], payload=payload, check=lambda: _check_admission(control, jobs, authority, request["context_id"], payload, facts=admitting))
         return context_use_of(control, attempt_id)
     existing = [row for chain in _history(control).values() for row in chain if row["action"] == "admit" and row["payload"]["attempt_id"] == attempt_id]
     if existing:
         row = existing[0]
-        if row["payload"]["writer_id"] != writer_id or row["payload"]["profile_digest"] != profile_digest:
+        if row["payload"]["writer_id"] != writer_id:
             _refuse("admission replay operands changed")
+        _line_hinted(control, _writer_line(control, writer_id))
         # Adoption is not new launch authority; the serving consumer must repeat
         # its live checks immediately before an unstarted runtime is launched.
         return context_use_of(control, attempt_id)
@@ -823,7 +988,9 @@ def admit_context_use(control, jobs, authority, *, attempt_id, writer_id, profil
     generation = sum(one["action"] == "finalize" for one in chain)
     if predecessor is not None:
         initial = next(one for one in chain if one["action"] == "admit")["payload"]
-        if any(facts[key] != initial[key] for key in ("profile_digest", "job_digest", "limits_digest", "repo_pin", "source_pin")):
+        # The context's `_grant_key` (worker, provider, session), never its profile digest: a worker recomposed by
+        # `pool set-resources` keeps its context; another worker never continues it.
+        if _use_key(control, facts["writer_id"], context_id) != _use_key(control, initial["writer_id"], context_id) or any(facts[key] != initial[key] for key in ("job_digest", "limits_digest")):
             _refuse("context identity or pinned profile changed")
         if predecessor["action"] == "finalize":
             from .context_delivery import configured_context_storage, validate_generation
@@ -1185,7 +1352,7 @@ def context_prompt(task, feedback=None):
             f"An independent review of your previous proposal in this same "
             f"working copy requested changes. Revise your work here "
             f"accordingly; the verification command above is unchanged and "
-            f"must still pass.\n\n"
+            f"must still pass. {provider_policy.correction_outcome()}\n\n"
             f"THE REVIEW'S FINDINGS:\n{feedback}\n")
 
 

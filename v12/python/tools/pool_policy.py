@@ -1,4 +1,5 @@
 """Explicit execution-policy selection for future Jobs; historical operands stay frozen."""
+from baton_v12 import instance_paths
 from tools import command_errors
 from copy import deepcopy
 from contextlib import contextmanager
@@ -76,6 +77,10 @@ def prepare(document, inputs):
 
 
 INTENT = 'pool-policy-transition.json'
+# 0DY S2 (DESIGN DEP-3a): the in-band stamps of the intent and of each completed receipt `pool-policy-<digest>.json`, so
+# an instance dump carries them at their own version. A file written before the stamp has none and is read the same.
+INTENT_SCHEMA = 'baton.v12.pool-policy-transition/1'
+RECEIPT_SCHEMA = 'baton.v12.pool-policy-receipt/1'
 
 
 def arguments(verbs):
@@ -108,7 +113,7 @@ def transition(args):
 
     from baton_v12.worker_manager import boundaries
     boundaries.identity(args.operation, "policy transition operation")
-    identity = worker_image_upgrade.file_identity
+    identity, stored = worker_image_upgrade.file_identity, worker_image_upgrade.stored_identity
     selector = instance.read(args.instance)
     instance.verify(selector)
     actor = _owner_actor(selector, args.instance)
@@ -122,13 +127,13 @@ def transition(args):
         if any(path.is_symlink() for path in (*places, pending, receipt)):
             raise pool.PoolRefusal('policy transition files must be local regular files')
         if receipt.exists():
-            result = pool.read_configuration(receipt)
+            result = instance_paths.at(receipt, pool.read_configuration(receipt))
             if result['selection'] != selected:
                 raise pool.PoolRefusal('policy operation already names different operands')
             if pending.exists():
-                retained = pool.read_configuration(pending)
+                retained = instance_paths.at(pending, pool.read_configuration(pending))
                 if (retained['selection'] != selected or result['after'] != [identity(one) for one in retained['after']]
-                        or result['after'] != [identity(pool.read_configuration(path)) for path in places]):
+                        or result['after'] != [stored(path, pool.read_configuration(path)) for path in places]):
                     raise pool.PoolRefusal('committed policy transition conflicts with pending publication')
                 pending.unlink()
             return result
@@ -139,23 +144,24 @@ def transition(args):
         if document['authority_uuid'] != selector['authority_uuid'] or pool.job_store_of(document) != selector['job_store']:
             raise pool.PoolRefusal('policy transition identifies different stores')
         if pending.exists():
-            intent = pool.read_configuration(pending)
+            intent = instance_paths.at(pending, pool.read_configuration(pending))
             if intent['selection'] != selected or intent['digest'] != identity({k: v for k, v in intent.items() if k != 'digest'}):
                 raise pool.PoolRefusal('retry the exact pending policy transition; intent mismatch')
         else:
-            if worker_image_upgrade.file_identity(document) != args.expected_configuration:
+            if stored(places[1], document) != args.expected_configuration:
                 raise pool.PoolRefusal('configuration changed since selection')
-            after = prepare(document, inputs)
-            intent = dict(selection=selected, before=[identity(inputs), identity(document)], after=after)
+            after = [instance_paths.at(path, one) for path, one in zip(places, prepare(document, inputs), strict=True)]
+            intent = dict(schema=INTENT_SCHEMA, selection=selected, before=[stored(path, one) for path, one in zip(places, (inputs, document))], after=after)
             intent['digest'] = identity(intent)
             instance.publish(pending, intent)
         for path, current, original, new in zip(places, (inputs, document), intent['before'], intent['after'], strict=True):
-            if current != new and identity(current) != original:
+            if instance_paths.at(path, current) != new and stored(path, current) != original:
                 raise pool.PoolRefusal('configuration drift during pending policy transition: ' + str(path))
         for path, current, new in zip(places, (inputs, document), intent['after'], strict=True):
-            if current != new:
+            if instance_paths.at(path, current) != new:
                 instance.publish(path, new)
-        result = dict(selection=selected, before=intent['before'], after=[identity(one) for one in intent['after']])
+        result = dict(schema=RECEIPT_SCHEMA, selection=selected, before=intent['before'],
+                      after=[identity(one) for one in intent['after']])
         instance.create(receipt, result)
         pending.unlink()
         return result

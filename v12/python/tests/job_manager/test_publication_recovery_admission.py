@@ -242,7 +242,7 @@ class WorkPort:
 
     def admission_permit(self, **operands):
         from baton_v12.authority import drain
-        return drain.recovery_permit(self._authority._core, instance_id=self.instance()["root"], **operands)
+        return drain.recovery_permit(self._authority._core, instance_id=self._authority.authority_uuid, **operands)  # rule B
 
     def work_of(self, work_id):
         from baton_v12.authority import Refusal
@@ -685,6 +685,66 @@ class PublicationCase(unittest.TestCase):
             self.roots["workspace"],
             role_contract.CANDIDATE_OUTPUT))["tree_digest"]
 
+    def original_identity(self):
+        found = os.stat(self.roots["workspace"], follow_symlinks=False)
+        return f"{found.st_dev}:{found.st_ino}"
+
+    def moved(self):
+        """THE WHOLE INSTANCE MOVED FOR REAL, in place (`moved_instance`):
+        every store (job, control, authority), the workspace storage and the
+        original output copied to new inodes, then reopened as a restart
+        does."""
+        from baton_v12.authority import Authority
+        from tests.manager.test_stopped_settlement import moved_instance
+
+        before = self.original_identity()
+        self.jobs.close()
+        self.control.close()
+        self.authority.dispose()
+        moved_instance(self, self.root)
+        self.assertNotEqual(self.original_identity(), before)
+        self.control = ControlStore.open(
+            os.path.join(self.root, "control.sqlite3"),
+            incarnation="manager-2", clock=self.clock)
+        self.addCleanup(self.control.close)
+        self.jobs = JobStore.open(os.path.join(self.root, "jobs.sqlite3"),
+                                  authority_uuid=UUID,
+                                  incarnation="jobs-2", clock=self.clock)
+        self.addCleanup(self.jobs.close)
+        self.authority = Authority.open(self.authority_path,
+                                        expected_authority_uuid=UUID)
+        self.addCleanup(self.authority.dispose)
+
+    def earlier_build(self, workspace=None):
+        """AN EARLIER BUILD, SIMULATED (Job 0F2): its completed preparation
+        recorded the root's `device:inode` under that build's own record id
+        (verbatim, as `test_stopped_settlement` writes one), and its selection
+        `output` and recovery input carried the same value. Answers the two
+        patches that make this build's inspection and admission spell it."""
+        from unittest import mock
+        from baton_v12.worker_manager.store import manager_signature
+
+        old = {"attempt_id": self.attempt_id, "home": "7:1", "inputs": "7:2",
+               "workspace": workspace or self.original_identity(),
+               "workspace_layout": "attempt", "published": ["task", "inputs"]}
+        self.control.transact(
+            workspaces._prepared_id(self.attempt_id, legacy=True),
+            workspaces.PREPARED_KIND,
+            manager_signature(workspaces.PREPARED_KIND, old),
+            lambda _connection: dict(old))
+        shape, compose = (publication_recovery._shape,
+                          publication_recovery.recovery_input)
+        return (mock.patch.object(
+                    publication_recovery, "_shape",
+                    lambda output, **named: publication_recovery
+                    .legacy_spelling(shape(output, **named),
+                                     output["identity"])),
+                mock.patch.object(
+                    publication_recovery, "recovery_input",
+                    lambda decision, selection: publication_recovery
+                    .legacy_spelling(compose(decision, selection),
+                                     selection["output"]["root_identity"])))
+
     def ported(self):
         """The product's own ports, composed exactly as the command does."""
         from tools.publication_ports import HostOutput, SourceCorrespondence
@@ -1110,23 +1170,75 @@ class TheOriginalIsTheTrustRootAndNothingElseIs(PublicationCase):
         self.assertIn("is held and is not decided about", caught.message)
         self.assertEqual(self.journal(publication_recovery.DECISION_KIND), [])
 
-    def test_a_replaced_output_root_is_a_substituted_original(self):
-        """A directory of the right shape at the right path is not the same
-        object, and the completed preparation's `device:inode` is what says so."""
+    def test_a_replaced_output_root_is_judged_by_its_content(self):
+        """Rule B (DB-9, Job 0F2): the original is its attempt and its bytes.
+        Identical bytes at new inodes are the same selection, digest and all;
+        a root whose content changed no longer reads as the approved one."""
         import shutil
 
         place = self.roots["workspace"]
-        # MOVED ASIDE RATHER THAN REMOVED, so the original object stays
-        # allocated and the replacement cannot inherit its inode -- which is
-        # the one way a case about object identity can accidentally pass.
+        before = self.inspected()
+        self.assertNotIn("root_identity", before["output"])
+        # MOVED ASIDE RATHER THAN REMOVED, so the replacement cannot inherit
+        # the original's inode.
         os.rename(place, place + "-moved-aside")
+        shutil.copytree(place + "-moved-aside", place, symlinks=True)
+        self.assertEqual(self.inspected()["selection_digest"],
+                         before["selection_digest"])
+        shutil.rmtree(place)
         os.makedirs(os.path.join(place, role_contract.CANDIDATE_OUTPUT))
         read = self.read()
         self.assertFalse(read["eligible"])
-        held = read["holds"][0]
-        self.assertEqual((held["category"], held["code"]),
-                         ("runtime-observation", "identity-mismatch"))
-        self.assertIn("replaced object", held["message"])
+        self.assertNotIn("identity-mismatch",
+                         [one["code"] for one in read["holds"]])
+        self.assertNotEqual(read["output"], before["output"])
+
+    def test_an_earlier_builds_approval_command_replays_after_a_move(self):
+        """Job 0F2 (DB-9 item 7), through the installed owner command. An
+        earlier build recorded the approval (its digest covered the root's
+        `device:inode`) and stopped before any reservation; after the upgrade
+        and a whole-instance move the owner repeats the SAME command. The
+        decision replays, its logical reference is recorded beside it once,
+        and the admission proceeds on logical facts only."""
+        from unittest import mock
+
+        shape, _compose = self.earlier_build()
+        with shape:
+            legacy = self.inspected()
+            with mock.patch.object(
+                    publication_recovery, "admit_publication",
+                    side_effect=ContractRefusal(
+                        "refused", "precondition", "the earlier build stopped")):
+                self.decide(legacy)
+        first = publication_recovery.decision_of(self.jobs, "D1")
+        self.assertIsNone(publication_recovery.decision_binding_of(self.jobs, "D1"))
+        self.moved()
+        current = self.inspected()
+        self.assertNotEqual(current["selection_digest"],
+                            legacy["selection_digest"])
+        code, answer = self.decide(legacy)
+        self.assertEqual(code, 0, answer)
+        self.assertEqual(answer["decision"], first)
+        self.assertIsNone(answer["refusal"])
+        self.assertNotIn("root_identity", answer["admission"]["output"])
+        beside = publication_recovery.decision_binding_of(self.jobs, "D1")
+        self.assertEqual(beside, {"decision_id": "D1",
+                                  "recorded_digest": legacy["selection_digest"],
+                                  "selection_digest": current["selection_digest"]})
+        # ONCE: a later use reads the recorded reference, nothing re-derived.
+        with mock.patch("baton_v12.worker_manager.workspaces.earlier_preparation",
+                        side_effect=AssertionError("re-derived")):
+            self.assertEqual(self.decide(legacy)[1]["decision"], first)
+        # THE SAME DECISION BY ITS LOGICAL DIGEST: the current inspection's
+        # digest names the logical reference recorded beside D1, so the
+        # request takes D1's recorded spelling and replays it.
+        code, again = self.decide(current)
+        self.assertEqual(code, 0, again)
+        self.assertEqual(again["decision"], first)
+        # A selection digest the decision never bound is still refused.
+        code, answer = self.decide(legacy, decision_id="D2",
+                                   expect_selection_digest=legacy["selection_digest"])
+        self.assertNotEqual(code, 0)
 
     def test_an_unsettled_writer_holds_before_anything_is_measured(self):
         """`settlement_preparation` refuses while any governed writer of this

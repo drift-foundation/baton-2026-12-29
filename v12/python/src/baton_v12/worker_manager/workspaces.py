@@ -48,6 +48,7 @@ The reasoning that was superseded lives in
 W6631's own record. It does not need to survive as the live module contract.
 """
 
+from .. import instance_paths
 from ..records import read_rows
 
 import contextlib
@@ -57,6 +58,7 @@ import functools
 import json
 import os
 import re
+import shlex
 import stat
 import threading
 from types import MappingProxyType
@@ -936,15 +938,17 @@ def configure_workspace_storage(store, place):
     # committed: a second deployment binding this root to its own control store is
     # refused here rather than discovered when two managers write one workspace.
     _claim_workspace_authority(store, place)
+    # Rule B (DB-9, Job 0EI slice 6): recorded relative to the instance the store belongs to.
+    named = _storage_named(store, place)
     signature = manager_signature(STORAGE_CONFIGURE_OPERATION,
-                                  {"place": place})
+                                  {"place": named})
 
     def act(connection):
         connection.execute(
             "INSERT INTO meta (key, value) VALUES (?, ?) "
             "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-            (WORKSPACE_STORAGE_KEY, place))
-        return {"workspace_storage": place}
+            (WORKSPACE_STORAGE_KEY, named))
+        return {"workspace_storage": named}
 
     return store.transact(STORAGE_CONFIGURE_OPERATION,
                           STORAGE_CONFIGURE_OPERATION, signature, act)
@@ -1398,8 +1402,10 @@ def claimed_workspace_authority(place):
         _refuse(f"the workspace authority marker in {name_value(place)} names schema "
                 f"{name_value(taken['schema'])} and this build writes "
                 f"{name_value(WORKSPACE_AUTHORITY_SCHEMA)}", code="schema")
-    return boundaries.text(taken["control_store"],
-                           "a claimed workspace authority's control store")
+    named = boundaries.text(taken["control_store"],
+                            "a claimed workspace authority's control store")
+    # Rule B (Job 0EI slice 6): relative to this root; a marker an earlier build wrote names it absolutely.
+    return named if os.path.isabs(named) else os.path.normpath(os.path.join(place, named))
 
 
 def _claim_workspace_authority(store, place):
@@ -1428,8 +1434,9 @@ def _claim_workspace_authority(store, place):
                 f"one control store or they do not share the root")
     if held is not None:
         return held
+    # Rule B (Job 0EI slice 6): the store is named relative to this root, which moves with its instance.
     body = canonical_bytes({"schema": WORKSPACE_AUTHORITY_SCHEMA,
-                            "control_store": mine})
+                            "control_store": os.path.relpath(mine, place)})
     # WRITTEN THEN RENAMED, so a reader never sees half a claim.
     try:
         durable.replace(_authority_marker(place), body, mode=0o600, exact_mode=0o600)
@@ -1440,16 +1447,124 @@ def _claim_workspace_authority(store, place):
 
 
 def _configured_storage(store, *, physical=True):
-    found = store._connection.execute(
-        "SELECT value FROM meta WHERE key = ?",
-        (WORKSPACE_STORAGE_KEY,)).fetchone()
+    # Through the record surface, so a read snapshot answers it too (Job 0EI slice 5:
+    # a line row names its place relative to this storage).
+    found = read_rows(store._connection, "meta", columns=("value",),
+                      equal=(("key", WORKSPACE_STORAGE_KEY),)).fetchone()
     if found is None:
         return None
     # ADOPTED, not trusted: a persisted value this process did not write, and a
     # store hand-edited to name `/` is exactly what the read has to refuse.
-    return check_workspace_storage(found["value"],
+    return check_workspace_storage(_storage_place(store, found["value"]),
                                    what="the recorded workspace store",
                                    physical=physical)
+
+
+def _storage_named(store, place):
+    """How the store records its workspace storage PLACE: relative to `instance_paths.instance_of`, else as given."""
+    root = instance_paths.instance_of(store)
+    return place if root is None else instance_paths.relative(root, place)
+
+
+def _storage_place(store, named):
+    """The place a record's NAMED is at: joined with `instance_paths.instance_of` (`instance_paths.joined`; a place an earlier
+    build recorded absolutely is used as recorded); as recorded with no instance."""
+    root = instance_paths.instance_of(store)
+    return named if root is None else instance_paths.joined(root, named)
+
+
+def _instance_anchor(store):
+    """The directory a review line row's places are relative to (rule B, DB-9, Job 0EI
+    slice 5): the INSTANCE directory, which is the deepest directory holding both this
+    manager's control store and its configured workspace storage (an instance keeps
+    them at `<D>/db/control.sqlite3` and `<D>/state/workspaces`). When they share none
+    below `/` (a store on a bare connection, or stores in unrelated roots) it is the
+    workspace storage itself. Journal reads and path arithmetic only, so it is safe
+    inside a transaction and on a read snapshot; `None` when no storage is configured.
+    """
+    storage = _configured_storage(store, physical=False)
+    if storage is None:
+        return None
+    database = getattr(store, "database", None)
+    if type(database) is str and database:
+        common = os.path.commonpath((os.path.dirname(os.path.abspath(database)), storage))
+        if common != os.sep:
+            return common
+    return storage
+
+
+def _instance_relative(store, place):
+    """How a record names PLACE: relative to `_instance_anchor` when it lies inside the
+    instance, else the owner's own path as given (a project repository; DB-9 item 5)."""
+    anchor = _instance_anchor(store)
+    if anchor is None:
+        _denied("this manager has no configured workspace store, so a place cannot be "
+                "named relative to its instance")
+    for base, named in ((anchor, place), (os.path.realpath(anchor), os.path.realpath(place))):
+        relative = os.path.relpath(named, base)
+        if relative != os.pardir and not relative.startswith(os.pardir + os.sep):
+            return relative
+    return place
+
+
+def _instance_named(store, named):
+    """How a record names NAMED, whichever build wrote it (rule B, DB-9 items 2 and 7;
+    Job 0EI slice 4): a relative name is already `D`-relative and is returned as it is,
+    an absolute one an earlier build recorded is named through `_instance_relative`.
+    Path arithmetic and journal reads only, so a transaction may ask it."""
+    return named if not os.path.isabs(named) else _instance_relative(store, named)
+
+
+# DB-9 item 2: the instance's import id, a random id `instance import` writes once into the instance it creates
+# (`tools/instance_import.py`); absent for an instance never imported. It describes this installation and is never
+# exported (`tools/instance_export.py` INVENTORY).
+IMPORT_ID = "import-id"
+_IMPORT_ID_SHAPE = re.compile(r"[0-9a-f]{32}")
+
+
+def new_import_id():
+    """A fresh import id, as the bytes `instance import` writes at `<D>/import-id` (DB-9 item 2); minted as the
+    manager mints its other random identities (uuid4, the ruled dependency set)."""
+    import uuid
+    return (uuid.uuid4().hex + "\n").encode("ascii")
+
+
+def import_id(store):
+    """This instance's import id (`<D>/import-id`, `D` being `_instance_anchor`), or None
+    when it was never imported (DB-9 item 2: then every same-host hint is current)."""
+    return import_id_at(_instance_anchor(store))
+
+
+def import_id_at(root):
+    """The import id of the instance directory ROOT (`<ROOT>/import-id`), or None for no ROOT or an instance never
+    imported (DB-9 item 2). The one reader: `import_id` asks it of a control store's anchor, the integration
+    coordinator of the root it was opened with (Job 0EF)."""
+    if root is None:
+        return None
+    place = os.path.join(root, IMPORT_ID)
+    try:
+        with open(place, "rb") as handle:
+            held = handle.read(65).decode("ascii", "replace").strip()
+    except FileNotFoundError:
+        return None
+    if not _IMPORT_ID_SHAPE.fullmatch(held):
+        _refuse(f"the instance's import id {name_value(place)} is not one 32-character "
+                f"hexadecimal id; restore it from the instance's snapshot, or write a new one "
+                f"so every same-host hint is measured afresh under it (`python3 -c 'import "
+                f"secrets; print(secrets.token_hex(16))' > {shlex.quote(place)}`)", code="schema")
+    return held
+
+
+def _instance_place(store, named):
+    """The place a record's NAMED (from `_instance_relative`) is now: joined with this
+    instance's anchor, or the owner's own path as recorded."""
+    if os.path.isabs(named):
+        return named
+    anchor = _instance_anchor(store)
+    if anchor is None:
+        _refuse(f"{name_value(named)} is named relative to an instance whose workspace "
+                f"store this manager has not configured", code="schema")
+    return os.path.join(anchor, named)
 
 
 def _committed_workspace_storage(store, *, physical=True):
@@ -1477,11 +1592,12 @@ def _committed_workspace_storage(store, *, physical=True):
     answer = boundaries.document(committed,
                                  "the committed workspace store configuration",
                                  required=("workspace_storage",))
-    place = check_workspace_storage(answer["workspace_storage"],
+    named = answer["workspace_storage"]
+    place = check_workspace_storage(_storage_place(store, named),
                                     what="the committed workspace store",
                                     physical=physical)
     if held["signature"] != manager_signature(STORAGE_CONFIGURE_OPERATION,
-                                              {"place": place}):
+                                              {"place": named}):
         _refuse(f"the journalled workspace store configuration names "
                 f"{name_value(place)}, which is not the store its recorded "
                 f"signature was written for; the committed answer and the "
@@ -1500,6 +1616,14 @@ def configured_workspace_storage(store):
     a custody root from.
     """
     return WorkspaceStorage(_agreed_storage_place(store, physical=True), _MINT)
+
+
+def _storage_recorded(store):
+    """0F6: whether EITHER account (the projection in `meta`, the committed configuration) names a workspace store,
+    read as rows and validated by nothing: False only when this manager never configured one, so no attempt room can
+    have been allocated. Any disagreement or unreadable claim is `configured_workspace_storage`'s refusal to give."""
+    return (store._connection.execute("SELECT 1 FROM meta WHERE key = ?", (WORKSPACE_STORAGE_KEY,)).fetchone() is not None
+            or store.operation_record(STORAGE_CONFIGURE_OPERATION) is not None)
 
 
 def _agreed_storage_place(store, *, physical):
@@ -1840,7 +1964,7 @@ def _prove_line_access(place, pinned, gid):
     if (not stat.S_ISDIR(found.st_mode)
             or (found.st_dev, found.st_ino) != tuple(pinned)
             or found.st_gid != gid or stat.S_IMODE(found.st_mode) != _LINE_DIR):
-        _denied("the recorded development line must retain its object identity, "
+        _denied("the development line must remain the object this act measured, with the "
                 "configured group and mode 02775; admission does not repair it")
     return place
 
@@ -2404,50 +2528,62 @@ def restoration_lock_path(storage, line_id):
                         line_id + "." + RESTORATION_LOCK)
 
 
-# The one journalled identity of a line's lock object. Derived, so a manager that
-# never created it re-derives the same name and compares the same fact.
+# The one journalled identity of a line's lock object. Derived from the line id, so a
+# manager that never created it re-derives the same name and compares the same fact.
 RESTORATION_LOCK_KIND = "review-line.restoration-lock"
 
 
-def _restoration_lock_identity(control, line_id, observed, what):
-    """Pin this lock object's identity durably, or prove it is the pinned one.
+def _restoration_lock_operation(line_id):
+    """This build's lock record. Rule B (DB-9, Job 0EI slice 5): an earlier build's
+    record at `review-line.restoration-lock:<line>` pinned the object's device and inode;
+    it is kept verbatim and never compared, and this build's record has its own id."""
+    return RESTORATION_LOCK_KIND + "/logical:" + line_id
+
+
+def _restoration_lock_content(control, line_id, descriptor, what):
+    """Prove the locked object is this line's exclusion BY ITS CONTENT, or refuse.
 
     W257624, review 2026-09-26T03:27:43Z [P2]. Holding a lock on whatever inode happens
     to answer a pathname is not an exclusion: while one holder had the original object,
-    the pathname was renamed aside, a second caller created a NEW inode there and took
-    its own lock, and both believed they held the line. A pathname is a name; the object
-    is what a lock is on.
+    the pathname was renamed aside, a second caller created a NEW object there and took
+    its own lock, and both believed they held the line.
 
-    SO THE OBJECT'S IDENTITY IS JOURNALLED ON FIRST USE AND COMPARED EVER AFTER. A
-    replaced inode, a legacy recreation and a silently missing object are all the same
-    refusal, because none of them is the object this line's exclusion was established
-    on. There is no repair path: re-pinning on mismatch would be the defect with extra
-    steps.
+    Rule B (DB-9, Job 0EI slice 5): the object is named by CONTENT, not by its device and
+    inode. Its first holder writes a random token into it and journals that token under
+    the line id; every later holder must find the same token in the object it locked. A
+    replaced, recreated or silently missing object holds no such token and refuses (no
+    repair: re-recording on mismatch would be the defect with extra steps), while the
+    same object copied to new inodes with its instance still carries it and is held.
+    Called with the lock HELD, so two first holders cannot both write a token. A lock
+    object an earlier build pinned only by device and inode is adopted once.
     """
-    from .store import manager_signature
+    import uuid
 
-    operation_id = RESTORATION_LOCK_KIND + ":" + line_id
-    document = {"line_id": line_id, "device": observed[0], "inode": observed[1]}
-    signature = manager_signature(RESTORATION_LOCK_KIND, document)
-    recorded = control.operation_record(operation_id)
-    if recorded is None:
-        return control.transact(operation_id, RESTORATION_LOCK_KIND, signature,
-                                lambda connection: dict(document))
-    from .store import replayed_as_signed
+    from .store import manager_signature, replayed_as_signed
 
-    pinned = replayed_as_signed(control, operation_id, RESTORATION_LOCK_KIND,
-                                what="a restoration lock record")
-    if pinned is None:
-        _refuse(f"{what} has a recorded lock identity with no answer to replay",
+    operation_id = _restoration_lock_operation(line_id)
+    held = os.pread(descriptor, 64, 0).decode("ascii", "replace")
+    recorded = replayed_as_signed(control, operation_id, RESTORATION_LOCK_KIND,
+                                  what="a restoration lock record")
+    if recorded is not None:
+        if held != recorded.get("token"):
+            raise ContractRefusal(
+                "runtime-observation", "identity-mismatch",
+                f"{what}'s lock object does not hold the token this line's exclusion was "
+                f"established with; a lock is held on an object and not on a name, and a "
+                f"replaced or recreated one is not the exclusion anybody took")
+        return recorded
+    if held == "":
+        held = uuid.uuid4().hex
+        os.pwrite(descriptor, held.encode("ascii"), 0)
+        os.fsync(descriptor)
+    elif re.fullmatch("[0-9a-f]{32}", held) is None:
+        _refuse(f"{what}'s lock object holds content this manager did not write",
                 code="schema")
-    if (pinned.get("device"), pinned.get("inode")) != observed:
-        raise ContractRefusal(
-            "runtime-observation", "identity-mismatch",
-            f"{what}'s lock pathname now names object "
-            f"{observed[0]}:{observed[1]} and this line's exclusion was established on "
-            f"{pinned.get('device')}:{pinned.get('inode')}; a lock is held on an object "
-            f"and not on a name, and a replaced one is not the exclusion anybody took")
-    return pinned
+    document = {"line_id": line_id, "token": held}
+    return control.transact(operation_id, RESTORATION_LOCK_KIND,
+                            manager_signature(RESTORATION_LOCK_KIND, document),
+                            lambda connection: dict(document))
 
 
 @contextlib.contextmanager
@@ -2465,10 +2601,12 @@ def hold_restoration_lock(storage, line_id, *, control=None):
         followed to somebody else's file;
       * `fstat` on the DESCRIPTOR, requiring a regular file, so a directory, a fifo or
         a device cannot stand in for the object;
-      * the descriptor's identity compared against the PATHNAME's current identity, so
-        an object swapped between the open and the check is caught rather than locked;
-      * and the identity compared against this line's JOURNALLED pin, so a replaced
-        inode, a legacy recreation and a silently missing object all refuse.
+      * the descriptor's identity compared against the PATHNAME's current identity, on
+        the spot before and after the lock is taken, so an object swapped meanwhile is
+        caught rather than locked;
+      * and, with the lock held, the object's CONTENT compared against this line's
+        journalled token (rule B, DB-9), so a replaced object, a recreation and a
+        silently missing object all refuse while a moved instance's lock is held.
 
     THE DESCRIPTOR IS KEPT FOR THE WHOLE `with` BODY, which is what makes this an
     exclusion rather than a probe-and-drop: the lock is released when the body ends and
@@ -2482,8 +2620,8 @@ def hold_restoration_lock(storage, line_id, *, control=None):
     execution; the effects' own lifetime needs that runner's account.
     """
     what = f"development line {name_value(line_id)}"
-    # AN EXCLUSION THAT CANNOT BE PINNED IS NOT AN EXCLUSION, so a caller with no
-    # control store is refused rather than handed a lock on whatever inode answers the
+    # AN EXCLUSION THAT CANNOT BE PROVED IS NOT AN EXCLUSION, so a caller with no
+    # control store is refused rather than handed a lock on whatever object answers the
     # pathname. The operand is optional in the SIGNATURE and required in EFFECT: review
     # 2026-09-26T03:27:43Z's immutable identity probe calls this without one, and
     # breaking that probe with a `TypeError` would be an API break dressed up as a
@@ -2492,8 +2630,8 @@ def hold_restoration_lock(storage, line_id, *, control=None):
     if control is None:
         raise ContractRefusal(
             "refused", "capability",
-            f"{what}'s restoration exclusion needs the control store its lock identity "
-            f"is pinned in; an exclusion taken on an unpinned pathname is a lock on a "
+            f"{what}'s restoration exclusion needs the control store its lock token "
+            f"is journalled in; an exclusion taken on an unproved pathname is a lock on a "
             f"name rather than on the object anybody else is holding")
     place = restoration_lock_path(storage, line_id)
     os.makedirs(os.path.dirname(place), exist_ok=True)
@@ -2509,20 +2647,24 @@ def hold_restoration_lock(storage, line_id, *, control=None):
             _denied(f"{what}'s lock pathname names a non-regular object; an exclusion "
                     f"is taken on a regular file")
         observed = (held.st_dev, held.st_ino)
-        named = os.lstat(place)
-        if (named.st_dev, named.st_ino) != observed:
-            raise ContractRefusal(
-                "runtime-observation", "identity-mismatch",
-                f"{what}'s lock pathname was replaced while it was being opened; the "
-                f"descriptor names {observed[0]}:{observed[1]} and the pathname now "
-                f"names {named.st_dev}:{named.st_ino}")
-        _restoration_lock_identity(control, line_id, observed, what)
+
+        def same_object(when):
+            named = os.lstat(place)
+            if (named.st_dev, named.st_ino) != observed:
+                raise ContractRefusal(
+                    "runtime-observation", "identity-mismatch",
+                    f"{what}'s lock pathname was replaced {when}; the descriptor and "
+                    f"the pathname now name different objects")
+
+        same_object("while it was being opened")
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             yield False
             return
         try:
+            same_object("while it was being locked")
+            _restoration_lock_content(control, line_id, descriptor, what)
             yield True
         finally:
             fcntl.flock(descriptor, fcntl.LOCK_UN)
@@ -3549,6 +3691,16 @@ def release_ceased_preparation(control, place, assignment_id, why):
     return released
 
 
+def ended_with_composition(control, holding):
+    """0HB: THE COMPOSITION WHOSE ACT HELD THIS OWNERSHIP IS CLOSED and the act never returned through
+    `release_preparation` (it died without its `finally`). A closed composition runs no act, so this store stops
+    counting the ownership as a live act of this manager (`release_ceased_preparation` refuses only a live one);
+    NOTHING IS RECORDED: the window keeps standing in the journal, as a dead manager's does, until its owner closes it.
+    An ownership this store did not mint, or one already released, changes nothing."""
+    if _minted_here(control, holding):
+        _mints_of(control).discard(holding)
+
+
 def standing_preparation(control, assignment_id):
     """Preparation ownerships of this attempt that carry no completion.
 
@@ -3702,48 +3854,10 @@ def _revalidated_roots(storage, assignment_id, what, control=None):
             made[name] = _contained(place, root, f"the assignment's {name} root")
     result = os.path.join(made["workspace"], f"result-{assignment_id}")
     custody._no_link(result, what="the prepared result root")
-    # AND THE DURABLE IDENTITY, not merely the type and the owner. Review
-    # 2026-09-27T18-10-28Z: "directory/type/owner validation alone is not durable
-    # identity proof". The completion record holds the `device:inode` this preparation
-    # finished over, so the entries that are here now are compared against it -- a
-    # directory of the right shape at the right path is not the same object.
-    recorded = preparation_completed(control, assignment_id) if control is not None \
-        else None
-    if recorded is not None:
-        # AGAINST THE LAYOUT THE RECORD IS ABOUT. W285465 review 2026-09-28T05-11-31Z:
-        # this reader reconstructs the ORDINARY attempt layout above -- `made` is
-        # `<storage>/<attempt>/<root>` and nothing else -- while a composition on a LINE
-        # path completed over a persistent line home, and the record's `device:inode`
-        # members carry no path with which to tell the two apart. Comparing them anyway
-        # refused a correct preparation as a replaced object.
-        #
-        # The record now STATES its layout, so:
-        #   `attempt` -- the recorded workspace IS this object; compare both roots.
-        #   `line`    -- the recorded workspace is a line home this reader cannot locate
-        #                and must not guess at; compare the INPUTS, which are the
-        #                attempt's own under either layout, and leave the line object's
-        #                identity to the line boundary that holds the line record.
-        # Anything else is INDETERMINATE and refuses: an unstated layout would make the
-        # comparison below a comparison of unknown operands, which is what was wrong.
-        layout = recorded.get("workspace_layout")
-        if layout not in ("attempt", "line"):
-            raise ContractRefusal(
-                "refused", "precondition",
-                f"{what} is refused: attempt {name_value(assignment_id)}'s prepared "
-                f"record states its workspace layout as "
-                f"{name_value(layout)}, and this revalidation reconstructs the "
-                f"attempt layout only; an identity comparison whose operands are not "
-                f"known to be the same object is refused rather than performed")
-        compared = ROOT_NAMES if layout == "attempt" else ("inputs",)
-        for name in compared:
-            observed = _entry_identity(made[name])
-            if observed != recorded.get(name):
-                raise ContractRefusal(
-                    "runtime-observation", "identity-mismatch",
-                    f"{what} is refused: attempt {name_value(assignment_id)}'s "
-                    f"prepared {name} root was {name_value(recorded.get(name))} and "
-                    f"the entry there now is {name_value(observed)}; a replaced "
-                    f"object is not the one this preparation completed over")
+    # Rule B (DB-9, Job 0EI slice 3): the proof above is made ON THE SPOT -- this
+    # manager's own real directories at the attempt's own position under the configured
+    # storage. No device or inode recorded at preparation is compared: a moved or
+    # restored room is the same attempt's room by its position.
     return AllocatedRoots(made, _MINT)
 
 
@@ -3881,9 +3995,9 @@ def _task_token_refusal(control, assignment_id, what, mine=None, ceased=None,
     transfer when the loser never asks about the winner.
 
     JOURNAL READS ONLY, which is what lets this run inside another act's
-    `BEGIN IMMEDIATE`: the attempt row carries the PINNED workspace object -- the two
-    members `tokens.workspace_identity` reads -- so the domain is computed from durable
-    facts with no `lstat`, and `tokens.outstanding` is a walk over derived operation
+    `BEGIN IMMEDIATE`: the attempt row names its workspace domain
+    (`tokens.workspace_identity`), so the domain is computed from durable facts with
+    no `lstat`, and `tokens.outstanding` is a walk over derived operation
     identities.
 
     NOT APPLIED TO ALLOCATION, deliberately and stated rather than implied: the
@@ -3892,17 +4006,12 @@ def _task_token_refusal(control, assignment_id, what, mine=None, ceased=None,
     itself. What this guards are the acts that take ownership AWAY -- removal, cleanup,
     adoption and a second preparation.
     """
-    from . import attempts as _attempts
     from . import tokens
 
-    try:
-        attempt = _attempts._require_attempt(control, assignment_id)
-    except ContractRefusal:
+    identity = tokens.workspace_identity_of(control, assignment_id)
+    if identity is None:
         return None
-    if attempt.get("workspace_device") is None \
-            or attempt.get("workspace_inode") is None:
-        return None
-    domain = tokens.domain_of("workspace", tokens.workspace_identity(attempt))
+    domain = tokens.domain_of("workspace", identity)
     for held in tokens.outstanding(control, domain):
         if ceased is not None and _ceased_generation(control, domain, held,
                                                     assignment_id, ceased):
@@ -4166,10 +4275,15 @@ def admit_preparation(control, assignment_id, what, execution=None,
     return minted
 
 
-def _prepared_id(assignment_id):
+def _prepared_id(assignment_id, *, legacy=False):
+    """The completion record's operation id. Finding 8 (Job 0EO): a record this build writes
+    has different operands from one an earlier build wrote (no device or inode, an inputs
+    digest), so it has its OWN id; LEGACY names the earlier build's, read only."""
     from ..contracts.canonical import digest
 
-    return PREPARED_KIND + ":" + digest({"attempt_id": assignment_id})[len("sha256:"):]
+    named = {"attempt_id": assignment_id} if legacy else {"attempt_id": assignment_id, "record": "logical"}
+    return PREPARED_KIND + ":" + digest(named)[len("sha256:"):]
+
 
 
 def preparation_completed(control, assignment_id):
@@ -4180,13 +4294,19 @@ def preparation_completed(control, assignment_id):
     there now.
     """
     boundaries.identity(assignment_id, "an assignment identity")
-    record = control.operation_record(_prepared_id(assignment_id))
-    if record is None or record["state"] != "committed":
-        return None
-    import json as _json
+    # This build's record, else an earlier build's (its own id), each through the shared
+    # signed-document reader and VERBATIM: nothing compares the host facts an earlier record
+    # holds, and a settlement digest taken over it by that build still replays.
+    recorded = _recorded_document(control, _prepared_id(assignment_id), PREPARED_KIND)
+    return recorded if recorded is not None else earlier_preparation(control, assignment_id)
 
-    result = record["result"]
-    return _json.loads(result) if type(result) is str else result
+
+def earlier_preparation(control, assignment_id):
+    """The completion record an EARLIER build wrote for this attempt (its own id, its
+    `device:inode` members), verbatim, or `None`. DB-9 item 7: read only to re-spell a
+    digest that build took over those facts (Job 0F2), never compared with the host."""
+    boundaries.identity(assignment_id, "an assignment identity")
+    return _recorded_document(control, _prepared_id(assignment_id, legacy=True), PREPARED_KIND)
 
 
 def settlement_preparation(control, assignment_id):
@@ -4238,10 +4358,12 @@ def record_preparation(control, assignment_id, roots, published):
     """Record that every governed host preparation writer has finished.
 
     WRITTEN AFTER THE LAST WRITER AND BEFORE THE TASK IS ADMITTED, which is the
-    order the amended TOK-7 states. The body names the attempt, the three objects
-    the task will be started over -- home, inputs and workspace, by
-    `device:inode` -- and what was published, so a later reader can tell WHICH
-    delivery finished rather than that something did.
+    order the amended TOK-7 states. The body names the attempt (its roots are the
+    attempt's own positions under the configured storage, or its line), the layout
+    and what was published, so a later reader can tell WHICH delivery finished rather
+    than that something did. Rule B (DB-9, Job 0EI slice 3): no device or inode is
+    recorded; a record an earlier build made with them is kept verbatim and none of
+    its host facts is compared.
     
     IDEMPOTENT BY IDENTITY. A restart that re-walks the same preparation writes the
     same operands at the same identity and replays; a DIFFERENT delivery at this
@@ -4251,13 +4373,9 @@ def record_preparation(control, assignment_id, roots, published):
 
     boundaries.identity(assignment_id, "an assignment identity")
     document = {"attempt_id": assignment_id,
-                "home": _entry_identity(os.path.dirname(
-                    _real(roots["workspace"], "the attempt's workspace"))),
-                "inputs": _entry_identity(roots["inputs"]),
-                "workspace": _entry_identity(roots["workspace"]),
                 # W285465 review 2026-09-28T05-11-31Z: WHICH LAYOUT THIS RECORD IS ABOUT.
                 #
-                # The identities here are `device:inode` and carry NO path, so a later
+                # The identities this record held (`device:inode`) carried NO path, so a later
                 # reader cannot tell whether the workspace recorded is the attempt's own
                 # `<storage>/<attempt>/workspace` or a LINE home a composition selected --
                 # and the live-token revalidation reconstructs the ORDINARY attempt layout,
@@ -4283,6 +4401,9 @@ def record_preparation(control, assignment_id, roots, published):
                 # when it is that home's `workspace` entry: the same path
                 # `_revalidated_roots` reconstructs, decided by LOCATION and not by name.
                 "workspace_layout": _recorded_layout(roots),
+                # The content the task is started over, so a start proves the inputs are
+                # what this preparation wrote by their digest, wherever they now are.
+                "inputs_digest": directory_manifest(roots["inputs"])["tree_digest"],
                 "published": sorted(published)}
     return control.transact(_prepared_id(assignment_id), PREPARED_KIND,
                             manager_signature(PREPARED_KIND, document),
@@ -4351,10 +4472,11 @@ def require_prepared(control, assignment_id, roots, what):
         interrupted preparation reaches this gate on the next tick, which is
         exactly what the amended TOK-7 requires: reconcile, finish, record, and
         only then admit.
-      * ARE THE OBJECTS THE SAME ONES? The recorded `device:inode` of the inputs
-        and workspace are compared against the entries that are there NOW, so a
-        root replaced, moved aside or re-pointed between the preparation and the
-        admission refuses BEFORE any task container is created.
+      * ARE THE ROOTS THE ATTEMPT'S OWN? The inputs and (attempt layout) workspace
+        must resolve to the attempt's own positions under the configured storage,
+        and the inputs must match the digest the preparation recorded, so a root
+        re-pointed elsewhere or changed refuses BEFORE any task container is
+        created. No recorded device or inode is compared (rule B, DB-9).
     """
     from . import custody
 
@@ -4393,18 +4515,40 @@ def require_prepared(control, assignment_id, roots, what):
             f"preparation for attempt {name_value(assignment_id)}, so whether "
             f"every governed writer finished is UNKNOWN; preparation completes and "
             f"is accounted for before a task may be admitted")
-    for name in ("inputs", "workspace"):
+    # Rule B (DB-9, Job 0EI slice 3): the roots are named by the attempt, not by a
+    # recorded device and inode. Here and now each must be the attempt's own position
+    # under the configured storage (a line's workspace is proved by the line boundary),
+    # and the inputs must hold what this preparation wrote, by their recorded digest.
+    layout = recorded.get("workspace_layout")
+    if layout not in ("attempt", "line"):
+        raise ContractRefusal(
+            "refused", "precondition",
+            f"{what} is refused: attempt {name_value(assignment_id)}'s completed "
+            f"preparation states workspace layout {name_value(layout)}, so which roots "
+            f"it is about is not known; a root it cannot locate is refused rather than "
+            f"accepted")
+    storage = _real(configured_workspace_storage(control).place,
+                    "the manager's workspace storage")
+    for name in ("inputs", "workspace") if layout == "attempt" else ("inputs",):
+        own = os.path.join(storage, assignment_id, name)
         try:
-            observed = _entry_identity(roots[name])
-        except OSError:
+            observed = os.path.realpath(roots[name], strict=True)
+        except (OSError, TypeError):
             observed = None
-        if observed != recorded.get(name):
+        if observed != own:
             raise ContractRefusal(
                 "runtime-observation", "identity-mismatch",
-                f"{what} is refused: the {name} root this preparation completed "
-                f"over was {name_value(recorded.get(name))} and the entry there "
-                f"now is {name_value(observed)}; a resource replaced between "
-                f"preparation and admission is not the resource that was prepared")
+                f"{what} is refused: the {name} root this admission names, "
+                f"{name_value(observed)}, is not attempt {name_value(assignment_id)}'s "
+                f"own {name} root {name_value(own)}; a resource other than the "
+                f"attempt's own is not the resource that was prepared")
+    wrote = recorded.get("inputs_digest")
+    if wrote is not None and directory_manifest(roots["inputs"])["tree_digest"] != wrote:
+        raise ContractRefusal(
+            "runtime-observation", "identity-mismatch",
+            f"{what} is refused: attempt {name_value(assignment_id)}'s inputs no longer "
+            f"hold what its preparation wrote (digest {name_value(wrote)}); inputs "
+            f"changed after preparation are not the resource that was prepared")
     return recorded
 
 
@@ -4721,8 +4865,9 @@ def _pinned_home(storage, assignment_id):
                         assignment_id)
     try:
         observed = os.lstat(home)
-    except OSError:
+    except FileNotFoundError:
         return None
+    # 0F6: any other failure to look is NOT absence: it is the act's failure, answered as such.
     return (observed.st_dev, observed.st_ino)
 
 
@@ -4785,7 +4930,7 @@ def _durably_in_use(control, assignment_id):
 
 
 def _admitted_removal(control, assignment_id, what, pinned=None, under=None,
-                      execution=None, seconds=TOKEN_SECONDS):
+                      execution=None, seconds=TOKEN_SECONDS, reconcilable=False):
     """Take removal ownership of this attempt's roots in ONE short transaction.
 
     W270664 F2, owner 270664: "all external I/O occurs outside DB locks", and review
@@ -4952,6 +5097,9 @@ def _admitted_removal(control, assignment_id, what, pinned=None, under=None,
                     "token": _token_terms(control, assignment_id, ordinal,
                                           execution or getattr(control, "incarnation", None)
                                           or "unnamed-execution", seconds)}
+        if reconcilable:
+            # 0F6: the next reconcile of this attempt closes this ownership if it is left standing.
+            document["reconcilable"] = True
         control._record(
             _removal_ownership_id(assignment_id, ordinal),
             REMOVAL_OWNERSHIP_KIND,
@@ -4967,7 +5115,7 @@ def _admitted_removal(control, assignment_id, what, pinned=None, under=None,
     return document
 
 
-def _completed_removal(control, assignment_id, owned, value, what):
+def _completed_removal(control, assignment_id, owned, value, what, failed=None):
     """Record what the removal did, conditioned on the ownership it was authorized by.
 
     W270664 F2. The removal ran outside every transaction, so this one re-reads in PURE
@@ -4980,12 +5128,18 @@ def _completed_removal(control, assignment_id, owned, value, what):
     ONE ACT, ONE ANSWER, NO REPLAY OF SOMEBODY ELSE'S. The ordinal is this act's own, so a
     later removal over an already-empty home records its own completion and answers its own
     truth rather than being handed this one.
+
+    0F6: FAILED says why a RECONCILABLE removal (`_serialized_removal`'s `reconcilable`) ended without finishing --
+    its effect failed, or it was interrupted and the next reconcile closed it: its ownership ends, saying so, and
+    nothing is claimed removed.
     """
     from .store import manager_signature
 
     ordinal = owned["ordinal"]
     document = {"attempt_id": assignment_id, "ordinal": ordinal,
                 "owner": owned["owner"], "removed": _summary(value)}
+    if failed is not None:
+        document["failed"] = failed
     signature = manager_signature(REMOVAL_COMPLETE_KIND, document)
 
     def completing(_connection):
@@ -5039,7 +5193,7 @@ def _refuse_nested_removal(control, what):
 
 
 def _serialized_removal(control, storage, assignment_id, what, removing,
-                        under=None):
+                        under=None, reconcilable=False):
     """Check the holds and remove UNDER THE SAME WRITE LOCK R1's claim takes.
 
     W257624 R3, review 2026-09-25T03-01-27Z: a query followed by an unprotected
@@ -5125,6 +5279,11 @@ def _serialized_removal(control, storage, assignment_id, what, removing,
     # and the filesystem: `refuse_if_held` is the early refusal for the ordinary case and
     # the admission below re-reads the journal's holds under its lock, which is the part
     # that must be serialized.
+    # 0F6: A RECONCILABLE REMOVAL (owner rule: removal is idempotent and always reconcilable) leaves nothing that
+    # refuses the next one: an ownership an earlier reconcile of this attempt left standing -- it was interrupted, at
+    # any point up to its completion record -- is closed here, and the removal is simply asked again.
+    if reconcilable:
+        _closed_interrupted_removals(control, assignment_id, what)
     refuse_if_held(control, storage, assignment_id, what, under)
     # THE OBJECT IS PINNED BEFORE ADMISSION AND COMPARED BEFORE THE EFFECT -- AND THAT IS
     # NOT YET A BINDING. Review 2026-09-26T06:54:02Z proved the gap by swapping the home
@@ -5139,14 +5298,34 @@ def _serialized_removal(control, storage, assignment_id, what, removing,
     # interval AFTER that proof, which is the same reason `discard_execution_roots` opens a
     # directory descriptor instead of trusting a pathname.
     pinned = _pinned_home(storage, assignment_id)
-    owned = _admitted_removal(control, assignment_id, what, pinned, under)
-    _still_the_pinned_home(storage, assignment_id, pinned, what)
+    owned = _admitted_removal(control, assignment_id, what, pinned, under, reconcilable=reconcilable)
     # THE EFFECT, WITH NO TRANSACTION OPEN. An exception here leaves the ownership standing
     # with no completion, which is the HELD state: `standing_removal` reports it, this
     # entry refuses to repeat it, and custody refuses to hold over it.
-    value = removing()
+    # 0F6: AND A RECONCILABLE ONE THAT FAILS -- any failure, the filesystem's or a typed refusal raised while
+    # removing -- ends its own ownership as failed, claiming nothing removed, so the next reconcile is admitted.
+    try:
+        _still_the_pinned_home(storage, assignment_id, pinned, what)
+        value = removing()
+    except Exception as failure:
+        if reconcilable:
+            _completed_removal(control, assignment_id, owned, (), what,
+                               failed=f"{type(failure).__name__}: {failure}")
+        raise
     _completed_removal(control, assignment_id, owned, value, what)
     return value
+
+
+def _closed_interrupted_removals(control, assignment_id, what):
+    """0F6: close every removal ownership of this attempt that a RECONCILABLE removal recorded and that has no
+    completion -- it was interrupted (a crash before, during or after its last `rmdir`, before its completion record)
+    -- as failed-by-interruption, so the reconcile asking now is admitted and asks the filesystem again. An ownership
+    any other removal recorded is untouched and still refuses, as before."""
+    for ordinal, _found in standing_removal(control, assignment_id):
+        held = _recorded_document(control, _removal_ownership_id(assignment_id, ordinal), REMOVAL_OWNERSHIP_KIND) or {}
+        if held.get("reconcilable") is True:
+            _completed_removal(control, assignment_id, held, (), what,
+                               failed="interrupted before its completion was recorded; reconciled by the next removal")
 
 
 def _summary(value):
@@ -5621,10 +5800,12 @@ def _retained_line_home(control, assignment_id, prepared, what):
       NO LATER WRITER WAS EVER GRANTED ON THIS LINE and none is active. A line
         is persistent: the next attempt of the same Job writes into the same
         home, and after that the tree is no longer what THIS attempt left;
-      the home is a real directory in the reserved line namespace of this
-        manager's own storage, not a link, with its persisted identity; and
-      that identity IS THE ONE THIS ATTEMPT'S PREPARATION COMPLETED OVER, so
-        a line re-pointed or re-materialized since is a substituted object.
+      the home is a real directory at its own position in the reserved line
+        namespace of this manager's own storage, not a link.
+
+    Rule B (DB-9, Job 0EI slice 5): no recorded device or inode is compared, so a line
+    moved to new inodes is still found; what this attempt left is judged by CONTENT --
+    the retained output's measured digest -- by the act that consumes it.
     """
     from . import attempts, custody, review_cycles
 
@@ -5689,16 +5870,6 @@ def _retained_line_home(control, assignment_id, prepared, what):
             f"directory in this manager's reserved line namespace")
     custody._no_link(place, what="the development line home")
     resolved = _contained(place, root, "the development line home")
-    identity = _entry_identity(resolved)
-    persisted = f"{line['line_device']}:{line['line_inode']}"
-    if identity != persisted:
-        raise ContractRefusal(
-            "runtime-observation", "identity-mismatch",
-            f"{what} is refused: development line "
-            f"{name_value(writer['line_id'])} was materialized as object "
-            f"{name_value(persisted)} and the entry at its home now is "
-            f"{name_value(identity)}; a replaced line is not the one this "
-            f"attempt wrote")
     return resolved, storage, _recorded_line_source(line)
 
 
@@ -5709,22 +5880,27 @@ def _recorded_line_source(line):
     W385695, owner selection M385913 (option A). A producer's retained bundle
     is a thin `base..HEAD` transport: it carries the candidate and not the
     base it was cut from. The base is read from the line's OWN durably
-    recorded source -- the one path and the one `device:inode` the line owner
-    wrote when it materialized the line -- and from nowhere else: not a branch
-    tip, not a caller's path and not the producer's writable line home.
+    recorded source -- the place the line owner recorded when it materialized
+    the line -- and from nowhere else: not a branch tip, not a caller's path
+    and not the producer's writable line home.
 
-    IT IS REPORTED, NOT REFUSED, when the source is missing, replaced or a
-    link: the retained OUTPUT is still what it is, and it is the
-    correspondence that then has no base to read. `verified` is False with
-    the reason, and the Git-aware consumer holds on it.
+    Rule B (DB-9, Job 0EI slice 5): `identity` is the source's `device:inode`
+    measured HERE, on the spot, for the one act that reads the base from it
+    (which measures again immediately before use); the base itself is proved
+    by its full Git object name, i.e. by content. No recorded identity is
+    compared, so a source moved to new inodes still verifies.
+
+    IT IS REPORTED, NOT REFUSED, when the source is missing or a link: the
+    retained OUTPUT is still what it is, and it is the correspondence that
+    then has no base to read. `verified` is False with the reason, and the
+    Git-aware consumer holds on it.
     """
     from . import custody, review_cycles
 
     place = line["source_path"]
-    recorded = f"{line['source_device']}:{line['source_inode']}"
     # 06R (DESIGN FILE-6): the candidate is Baton's commit, in Baton's own
     # line repository beside the workspace; the worker ships no objects.
-    answer = {"path": place, "identity": recorded,
+    answer = {"path": place, "identity": None,
               "declared_base": line["declared_base"], "verified": False,
               "why": None,
               "line_repository": review_cycles.line_git(line["line_path"])}
@@ -5738,12 +5914,7 @@ def _recorded_line_source(line):
         return dict(answer, why=f"the line's recorded source is not a "
                                 f"directory this manager can prove "
                                 f"({refused.code})")
-    observed = _entry_identity(place)
-    if observed != recorded:
-        return dict(answer, why=f"the line's recorded source was object "
-                                f"{recorded} and the entry there now is "
-                                f"{observed}")
-    return dict(answer, verified=True)
+    return dict(answer, identity=_entry_identity(place), verified=True)
 
 
 def _retained_output_place(resolved, output, what):
@@ -5827,8 +5998,8 @@ def retained_output_of(control, assignment_id,
     carry no path, so the attempt's own `<storage>/<attempt>/workspace` is NOT
     compared against them; `_retained_line_home` finds the line through the
     writer grant this attempt was given and the line that grant names, and
-    requires the writer revoked, no later writer, the reserved namespace and
-    the persisted identity before the same comparison is made.
+    requires the writer revoked, no later writer and the line's own position
+    in the reserved namespace (rule B, DB-9: no recorded device or inode).
 
     `output` NAMES THE DECLARED OUTPUT DIRECTORY, and the measurement is then
     of THAT directory and nothing beside it -- see `_retained_output_place`.
@@ -5885,15 +6056,9 @@ def retained_output_of(control, assignment_id,
             f"{name_value(layout)}, which this read cannot locate; an "
             f"identity comparison whose operands are not known to be the "
             f"same object is refused rather than performed")
+    # Rule B (DB-9): the root is the attempt's by position (proved above); the
+    # measurement's tree digest is what a later act compares, never a device or inode.
     identity = _entry_identity(resolved)
-    if identity != prepared.get("workspace"):
-        raise ContractRefusal(
-            "runtime-observation", "identity-mismatch",
-            f"{what} is refused: attempt {name_value(assignment_id)}'s "
-            f"workspace root was {name_value(prepared.get('workspace'))} when "
-            f"its preparation completed and the entry there now is "
-            f"{name_value(identity)}; a replaced object is not the original "
-            f"output this attempt wrote")
     measured = resolved if output is None \
         else _retained_output_place(resolved, output, what)
     manifest = directory_manifest(measured)
@@ -6550,7 +6715,7 @@ class AllocatedRoots:
     # W270664 F2: `_adoption` carries the admission an adopting caller holds until the grant
     # takes over, so the exclusion does not end before the use it protects.
     __slots__ = ("_members", "_grant", "_grant_required", "_line", "_line_proof",
-                 "_adoption")
+                 "_adoption", "_line_pin")
 
     def __init__(self, made, _minted=None, _grant=None,
                  _grant_required=False, _line=False, _line_proof=None):
@@ -6581,6 +6746,9 @@ class AllocatedRoots:
         object.__setattr__(self, "_line", _line)
         object.__setattr__(self, "_line_proof", _line_proof)
         object.__setattr__(self, "_adoption", None)
+        # Rule B (DB-9, Job 0EI slice 5): the line object THIS launch measured, held in
+        # memory for the same turn's consumption (`_same_launched_line`), never recorded.
+        object.__setattr__(self, "_line_pin", None)
 
     # -- the read half of the mapping protocol, and only the read half ------
     #
@@ -7188,7 +7356,7 @@ def _composed_line_roots(roots, storage, assignment_id, place, pinned):
     if (type(device) is not int or type(device) is bool
             or type(inode) is not int or type(inode) is bool
             or (held.st_dev, held.st_ino) != (device, inode)):
-        _denied("the writable line no longer has its persisted object identity")
+        _denied("the writable line is no longer the object measured when this launch was composed")
     # W270664 F2, review 2026-09-26T07:58:05Z: THE WINDOW TRAVELS WITH THE INPUTS IT COVERS.
     # This entry returns the ATTEMPT'S OWN `inputs` beside the line home, so releasing the
     # adoption here -- which my previous cut did -- ended the exclusion while still handing
@@ -7198,9 +7366,28 @@ def _composed_line_roots(roots, storage, assignment_id, place, pinned):
     composed = AllocatedRoots({"inputs": roots["inputs"],
                                "workspace": place}, _MINT,
                               _grant_required=True, _line=True)
+    object.__setattr__(composed, "_line_pin", (device, inode))
     object.__setattr__(composed, "_adoption", getattr(roots, "_adoption", None))
     object.__setattr__(roots, "_adoption", None)
     return composed
+
+
+def _same_launched_line(roots, pinned, attempt_id):
+    """Refuse consuming a line whose object is not the one ROOTS' launch measured.
+
+    Rule B (DB-9, Job 0EI slice 5): the launch's measurement lives only in memory on
+    the roots this manager composed for that turn; a checkout replaced during the turn
+    is caught here by the same live process. Roots with no launch measurement (a
+    manager restarted since the launch) leave the decision to the content checks."""
+    launched = getattr(roots, "_line_pin", None) if type(roots) is AllocatedRoots else None
+    if launched is not None and tuple(launched) != tuple(pinned):
+        from .. import command_line
+        raise ContractRefusal(
+            "runtime-observation", "identity-mismatch",
+            "the development line was replaced during this attempt's turn, so its result is "
+            "not sealed from it; settle the stopped attempt with " + command_line.named(command_line.argv(
+                ["run", "settle-attempt", "<run>", "--instance", "<instance>", "--phase", "<phase>",
+                 "--attempt", attempt_id, "--request-id", "<stable-operation-id>"])))
 
 
 def _granted_roots(roots, grant, *, line_proof=None):
@@ -7217,6 +7404,7 @@ def _granted_roots(roots, grant, *, line_proof=None):
         boundaries.capability(line_proof, "a development-line launch proof")
     granted = AllocatedRoots(dict(roots), _MINT, grant, True,
                              roots._line, line_proof)
+    object.__setattr__(granted, "_line_pin", roots._line_pin)
     # THE HANDOVER HAPPENS ONLY IF THERE IS SOMETHING TO HAND OVER TO.
     #
     # W270664 F2, review 2026-09-26T08:09:45Z. Settling at every binding was still premature:
@@ -7277,6 +7465,8 @@ def discard_execution_roots(storage, assignment_id, *, control, under=None):
     # SERIALIZED THE SAME WAY `discard_workspace` is: the hold read and the
     # removal share R1's own `BEGIN IMMEDIATE` lock, so a racing claim cannot
     # land in between. The body below is unchanged and runs inside it.
+    # 0F6: RECONCILABLE (`_serialized_removal`): a failed walk ends its own ownership and an interrupted one is
+    # closed by the next call, so this removal can always be asked again.
     # W257624 R3, review 2026-09-25T03-40-38Z: THIS ENTRY'S OWN OPERANDS COME
     # FIRST. The boundary inventory names `storage` and `assignment_id` as
     # `discard_execution_roots`'s, and when I gave the entry a required store the
@@ -7292,7 +7482,7 @@ def discard_execution_roots(storage, assignment_id, *, control, under=None):
         control, storage, assignment_id,
         "removing this attempt's execution roots",
         lambda: _execution_roots_removed(storage, assignment_id),
-        under)
+        under, reconcilable=True)
 
 
 def _execution_roots_removed(storage, assignment_id):
@@ -7300,7 +7490,10 @@ def _execution_roots_removed(storage, assignment_id):
     _assignment_identity(assignment_id)
     root = _real(storage, "the manager's workspace storage")
     home = os.path.join(root, assignment_id)
-    if not os.path.lexists(home):
+    try:
+        os.lstat(home)
+    except FileNotFoundError:
+        # 0F6: only a home that is not there is absent; a lookup that fails otherwise raises, never "removed".
         return ()
     _proved_own(home, root, assignment_id, "home")
     try:

@@ -10,6 +10,7 @@ import unittest
 from contextlib import contextmanager
 from unittest import mock
 
+from baton_v12 import instance_paths
 from baton_v12 import provider_policy as policy
 from baton_v12.contracts import digest
 from baton_v12.contracts.manifest import job_input_identity
@@ -36,6 +37,38 @@ def assert_provider_failure_views(case, control, attempt, document, kind):
                            "attribution: missing", "accept-unconfirmed-attribution", "configured model accepted"):
             case.assertNotIn(misleading, text.lower())
     case.assertEqual(model_attribution.assessment_of(control, attempt), before)
+
+
+def upgrade_image_engine(case, selector, worker, provider="claude", version_output=None):
+    """`pool upgrade-image` of WORKER (a configured worker of PROVIDER) onto `test_installed_worker`'s fixture image of
+    that provider: (argv, scripted, target, build). SIMULATED: SCRIPTED stands in for the engine -- the fixture's
+    scripted docker measures the image trees, and the provider CLI's `--version` answers the selected build (or
+    VERSION_OUTPUT); nothing reaches a real engine. CASE owns the fixture's cleanup and the engine call's checks."""
+    from tests.tools import test_installed_worker as images
+    from tools import worker_image_upgrade
+    layouts = images.Fixture()
+    layouts.setUp()
+    case.addCleanup(layouts.doCleanups)
+    (layouts.engine / "images.json").write_text(json.dumps(layouts.images))
+    if provider == "claude":
+        target, build = images.REVIEW, "2.1.248"
+        version = build + " (Claude Code)"
+    else:
+        case.assertEqual(provider, "codex")
+        target, build = images.IMPL, "0.169.0"
+        version = "codex-cli " + build
+    argv = ["upgrade-image", "--instance", selector, "--worker-id", worker["worker_id"],
+            "--from-image", worker["deployment"]["image_digest"], "--image", target, "--cli-build", build, "--source", str(images.V12)]
+    docker = worker_image_upgrade.installed_worker._docker
+
+    def scripted(program, *args):
+        if args[0] == "run":
+            case.assertEqual(args[-4:], ("--entrypoint", provider, target, "--version"))
+            case.assertIn("--network=none", args)
+            case.assertEqual(args.count("--init"), 1, args)  # Job 063
+            return (version if version_output is None else version_output).encode()
+        return docker(str(layouts.docker), *args)
+    return argv, scripted, target, build
 
 
 class SelectedBase(existing.ComposedOneJobCase):
@@ -887,7 +920,7 @@ class SelectedCase(SelectedBase):
     def test_seeded_missing_credential_refuses_before_source_or_new_runtime(self):
         self.seeded_restart(missing=True)
 
-    def seeded_restart(self, *, missing=False):
+    def seeded_restart(self, *, missing=False, fresh=None):
         from baton_v12.job_manager import JobStore
         from baton_v12.worker_manager import ControlStore
         from tools import stage_execution
@@ -896,6 +929,9 @@ class SelectedCase(SelectedBase):
         realization["credentials"]["mode"] = "seeded-retained"
         self.config["credential_slots"] = ["claude"]
         self.config["credential_profile"] = {"claude": self.config["credential_profile"]["claude"]}
+        if fresh is not None:
+            # Job 0ET round 7: the worker selects a broker login, so a fresh Run without it has `account` exits.
+            self.config["credential_profile"] = {"claude": {"provider": "operator-file", "reference": "claude-team"}}
         with mock.patch.dict(policy.REALIZATIONS, {"claude": realization}), mock.patch.dict(worker_policy.REALIZATIONS, {"claude": realization}):
             adapter = policy.adapter(self.config["provider_contract"]["selection"], network=self.config["network"])
             self.config["provider_contract"]["adapter"] = adapter
@@ -913,9 +949,15 @@ class SelectedCase(SelectedBase):
             from tools.user_credentials import UserCredentialSources
             from baton_v12.worker_manager.credentials import MAX_BEARER
             source = mock.Mock(wraps=UserCredentialSources(str(Path(self.root) / "absent-synthetic-registry.json"), max_bearer=MAX_BEARER))
-            composed = stage_execution.operations_from(self.composed_document(line_declared_base=self.base), job, control,
+            document = self.composed_document(line_declared_base=self.base)
+            if fresh is not None:
+                source, document = self.fresh_run_beside(document)
+            composed = stage_execution.operations_from(document, job, control,
                 engine_run=self.engine, credential_provider=source, clock=lambda: fixtures.NOW, checkout=self.checkout)
             self.addCleanup(composed.close); self._composed = composed
+            beside = fresh(job, control, composed, source) if fresh is not None else None
+            if fresh is not None:
+                source.reset_mock()  # Run B's own launch asked it (round 7); Run A, from here on, never does
             if missing:
                 credential.unlink()
                 before = len(self.invocations)
@@ -930,12 +972,94 @@ class SelectedCase(SelectedBase):
                 self.assertIn("credential recovery required", str(failure))
                 return
             self.drive(job, composed, "implementation", "waiting", ticks=12)
-            second = next(one for one in self.worker_of(composed, "implementation").stage._prepared if one != held.attempt_id)
+            second = next(one for one in self.worker_of(composed, "implementation").stage._prepared if one not in (held.attempt_id, beside))
             self.assertEqual(credential.read_bytes(), b"simulated refreshed credential")
             self.assertEqual(self.turn(control, "implementation", second, self.mounted(composed, "implementation", second), edits={"harness.py": "print('after restart')\n"}), 0)
             self.drive(job, composed, "implementation", "completed")
             source.assert_not_called()
             self.assertEqual(credential.read_bytes(), b"simulated refreshed credential")
+
+    def fresh_run_beside(self, document):
+        """Job 0ET round 7: the restart's source and document with a FRESH Run B beside Run A on the same seeded worker.
+        B is bound beside A to the same Work (this fixture's worker serves that one Work), and the registry names the
+        worker's broker login, whose account directory exists and holds no login, so B's seeding cannot read it."""
+        from tools import account_command, stage_execution
+        from tools.user_credentials import UserCredentialSources
+        from baton_v12.worker_manager.credentials import MAX_BEARER
+        broker = Path(self.root, "fake-broker")
+        registry = Path(self.root, "config", account_command.REGISTRY)
+        registry.parent.mkdir(mode=0o700, parents=True)
+        account_command._publish_private(registry, {"schema": "baton.user-credential-sources/1", "broker_root": str(broker),
+                                                    "sources": [account_command._entry(broker, "claude-team")]})
+        Path(account_command._entry(broker, "claude-team")["path"]).parent.mkdir(mode=0o700, parents=True)
+        # As in production, the deployment names the registry its real resolver reads (admission reads it too).
+        self.config["credential_sources"] = str(registry)
+        document = self.composed_document(line_declared_base=document["line_declared_base"])
+        bound = {name: document[name] for name in stage_execution._JOB_MEMBERS}
+        document.update(schema=stage_execution.MULTI_CONFIG_SCHEMA, job_bindings=[
+            dict(bound, job_id=one, source_worker_id="implementation-worker") for one in ("job-a", "job-b")])
+        class Real(UserCredentialSources):
+            """The REAL resolver, unwrapped (so a delivery reads it with its Run's provider-turn ceiling), recording
+            each read: Run A, after Run B's launch, must make none."""
+            def __init__(self, *given, **named):
+                super().__init__(*given, **named)
+                self.reads = []
+
+            def resolve(self, provider, reference, **given):
+                self.reads.append((provider, reference, given.get("ceiling")))
+                return super().resolve(provider, reference, **given)
+
+            def reset_mock(self):
+                self.reads.clear()
+
+            def assert_not_called(self):
+                assert not self.reads, f"the source was read: {self.reads}"
+        return Real(str(registry), max_bearer=MAX_BEARER), document
+
+    def test_seeded_initialized_run_restarts_while_a_fresh_run_without_its_source_fails_at_its_launch(self):
+        """Owner ruling 2026-12-27 (Job 0ET, DESIGN DEP-0): a seeded-retained worker is never predicted up front. After a
+        restart, Run A continues from its retained home without asking the source (`seeded_restart`); a FRESH Run B on
+        the same worker, whose login is missing, is admitted (the worker is shown available) and fails at its own
+        launch, starting no runtime, with the structured recovery exits `account add` / `account login`."""
+        from baton_v12.job_manager import account_pause, cancellation, status, worker_lock
+        selector = str(Path(self.root, "instance.json"))
+
+        def fresh(job, control, composed, composed_source):
+            self.assertEqual(sorted(account_pause.unavailable(job)), ["integration-worker"])  # its credential is PLAIN
+            second = copy.deepcopy(self.submission["jobs"][0])
+            second["job_id"] = "job-b"
+            for stage in second["stages"]:
+                for edge in stage["depends_on"]:
+                    edge["job_id"] = "job-b"
+            before = len([one for one in self.invocations if "--version" not in one])
+            with mock.patch.object(worker_lock, "selector_of", lambda store: selector):
+                submit(job, fixtures.submission("sub-run-b", jobs=[second]))
+                for _ in range(12):
+                    sweep(job, composed, now=fixtures.NOW)
+            projected = next(one for one in status(job, composed, observed_at=fixtures.NOW)["jobs"] if one["job_id"] == "job-b")
+            implementation = next(one for one in projected["stages"] if one["kind"] == "implementation")
+            cause = implementation["attempt_diagnostics"]["cause"]
+            self.assertEqual((implementation["state"], cause["outcome"]["value"]), ("exceptional", "preparation-failed"))
+            self.assertEqual(cause["runtime_id"]["known"], False)
+            self.assertEqual(len([one for one in self.invocations if "--version" not in one]), before)
+            from baton_v12.worker_manager.attempts import attempt_preparation_failure_of
+            failure = attempt_preparation_failure_of(control, implementation["attempt_id"])["failure"]
+            # THE ONLY CAUSE IS THE MISSING LOGIN: the real resolver read it for B's Run, with that Run's ceiling.
+            self.assertEqual([(one[:2], one[2] is not None) for one in composed_source.reads], [(("operator-file", "claude-team"), True)])
+            self.assertNotIn("ceiling", failure["message"])
+            self.assertIn("the brokered credential", failure["message"])
+            self.assertIn("is unavailable: the broker source could not be opened (FileNotFoundError)", failure["message"])
+            exits = failure["exits"]
+            self.assertEqual([one["label"] for one in exits], ["account add", "account login"])
+            self.assertEqual(exits[0]["command"][1:6], ["account", "add", "claude-team", "--instance", selector])
+            self.assertEqual(exits[1]["command"][1:], ["account", "login", "claude-team", "--instance", selector])
+            # B is cancelled by its owner, which ends its hold on the one Work both Runs share; Run A then goes on.
+            cancellation.request(job, job_id="job-b", reason="fresh Run B has no login")
+            for _ in range(4):
+                sweep(job, composed, now=fixtures.NOW)
+            return implementation["attempt_id"]
+
+        self.seeded_restart(fresh=fresh)
 
     def test_32_restart_after_review_reuses_retained_home(self):
         from baton_v12.job_manager import JobStore
@@ -1968,7 +2092,9 @@ class CodexToClaude(SelectedBase):
         instance.publish(places["install_inputs"], inputs)
         return places, selector, document
 
-    def test_upgrading_workers_with_one_profile_preserves_both_choices(self):
+    def test_upgrading_workers_with_one_profile_records_no_remap(self):
+        """0FD (DB-9 rule B): two workers sharing one profile are switched in turn; each switch changes only that
+        worker's profile, and no `stage_image_upgrades` remap is recorded."""
         from tools import worker_image_upgrade as upgrade
         from tools import stage_execution
         places, _, document = self.image_upgrade_instance()
@@ -1984,46 +2110,18 @@ class CodexToClaude(SelectedBase):
         held["principal"] = "principal:" + held["participant"]
         document["workers"].append(second)
         inputs["workers"].append(dict(second, participant=held["participant"]))
-        # 084B1c: annotated as `upgrade_stages` annotates a stage row: its Job's frozen record, ungated.
-        from baton_v12.job_manager import stage_roles
-        stage = dict(stage_id="example/implementation", kind="implementation",
-                     profile_name=held["profile_name"], profile_digest=held["profile_digest"],
-                     frozen=stage_roles.key_stage("implementation"), approval_gated=False)
         ids = sorted([original["worker_id"], second["worker_id"]])
         for worker_id in ids:
             selected = dict(worker=worker_id, from_image=held["image_digest"], image="sha256:" + "8" * 64, cli_build="0.169.0")
-            inputs, document = upgrade.prepare(document, inputs, [stage], selected)
-            mapping = document["stage_image_upgrades"]
-            self.assertEqual(mapping[stage["stage_id"]]["worker_ids"], ids)
-            self.assertEqual(mapping, inputs["stage_image_upgrades"])
+            inputs, document = upgrade.prepare(document, inputs, selected)
+            self.assertNotEqual(upgrade.worker_in(document, worker_id)["deployment"]["profile_digest"], held["profile_digest"])
+            self.assertNotIn("stage_image_upgrades", document)
+            self.assertNotIn("stage_image_upgrades", inputs)
 
     def image_upgrade_engine(self, places, document, provider="claude", version_output=None):
-        from tests.tools import test_installed_worker as images
-        from tools import worker_image_upgrade
-        layouts = images.Fixture()
-        layouts.setUp()
-        self.addCleanup(layouts.doCleanups)
-        (layouts.engine / "images.json").write_text(json.dumps(layouts.images))
-        if provider == "claude":
-            target, build, role = images.REVIEW, "2.1.248", "review"
-            version = build + " (Claude Code)"
-        else:
-            self.assertEqual(provider, "codex")
-            target, build, role = images.IMPL, "0.169.0", "implementation"
-            version = "codex-cli " + build
+        role = "review" if provider == "claude" else "implementation"
         worker, = [one for one in document["workers"] if one["role"] == role]
-        argv = ["upgrade-image", "--instance", places["instance"], "--worker-id", worker["worker_id"],
-                "--from-image", worker["deployment"]["image_digest"], "--image", target, "--cli-build", build, "--source", str(images.V12)]
-        docker = worker_image_upgrade.installed_worker._docker
-        def scripted(program, *args):
-            if args[0] == "run":
-                self.assertEqual(args[-4:], ("--entrypoint", provider, target, "--version"))
-                self.assertIn("--network=none", args)
-                self.assertEqual(args.count("--init"), 1, args)  # Job 063
-                return (version if version_output is None else version_output).encode()
-            return docker(str(layouts.docker), *args)
-
-        return argv, scripted, target, build
+        return upgrade_image_engine(self, places["instance"], worker, provider, version_output)
 
     def assert_upgrade_refused(self, places, argv, engine, *expected):
         import io
@@ -2247,6 +2345,9 @@ class CodexToClaude(SelectedBase):
                 self.assertIn("cut between", stream.getvalue())
             self.assertEqual(json.loads(Path(places["deployment"]).read_bytes()), document)
             self.assertTrue((Path(self.root) / worker_image_upgrade.INTENT).exists())
+            # 0DY S2 (DESIGN DEP-3a): the intent carries its in-band stamp, by which an instance dump versions it.
+            self.assertEqual(json.loads((Path(self.root) / worker_image_upgrade.INTENT).read_bytes())["schema"],
+                             worker_image_upgrade.INTENT_SCHEMA)
             with self.assertRaisesRegex(stack.StackRefusal, "pending pool upgrade-image"):
                 stack.start(Path(selector["state"]), instance.settings(selector), stream=stream)
             conflict = list(argv)
@@ -2263,14 +2364,31 @@ class CodexToClaude(SelectedBase):
                 self.assertIn("cut after receipt", stream.getvalue())
             receipt_path, = Path(self.root).glob("worker-image-[0-9a-f]*.json")
             committed = receipt_path.read_bytes()
+            self.assertEqual(json.loads(committed)["schema"], worker_image_upgrade.RECEIPT_SCHEMA)
+            # A receipt an earlier, unstamped run wrote is the same receipt: the resumed switch keeps it as it is.
+            committed = json.dumps({key: value for key, value in json.loads(committed).items() if key != "schema"}).encode()
+            receipt_path.write_bytes(committed)
             self.assertEqual(pool.main(argv, stream=stream), 0, stream.getvalue())
             self.assertEqual(pool.main(argv, stream=stream), 0, stream.getvalue())
             self.assertEqual(receipt_path.read_bytes(), committed)
         self.assertEqual(len(list(Path(self.root).glob("worker-image-*.json"))), 1)
         self.assertFalse((Path(self.root) / worker_image_upgrade.INTENT).exists())
-        updated = json.loads(Path(places["deployment"]).read_bytes())
+        updated = instance_paths.load(places["deployment"])      # Rule B (0EI slice 6): read joined with D
         self.assertEqual(updated["workers"][0], document["workers"][0])
         self.assertEqual(updated["pool_generation"], 2)
+        # 0F3 (DB-9 rule B): the receipt records the switched worker's old and new profile and when the switch was
+        # recorded (kept across the replays above); an activation reads it as ordered profile history
+        # (`profile_switches`).
+        switched = document["workers"][1]
+        profile = lambda held: {key: held["deployment"][key] for key in ("profile_name", "profile_digest")}
+        self.assertNotEqual(profile(updated["workers"][1]), profile(switched))
+        [recorded] = json.loads(committed)["profiles"]
+        self.assertRegex(recorded.pop("recorded_at"), r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$")
+        self.assertEqual(recorded, {"worker": switched["worker_id"], "old": profile(switched),
+                                    "new": profile(updated["workers"][1])})
+        [(at, worker, old, new)] = worker_image_upgrade.profile_switches(self.root)
+        self.assertEqual((at, worker, old, new), (json.loads(committed)["profiles"][0]["recorded_at"], switched["worker_id"],
+                                                  tuple(profile(switched).values()), tuple(profile(updated["workers"][1]).values())))
         self.assertEqual(updated["workers"][1]["deployment"]["input_manifest"],
                          json.loads(Path(places["install_inputs"]).read_bytes())["workers"][1]["deployment"]["input_manifest"])
         return updated
@@ -2366,6 +2484,38 @@ class CodexToClaude(SelectedBase):
         self.assertEqual(reviewer["attribution"]["contributors"], sorted(self.reported))
         self.assertEqual(model_attribution.assessment_of(held.control, held.attempt_id), producer)
         self.assertIsNotNone(model_attribution._read(held.control, "provider.attribution-ending", attempt)["verdict_id"])
+
+    def test_0f4_the_accepted_runs_trailer_block_names_the_codex_implementer_and_the_claude_reviewer(self):
+        """0F4 at the provider boundary (synthetic Codex implementation, synthetic Claude review, real pipeline owners):
+        the ready trailer block names each model from the provider selection Baton recorded for its attempt at
+        dispatch -- nothing asked of a model -- and agrees with the Baton-made turn commit's trailers."""
+        from baton_v12.worker_manager import integration_checkpoint
+        from tools import job_finish
+        held = self.implemented()
+        self.drive(held.job, held.composed, "review", "waiting")
+        attempt = self.only_attempt(held.composed, "review")
+        self.assertEqual(self.turn(held.control, "review", attempt, self.mounted(held.composed, "review", attempt),
+            edits={"review-report.json": json.dumps({"schema":"baton.review-report/1", "verdict":"accepted", "findings":"simulated"})}), 0)
+        self.drive(held.job, held.composed, "review", "completed")
+        line = held.composed.deployment.line()
+        accepted = integration_checkpoint(held.control, line["line_id"])
+        attribution = model_attribution.line_attribution(held.control, line["line_id"], accepted["checkpoint_id"])
+        self.assertEqual(([one["attempt"] for one in attribution["implementers"]], [one["attempt"] for one in attribution["reviewers"]]),
+                         ([held.attempt_id], [attempt]))
+        recorded = [model_attribution.recorded_turn_attribution(held.control, one) for one in (held.attempt_id, attempt)]
+        for one in recorded:
+            self.assertTrue(one["model"] and one["vendor"], recorded)
+        self.assertNotEqual(recorded[0]["vendor"], recorded[1]["vendor"])
+        label = "{model} ({vendor}), level {level}"
+        block = job_finish.run_trailers(None, "J", "job-a", accepted, None, control=held.control)
+        self.assertEqual(block, ["Baton-Job: J", "Baton-Run: job-a",
+                                 "Co-Authored-By: " + label.format(**dict(recorded[0], level=recorded[0]["level"] or "unknown")),
+                                 "Reviewed-By-Model: " + label.format(**dict(recorded[1], level=recorded[1]["level"] or "unknown"))])
+        # The turn commit Baton made carries the same implementer, from the same records.
+        repository = job_finish._line_repository(line["line_path"])[0]
+        trailers = job_finish._line_git(repository, "log", "-1", "--format=%(trailers:only,unfold)", accepted["evidence"]["head"]).decode().splitlines()
+        self.assertIn("Model: " + recorded[0]["model"], trailers)
+        self.assertIn("Model-Vendor: " + recorded[0]["vendor"], trailers)
 
     def test_configured_implementation_cannot_rescue_missing_Claude_contributor(self):
         held = self.implemented()
@@ -2627,9 +2777,13 @@ class NativeCodexReview(CodexToClaude):
         self.assertIn("Assigned role: review", self.invocations[1][-1])
         self.assertEqual(scheduler.allocation_of(held.job, self.occupied["assignment_id"])["allocation_state"], "reserved")
 
-    def test_frozen_claude_review_profile_waits_despite_free_codex_subscription(self):
+    def test_a_review_pinned_to_the_busy_claude_worker_waits_despite_free_codex_subscription(self):
+        """Rule B (DB-9 item 1): a pin names its WORKER; the stage's own profile is provenance and selects nothing."""
         review = self.submission["jobs"][0]["stages"][1]
-        review.update(profile_name=self.config["profile_name"], profile_digest=self.config["profile_digest"])
+        review.update(profile_name=self.config["profile_name"], profile_digest=self.config["profile_digest"],
+                      eligible_profiles=[{"profile_name": self.config["profile_name"],
+                                          "profile_digest": self.config["profile_digest"],
+                                          "worker_ids": ["claude-review-capacity"]}])
         held = self.implemented()
         for _ in range(5):
             sweep(held.job, held.composed, now=fixtures.NOW)

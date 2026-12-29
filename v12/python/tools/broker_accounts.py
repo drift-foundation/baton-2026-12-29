@@ -134,6 +134,11 @@ def read_login(path, provider):
     return login_facts(data, provider)
 
 
+# 0J5: what a read-only provider request needs of a saved login, and nothing more (never its refresh token): the
+# current access token, and for Codex the id token and account id it also saved.
+Access = collections.namedtuple("Access", "token id_token account_id", defaults=(None, None))
+
+
 class Account:
     def __init__(self, directory, provider=None):
         self.dir = Path(directory)
@@ -273,6 +278,21 @@ class Account:
             return credential_broker._SHAPES[self.spec["format"]].remaining(document, now)
         except credential_broker.BrokerRefusal:
             return None
+
+
+    def access(self, now):
+        """0J5: the saved login's `Access` for a read-only provider request, or None when its access token has
+        expired at `now` (its next use refreshes it). Read by the broker's own reader and shape, without its lock
+        (its writes are atomic replacements); never refreshed. BrokerRefusal when absent or unusable."""
+        document = credential_broker._parse(credential_broker._read_locked_source(self.source))
+        shape = credential_broker._SHAPES[self.spec["format"]]
+        if shape.expires_at(document) <= now:
+            return None
+        if self.provider == "claude":
+            return Access(shape.oauth(document)["accessToken"])
+        tokens = shape.tokens(document)
+        account = tokens.get("account_id")
+        return Access(tokens["access_token"], tokens["id_token"], account if type(account) is str and account else None)
 
 
 def default_root():

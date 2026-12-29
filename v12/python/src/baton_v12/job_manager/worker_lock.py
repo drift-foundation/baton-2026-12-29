@@ -70,11 +70,17 @@ def request_id(*key):
     return str(uuid.uuid5(_REQUESTS, "\x1f".join(str(one) for one in key)))
 
 
+def argv(selector, words, *key):
+    """0H4: THE ONE ARGV of a printed owner command: the installed executable, WORDS, the instance SELECTOR and a
+    request id derived from WORDS and KEY (`request_id`), so a re-print replays."""
+    return [executable(), *words, "--instance", selector, "--request-id", request_id(*words, *key)]
+
+
 def line(selector, words, *key):
-    """One complete shell command, or None when the instance is unknown."""
+    """One complete shell command (`argv`, quoted), or None when the instance is unknown."""
     if selector is None:
         return None
-    return shlex.join([executable(), *words, "--instance", selector, "--request-id", request_id(*words, *key)])
+    return shlex.join(argv(selector, words, *key))
 
 
 def leave(selector, *, job, run, reason, request, tier=None):

@@ -71,6 +71,12 @@ hidden = [
 # 01L S6: every owning module the rename table resolves by `module:function`.
 from tools import cli_renames as _renames                    # noqa: E402
 hidden += _renames.handler_modules()
+# 0DY S3: a bundle holds no step source to check, so EVERY freeze (`just build OUT` too) checks the converter
+# registry from this source first -- one unbroken chain of unedited steps ending at this build's table -- and
+# refuses to build otherwise (`instance_convert.check_registry`).
+_sys.path.insert(0, os.path.join(HERE, "src"))
+from tools import instance_convert as _convert              # noqa: E402
+_convert.check_registry(_convert.registered(), _convert.acceptance_table())
 
 analysis = Analysis(
     [os.path.join(HERE, "tools", "stack_command.py")],

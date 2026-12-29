@@ -1,5 +1,12 @@
 # Setting up this Baton coordination home
 
+> **Frozen v11 (0H8, owner 2026-12-27).** This page documents v11, which is
+> frozen; nothing should run it. The repository root `justfile` no longer
+> imports v11: its `just start`, `just stop`, `just status` and
+> `just provider-checks` are v12's ([v12/docs/STACK.md](../v12/docs/STACK.md),
+> [v12/docs/PROVIDER-CHECKS.md](../v12/docs/PROVIDER-CHECKS.md)), and the v11
+> commands below are history, not instructions.
+
 `baton init` wrote one strict-JSON configuration for you to edit:
 
 `baton.json` — the generation-one authority configuration. It is
@@ -258,6 +265,9 @@ Minted locators are recorded in `MAILBOX/run/infra-state.json` under
 The repository's own tests prove this against stand-in agents. Against real
 ones, the check is two starts and four comparisons:
 
+> Frozen v11 (0H8): not available from the repository root, whose `just start`,
+> `just stop` and `just status` are v12's ([v12/docs/STACK.md](../v12/docs/STACK.md)).
+
     just start   /absolute/path/to/mailbox
     jq -r '.startId, .contexts[].threadId' /absolute/path/to/mailbox/run/infra-state.json
     "$BATON" --config .../baton.json --participant baton.tuner wait timeout=0
@@ -308,7 +318,10 @@ it never silently falls back to main-only coverage. When provisioning another
 stack, add it to this list before considering onboarding complete. Edit the
 registry only when no lifecycle command is running.
 
-From the repository root:
+Formerly, from the repository root:
+
+> Frozen v11 (0H8): not available from the repository root, whose `just start`,
+> `just stop` and `just status` are v12's ([v12/docs/STACK.md](../v12/docs/STACK.md)).
 
     just start /absolute/path/to/mailbox
     just status /absolute/path/to/mailbox

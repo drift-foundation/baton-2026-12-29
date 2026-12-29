@@ -2217,6 +2217,7 @@ FAMILY_OWNERS = {
     "mount_reservations.py": ("mount_reservations.py:reserve", "Baton-composed runtime mount vectors and committed reservations"),
     "private_verifier.py": ("private_verifier.py:validate_binding", "Baton request/custody/service handoffs; external request/result documents pass request/result and validate_binding"),
     "image_receipts.py": ("image_receipts.py:_retain", "Baton selection and observations; valid plus exact runtime labels precede retention"),
+    "interruption.py": ("interruption.py:record", "0FB: Baton's own interruption records (force stop, first start) over an attempt the control store holds; the cause is one of CAUSES"),
     "writer_trust.py": ("writer_trust.py:LinuxMetadata.observe", "kernel metadata and parsed ACL/config handoffs; load and Proof.observe check outside observations"),
     "fault_detail.py": ("fault_detail.py:valid_detail", "wire detail validated before sentence formatting"),
     "review_reports.py": ("review_reports.py:review_report_sentence", "read bounded worker report, then format the manager-owned observation"),
@@ -2227,12 +2228,13 @@ FAMILY_OWNERS = {
 # Additive handoffs in older modules are bounded by site and operand family.
 # A newly introduced public operand here is NOT implicitly accepted.
 HANDOFF_OPERANDS = {
-    "read_snapshot.py:load": ("jobs all_records", "read_snapshot.py:load"),
+    "read_snapshot.py:load": ("jobs all_records rows", "read_snapshot.py:load"),  # 0H9: rows, the warm reader's own committed tables
     "attempt_logs.py:complete_record": ("delivery limit stream", "attempt_logs.py:complete_record"),
     "attempts.py:provider_home_cessation_of": ("attempt_id", "attempts.py:_require_attempt"),
     "attempts.py:execution_inert": ("attempt_id", "attempts.py:_require_attempt"),
     "attempts.py:ended_before_start": ("attempt_id", "attempts.py:_require_attempt"),
     "attempts.py:ended_without_start": ("attempt_id", "attempts.py:_require_attempt"),  # 0EB
+    "tokens.py:workspace_identity_of": ("attempt_id", "attempts.py:_require_attempt"),  # 0EO
     "attempts.py:finalization_record_of": ("attempt_id", "attempts.py:_require_attempt"),  # 09V
     "attempts.py:execution_blockers": ("participant", "attempts.py:execution_blockers"),
     "credentials.py:CredentialHome.adopt": ("file_slots", "credentials.py:CredentialHome.materialize"),
@@ -2290,6 +2292,15 @@ HANDOFF_OPERANDS = {
     "review_cycles.py:active_attachments": ("authority_uuid line_id work_id", "review_cycles.py:active_attachments"),
     "review_cycles.py:end_released_reviews": ("authority_uuid line_id work_id", "review_cycles.py:end_released_reviews"),
     "review_cycles.py:end_released_review": ("attempt_id", "review_cycles.py:end_released_review"),
+    # 0IQ: the same keys read the same way for writers; a writer is revoked only through `revoke_unstarted_writer`
+    # (re-proved under the lock) or its caller's settlement transaction (`revoke_never_started`), the failure matched
+    # whole against the one owned refusal text (`no_writer`).
+    "review_cycles.py:active_writers": ("authority_uuid line_id work_id", "review_cycles.py:active_writers"),
+    "review_cycles.py:release_unstarted_writers": ("authority_uuid line_id work_id", "review_cycles.py:release_unstarted_writers"),
+    "review_cycles.py:revoke_unstarted_writer": ("writer_id", "review_cycles.py:revoke_unstarted_writer"),
+    "review_cycles.py:revoke_never_started": ("connection line_id now writer_id", "review_cycles.py:revoke_never_started"),
+    "review_cycles.py:held_line_refusal": ("failure", "review_cycles.py:held_line_refusal"),
+    "review_cycles.py:no_writer": ("state", "review_cycles.py:no_writer"),
     "review_cycles.py:freeze_checkpoint": ("generation", "review_cycles.py:_freeze_checkpoint"),
     "review_cycles.py:freeze_recovered_checkpoint": ("attempt_id generation profile", "review_cycles.py:_freeze_checkpoint"),
     "review_cycles.py:hold_design_continuation": ("receipt", "review_cycles.py:hold_owner_continuation"),
@@ -2528,6 +2539,10 @@ PREPARATION_OWNERS = {
     ("caller", "workspaces.py:prepared_workspace_governance", "mounted"):
         "the writable root this start is about to mount, forwarded UNCHANGED to `tokens.workspace_governance`, whose containment owner proves it sits in a supported sibling arrangement and equals the pinned object",
     ("caller", "workspaces.py:release_preparation", "control"): _PREPARATION_STORE,
+    # 0HB: a closed composition's never-released ownership stops counting as live; nothing is recorded.
+    ("caller", "workspaces.py:ended_with_composition", "control"): _PREPARATION_STORE,
+    ("caller", "workspaces.py:ended_with_composition", "holding"):
+        "compared by identity with this store's own live mints; an object it did not mint, or one already released, changes nothing, and nothing is ever written",
     ("caller", "workspaces.py:release_preparation", "holding"):
         "the ownership the opening admission answered; only the act that HOLDS it may say its writer ended, so a caller without one is refused rather than believed",
     # Job 05K round 9: the reconciliation of a DEAD writer's window. `place` only
@@ -2551,6 +2566,7 @@ PREPARATION_OWNERS = {
     ("caller", "workspaces.py:assignment_workspace", "preparing"):
         "the acting preparation's OWN ordinal, forwarded to the admission and the chokepoint; it can only exempt the window it names, so a wrong or absent value makes allocation stricter rather than weaker",
     ("caller", "workspaces.py:preparation_completed", "control"): _PREPARATION_STORE,
+    ("caller", "workspaces.py:earlier_preparation", "control"): _PREPARATION_STORE,
     ("caller", "workspaces.py:record_preparation", "control"): _PREPARATION_STORE,
     ("caller", "workspaces.py:require_prepared", "control"): _PREPARATION_STORE,
     ("caller", "workspaces.py:record_preparation", "roots"): _PREPARATION_ROOTS,
@@ -2558,7 +2574,6 @@ PREPARATION_OWNERS = {
     ("caller", "workspaces.py:record_preparation", "roots.workspace"): _PREPARATION_ROOTS,
     ("caller", "workspaces.py:require_prepared", "roots"): _PREPARATION_ROOTS,
     ("caller", "workspaces.py:require_prepared", "roots.inputs"): _PREPARATION_ROOTS,
-    ("caller", "workspaces.py:require_prepared", "roots.workspace"): _PREPARATION_ROOTS,
     ("caller", "workspaces.py:record_preparation", "published"):
         "the names this preparation published, recorded as EVIDENCE in the durable account and never read back as authority; nothing is decided from them, so there is no rule for a boundary to own",
     ("caller", "workspaces.py:require_prepared", "what"):
@@ -2601,6 +2616,9 @@ TOKEN_OWNERS = {
     # owner already validated -- the two members this family reads are re-validated by
     # the acts they reach, and those delegations are declared in TOKEN_DELEGATES.
     ("caller", "tokens.py:Governance.overdue", "control"):
+        "the injected control-store capability: not a caller document to validate but a capability proven by use, reached only through its own owner APIs",
+    # 0HI r3: `held` is `overdue`'s read without the expiry question (the serving gate's next token expiry).
+    ("caller", "tokens.py:Governance.held", "control"):
         "the injected control-store capability: not a caller document to validate but a capability proven by use, reached only through its own owner APIs",
     ("caller", "tokens.py:Governance.release", "control"):
         "the injected control-store capability: not a caller document to validate but a capability proven by use, reached only through its own owner APIs",
@@ -2654,6 +2672,7 @@ TOKEN_OWNERS = {
     ("caller", "tokens.py:Reservation.__init__", "control"): "the injected control-store capability: not a caller document to validate but a capability proven by use, reached only through its own owner APIs",
     ("caller", "tokens.py:governed_workspace_identity", "control"): "the injected control-store capability: not a caller document to validate but a capability proven by use, reached only through its own owner APIs",
     ("caller", "tokens.py:workspace_governance", "control"): "the injected control-store capability: not a caller document to validate but a capability proven by use, reached only through its own owner APIs",
+    ("caller", "tokens.py:workspace_identity_of", "control"): "the injected control-store capability: not a caller document to validate but a capability proven by use, reached only through its own owner APIs",
     ("caller", "tokens.py:Reservation.__init__", "token"):
         "the acquisition document this module itself answered; every act re-reads the record through `replay` and compares the owner first, so the caller's copy is evidence to check rather than authority to trust",
     ("caller", "tokens.py:governed_workspace_identity", "attempt"): ROW_OWNER,
@@ -2672,6 +2691,7 @@ TOKEN_OWNERS = {
         "the resource stays held. Stated rather than probed for a boundary label, and "
         "witnessed below",
     ("caller", "tokens.py:Governance.overdue", "attempt"): ROW_OWNER,
+    ("caller", "tokens.py:Governance.held", "attempt"): ROW_OWNER,
     ("caller", "tokens.py:Governance.release", "attempt"): ROW_OWNER,
     ("caller", "tokens.py:Governance.reserve", "attempt"): ROW_OWNER,
     ("caller", "tokens.py:Governance.revoke", "attempt"): ROW_OWNER,
@@ -2842,6 +2862,14 @@ STATED_OWNERS = {
     ("caller", "review_cycles.py:freeze_checkpoint", "profile"):
         "the same, for freeze and validate",
     ("caller", "review_cycles.py:record_verdict", "profile"): "the same",
+    # Job 0GB: the line table's one upgrade (schema 20 -> 21), called by the in-place path on this store's connection
+    # and by the control store's converter step on its private restored copy; no caller document.
+    **{("caller", "review_cycles.py:upgrade_lines", subject):
+       "a migration operand, not a document: the caller's own SQLite connection (the upgrade opens its own transaction), "
+       "the CREATE TABLE and CREATE INDEX statements of the schema it moves to (this build's or a converter step's literal) "
+       "and the converter step's literal target version (J15A r2: only `tools/convert_steps` moves a version); the "
+       "result is checked by `PRAGMA foreign_key_check` and, for a dump, by the dump check of the importing release"
+       for subject in ("connection", "definition", "stamp")},
     # 09T: the mail cutoff's capability, asked once right before the verdict transaction opens (DB-1); its answer is
     # typed by `review_cycles._cutoff` ({position, mailbox}) before the transaction, else nothing is recorded.
     ("caller", "review_cycles.py:record_verdict", "cutoff"):
@@ -3843,12 +3871,8 @@ NO_PROBE = {
            ("review_cycles.py:integration_checkpoint",
             "integration_eligibility.line_id",
             "the exact lookup key; spoiling it makes the row unfindable"),
-           ("review_cycles.py:line_of", "review_lines.source_device",
+           ("review_cycles.py:line_of", "review_lines.revision",
             "a STRICT INTEGER column; SQLite refuses the probe value"),
-           ("review_cycles.py:line_of", "review_lines.source_inode", "the same"),
-           ("review_cycles.py:line_of", "review_lines.line_device", "the same"),
-           ("review_cycles.py:line_of", "review_lines.line_inode", "the same"),
-           ("review_cycles.py:line_of", "review_lines.revision", "the same"),
            ("review_cycles.py:writer_of", "line_writers.assignment_generation",
             "a STRICT INTEGER column; SQLite refuses the probe value"),
            ("review_cycles.py:checkpoint_of", "line_checkpoints.revision", "the same"),
@@ -4037,8 +4061,10 @@ TOKEN_DELEGATES = {
         ("tokens.py:generation_of", "caller:operation"),
     ("caller", "tokens.py:Governance.release", "cessation"):
         ("tokens.py:release", "caller:cessation"),
-    ("caller", "tokens.py:Governance.overdue", "attempt.runtime_attempt_id"):
+    ("caller", "tokens.py:Governance.held", "attempt.runtime_attempt_id"):
         ("tokens.py:generation_of", "caller:execution"),
+    ("caller", "tokens.py:Governance.held", "operation"):
+        ("tokens.py:generation_of", "caller:operation"),
     ("caller", "tokens.py:Governance.overdue", "operation"):
         ("tokens.py:generation_of", "caller:operation"),
     ("caller", "tokens.py:Governance.revoke", "attempt.runtime_attempt_id"):
@@ -4503,6 +4529,12 @@ DELEGATED = {
         ("attempts.py:_identify", "caller:minted_labels"),
     ("caller", "attempts.py:request_cancellation", "attempt_id"):
         ("attempts.py:_attempt_row", "caller:attempt_id"),
+    # 0FE: the fence alone (a runtime that ceased before the cancel) reads the
+    # same row and the same optional reason through `request_cancellation`'s owners.
+    ("caller", "attempts.py:fence_cancellation", "attempt_id"):
+        ("attempts.py:_attempt_row", "caller:attempt_id"),
+    ("caller", "attempts.py:fence_cancellation", "reason"):
+        ("attempts.py:_optional", "caller:value"),
     # 02U (owner ruling 2026-12-12): the owner's absence confirmation reads
     # the attempt through the same row owner every other operation here does.
     ("caller", "attempts.py:confirm_owner_absence", "attempt_id"):
@@ -4628,6 +4660,8 @@ DELEGATED.update({
     ("caller", "oci.py:OciAdapter.stop", "request.runtime_id"): ("oci.py:OciAdapter._stopped", "caller:request[runtime_id]"),
     ("caller", "oci.py:OciAdapter.stop", "request.operation_id"): ("oci.py:OciAdapter._stopped", "caller:request[operation_id]"),
     ("caller", "workspaces.py:line_assignment_workspace", "place"): ("workspaces.py:_composed_line_roots", "caller:place"),
+    # 0DY S4a: `nominate_source` hands its place to its content checks, `nominated_spelling`, first.
+    ("caller", "source_boundary.py:nominate_source", "place"): ("source_boundary.py:nominated_spelling", "caller:place"),
 })
 
 # -- W384870 stage C: every remaining receiving entry, mapped to its rule --------
@@ -4803,7 +4837,7 @@ STAGE_C_PASSTHRU = (
     "intake.py:authorize_failed_start_cleanup", "intake.py:authorize_refused_session_cleanup",
     "intake.py:decide_retention", "intake.py:record_intake",
     "offers.py:issue_offer", "output.py:record_frozen_result",
-    "review_cycles.py:_completed_line", "review_cycles.py:_reserved_line", "review_cycles.py:_settled_elsewhere",
+    "review_cycles.py:_recorded_creation",
     "review_cycles.py:attach_review", "review_cycles.py:grant_writer",
     "review_cycles.py:record_progress", "review_cycles.py:record_response", "review_cycles.py:record_verdict",
     "review_cycles.py:release_writer",
@@ -4832,7 +4866,7 @@ STAGE_C_ADOPTED_ROW_DOORS = {
     "attempts.py:start_submission_returned": ("attempt", "attempt.assignment_generation", "attempt.assignment_participant",
                                               "attempt.authority_uuid", "attempt.execution_runtime", "attempt.profile_digest",
                                               "attempt.runtime_attempt_id", "attempt.work_id"),
-    "failure_cause.py:token_bound_runtime": ("attempt", "attempt.runtime_attempt_id", "attempt.workspace_device", "attempt.workspace_inode"),
+    "failure_cause.py:token_bound_runtime": ("attempt", "attempt.runtime_attempt_id"),
     # the whole row; its `runtime_attempt_id` member is owned by `_identity` (DELEGATED)
     "failure_cause.py:cessation_intent_operation_id": ("attempt",),
     "failure_cause.py:cessation_outcome_operation_id": ("attempt",),
@@ -4909,7 +4943,8 @@ STAGE_C_STATED = {
     **{("adopted", site, column): _STRICT_NEXT for site, column in (
         ("attempts.py:_decide", "observations.next"), ("attempts.py:_next_source_seq", "observations.next"),
         ("sessions.py:_next_epoch", "agent_sessions.next"))},
-    **{("adopted", site, subject): _STRICT_KEY for site in ("provider_context.py:_history", "provider_context.py:_qualified")
+    # Job 0EI slice 4: `_qualified` lists its grants through `ControlStore.operation_ids` (`provider_context._grants`).
+    **{("adopted", site, subject): _STRICT_KEY for site in ("provider_context.py:_history",)
        for subject in ("operations", "operations.operation_id")},
     # mint-gated constructors
     **{("caller", site, name): _MINTED for site, names in STAGE_C_MINTED.items() for name in names},
@@ -5321,6 +5356,9 @@ STAGE_C_STATED = {
         "None, or handed to `tokens.acquire(seconds=)` inside the governance's own reserve, whose deadline owner refuses a bad duration",
     ("caller", "workspaces.py:prove_workspace_group", "place"): "measured with `lstat` (an unmeasurable path refuses) then its group and mode compared",
     ("caller", "workspaces.py:recorded_storage_place", "prepared"): "inline: isinstance WorkspaceStorage and equal to the recorded place, else `_refuse`",
+    # J15C (DB-9 item 2, Job 0EF): the one import-id reader by instance directory; `import_id` hands it its store's
+    # anchor and the integration coordinator its opened home. A None root answers None; any other only names the file read.
+    ("caller", "workspaces.py:import_id_at", "root"): "None answers None; otherwise only joined with IMPORT_ID and read, the file's bytes held to `_IMPORT_ID_SHAPE`, else `_refuse`",
     **{("caller", "workspaces.py:refuse_if_held", subject):
        "compared with the current cleanup owner (`_current_cleanup_owner`) to exempt only the owning act; anything else refuses"
        for subject in ("under", "under.ordinal", "under.owner")},
@@ -5498,7 +5536,7 @@ def _stage_c_witness(entry):
         return "test_the_reclaim_answers_are_never_read"
     if subject == "what":
         return "test_label_operands_reach_only_the_refusal_prose"
-    if domain == "adopted" and (subject.endswith(".next") or site in ("provider_context.py:_history", "provider_context.py:_qualified")):
+    if domain == "adopted" and (subject.endswith(".next") or site == "provider_context.py:_history"):
         return "test_strict_columns_are_read_as_their_declared_type"
     if site == "store.py:replayed_as_signed" and domain == "adopted":
         return "test_a_corrupted_self_signed_record_refuses"
@@ -9199,6 +9237,9 @@ class BoundaryCase(unittest.TestCase):
             (at("offers.py:claimed_offers_for", "attempt_id"),
              "a runtime attempt id"): ("a runtime attempt id",
                 lambda: worker_manager.claimed_offers_for(store, SURROGATE)),
+            (at("offers.py:offers_for", "attempt_id"),
+             "a runtime attempt id"): ("a runtime attempt id",
+                lambda: worker_manager.offers.offers_for(store, SURROGATE)),
             (at("attempts.py:activate_assignment", "attempt_id"),
              "a runtime attempt id"): ("a runtime attempt id",
                 lambda: worker_manager.activate_assignment(
@@ -9407,6 +9448,17 @@ class BoundaryCase(unittest.TestCase):
                           worker_manager.request_cancellation(
                               store, port, FakeAgent(), FakeAdapter(self),
                               attempt_id="attempt-1", reason=SURROGATE))),
+            (at("attempts.py:fence_cancellation", "attempt_id"),
+             "a runtime attempt id"): ("a runtime attempt id",
+                lambda: worker_manager.fence_cancellation(
+                    store, port, attempt_id=SURROGATE)),
+            (at("attempts.py:fence_cancellation", "reason"),
+             ", when it is given,"):
+                ("a cancellation reason, when it is given,",
+                 lambda: (self.attached(),
+                          worker_manager.fence_cancellation(
+                              store, port, attempt_id="attempt-1",
+                              reason=SURROGATE))),
             # W61984: the already-quiescent finalization's two caller operands.
             # Unlike a cancellation's, its reason is REQUIRED -- calling the
             # operation is the operator's decision -- so its label carries no
@@ -11782,6 +11834,8 @@ class EveryProbeProvesItArrived(BoundaryCase):
               lambda: workspaces.governed_resource_identity(store, SURROGATE, None))
         probe("workspaces.py:preparation_completed", "assignment_id", ident,
               lambda: workspaces.preparation_completed(store, SURROGATE))
+        probe("workspaces.py:earlier_preparation", "assignment_id", ident,
+              lambda: workspaces.earlier_preparation(store, SURROGATE))
         probe("workspaces.py:record_preparation", "assignment_id", ident,
               lambda: workspaces.record_preparation(store, SURROGATE, None, None))
         probe("workspaces.py:refuse_if_held", "assignment_id", ident,
@@ -12294,10 +12348,14 @@ class EveryProbeProvesItArrived(BoundaryCase):
              "a token operation identity"): (
                 "a token operation identity",
                 governed("reserve", operation=SURROGATE)),
-            (at(f"{T}:Governance.overdue", "attempt.runtime_attempt_id"),
+            (at(f"{T}:Governance.held", "attempt.runtime_attempt_id"),
              "a token execution identity"): (
                 "a token execution identity",
-                governed("overdue", _row={"runtime_attempt_id": SURROGATE})),
+                governed("held", _row={"runtime_attempt_id": SURROGATE})),
+            (at(f"{T}:Governance.held", "operation"),
+             "a token operation identity"): (
+                "a token operation identity",
+                governed("held", operation=SURROGATE)),
             (at(f"{T}:Governance.overdue", "operation"),
              "a token operation identity"): (
                 "a token operation identity",
@@ -13075,6 +13133,9 @@ class EveryProbeProvesItArrived(BoundaryCase):
                 "a filesystem path", lambda: sb.filesystem_of(7)),
             (at("nominate_source", "place"), "a nominated source directory"): (
                 "a nominated source directory", lambda: sb.nominate_source(7)),
+            # 0DY S4a: its content checks, which `nominate_source` runs first.
+            (at("nominated_spelling", "place"), "a nominated source directory"): (
+                "a nominated source directory", lambda: sb.nominated_spelling(7)),
             (at("source_mountpoint", "inputs"), "an assignment inputs root"): (
                 "an assignment inputs root", lambda: sb.source_mountpoint(7)),
             (at("source_consumption", "profile"),
@@ -13403,6 +13464,8 @@ TOKEN_WITNESSES = {
         "test_a_token_control_capability_is_proven_by_use",
     ("caller", "tokens.py:workspace_governance", "control"):
         "test_a_token_control_capability_is_proven_by_use",
+    ("caller", "tokens.py:workspace_identity_of", "control"):
+        "test_a_token_control_capability_is_proven_by_use",
     ("caller", "tokens.py:Reservation.__init__", "token"):
         "test_a_carried_token_document_is_reread_before_it_is_acted_on",
     ("caller", "tokens.py:governed_workspace_identity", "attempt"):
@@ -13419,6 +13482,8 @@ TOKEN_WITNESSES = {
         "test_an_activation_outcome_is_exactly_boolean_and_unknown_stays_held",
     ("caller", "tokens.py:Governance.overdue", "control"):
         "test_a_token_control_capability_is_proven_by_use",
+    ("caller", "tokens.py:Governance.held", "control"):
+        "test_a_token_control_capability_is_proven_by_use",
     ("caller", "tokens.py:Governance.release", "control"):
         "test_a_token_control_capability_is_proven_by_use",
     ("caller", "tokens.py:Governance.reserve", "control"):
@@ -13426,6 +13491,8 @@ TOKEN_WITNESSES = {
     ("caller", "tokens.py:Governance.revoke", "control"):
         "test_a_token_control_capability_is_proven_by_use",
     ("caller", "tokens.py:Governance.overdue", "attempt"):
+        "test_a_governed_attempt_row_is_its_own_owners",
+    ("caller", "tokens.py:Governance.held", "attempt"):
         "test_a_governed_attempt_row_is_its_own_owners",
     ("caller", "tokens.py:Governance.release", "attempt"):
         "test_a_governed_attempt_row_is_its_own_owners",
@@ -13529,6 +13596,8 @@ WITNESSES = {
         "test_a_maintenance_allowance_may_only_lower_this_modules_bound",
     ('caller', 'workspaces.py:preparation_completed', 'control'):
         "test_the_preparation_gate_distrusts_the_roots_it_is_handed",
+    ('caller', 'workspaces.py:earlier_preparation', 'control'):
+        "test_the_preparation_gate_distrusts_the_roots_it_is_handed",
     ('caller', 'workspaces.py:record_preparation', 'control'):
         "test_the_preparation_gate_distrusts_the_roots_it_is_handed",
     ('caller', 'workspaces.py:require_prepared', 'control'):
@@ -13542,8 +13611,6 @@ WITNESSES = {
     ('caller', 'workspaces.py:require_prepared', 'roots'):
         "test_the_preparation_gate_distrusts_the_roots_it_is_handed",
     ('caller', 'workspaces.py:require_prepared', 'roots.inputs'):
-        "test_the_preparation_gate_distrusts_the_roots_it_is_handed",
-    ('caller', 'workspaces.py:require_prepared', 'roots.workspace'):
         "test_the_preparation_gate_distrusts_the_roots_it_is_handed",
     ('caller', 'workspaces.py:record_preparation', 'published'):
         "test_the_preparation_gate_distrusts_the_roots_it_is_handed",
@@ -14087,6 +14154,8 @@ WITNESSES[("adopted", "review_cycles.py:consumption_subject", "line_writers")] =
 # Job 05K round 9: a dead writer's preparation window is closed by the one live manager.
 for _operand in ("control", "place", "assignment_id"):
     WITNESSES[("caller", "workspaces.py:release_ceased_preparation", _operand)] = "test_a_dead_writers_window_is_closed_only_by_the_one_live_manager"
+for _operand in ("control", "holding"):
+    WITNESSES[("caller", "workspaces.py:ended_with_composition", _operand)] = "test_a_dead_writers_window_is_closed_only_by_the_one_live_manager"
 del _operand
 # W384870 S1 correction (review 2026-10-30T08:20:12Z): the two restoration
 # entries are outside the base lifecycle class the blanket witness runs; each
@@ -15660,7 +15729,13 @@ def composed(store, value):
         admission = {"attempt_id": "attempt-1", "ordinal": 1, "act": "a probe", "owner": "owner-1",
                      "settlement": {"operation": "op-1", "signature": "sig", "incarnation": "manager-1"}}
         takeover = dict(admission, generation=1)
-        lock = {"line_id": "line-1", "device": 1, "inode": 2}
+        # Job 0EI slice 5 (rule B): the lock is named by its content token, read from the
+        # locked object's own descriptor.
+        lock = {"line_id": "line-1", "token": "0" * 32}
+        lock_file = tempfile.TemporaryFile()
+        self.addCleanup(lock_file.close)
+        lock_file.write(lock["token"].encode("ascii"))
+        lock_file.flush()
         selection = {"operation_id": "op-1", "request_digest": "sha256:" + "a" * 64}
         for kind, operation, document, read, spoil in (
                 (workspaces.REMOVAL_OWNERSHIP_KIND, workspaces._removal_ownership_id("attempt-1", 1), ownership,
@@ -15670,8 +15745,9 @@ def composed(store, value):
                  {"owner": "somebody-else"}),
                 (workspaces.CLEANUP_TAKEOVER_KIND, workspaces._cleanup_takeover_id("attempt-1", 1, 1), takeover,
                  lambda: workspaces._current_cleanup_owner(store, "attempt-1", 1, "owner-1"), {"owner": "somebody-else"}),
-                (workspaces.RESTORATION_LOCK_KIND, workspaces.RESTORATION_LOCK_KIND + ":line-1", lock,
-                 lambda: workspaces._restoration_lock_identity(store, "line-1", (1, 2), "a probe"), {"device": 9}),
+                (workspaces.RESTORATION_LOCK_KIND, workspaces._restoration_lock_operation("line-1"), lock,
+                 lambda: workspaces._restoration_lock_content(store, "line-1", lock_file.fileno(), "a probe"),
+                 {"token": "f" * 32}),
                 (stopped_settlement.SELECTED, "stopped-settlement.selected:probe", selection,
                  lambda: stopped_settlement._read(store, "stopped-settlement.selected:probe", stopped_settlement.SELECTED),
                  {"operation_id": "op-2"})):
@@ -16308,9 +16384,13 @@ class StatedRules(BoundaryCase):
                 workspaces.release_ceased_preparation(self.store, storage, "attempt-1", "still writing")
             self.assertIn("held by a live act of this manager", str(refused.exception))
             self.assertEqual(len(workspaces.standing_preparation(self.store, "attempt-1")), 1)
-            # THE DEAD WRITER: its ownership died with its process, and only the
-            # journal's window is left.
-            workspaces._mints_of(self.store).discard(mine)
+            # THE DEAD WRITER: its ownership died with its process (0HB: or with its closed composition), and
+            # only the journal's window is left; an object this store did not mint changes nothing.
+            workspaces.ended_with_composition(self.store, None)
+            with self.assertRaises(ContractRefusal):
+                workspaces.release_ceased_preparation(self.store, storage, "attempt-1", "still writing")
+            workspaces.ended_with_composition(self.store, mine)
+            self.assertEqual(len(workspaces.standing_preparation(self.store, "attempt-1")), 1)
             self.assertEqual(workspaces.release_ceased_preparation(self.store, storage, "attempt-3", "nothing stands"), [])
             [released] = workspaces.release_ceased_preparation(self.store, storage, "attempt-1", "its writer's process ended")
             self.assertEqual((released["attempt_id"], released["ordinal"], released["why"]),
@@ -16401,6 +16481,7 @@ class StatedRules(BoundaryCase):
         storage = os.path.join(self.root, "preparation-storage")
         os.makedirs(os.path.join(storage, "attempt-1", "inputs"))
         os.makedirs(os.path.join(storage, "attempt-1", "workspace"))
+        workspaces.configure_workspace_storage(self.store, storage)
         roots = {"inputs": os.path.join(storage, "attempt-1", "inputs"),
                  "workspace": os.path.join(storage, "attempt-1", "workspace")}
         # AN ABSENT ACCOUNT REFUSES, which is the gate's first question.
@@ -16543,7 +16624,7 @@ class StatedRules(BoundaryCase):
     def test_a_governed_attempt_row_is_its_own_owners(self):
         """WITNESS: the governance reads a row somebody else already validated.
 
-        W275774, 2026-09-27. `Governance.reserve/release/overdue/revoke` take the
+        W275774, 2026-09-27. `Governance.reserve/release/overdue/held/revoke` take the
         ATTEMPT ROW rather than an identity, and this module composes no second idea
         of what an attempt is: the row comes from `attempts._attempt_row`, which owns
         it as `a persisted attempt` at its own adopted crossing, and the two members

@@ -212,7 +212,7 @@ class RetryLineageCase(fixtures.PoolComposedWorkers, ServingCase):
                     "authorization": FakeAuthorization(),
                     "binding": self.binding, "ownership": FakeOwnership()}
         association = operands["authorization"].recovery_association
-        operands["authorization"].recovery_association = lambda **kw: dict(association(**kw), authority_uuid=held["jobs"].authority_uuid, source=held["installed"]["nominated_source"])
+        operands["authorization"].recovery_association = lambda **kw: dict(association(**kw), authority_uuid=held["jobs"].authority_uuid, instance_id=held["jobs"].authority_uuid, source=held["installed"]["nominated_source"])
         deployment = held["composed"].deployment
         original = deployment.binding_for(operands["prior_job_id"])
         operands["source_commit"] = original["line_declared_base"]

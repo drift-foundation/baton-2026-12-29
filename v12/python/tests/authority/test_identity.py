@@ -657,15 +657,14 @@ class TheLabelBoundIsMeasuredRatherThanChosen(unittest.TestCase):
 
 class DerivedIdentities(unittest.TestCase):
     """09M (092 M1): `derived` is THE ONE derivation of a step's identity from its request's, moved here from
-    `job_load` (which imports it) so mail derives message, thread and act ids by the same rule."""
+    the retired `job_load` so mail derives message, thread and act ids by the same rule."""
 
     REQUEST = "11111111-2222-4333-8444-555555555555"
 
     def test_a_derived_identity_is_the_former_load_rule_and_stable(self):
-        from baton_v12.authority import identity, job_load
+        from baton_v12.authority import identity
         from uuid import UUID
-        self.assertIs(job_load.derived, identity.derived)
-        # Pinned from the rule as `job_load` stated it before the move: an exported Job loads to the same act ids.
+        # Pinned from the rule as `job_load` stated it before the move (Job 0DY S5 retired it).
         self.assertEqual(identity.derived(self.REQUEST, WORK, "post", 3), "c0304997-8961-4b70-9aa9-e74e4aa4ca3a")
         self.assertEqual(identity.derived(self.REQUEST, "mail"), "eb6c4824-4d32-4637-9d5e-e733030b4350")
         self.assertEqual(UUID(identity.derived(self.REQUEST, "thread")).version, 4)

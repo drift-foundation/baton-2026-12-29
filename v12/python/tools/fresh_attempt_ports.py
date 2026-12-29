@@ -19,6 +19,7 @@ for doing exactly that; the answer is not a better copy, it is asking the
 owner.
 """
 
+from baton_v12 import instance_paths
 import errno
 import fcntl
 import json
@@ -362,14 +363,18 @@ class WorkAuthorization:
         return self._identity
 
     def existing_admission_permit(self, job_id):
-        return next((row for row in self._authority.admission_permits(self._identity["root"]) if row["job_id"] == job_id), None)
+        return next((row for row in self._authority.admission_permits(self._authority.authority_uuid) if row["job_id"] == job_id), None)
 
     def recovery_association(self, *, project_uuid, source_commit):
         from tools.creation_ports import ProjectAdmission
         port = ProjectAdmission(self._identity["root"], self, {}, {"project_uuid": project_uuid})
         port.validate(project_uuid)
         selected = port.nomination_source(source_commit)
-        return dict(selected, authority_uuid=self._authority.authority_uuid, instance_id=self._identity["root"])
+        # Rule B (DB-9 items 5-6, Job 0EI slice 6a): the association, a new record, names the instance by its Authority
+        # UUID and its own source relative to it, and is signed so.
+        from baton_v12 import instance_paths
+        return dict(selected, source=instance_paths.relative(self._identity["root"], selected["source"]),
+                    authority_uuid=self._authority.authority_uuid, instance_id=self._authority.authority_uuid)
 
     def work_project(self, work_id):
         return self._authority.work_project(work_id)
@@ -388,7 +393,7 @@ class WorkAuthorization:
         instance.verify(selector)
         owner = project_catalog._authenticate(selector, path)
         with Authority.open(self._identity["authority_store"], expected_authority_uuid=self._authority.authority_uuid) as authority:
-            return drain.recovery_permit(authority._core, owner=owner, instance_id=self._identity["root"], **operands)
+            return drain.recovery_permit(authority._core, owner=owner, instance_id=self._authority.authority_uuid, **operands)
 
     def work_of(self, work_id):
         try:
@@ -501,7 +506,7 @@ class DeploymentBinding:
             raise BindingRefusal(
                 f"{place} does not exist; this instance has no emitted "
                 f"deployment configuration to bind a fresh attempt into")
-        return json.loads(place.read_text())
+        return instance_paths.load(place)
 
     def _install(self):
         """The input document `prepare` consumes, as this instance kept it.
@@ -516,7 +521,7 @@ class DeploymentBinding:
                 f"{place} does not exist; an additive binding is prepared "
                 f"from this instance's own install document and there is "
                 f"nothing here to add to")
-        return json.loads(place.read_text())
+        return instance_paths.load(place)
 
     # -- the port ----------------------------------------------------------
 
@@ -695,7 +700,8 @@ class DeploymentBinding:
         # would be whichever one finished writing last.
         temporary = Path(f"{place}.{os.getpid()}.{id(document):x}.tmp")
         try:
-            temporary.write_text(json.dumps(document, indent=2,
+            from baton_v12 import instance_paths
+            temporary.write_text(json.dumps(instance_paths.at(place, document), indent=2,
                                             sort_keys=True) + "\n")
             # 07S round 4: THE MODE IS SET BEFORE THE RENAME, from the file it replaces (or the owner file
             # mode), never the caller's umask -- a group-writable result is refused by every owner command.
@@ -841,6 +847,12 @@ _PENDING = {"runtime": ("runtime-upgrade.json", "finish the pending runtime upgr
             "image": ("worker-image-upgrade.json", "retry the pending pool upgrade-image before publishing configuration")}
 
 
+def pending_kinds(root):
+    """The kinds (`_PENDING`) of the upgrade intents pending at the instance ROOT, in order: each blocks a start until
+    its retry (`pending_refusal`) finishes it."""
+    return [kind for kind, (name, _said) in _PENDING.items() if (Path(root) / name).exists()]
+
+
 def pending_refusal(root, kind):
     """The guard's refusal for one pending upgrade, carrying its retry as an argv exit."""
     from tools import instance, pool
@@ -849,7 +861,9 @@ def pending_refusal(root, kind):
         intent = json.loads((Path(root) / name).read_bytes())
     except (OSError, ValueError):
         intent = {}
-    chosen = (intent.get("selection") if type(intent) is dict else None) or {}
+    chosen = intent.get("selection") if type(intent) is dict else None
+    # A malformed selection, or a member that is no string, leaves its placeholders.
+    chosen = {key: value for key, value in chosen.items() if type(value) is str} if type(chosen) is dict else {}
     selector = instance.layout(str(root))["instance"]
     if kind == "image":
         from tools import worker_image_upgrade

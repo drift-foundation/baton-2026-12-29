@@ -490,7 +490,7 @@ def token_of(control, domain, generation):
     # authoritative decision is how a caller talks itself into reviving one.
     judged = _document(control, _expired_id(domain, generation), EXPIRED_KIND)
     answer["expiry_judged_at"] = None if judged is None else judged["observed_at"]
-    answer["expired"] = judged is not None or control._now() >= answer["expires_at"]
+    answer["expired"] = _expired_at(answer, control._now())
     # W275775 [C1]: AND WHETHER THIS MANAGER CAN SAY WHAT TIME IT IS for this generation. A
     # reader that hid an ambiguity hold would let a caller believe a live token is simply
     # live, when what actually stands is "held until somebody reconciles the timing".
@@ -503,6 +503,12 @@ def token_of(control, domain, generation):
                                   REVOKED_KIND) is not None
     answer["settlement_fence"] = settlement_fence_of(control, domain, generation)
     return answer
+
+
+def _expired_at(answer, now):
+    """`token_of`'s clock half: whether its answer `answer` is expired at `now` -- judged expired (sticky), or `now`
+    at or past its `expires_at`. 0H9 r2: also for an answer kept across reads (`attempts.runtime_recovery_inventory`)."""
+    return answer["expiry_judged_at"] is not None or now >= answer["expires_at"]
 
 
 _DEFAULT_SECONDS = object()
@@ -1860,8 +1866,8 @@ class Governance:
                        operation=operation, cessation=cessation,
                        reclaiming=reclaiming)
 
-    def overdue(self, control, attempt, *, operation):
-        """This attempt's generation if it is overdue and unreturned, else `None`."""
+    def held(self, control, attempt, *, operation):
+        """This attempt's generation if it is unreturned (`token_of`: its renewals and expiry), else `None`."""
         domain = domain_of(self.resource_kind, self.identity(attempt))
         generation = generation_of(control, domain,
                                    execution=attempt["runtime_attempt_id"],
@@ -1869,9 +1875,12 @@ class Governance:
         if generation is None:
             return None
         current = token_of(control, domain, generation)
-        if current["returned"] or not current["expired"]:
-            return None
-        return current
+        return None if current["returned"] else current
+
+    def overdue(self, control, attempt, *, operation):
+        """This attempt's generation if it is overdue and unreturned, else `None`."""
+        current = self.held(control, attempt, operation=operation)
+        return current if current is not None and current["expired"] else None
 
     def revoke(self, control, attempt, *, operation):
         """This family's revocation, on its own resource identity."""
@@ -1902,59 +1911,48 @@ def governed_workspace_identity(control, attempt, mounted=None):
     and this is the half the token owner can hold: it delegates to the containment
     owner, which has the paths this module deliberately does not.
 
-    `workspaces.governed_resource_identity` answers `device:inode` ONLY after checking
-    that the root sits in the sibling position the configured storage arranges -- so
-    two attempts naming one object share a domain, and two attempts naming different
-    objects provably cannot be writing the same tree. A root reached by some other
-    arrangement is refused rather than handed out as an identity that looks unique and
-    is not.
-
-    THE ROW-ONLY FORM BELOW REMAINS, and its limit is now explicit rather than
-    implied: it names the same object and makes NO overlap argument, so it is the
-    fallback for callers that hold no store and not the governed path.
+    `workspaces.governed_resource_identity` checks that the root sits in the sibling
+    position the configured storage arranges, so two attempts' governed roots provably
+    cannot be writing the same tree; a root reached by some other arrangement is
+    refused. The domain itself is `workspace_identity`'s logical name, the same one
+    every ending reads from the row.
     """
     from . import workspaces
 
-    argued = workspaces.governed_resource_identity(
+    # THE POSITION, PROVED ON THE SPOT inside this acquisition: the root sits in one of the
+    # two sibling arrangements, so no two attempts' roots overlap. Its device and inode are
+    # measured and forgotten -- never compared with anything recorded (DB-9, rule B).
+    workspaces.governed_resource_identity(
         control, attempt["runtime_attempt_id"], mounted=mounted)
-    # AND IT MUST BE THE OBJECT THIS ATTEMPT PINNED, which is what keeps the domain
-    # STABLE across the lifecycle. Review 18:33:48Z named the risk: if the live object
-    # were allowed to differ from the pinned one, a start would reserve under one
-    # domain and its ending would compute another and find no generation to return.
-    # So the containment argument is required to agree with the pinned identity, and a
-    # disagreement is a refusal rather than a silently different resource.
-    pinned = workspace_identity(attempt)
-    if argued != pinned:
-        raise ContractRefusal(
-            "runtime-observation", "identity-mismatch",
-            f"attempt {name_value(attempt['runtime_attempt_id'])} pinned workspace "
-            f"object {name_value(pinned)} and its governed root now resolves to "
-            f"{name_value(argued)}; the resource a start reserved is not the resource "
-            f"this act would name")
-    return argued
+    return workspace_identity(attempt)
 
 
 def workspace_identity(attempt):
-    """The attempt's workspace object, as the resource its starts contend for.
+    """The attempt's workspace, as the resource its starts contend for: NAMED BY ITS
+    LOGICAL OWNER, the attempt id (DB-9 item 2, rule B, Job 0EI slice 3), so a start,
+    a renewal and every ending -- before or after a rebuild or a move -- name one domain
+    without measuring anything. Two attempts never share a governed workspace by name:
+    a line's successive writers are serialized by the line's own single attachment.
 
-NAMES THE OBJECT AND MAKES NO OVERLAP ARGUMENT, which is now stated as the
-    difference rather than as a caveat. Review 14:41:35Z ruled the device/inode
-    selection an implementation proposal precisely because nested roots can differ by
-    inode while sharing writable descendants, so naming the same object is not on its
-    own an exclusion.
-
-    `governed_workspace_identity` above is the form that carries the argument, by
-    delegating to the containment owner. This one is for a caller holding no store,
-    and a `Governance` composed on it excludes only same-object contention.
+    THE ONE LEGACY READER: a row an earlier build pinned (its workspace device and inode
+    recorded; this build records none) acquired its tokens under that pin, so its
+    domain keeps that recorded name, read from the row and never measured again.
     """
     device, inode = attempt["workspace_device"], attempt["workspace_inode"]
-    if device is None or inode is None:
-        raise ContractRefusal(
-            "refused", "precondition",
-            f"attempt {name_value(attempt['runtime_attempt_id'])} has no pinned "
-            f"workspace object, so the resource its start contends for cannot be "
-            f"named; a governed start requires the boundary identity first")
-    return f"{device}:{inode}"
+    if device is not None and inode is not None:
+        return f"{device}:{inode}"
+    return attempt["runtime_attempt_id"]
+
+
+def workspace_identity_of(control, attempt_id):
+    """`workspace_identity` of ATTEMPT_ID's durable row, or `None` when it has none: every
+    reader that names an attempt's workspace domain from its id (a task-token guard, a
+    maintenance act) asks this, so all of them name one domain."""
+    from . import attempts
+    try:
+        return workspace_identity(attempts._require_attempt(control, attempt_id))
+    except ContractRefusal:
+        return None
 
 
 def workspace_governance(*, control=None, mounted=None):

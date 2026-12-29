@@ -72,6 +72,15 @@ if phase=='usage':
  elif mode=='rpc-malformed':print('DO-NOT-PRINT',flush=True)
  elif mode=='rpc-overflow':print('x'*1100000,flush=True)
  elif mode=='rpc-exit':sys.exit(0)
+ elif mode=='rpc-features':
+  now=int(time.time())
+  print(json.dumps({'id':2,'result':{'rateLimitsByLimitId':{
+   'codex':{'limitId':'codex','primary':{'usedPercent':20,'windowDurationMins':10080,'resetsAt':now+86400+30}},
+   'codex_bengalfox':{'limitId':'codex_bengalfox','limitName':'GPT-5.3-Codex-Spark','primary':{'usedPercent':50,'windowDurationMins':300,'resetsAt':now+3600+30}},
+   'feature_a':{'limitId':'feature_a','limitName':'Shared','primary':{'usedPercent':10,'windowDurationMins':300,'resetsAt':now+3600+30}},
+   'feature_b':{'limitId':'feature_b','limitName':'Shared','primary':{'usedPercent':30,'windowDurationMins':300,'resetsAt':now+3600+30}},
+   'bad\nid':{'primary':{'usedPercent':1,'windowDurationMins':300,'resetsAt':now+3600+30}},
+   'credits':{'balance':'DO-NOT-PRINT'}}}}),flush=True)
  elif mode=='rpc-timeout':
   signal.signal(signal.SIGTERM,signal.SIG_IGN)
   pid=os.fork()
@@ -98,6 +107,11 @@ if mode=='overflow':print('x'*1100000);sys.exit(0)
 if provider=='claude':
  assert parsed.output_format=='stream-json' and parsed.verbose
  print(json.dumps({'type':'system','subtype':'init','session_id':mode}))
+ if mode=='models-stream':
+  now=int(time.time())
+  print(json.dumps({'type':'rate_limit_event','session_id':mode,'rate_limit_info':{'status':'allowed','unifiedWindows':{
+   'five_hour':{'utilization':.25,'resetsAt':now+3600+30},'seven_day':{'utilization':.5,'resetsAt':now+86400+30},
+   'seven_day_opus':{'utilization':.1,'resetsAt':now+2*86400+30},'overage':{'utilization':.9,'resetsAt':now+60}}}}))
  if mode=='quota-stream':
   print(json.dumps({'type':'rate_limit_event','session_id':mode,'rate_limit_info':{'rateLimitType':'five_hour','utilization':.13,'resetsAt':2000000000,'status':'allowed'}}))
  print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':'Pong! Ready.','session_id':mode}))
@@ -107,13 +121,36 @@ else:
 '''
 
 
-from tests.tools import assert_provider_cli_guarded, install_provider_cli_guard as setUpModule  # noqa: E402,F401  06Q
+from tests.tools import (assert_provider_cli_guarded, assert_provider_network_guarded, fixture_jwt, FixtureAnswer,  # noqa: E402
+                         install_provider_cli_guard, install_provider_network_guard)
+
+
+def setUpModule():
+    install_provider_cli_guard()      # 06Q
+    install_provider_network_guard()  # 0J5
 
 
 class NoLiveProviderCli(unittest.TestCase):
     def test_every_test_here_runs_behind_refusing_provider_cli_stand_ins(self):
         """06Q: no test in this module can reach a real `claude` or `codex` login."""
         assert_provider_cli_guarded(self)
+
+    def test_no_test_here_or_python_it_starts_can_reach_a_provider_endpoint(self):
+        """0J5: identity and allowance are read from provider endpoints; here urllib refuses them, in children too."""
+        assert_provider_network_guarded(self)
+
+
+def run_main(case, opener, *argv, env=None):
+    """THE in-process run of the tool for every case here: `main` with the injected opener, `env` (when given) as the
+    whole environment; nothing logged and no fixture secret in stdout or stderr. (code, stdout, stderr)."""
+    import contextlib, io
+    out, err = io.StringIO(), io.StringIO()
+    with patch.dict(os.environ, env or {}, clear=env is not None), case.assertNoLogs(level='DEBUG'), \
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = checks.main(['--timeout', '2', *argv], opener=opener)
+    for secret in SECRETS + ('DO-NOT-PRINT',):
+        case.assertNotIn(secret, out.getvalue() + err.getvalue())
+    return code, out.getvalue(), err.getvalue()
 
 
 class ProviderChecks(unittest.TestCase):
@@ -150,7 +187,8 @@ class ProviderChecks(unittest.TestCase):
         return path
 
     def invoke(self, path=None, timeout='2', command=None):
-        argv=command or [sys.executable,'-B',str(ROOT/'tools/provider_checks.py'),'--timeout',timeout]
+        # 0JD: these cases read each account's block (`--details`); the default tables have their own cases.
+        argv=command or [sys.executable,'-B',str(ROOT/'tools/provider_checks.py'),'--details','--timeout',timeout]
         if path:argv += ['--config',str(path)]
         return subprocess.run(argv,env=self.env,cwd=ROOT,capture_output=True,text=True,timeout=10)
 
@@ -192,7 +230,8 @@ class ProviderChecks(unittest.TestCase):
                 ran = subprocess.run(['bash', '-c', printed], env=dict(environ, **env), cwd='/', capture_output=True,
                                      text=True, timeout=30)
                 self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
-                self.assertIn('discovered 1 broker sources under ~/.config/baton/broker', ran.stdout)
+                self.assertIn('CLAUDE\nLOGIN        ACCOUNT\nclaude-main  -        undetermined\n', ran.stdout)
+                self.assertNotIn('discovered', ran.stdout)
 
     def test_with_nothing_to_check_yet_the_retry_creates_the_first_source_first(self):
         """06I (owner): a printed retry is built only from what works. With no default configuration and no broker
@@ -229,8 +268,9 @@ class ProviderChecks(unittest.TestCase):
                 ran = subprocess.run(['bash', '-c', printed], env=dict(environ, **env), cwd='/', capture_output=True,
                                      text=True, timeout=60)
                 self.assertEqual(ran.returncode, 0, printed + '\n' + ran.stdout + ran.stderr)
-                self.assertIn('discovered 1 broker sources under ~/.config/baton/broker', ran.stdout)
-                self.assertIn('[claude/claude-main]', ran.stdout)
+                # 0JD: by default the report is the tables (where the sources came from is under --details).
+                self.assertIn('CLAUDE\nLOGIN        ACCOUNT\nclaude-main  -        undetermined\n', ran.stdout)
+                self.assertNotIn('discovered', ran.stdout)
 
     def test_an_invalid_default_configuration_is_set_aside_by_the_retry_never_reloaded(self):
         """06I review r3 (A3): the retry for a refused configuration runs without it; when the DEFAULT configuration is
@@ -273,7 +313,8 @@ class ProviderChecks(unittest.TestCase):
                 ran = subprocess.run(['bash', '-c', printed], env=dict(environ, **env), cwd='/', capture_output=True,
                                      text=True, timeout=60)
                 self.assertEqual(ran.returncode, 0, printed + '\n' + ran.stdout + ran.stderr)
-                self.assertIn('discovered 1 broker sources under ~/.config/baton/broker', ran.stdout)
+                self.assertIn('CLAUDE\nLOGIN        ACCOUNT\nclaude-main  -        undetermined\n', ran.stdout)
+                self.assertNotIn('discovered', ran.stdout)
                 self.assertFalse(default.exists())
                 self.assertEqual(json.loads(Path(aside).read_text()), {'accounts': []})
                 self.assertTrue(sources.is_dir())
@@ -314,31 +355,45 @@ class ProviderChecks(unittest.TestCase):
         link.symlink_to(self.root / '.claude')
         self.assertEqual(checks.location(str(link)), str(self.root / '.claude'))     # a home by its real path
 
-    def test_retired_just_recipes_name_the_installed_commands(self):
-        """04S (owner 2026-12-15): `just provider-checks` and `just broker-accounts` are retired."""
+    def test_just_provider_checks_runs_the_tool_and_broker_accounts_stays_retired(self):
+        """0H8 (owner 2026-12-27): `just provider-checks` -- v12's recipe and the repository root's, which forwards to
+        it -- runs this tool with its arguments: the default configuration (live where it says so), or the one named.
+        `just broker-accounts` stays retired (04S) and names the installed commands."""
         just=shutil.which('just')
         self.assertIsNotNone(just, 'just is required to verify the real recipe')
-        for recipe,named in (('provider-checks',['account check --instance']),
-                             ('broker-accounts',['account list --instance','account login','account refresh'])):
-            result=self.invoke(command=[just,'--justfile',str(ROOT.parent/'justfile'),recipe,'status'])
-            self.assertNotEqual(result.returncode,0,recipe)
-            for words in named:
-                self.assertIn('baton-v12-stack '+words,result.stderr,recipe)
-        self.assertIn('tools/provider_checks.py --live',self.invoke(
-            command=[just,'--justfile',str(ROOT.parent/'justfile'),'provider-checks']).stderr)
+        default=Path(self.env['XDG_CONFIG_HOME'])/'baton/provider-checks.json'
+        default.parent.mkdir(parents=True)
+        shutil.copyfile(self.config([('codex','good'),('claude','good')]),default)
+        named=self.config([('codex','quota'),('claude','good')])
+        for justfile in (ROOT.parent/'justfile',ROOT.parent.parent/'justfile'):
+            with self.subTest(justfile=str(justfile)):
+                result=self.invoke(command=[just,'--justfile',str(justfile),'provider-checks','--timeout','2'])
+                self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+                self.assertIn('\n2 accounts, 0 failed, checked ',result.stdout)
+                result=self.invoke(command=[just,'--justfile',str(justfile),'provider-checks','--timeout','2','--config',str(named)])
+                self.assertEqual(result.returncode,1,result.stdout+result.stderr)
+                # Review r1 item 4: a failed live check keeps the allowance it measured; its verdict is under --details.
+                self.assertRegex(result.stdout,r'\nCODEX\nLOGIN        ACCOUNT  5-HOUR  WEEKLY  RESETS\ncodex quota  -        24\.5%   80%     \d+d \d+h \d+m\n\n2 accounts, 1 failed, checked ')
+                self.assertNotIn('usage-limited',result.stdout)
+                self.assertNotIn('retired',result.stderr)
+        result=self.invoke(command=[just,'--justfile',str(ROOT.parent/'justfile'),'broker-accounts','status'])
+        self.assertNotEqual(result.returncode,0)
+        for words in ('account list --instance','account login','account refresh'):
+            self.assertIn('baton-v12-stack '+words,result.stderr)
 
     def test_aggregate_entrypoint_spaces_and_environment(self):
         path=self.config([('codex','good'),('claude','good')])
         result=self.invoke(path,timeout='2')
         self.assertEqual(result.returncode,0,result.stderr)
-        self.assertIn('4 checks, 0 failed',result.stdout)
+        self.assertIn('\n2 accounts, 0 failed, checked ',result.stdout)
         calls=self.calls();self.assertEqual(len(calls),5)
         for call in calls:
             self.assertIn('homes with spaces',call['home'])
             self.assertEqual(call['overrides'],{})
             self.assertNotEqual(call['cwd'],str(ROOT))
-        self.assertIn('--ignore-user-config',calls[1]['argv'])
-        self.assertIn('--no-session-persistence',calls[4]['argv'])
+        # Claude's block comes first (owner 2026-12-28): claude login, live; codex login, live, usage.
+        self.assertIn('--no-session-persistence',calls[1]['argv'])
+        self.assertIn('--ignore-user-config',calls[3]['argv'])
         self.assertNotIn('DO-NOT-PRINT',result.stdout+result.stderr)
 
     def test_mixed_outcomes_continue_and_do_not_expose_diagnostics(self):
@@ -359,7 +414,7 @@ class ProviderChecks(unittest.TestCase):
         p.parent.mkdir(parents=True)
         p.write_text(json.dumps({'accounts':[{'provider':v,'label':v} for v in ('codex','claude')]}))
         # Job 043: without the opt-in, the interactive homes are read for timing only.
-        self.assertIn('interactive home, timing only',self.invoke().stdout)
+        self.assertIn('interactive home, read-only',self.invoke().stdout)
         self.assertFalse((self.root/'calls').exists())
         self.assertEqual(self.invoke(command=[sys.executable,'-B',str(ROOT/'tools/provider_checks.py'),'--timeout','2','--live']).returncode,0)
         self.assertEqual({c['home'] for c in self.calls()},{str(self.root/'.codex'),str(self.root/'.claude')})
@@ -455,17 +510,16 @@ class ProviderChecks(unittest.TestCase):
     def test_usage_rpc_and_missing_claude_windows(self):
         result = self.invoke(self.config([('codex', 'good'), ('claude', 'good')]))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('Session: 24.5% remaining; resets 2033-05-18 03:33:20 UTC', result.stdout)
+        self.assertRegex(result.stdout, r'\n  Session: 24\.5% remaining; resets in \d+d \d+h \d+m\n')
         self.assertIn('Weekly: 80% remaining', result.stdout)
-        self.assertRegex(result.stdout, r'Report completed: \d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC')
+        self.assertRegex(result.stdout, r'\n2 accounts, 0 failed, checked \d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC\n$')
         self.assertNotIn('unavailable', result.stdout)
         self.assertNotIn('credits', result.stdout)
-        self.assertEqual(result.stdout.count('Report completed:'), 1)
-        self.assertTrue(result.stdout.splitlines()[-1].startswith('Report completed:'))
+        self.assertEqual(result.stdout.count(', checked '), 1)
         self.assertNotIn('Observed:', result.stdout)
-        for field in ('remaining=', 'window_minutes=', 'source=', 'status=', 'unknown'):
+        for field in ('remaining=', 'window_minutes=', 'source=', 'status=', 'usage: unknown'):
             self.assertNotIn(field, result.stdout)
-        self.assertEqual([c['phase'] for c in self.calls()], ['login', 'live', 'usage', 'login', 'live'])
+        self.assertEqual([c['phase'] for c in self.calls()], ['login', 'live', 'login', 'live', 'usage'])
         self.assertNotIn('DO-NOT-PRINT', result.stdout + result.stderr)
 
     def test_usage_failures_are_unknown_not_login_failures(self):
@@ -479,16 +533,18 @@ class ProviderChecks(unittest.TestCase):
                 self.assertNotIn(status, result.stdout)
                 self.assertNotIn('Session:', result.stdout)
                 self.assertNotIn('Weekly:', result.stdout)
-                self.assertIn('2 checks, 0 failed', result.stdout)
+                self.assertIn('1 accounts, 0 failed', result.stdout)
                 self.assertNotIn('DO-NOT-PRINT', result.stdout + result.stderr)
         self.child_stopped()
 
     def test_claude_collects_from_existing_live_process_only(self):
         result = self.invoke(self.config([('claude', 'quota-stream'), ('claude', 'good')]))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('Session: 87% remaining; resets 2033-05-18 03:33:20 UTC', result.stdout)
+        self.assertRegex(result.stdout, r'\n  Session: 87% remaining; resets in \d+d \d+h \d+m\n')
         self.assertNotIn('Weekly:', result.stdout)
-        self.assertIn('[claude/claude good] source ~/homes with spaces/good (interactive home, live check)\n  login: ok; live: ok\n2 accounts', result.stdout)
+        # 0J5: a live-checked home says who it is too (this fixture home holds no saved login), each block its own paragraph.
+        self.assertIn('\n\n[claude/claude good] source ~/homes with spaces/good (interactive home, live check)\n  login: ok; live: ok\n'
+                      '  account: unknown: no saved login (.credentials.json)\n\n2 accounts', result.stdout)
         self.assertEqual([c['phase'] for c in self.calls()], ['login', 'live', 'login', 'live'])
         self.assertTrue(all(c['overrides'] == {} for c in self.calls()))
 
@@ -559,7 +615,10 @@ class ProviderChecks(unittest.TestCase):
         for reset in [None, True, '200', -1, float('inf')]:
             self.assertIsNone(quota([event(reset=reset)])['session']['reset'])
         self.assertIsNone(quota([event(reset=100)])['session']['remaining'])
-        for kind in ['seven_day_opus', 'seven_day_sonnet', 'overage', 'other', None, []]:
+        # 0J5 (review r1): a per-model window is kept, under the name the usage endpoint gives it too.
+        # 0JD round 5 (class rule): only five_hour and seven_day are windows; any other key, per-model ones included, is none.
+        for kind in ['overage', 'other', 'seven_day_', 'seven_day_Bad-Name', 'seven_day_opus', 'seven_day_spend_dollars', None, []]:
+            self.assertEqual(set(quota([event(kind)])), {'session', 'weekly'})
             self.assertTrue(all(w['remaining'] is None for w in quota([event(kind)]).values()))
         for events, end in [([event(session='other')], terminal), ([event(session=None)], terminal),
                             ([event()], dict(terminal, session_id='')), ([event()], None),
@@ -590,8 +649,8 @@ class ProviderChecks(unittest.TestCase):
 
     def test_compact_partial_missing_and_stale_usage_rendering(self):
         result = {'rateLimits': {'secondary': {'usedPercent': 52, 'windowDurationMins': 10080, 'resetsAt': 2000000000}}}
-        lines = checks.render_usage(checks.allowance(result, 100), 100)
-        self.assertEqual(lines, ['Weekly: 48% remaining; resets 2033-05-18 03:33:20 UTC'])
+        lines = checks.render_usage(checks.allowance(result, 2000000000 - 3*86400 - 3600 - 60*5 - 7), 2000000000 - 3*86400 - 3600 - 60*5 - 7)
+        self.assertEqual(lines, ['Weekly: 48% remaining; resets in 3d 1h 5m'])
         self.assertEqual(checks.render_usage(checks.allowance({}, 100), 100),
                          [])
         stale = checks.render_usage(checks.allowance(result, 2000000001), 2000000001)
@@ -632,6 +691,73 @@ class ProviderChecks(unittest.TestCase):
         for doc in [None, {}, {'rateLimits': {'credits': {'balance': 500}}},
                     {'rateLimits': {'limitId': 'other', 'primary': window()}}]:
             self.assertTrue(all(v['remaining'] is None for v in checks.allowance(doc, 100).values()))
+
+    def test_a_live_checked_home_adds_its_account_and_keeps_every_live_window(self):
+        """0J5: an interactive home keeps its live check (the fake CLI) and its stream's windows, per-model ones too, and
+        adds its account line, read through the injected opener after the CLI ran."""
+        path = self.config([('claude', 'models-stream')])
+        home = self.root / 'homes with spaces' / 'models-stream'
+        (home / '.credentials.json').write_text(json.dumps({'claudeAiOauth': {'accessToken': CLAUDE_TOKEN, 'refreshToken': 'SECRET-R',
+                                                                               'expiresAt': 4102444800000, 'scopes': ['user:inference']}}))
+        (home / '.credentials.json').chmod(0o600)
+        fake = FakeProviders({checks.CLAUDE_PROFILE_URL: {'account': {'email': 'me@example.com'}, 'organization': {'name': 'Mine'}}})
+        code, out, err = run_main(self, fake, '--details', '--config', str(path), env=self.env)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('[claude/claude models-stream] source ~/homes with spaces/models-stream (interactive home, live check)\n'
+                      '  login: ok; live: ok\n  account: me@example.com | Mine\n'
+                      '  Session: 75% remaining; resets in 1h 0m\n  Weekly: 50% remaining; resets in 1d 0h 0m\n'
+                      '\n1 accounts', out)
+        self.assertNotIn('Opus', out)
+        self.assertEqual([c['phase'] for c in self.calls()], ['login', 'live'])
+        self.assertEqual([url for _, url, _, _ in fake.requests], [checks.CLAUDE_PROFILE_URL])
+        # 0JD: by default the same reading is the home's table row.
+        code, out, err = run_main(self, fake, '--config', str(path), env=self.env)
+        self.assertIn('CLAUDE\nLOGIN                 ACCOUNT         5-HOUR  WEEKLY  RESETS\n'
+                      'claude models-stream  me@example.com  75%     50%     1d 0h 0m\n\n1 accounts, 0 failed, checked ', out)
+
+    def test_a_live_home_whose_token_has_expired_and_reports_no_window_says_expired(self):
+        """Review r2 EDGE: a live check that measured nothing keeps the saved token's confirmed expiry as its word."""
+        path = self.config([('claude', 'good')])
+        home = self.root / 'homes with spaces' / 'good'
+        (home / '.credentials.json').write_text(json.dumps({'claudeAiOauth': {'accessToken': CLAUDE_TOKEN, 'refreshToken': 'SECRET-R',
+                                                                               'expiresAt': 1767225600000, 'scopes': ['user:inference']}}))
+        (home / '.credentials.json').chmod(0o600)
+        fake = FakeProviders({})
+        code, out, err = run_main(self, fake, '--config', str(path), env=self.env)
+        self.assertEqual(code, 0, out + err)
+        self.assertTrue(out.startswith('CLAUDE\nLOGIN        ACCOUNT\nclaude good  -        expired\n'), out)
+        self.assertEqual(fake.requests, [])
+
+    def test_a_live_checked_codex_home_shows_every_feature_limit_the_app_server_lists(self):
+        """Review r2 item 7: the app-server's other buckets are shown as the HTTP path shows them, by limit name;
+        a name two features share is spelled with each one's id, and an unusable id is skipped."""
+        path = self.config([('codex', 'rpc-features')])
+        code, out, err = run_main(self, FakeProviders({}), '--details', '--config', str(path), env=self.env)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('  login: ok; live: ok\n  account: unknown: no saved login (auth.json)\n'
+                      '  Weekly: 80% remaining; resets in 1d 0h 0m\n'
+                      '  GPT-5.3-Codex-Spark session: 50% remaining; resets in 1h 0m\n'
+                      '  Shared (feature_a) session: 90% remaining; resets in 1h 0m\n'
+                      '  Shared (feature_b) session: 70% remaining; resets in 1h 0m\n\n1 accounts', out)
+        self.assertEqual([c['phase'] for c in self.calls()], ['login', 'live', 'usage'])
+
+    def test_a_configuration_never_hides_a_broker_login(self):
+        """0J5 review r1: broker sources the configuration does not name are checked too, once each."""
+        named = self.broker('claude-named', ('.credentials.json',))
+        self.broker('codex-other', ('auth.json',))
+        self.broker('mystery')
+        path = self.root / 'interactive.json'
+        path.write_text(json.dumps({'accounts': [{'provider': 'claude', 'label': 'mine', 'home': str(named)}]}))
+        result = self.invoke(path)
+        out = result.stdout
+        self.assertIn('config: ~/interactive.json\n', out)
+        self.assertIn("skipped broker source 'mystery'", out)
+        self.assertIn('1 broker logins shown below are not in the configuration\n', out)
+        self.assertNotIn('plus ', out)
+        self.assertEqual(out.count('source ~/.config/baton/broker/claude-named '), 1)
+        self.assertIn('[codex/codex-other] source ~/.config/baton/broker/codex-other (broker login, read-only)', out)
+        self.assertIn('2 accounts, 0 failed', out)
+        self.assertFalse((self.root / 'calls').exists())
 
     def test_output_limit_and_ambiguous_zero_exit(self):
         result=self.invoke(self.config([('claude','overflow')]))
@@ -675,9 +801,9 @@ class ProviderChecks(unittest.TestCase):
         result=self.invoke(path)
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertFalse((self.root/'calls').exists() and (self.root/'calls').read_text().strip(), 'a timing account launched a CLI')
-        self.assertIn('[claude/claude broker] source ~/homes with spaces/good (interactive home, timing only)',result.stdout)
+        self.assertIn('[claude/claude broker] source ~/homes with spaces/good (interactive home, read-only)',result.stdout)
         self.assertEqual(sum(line.strip()=='saved login present' for line in result.stdout.splitlines()),2)
-        self.assertIn('2 accounts, 2 checks, 0 failed',result.stdout)
+        self.assertIn('2 accounts, 0 failed',result.stdout)
         for secret in ('SECRET','sk-'):
             self.assertNotIn(secret,result.stdout+result.stderr)
         # A missing login is a failure with the provider's own login command for this home.
@@ -709,12 +835,12 @@ class ProviderChecks(unittest.TestCase):
         out=result.stdout
         self.assertIn('no config: discovered 3 broker sources under ~/.config/baton/broker',out)
         for provider,label in (('codex','codex-pushcoin'),('claude','claude-main'),('codex','work')):
-            line=f'[{provider}/{label}] source ~/.config/baton/broker/{label} (broker, timing only)'
+            line=f'[{provider}/{label}] source ~/.config/baton/broker/{label} (broker login, read-only)'
             self.assertEqual(out.count(line),1,out)
         self.assertIn("skipped broker source 'mystery'",out)
         self.assertNotIn('.codex',out)
         self.assertEqual(sum(l.strip()=='saved login present' for l in out.splitlines()),3)
-        self.assertIn('3 accounts, 3 checks, 0 failed',out)
+        self.assertIn('3 accounts, 0 failed',out)
         self.assertFalse((self.root/'calls').exists(),'a broker source launched a CLI')
         for secret in ('SECRET','sk-'):self.assertNotIn(secret,out+result.stderr)
 
@@ -726,12 +852,12 @@ class ProviderChecks(unittest.TestCase):
                                                 {'provider':'claude','label':'broker','home':str(source),'mode':'live'}]}))
         result=self.invoke(path)
         self.assertIn('config: ~/mixed.json',result.stdout)
-        self.assertIn('[claude/interactive] source ~/homes with spaces/good (interactive home, timing only)',result.stdout)
-        self.assertIn('[claude/broker] source ~/.config/baton/broker/claude-main (broker, timing only)',result.stdout)
+        self.assertIn('[claude/interactive] source ~/homes with spaces/good (interactive home, read-only)',result.stdout)
+        self.assertIn('[claude/broker] source ~/.config/baton/broker/claude-main (broker login, read-only)',result.stdout)
         self.assertFalse((self.root/'calls').exists())
-        result=self.invoke(command=[sys.executable,'-B',str(ROOT/'tools/provider_checks.py'),'--timeout','2','--live','--config',str(path)])
+        result=self.invoke(command=[sys.executable,'-B',str(ROOT/'tools/provider_checks.py'),'--timeout','2','--details','--live','--config',str(path)])
         self.assertIn('[claude/interactive] source ~/homes with spaces/good (interactive home, live check)\n  login: ok; live: ok',result.stdout)
-        self.assertIn('(broker, timing only)',result.stdout)
+        self.assertIn('(broker login, read-only)',result.stdout)
         self.assertEqual({call['home'] for call in self.calls()},{str(live)})
 
     def test_043_a_home_under_BATON_BROKER_ROOT_or_with_broker_markers_is_never_live(self):
@@ -743,14 +869,14 @@ class ProviderChecks(unittest.TestCase):
         path=self.root/'live.json'
         path.write_text(json.dumps({'accounts':[{'provider':'claude','label':'rooted','home':str(source),'mode':'live'},
                                                 {'provider':'codex','label':'marked','home':str(marked),'mode':'live'}]}))
-        result=self.invoke(command=[sys.executable,'-B',str(ROOT/'tools/provider_checks.py'),'--timeout','2','--live','--config',str(path)])
+        result=self.invoke(command=[sys.executable,'-B',str(ROOT/'tools/provider_checks.py'),'--timeout','2','--details','--live','--config',str(path)])
         self.assertFalse((self.root/'calls').exists(),'a broker source launched a CLI')
-        self.assertIn('[claude/rooted] source ~/elsewhere broker/claude-main (broker, timing only)',result.stdout)
-        self.assertIn('[codex/marked] source ~/homes with spaces/marked (broker, timing only)',result.stdout)
+        self.assertIn('[claude/rooted] source ~/elsewhere broker/claude-main (broker login, read-only)',result.stdout)
+        self.assertIn('[codex/marked] source ~/homes with spaces/marked (broker login, read-only)',result.stdout)
         # Discovery lists the same root.
         result=self.invoke()
         self.assertIn('no config: discovered 1 broker sources under ~/elsewhere broker',result.stdout)
-        self.assertIn('[claude/claude-main] source ~/elsewhere broker/claude-main (broker, timing only)',result.stdout)
+        self.assertIn('[claude/claude-main] source ~/elsewhere broker/claude-main (broker login, read-only)',result.stdout)
         self.assertFalse((self.root/'calls').exists())
 
     def test_043_missing_broker_directory_and_missing_source(self):
@@ -760,7 +886,7 @@ class ProviderChecks(unittest.TestCase):
         self.broker('codex-empty')
         result=self.invoke()
         self.assertEqual(result.returncode,1)
-        self.assertIn('[codex/codex-empty] source ~/.config/baton/broker/codex-empty (broker, timing only)\n'
+        self.assertIn('[codex/codex-empty] source ~/.config/baton/broker/codex-empty (broker login, read-only)\n'
                       "  LOGIN REQUIRED (no saved login); fix: `"+shlex.join([sys.executable,str((ROOT/'tools/broker_accounts.py').resolve()),
                       '--root',str(self.root/'.config/baton/broker'),'login','codex-empty'])+"`",result.stdout)
         # Item 2: a surviving in-flight marker is the broker's own RELOGIN verdict, not success.
@@ -848,5 +974,529 @@ class ProviderChecks(unittest.TestCase):
         # An instance whose root cannot be read names no instance at all.
         with patch.object(checks,'selected_root',side_effect=ValueError('no registry')):
             self.assertEqual(checks.login_account('claude',root/'claude-x',root,str(instance))[2],None)
+
+
+CLAUDE_TOKEN = 'sk-ant-oat01-SECRET-CLAUDE-ACCESS'
+CODEX_TOKEN = fixture_jwt({'exp': 4102444800, 'SECRET': 'CODEX-ACCESS'})
+SECRETS = ('SECRET', 'sk-ant', CLAUDE_TOKEN, CODEX_TOKEN)
+
+
+class FakeProviders:
+    """The injected opener (no live calls): records each request and answers per URL with a document or an exception."""
+    def __init__(self, answers):
+        self.answers, self.requests = answers, []
+
+    def __call__(self, request, timeout):
+        self.requests.append((request.get_method(), request.full_url, dict(request.header_items()), timeout))
+        answer = self.answers[request.full_url]
+        if isinstance(answer, BaseException):
+            raise answer
+        return FixtureAnswer(answer if isinstance(answer, bytes) else json.dumps(answer).encode())
+
+
+def _refused(code):
+    import urllib.error
+    return urllib.error.HTTPError('https://refused.invalid', code, 'refused', {}, None)
+
+
+class AccountsAndAllowance(unittest.TestCase):
+    """0J5 (owner 2026-12-28): every account says which account it is and what is left, read-only, through an
+    injected opener standing in for the provider endpoints; no token is ever printed, logged or refreshed."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='provider-account-test-')
+        self.addCleanup(self.temp.cleanup)
+        self.home = Path(self.temp.name)
+        self.broker = self.home / '.config/baton/broker'
+        env = {'HOME': str(self.home), 'XDG_CONFIG_HOME': str(self.home / 'xdg')}
+        for name in ('BATON_BROKER_ROOT', 'BATON_INSTANCES_ROOT', 'BATON_INSTANCE', 'BATON_CREDENTIAL_SOURCES', 'PROVIDER_CHECKS_CONFIG'):
+            env[name] = None
+        patcher = patch.dict(os.environ, {k: v for k, v in env.items() if v is not None})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for name in env:
+            if env[name] is None:
+                os.environ.pop(name, None)
+        self.now = time.time()
+
+    def source(self, name, *, expires=4102444800, id_claims=None):
+        """A private broker source with fixture (never real) tokens, in the broker's own shape."""
+        directory = self.broker / name
+        directory.mkdir(parents=True, mode=0o700)
+        if name.startswith('claude-'):
+            file, document = '.credentials.json', {'claudeAiOauth': {
+                'accessToken': CLAUDE_TOKEN, 'refreshToken': 'sk-ant-ort01-SECRET-REFRESH', 'expiresAt': expires * 1000,
+                'scopes': ['user:inference', 'user:profile']}}
+        else:
+            claims = {'email': 'codex@example.com', 'https://api.openai.com/auth': {'chatgpt_plan_type': 'pro', 'organizations': [
+                {'id': 'org-1', 'is_default': False, 'title': 'Other'}, {'id': 'org-2', 'is_default': True, 'title': 'Personal'}]}} if id_claims is None else id_claims
+            file, document = 'auth.json', {'OPENAI_API_KEY': None, 'last_refresh': '2026-12-28T00:00:00Z', 'tokens': {
+                'access_token': CODEX_TOKEN if expires == 4102444800 else fixture_jwt({'exp': expires}), 'refresh_token': 'SECRET-REFRESH',
+                'id_token': claims if isinstance(claims, str) else fixture_jwt(claims), 'account_id': 'acct-1'}}
+        place = directory / file
+        place.write_text(json.dumps(document))
+        place.chmod(0o600)
+        return place
+
+    def run_checks(self, opener, *argv):
+        return run_main(self, opener, '--details', *argv)
+
+    def claude_usage(self):
+        return {'five_hour': {'utilization': 6.0, 'resets_at': self.at(3*3600 + 12*60)},
+                'seven_day': {'utilization': 80, 'resets_at': self.at(2*86400 + 4*3600 + 13*60)},
+                'seven_day_oauth_apps': None,
+                'seven_day_spend_dollars': {'utilization': 20, 'resets_at': self.at(86400)},   # round 5: never a window
+                'limits': [{'group': 'weekly', 'kind': 'weekly_scoped', 'percent': 0.0, 'resets_at': None,
+                            'scope': {'model': {'display_name': 'Opus', 'id': None}}},
+                           {'group': 'weekly', 'kind': 'weekly_scoped', 'percent': 37.5, 'resets_at': self.at(45*60),
+                            'scope': {'model': {'display_name': 'Fable', 'id': None}}}],
+                'extra_usage': {'is_enabled': True, 'monthly_limit': 'SECRET-CREDIT', 'used_credits': 9, 'utilization': 1}}
+
+    def at(self, seconds):
+        """An RFC 3339 instant `seconds` from now, with 30 s of slack for the run itself."""
+        from datetime import datetime, timezone
+        return datetime.fromtimestamp(self.now + seconds + 30, timezone.utc).isoformat()
+
+    def providers(self, **overrides):
+        answers = {checks.CLAUDE_PROFILE_URL: {'account': {'email': 'drift3@example.com', 'uuid': 'SECRET-UUID'},
+                                               'organization': {'name': 'Drift Org'}},
+                   checks.CLAUDE_USAGE_URL: self.claude_usage(),
+                   checks.CODEX_USAGE_URL: {'plan_type': 'pro', 'rate_limit': {'allowed': True, 'limit_reached': False,
+                       'primary_window': {'used_percent': 25, 'limit_window_seconds': 18000, 'reset_after_seconds': 1, 'reset_at': int(self.now) + 59*60 + 30},
+                       'secondary_window': {'used_percent': 90, 'limit_window_seconds': 604800, 'reset_after_seconds': 1, 'reset_at': int(self.now) + 86400 + 30}},
+                       'additional_rate_limits': [{'limit_name': 'GPT-5.3-Codex-Spark', 'metered_feature': 'codex_bengalfox', 'rate_limit': {
+                           'primary_window': {'used_percent': 50, 'limit_window_seconds': 18000, 'reset_after_seconds': 1, 'reset_at': int(self.now) + 3600 + 30}}},
+                           {'limit_name': None, 'metered_feature': 'other_feature', 'rate_limit': {
+                           'secondary_window': {'used_percent': 1, 'limit_window_seconds': 604800, 'reset_after_seconds': 1, 'reset_at': int(self.now) + 2*86400 + 30}}},
+                           {'limit_name': 'Shared', 'metered_feature': 'feature_a', 'rate_limit': {
+                           'primary_window': {'used_percent': 10, 'limit_window_seconds': 18000, 'reset_after_seconds': 1, 'reset_at': int(self.now) + 3600 + 30}}},
+                           {'limit_name': 'Shared', 'metered_feature': 'feature_b', 'rate_limit': {
+                           'primary_window': {'used_percent': 30, 'limit_window_seconds': 18000, 'reset_after_seconds': 1, 'reset_at': int(self.now) + 3600 + 30}}},
+                           {'limit_name': 'bad\nname', 'metered_feature': None, 'rate_limit': {'primary_window': {'used_percent': 1, 'limit_window_seconds': 18000}}}],
+                       'credits': {'balance': 'SECRET-CREDIT'}}}
+        answers.update(overrides)
+        return FakeProviders(answers)
+
+    def test_each_broker_login_names_its_account_and_every_window_left_grouped_by_provider(self):
+        sources = [self.source(name) for name in ('codex-a', 'claude-drift-3')]
+        before = [one.read_bytes() for one in sources]
+        fake = self.providers()
+        code, out, err = self.run_checks(fake)
+        self.assertEqual(code, 0, out + err)
+        head = out.split('\n\n')[0]
+        self.assertTrue(head.startswith('broker root: ~/.config/baton/broker'), out)
+        self.assertEqual(out.split('\n\n')[1:], [
+            '[claude/claude-drift-3] source ~/.config/baton/broker/claude-drift-3 (broker login, read-only)\n'
+            '  saved login present\n'
+            '  account: drift3@example.com | Drift Org\n'
+            '  Session: 94% remaining; resets in 3h 12m\n'
+            '  Weekly: 20% remaining; resets in 2d 4h 13m\n'
+            '  Opus: 100% remaining; reset not reported\n'
+            '  Fable: 62.5% remaining; resets in 45m',
+            '[codex/codex-a] source ~/.config/baton/broker/codex-a (broker login, read-only)\n'
+            '  saved login present\n'
+            '  account: codex@example.com | Personal\n'
+            '  Session: 75% remaining; resets in 59m\n'
+            '  Weekly: 10% remaining; resets in 1d 0h 0m\n'
+            '  GPT-5.3-Codex-Spark session: 50% remaining; resets in 1h 0m\n'
+            '  Other_feature weekly: 99% remaining; resets in 2d 0h 0m\n'
+            '  Shared (feature_a) session: 90% remaining; resets in 1h 0m\n'
+            '  Shared (feature_b) session: 70% remaining; resets in 1h 0m',
+            out.split('\n\n')[-1]])
+        self.assertRegex(out.split('\n\n')[-1], r'^2 accounts, 0 failed, checked .* UTC\n$')
+        # Only the providers' own read-only endpoints, each with the current token in the header and a short timeout.
+        self.assertEqual([(method, url) for method, url, _, _ in fake.requests],
+                         [('GET', checks.CLAUDE_PROFILE_URL), ('GET', checks.CLAUDE_USAGE_URL), ('GET', checks.CODEX_USAGE_URL)])
+        for _, url, headers, timeout in fake.requests:
+            self.assertEqual(headers['Authorization'], 'Bearer ' + (CLAUDE_TOKEN if 'anthropic' in url else CODEX_TOKEN))
+            self.assertEqual(timeout, 2)
+        self.assertEqual([h.get('Anthropic-beta') for _, _, h, _ in fake.requests[:2]], ['oauth-2025-04-20'] * 2)
+        self.assertEqual(fake.requests[2][2]['Chatgpt-account-id'], 'acct-1')
+        # Never refreshed: the sources are byte-identical, and no token endpoint was asked.
+        self.assertEqual([one.read_bytes() for one in sources], before)
+        for word in ('credit', 'Extra', 'Oauth apps', 'uuid'):
+            self.assertNotIn(word, out)
+
+    def test_the_default_report_is_one_table_per_provider_one_row_per_login(self):
+        """0JD (owner 2026-12-28): by default one table per provider, Claude first; each login one row: its email (never
+        an organization), each returned window's remaining percentage, the weekly window's time left; no source path."""
+        self.source('codex-a')
+        self.source('claude-drift-3')
+        code, out, err = run_main(self, self.providers())
+        self.assertEqual(code, 0, out + err)
+        # Owner 2026-12-28 (round 4): by default only the tables and the summary; where the root and configuration
+        # came from is under --details.
+        self.assertEqual(out.split('\n\n')[:-1], [
+            'CLAUDE\n'
+            'LOGIN           ACCOUNT             5-HOUR  WEEKLY  OPUS  FABLE  RESETS\n'
+            'claude-drift-3  drift3@example.com  94%     20%     100%  62.5%  2d 4h 13m',
+            'CODEX\n'
+            'LOGIN    ACCOUNT            5-HOUR  WEEKLY  GPT-5.3-CODEX-SPARK 5-HOUR  OTHER_FEATURE WEEKLY  '
+            'SHARED (FEATURE_A) 5-HOUR  SHARED (FEATURE_B) 5-HOUR  RESETS\n'
+            'codex-a  codex@example.com  75%     10%     50%                         99%                   '
+            '90%                        70%                        1d 0h 0m'])
+        self.assertRegex(out.split('\n\n')[-1], r'^2 accounts, 0 failed, checked \d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC\n$')
+        for words in ('Drift Org', 'Personal', 'source ', 'read-only', 'saved login present', '[claude/', 'Report completed', 'SPEND', 'DOLLARS',
+                      'broker root', 'broker contract', 'config', 'discovered'):
+            self.assertNotIn(words, out)
+
+    def test_a_login_that_cannot_be_read_shows_one_short_word_and_its_reason_only_under_details(self):
+        """0JD: `expired` (the token's own expiry passed), `refused` (usage refused after the provider named the login),
+        `undetermined` (anything else, a login that needs its fix included); every reason and fix only under --details."""
+        import urllib.error
+        self.source('claude-old', expires=1767225600)
+        self.source('claude-x')
+        self.source('codex-a')
+        (self.broker / 'codex-empty').mkdir(parents=True)
+        providers = self.providers(**{checks.CLAUDE_USAGE_URL: _refused(401), checks.CODEX_USAGE_URL: urllib.error.URLError(TimeoutError('timed out'))})
+        code, out, err = run_main(self, providers)
+        self.assertEqual(code, 1, out + err)
+        claude, codex = out.split('\n\n')[:2]
+        self.assertEqual(claude, 'CLAUDE\nLOGIN       ACCOUNT\n'
+                                 'claude-old  -                   expired\nclaude-x    drift3@example.com  refused')
+        self.assertEqual(codex, 'CODEX\nLOGIN        ACCOUNT\n'
+                                'codex-a      codex@example.com  undetermined\ncodex-empty  -                  undetermined')
+        self.assertRegex(out.split('\n\n')[-1], r'^4 accounts, 1 failed, checked .* UTC\n$')
+        for reason in ('subscription', 'has expired', 'no answer within', 'HTTP', 'LOGIN REQUIRED', 'fix:', 'failed\n'):
+            self.assertNotIn(reason, out)
+        code, out, err = run_main(self, providers, '--details')
+        for reason in ('subscription may have ended', 'the saved access token has expired', 'usage: unknown: no answer within 2 seconds',
+                       '  LOGIN REQUIRED (no saved login); fix: `'):
+            self.assertIn(reason, out)
+        self.assertNotIn('\nCLAUDE\n', out)
+        # Exactness: only a 401 after the login was named is `refused`; a 403, a 401 before it (review r1 item 7: the
+        # token's own expiry has not passed) and an answer with no usable percentage (item 9) are `undetermined`.
+        for answers, row in (({checks.CLAUDE_USAGE_URL: _refused(403)}, 'claude-x    drift3@example.com  undetermined'),
+                             ({checks.CLAUDE_USAGE_URL: {'five_hour': {'utilization': None, 'resets_at': None}}},
+                              'claude-x    drift3@example.com  undetermined'),
+                             ({checks.CLAUDE_PROFILE_URL: _refused(401), checks.CLAUDE_USAGE_URL: _refused(401)}, 'claude-x    -        undetermined')):
+            with self.subTest(row=row):
+                self.assertIn('\n' + row + '\n', run_main(self, self.providers(**answers))[1])
+
+    def test_the_table_shows_a_window_column_only_when_some_row_has_it(self):
+        """0JD: one renderer; a login lacking a window shows `-`, a row with a word spans the numbers, RESETS is the
+        weekly window's time left (`-` without one)."""
+        def window(remaining, reset=None, minutes=10080):
+            return {'remaining': remaining, 'reset': reset, 'minutes': minutes, 'reason': 'reported'}
+        rows = [('a', {'account': 'a@example.com', 'observed': 0, 'word': None,
+                       'windows': {'session': window(80, 60, 300), 'weekly': window(50, 5*86400 + 14*3600 + 38*60 + 30)}}),
+                ('bb', {'account': None, 'observed': 0, 'word': None,
+                        'windows': {'session': window(12.5, 60, 300), 'fable weekly': window(None)}}),
+                ('c', {'account': None, 'observed': None, 'word': 'undetermined', 'windows': {}})]
+        # Owner 2026-12-28 (round 4): a column no row fills (`fable weekly`, returned without a percentage) is hidden.
+        self.assertEqual(checks.provider_table('claude', rows), [
+            'CLAUDE',
+            'LOGIN  ACCOUNT        5-HOUR  WEEKLY  RESETS',
+            'a      a@example.com  80%     50%     5d 14h 38m',
+            'bb     -              12.5%   -       -',
+            'c      -              undetermined'])
+        self.assertEqual(checks.provider_table('codex', rows[2:]), ['CODEX', 'LOGIN  ACCOUNT', 'c      -        undetermined'])
+        # Review r1 EDGEs: names differing only in case keep their own columns (and, r2, their own case in the header,
+        # so the two headers differ); widths are display cells (a wide character takes two).
+        rows = [('w', {'account': '日本@example.com', 'observed': 0, 'word': None,
+                       'windows': {'Shared weekly': window(10), 'shared weekly': window(20)}})]
+        self.assertEqual(checks.provider_table('codex', rows), [
+            'CODEX', 'LOGIN  ACCOUNT           Shared weekly  shared weekly',
+            'w      日本@example.com  10%            20%'])
+
+    def test_the_real_usage_answer_shape_reads_its_per_model_limits_and_never_a_breakdown_or_dollars(self):
+        """Owner 2026-12-28 (round 4), from a real usage answer's shape: per-model windows are `limits[]`'s
+        `weekly_scoped` entries, named after the model (`percent` is used); `weekly_all` is the one WEEKLY; the
+        per-surface `seven_day_breakdown`, unknown kinds and groups, and every dollar field are never shown."""
+        self.source('claude-x')
+        week = self.at(5*86400 + 14*3600 + 38*60)
+        usage = {'five_hour': None, 'seven_day': {'utilization': 69.0, 'resets_at': week}, 'seven_day_opus': None, 'seven_day_sonnet': None,
+                 'seven_day_breakdown': {'rows': [{'display_name': 'Claude Code', 'percent': 100, 'percent_of_limit': 69},
+                                                  {'display_name': 'Chats', 'percent': 0, 'percent_of_limit': 0}]},
+                 'limits': [{'group': 'weekly', 'kind': 'weekly_all', 'percent': 69, 'resets_at': week, 'scope': None},
+                            {'group': 'weekly', 'kind': 'weekly_scoped', 'percent': 100, 'resets_at': week,
+                             'scope': {'model': {'display_name': 'Fable', 'id': None}, 'surface': None}, 'scope_key': 'fable', 'severity': 'critical'},
+                            {'group': 'weekly', 'kind': 'weekly_other', 'percent': 5, 'resets_at': week,
+                             'scope': {'model': {'display_name': 'Other', 'id': None}}},
+                            {'group': 'daily', 'kind': 'weekly_scoped', 'percent': 5, 'resets_at': week,
+                             'scope': {'model': {'display_name': 'Daily', 'id': None}}}],
+                 'extra_usage': {'is_enabled': False, 'disabled_reason': 'out_of_credits', 'monthly_limit': 2000, 'used_credits': 0.0,
+                                 'currency': 'USD', 'decimal_places': 2},
+                 'unrelated': None}
+        providers = self.providers(**{checks.CLAUDE_USAGE_URL: usage})
+        code, out, err = run_main(self, providers)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(out.split('\n\n')[0], 'CLAUDE\nLOGIN     ACCOUNT             WEEKLY  FABLE  RESETS\n'
+                                                'claude-x  drift3@example.com  31%     0%     5d 14h 38m')
+        code, out, err = self.run_checks(providers)
+        self.assertIn('  Weekly: 31% remaining; resets in 5d 14h 38m\n  Fable: 0% remaining; resets in 5d 14h 38m\n\n', out)
+        for words in ('BREAKDOWN', 'reakdown', 'Other', 'Daily', 'extra', 'credit', 'out_of_credits', 'USD', '2000', 'per-model'):
+            self.assertNotIn(words, out)
+
+    def test_only_allow_listed_windows_and_filled_columns_show(self):
+        """Copilot 2026-12-28 round 5 (class rule): windows are an allow-list, so an unknown or monetary key is never a
+        window, even with a utilization; a column no row fills is hidden, RESETS included."""
+        self.source('claude-x')
+        usage = {'five_hour': {'utilization': 40, 'resets_at': None}, 'seven_day': {'utilization': 10, 'resets_at': None},
+                 'seven_day_spend_dollars': {'utilization': 20, 'resets_at': self.at(86400)},
+                 'monthly_dollars': {'utilization': 5}, 'future_window': {'utilization': 1, 'resets_at': self.at(3600)}}
+        providers = self.providers(**{checks.CLAUDE_USAGE_URL: usage})
+        code, out, err = run_main(self, providers)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(out.split('\n\n')[0], 'CLAUDE\nLOGIN     ACCOUNT             5-HOUR  WEEKLY\n'
+                                                'claude-x  drift3@example.com  60%     90%')
+        code, out, err = self.run_checks(providers)
+        self.assertIn('  Session: 60% remaining; reset not reported\n  Weekly: 90% remaining; reset not reported\n  per-model: not reported\n', out)
+        for words in ('pend', 'ollar', 'uture', 'onthly', '80%', '95%', '99%'):
+            self.assertNotIn(words, out)
+
+    def test_an_incomplete_window_is_absent_for_its_row_never_an_aborted_report(self):
+        """Copilot 2026-12-28 round 6 (review r5 item 9): `{"seven_day": {}}` (no utilization, no reset) and a Codex
+        window without its fields are windows with nothing reported: absent from that row, the report still prints."""
+        self.source('claude-x')
+        self.source('codex-a')
+        now = int(self.now)
+        providers = self.providers(**{
+            checks.CLAUDE_USAGE_URL: {'five_hour': {'utilization': 40, 'resets_at': self.at(3600)}, 'seven_day': {}},
+            checks.CODEX_USAGE_URL: {'rate_limit': {'primary_window': {}, 'secondary_window': {
+                'used_percent': 90, 'limit_window_seconds': 604800, 'reset_at': now + 86400 + 30}}}})
+        code, out, err = run_main(self, providers)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(out.split('\n\n')[:2], ['CLAUDE\nLOGIN     ACCOUNT             5-HOUR\nclaude-x  drift3@example.com  60%',
+                                                 'CODEX\nLOGIN    ACCOUNT            WEEKLY  RESETS\ncodex-a  codex@example.com  10%     1d 0h 0m'])
+        self.assertRegex(out, r'\n2 accounts, 0 failed, checked ')
+        code, out, err = self.run_checks(providers)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('  Session: 60% remaining; resets in 1h 0m\n  Weekly: remaining not reported; reset not reported\n', out)
+
+    def test_weekly_all_is_the_weekly_window_and_the_identity_columns_always_show(self):
+        """Copilot 2026-12-28 round 6 (review r5 items 1, 2, clarifications): `limits[]`'s `weekly_all` IS the WEEKLY
+        window when `seven_day` is absent (the same window, on the allow-list); LOGIN and ACCOUNT are the fixed identity
+        columns, shown with `-` when unknown -- hiding an unfilled column applies to the window columns and RESETS."""
+        self.source('claude-x')
+        week = self.at(5*86400 + 14*3600 + 38*60)
+        providers = self.providers(**{checks.CLAUDE_PROFILE_URL: {},
+                                      checks.CLAUDE_USAGE_URL: {'five_hour': None, 'limits': [
+                                          {'group': 'weekly', 'kind': 'weekly_all', 'percent': 69, 'resets_at': week, 'scope': None}]}})
+        code, out, err = run_main(self, providers)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(out.split('\n\n')[0], 'CLAUDE\nLOGIN     ACCOUNT  WEEKLY  RESETS\nclaude-x  -        31%     5d 14h 38m')
+
+    def test_a_skipped_directory_prints_nothing_by_default(self):
+        """Copilot 2026-12-28 round 5: by default stdout is the tables, the stagings line (only when there are some) and
+        the summary; a skipped directory is said only under --details; nothing goes to stderr on a clean run."""
+        self.source('claude-x')
+        (self.broker / 'mystery').mkdir()
+        code, out, err = run_main(self, self.providers())
+        self.assertEqual((code, err), (0, ''), out + err)
+        self.assertTrue(out.startswith('CLAUDE\n'), out)
+        for words in ('mystery', 'skipped', 'stagings', 'broker'):
+            self.assertNotIn(words, out)
+        self.assertIn("skipped broker source 'mystery'", run_main(self, self.providers(), '--details')[1])
+        (self.broker / '.login-claude-y-abc').mkdir(mode=0o700)
+        out = run_main(self, self.providers())[1]
+        self.assertTrue(out.startswith('1 unfinished login stagings under ~/.config/baton/broker (leftovers of interrupted logins)\n\nCLAUDE\n'), out)
+
+    def test_a_home_and_a_broker_login_of_one_name_are_told_apart(self):
+        """Owner 2026-12-28 (round 4): an interactive home and a broker login both named `claude-aggati` are two rows;
+        the home's is `claude-aggati (home)`."""
+        place = self.source('claude-aggati')
+        home = self.home / 'claude-aggati'
+        home.mkdir(mode=0o700)
+        (home / place.name).write_bytes(place.read_bytes())
+        (home / place.name).chmod(0o600)
+        config = self.home / 'accounts.json'
+        config.write_text(json.dumps({'accounts': [{'provider': 'claude', 'label': 'claude-aggati', 'home': str(home)}]}))
+        code, out, err = run_main(self, self.providers(), '--config', str(config))
+        self.assertEqual(code, 0, out + err)
+        rows = out.split('\n\n')[0].split('\n')
+        self.assertEqual([row.split('  ')[0] for row in rows[2:]], ['claude-aggati (home)', 'claude-aggati'])
+        self.assertRegex(out, r'\n2 accounts, 0 failed, checked ')
+
+    def test_the_tables_render_with_the_standard_library_alone(self):
+        """Review r2 item 1: the recipe runs plain `python3`, so a machine whose dependencies only `just setup`
+        installed still renders the tables: with site-packages off (`-S`), the tool imports and draws a table with
+        wide characters, and no third-party module is loaded."""
+        script = ('import sys\nsys.path.insert(0, sys.argv[1])\nfrom tools import provider_checks\n'
+                  'print(provider_checks.provider_table("claude", [("w", {"account": "日本@example.com", "observed": 0, "word": None,'
+                  ' "windows": {"weekly": {"remaining": 50, "reset": 86430, "minutes": 10080, "reason": "reported"}}})]))\n'
+                  'third = sorted(name for name in ("jsonschema", "yaml", "requests") if name in sys.modules)\n'
+                  'try:\n    import jsonschema\nexcept ImportError:\n    print("no jsonschema", third)\n')
+        result = subprocess.run([sys.executable, '-S', '-B', '-c', script, str(ROOT)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "['CLAUDE', 'LOGIN  ACCOUNT           WEEKLY  RESETS', 'w      日本@example.com  50%     1d 0h 0m']\n"
+                                        "no jsonschema []\n")
+
+    def test_a_401_is_a_token_mid_refresh_never_a_failure(self):
+        self.source('claude-x')
+        code, out, err = self.run_checks(self.providers(**{checks.CLAUDE_PROFILE_URL: _refused(401), checks.CLAUDE_USAGE_URL: _refused(401)}))
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('  saved login present\n  account: unknown: token refreshing, retry later\n'
+                      '  usage: unknown: token refreshing, retry later\n\n1 accounts, 0 failed', out)
+        # Exactness: only a 401 is a token mid-refresh; a near miss says what the provider answered.
+        code, out, err = self.run_checks(self.providers(**{checks.CLAUDE_PROFILE_URL: _refused(403), checks.CLAUDE_USAGE_URL: _refused(429)}))
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('  account: unknown: the provider answered HTTP 403\n  usage: unknown: the provider answered HTTP 429\n', out)
+        self.assertNotIn('refreshing', out)
+
+    def test_a_usage_401_of_an_account_the_provider_names_is_a_refusal_not_a_refresh(self):
+        """Owner 2026-12-28: the account is named (Claude's profile answered; Codex's id token) but usage is refused:
+        the subscription may have ended, with the command that confirms it. The token's own expiry is not passed."""
+        self.source('claude-x')
+        self.source('codex-y')
+        code, out, err = self.run_checks(self.providers(**{checks.CLAUDE_USAGE_URL: _refused(401), checks.CODEX_USAGE_URL: _refused(401)}))
+        self.assertEqual(code, 0, out + err)
+        for name, who in (('claude-x', 'drift3@example.com | Drift Org'), ('codex-y', 'codex@example.com | Personal')):
+            self.assertIn(f'  account: {who}\n  usage: refused by the provider (HTTP 401) -- the subscription may have ended; '
+                          f"Template, not runnable as shown; first replace <instance.json>: `baton-v12-stack account check {name} "
+                          f"--instance '<instance.json>'` to confirm\n", out)
+        self.assertNotIn('refreshing', out)
+        self.assertNotIn('expired', out)
+
+    def test_a_usage_401_after_an_identification_that_failed_stays_unknown(self):
+        """Review r5 item 2: only a SUCCESSFUL identification makes a usage 401 a refusal of the account."""
+        import urllib.error
+        self.source('claude-x')
+        for profile in (urllib.error.URLError(TimeoutError('timed out')), _refused(403), {}):
+            with self.subTest(profile=repr(profile)):
+                code, out, err = self.run_checks(self.providers(**{checks.CLAUDE_PROFILE_URL: profile, checks.CLAUDE_USAGE_URL: _refused(401)}))
+                self.assertEqual(code, 0, out + err)
+                self.assertIn('\n  usage: unknown: token refreshing, retry later\n', out)
+                self.assertNotIn('subscription', out)
+
+    def test_every_returned_window_is_shown_spent_and_unreported_ones_too(self):
+        """Owner 2026-12-28: every window the usage answer returns, one line each; a spent one has 0% left."""
+        self.source('claude-x')
+        usage = {'five_hour': {'utilization': 12, 'resets_at': self.at(3600)}, 'seven_day': {'utilization': 69, 'resets_at': self.at(86400)},
+                 'limits': [{'group': 'weekly', 'kind': 'weekly_scoped', 'percent': percent, 'resets_at': reset,
+                             'scope': {'model': {'display_name': name, 'id': None}}}
+                            for name, percent, reset in (('Omelette', 100.0, self.at(5*86400)), ('Opus', 104.5, self.at(5*86400)),
+                                                         ('Sonnet', None, None))],
+                 'seven_day_cowork': None}
+        code, out, err = self.run_checks(self.providers(**{checks.CLAUDE_USAGE_URL: usage}))
+        self.assertIn('  Session: 88% remaining; resets in 1h 0m\n  Weekly: 31% remaining; resets in 1d 0h 0m\n'
+                      '  Omelette: 0% remaining; resets in 5d 0h 0m\n  Opus: 0% remaining; resets in 5d 0h 0m\n'
+                      '  Sonnet: remaining not reported; reset not reported\n\n', out)
+        self.assertNotIn('per-model', out)
+        usage = {'five_hour': {'utilization': 12, 'resets_at': self.at(3600)}, 'seven_day': {'utilization': 69, 'resets_at': self.at(86400)},
+                 'seven_day_opus': None}
+        code, out, err = self.run_checks(self.providers(**{checks.CLAUDE_USAGE_URL: usage}))
+        self.assertIn('  Weekly: 31% remaining; resets in 1d 0h 0m\n  per-model: not reported\n\n', out)
+        # Review r5 item 1: an all-null answer keeps the per-model fallback too.
+        code, out, err = self.run_checks(self.providers(**{checks.CLAUDE_USAGE_URL: {'five_hour': None, 'seven_day': None, 'seven_day_opus': None}}))
+        self.assertIn('  account: drift3@example.com | Drift Org\n  usage: unknown: the provider reports no usable window\n'
+                      '  per-model: not reported\n\n', out)
+
+    def test_login_stagings_are_no_sources_and_say_one_line(self):
+        """Owner 2026-12-28: `.login-*` directories are a login's staging: never listed or skipped by name."""
+        self.source('claude-x')
+        for name in ('.login-claude-x-abc123', '.login-codex-y-def456'):
+            staging = self.broker / name
+            staging.mkdir(mode=0o700)
+            (staging / '.credentials.json').write_text('{}')
+        code, out, err = self.run_checks(self.providers())
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('2 unfinished login stagings under ~/.config/baton/broker (leftovers of interrupted logins)\n', out)
+        self.assertIn('no config: discovered 1 broker sources', out)
+        self.assertNotIn("skipped broker source '.login", out)
+        self.assertNotIn('[claude/.login', out)
+
+    def test_a_timeout_or_unreadable_answer_is_unknown_with_its_reason(self):
+        import urllib.error
+        self.source('claude-x')
+        code, out, err = self.run_checks(self.providers(**{checks.CLAUDE_PROFILE_URL: urllib.error.URLError(TimeoutError('timed out')),
+                                                           checks.CLAUDE_USAGE_URL: TimeoutError('timed out')}))
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('  account: unknown: no answer within 2 seconds\n  usage: unknown: no answer within 2 seconds\n', out)
+        code, out, err = self.run_checks(self.providers(**{checks.CLAUDE_PROFILE_URL: urllib.error.URLError(OSError('SECRET refused')),
+                                                           checks.CLAUDE_USAGE_URL: b'SECRET not json'}))
+        self.assertIn('  account: unknown: the provider could not be reached\n  usage: unknown: the provider answer is not a JSON object\n', out)
+        code, out, err = self.run_checks(self.providers(**{checks.CLAUDE_PROFILE_URL: {}, checks.CLAUDE_USAGE_URL: {'five_hour': {'utilization': 'SECRET'}}}))
+        # A window the endpoint returned is shown even with an unusable percentage (owner 2026-12-28).
+        self.assertIn('  account: unknown: the provider names no account\n  Session: remaining not reported; reset not reported\n'
+                      '  per-model: not reported\n', out)
+
+    def test_codex_without_a_readable_identity_or_usage_is_unknown_with_the_reason(self):
+        self.source('codex-a', id_claims='not-a-jwt-SECRET')
+        code, out, err = self.run_checks(self.providers(**{checks.CODEX_USAGE_URL: {'rate_limit': None}}))
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('  saved login present\n  account: unknown: the saved id token is not a readable JWT\n'
+                      '  usage: unknown: the provider reports no usable window\n', out)
+
+    def test_codex_identity_reads_the_profile_email_and_never_calls_a_plan_an_organization(self):
+        self.source('codex-a', id_claims={'https://api.openai.com/profile': {'email': 'fallback@example.com'},
+                                          'https://api.openai.com/auth': {'chatgpt_plan_type': 'pro'}})
+        code, out, err = self.run_checks(self.providers())
+        self.assertIn('  account: fallback@example.com | organization not reported\n', out)
+        self.assertNotIn('pro', out.split('account:')[1].split('\n')[0])
+
+    def test_of_several_unmarked_organizations_none_is_named(self):
+        auth = {'organizations': [{'title': 'One'}, {'title': 'Two'}]}
+        self.source('codex-a', id_claims={'email': 'a@example.com', 'https://api.openai.com/auth': auth})
+        self.assertIn('  account: a@example.com | organization not reported\n', self.run_checks(self.providers())[1])
+        shutil.rmtree(self.broker / 'codex-a')
+        self.source('codex-a', id_claims={'email': 'a@example.com', 'https://api.openai.com/auth': {'organizations': [{'title': 'Only'}]}})
+        self.assertIn('  account: a@example.com | Only\n', self.run_checks(self.providers())[1])
+
+    def test_an_answer_echoing_the_token_is_never_printed(self):
+        self.source('claude-x')
+        code, out, err = self.run_checks(self.providers(**{checks.CLAUDE_PROFILE_URL: {'account': {'email': 'a@example.com'},
+                                                                                       'organization': {'name': 'org ' + CLAUDE_TOKEN}}}))
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('  account: unknown: the provider answer echoes the token\n', out)
+
+    def test_a_reset_passing_while_the_answer_travels_is_stale(self):
+        """The usage sample is observed when its answer arrives, not before the requests."""
+        self.source('claude-x')
+        clock = [self.now]
+        answers = {checks.CLAUDE_PROFILE_URL: {'account': {'email': 'a@example.com'}},
+                   checks.CLAUDE_USAGE_URL: {'five_hour': {'utilization': 10, 'resets_at': self.at(60)}}}
+        fake = FakeProviders(answers)
+        def slow(request, timeout):
+            clock[0] += 120
+            return fake(request, timeout)
+        with patch('time.time', lambda: clock[0]):
+            code, out, err = self.run_checks(slow)
+        self.assertIn('  Session: remaining not reported; reset time passed\n', out)
+
+    def test_an_expired_token_asks_nothing_and_a_missing_login_only_its_fix(self):
+        self.source('claude-old', expires=1767225600)
+        (self.broker / 'codex-empty').mkdir(parents=True)
+        fake = self.providers()
+        code, out, err = self.run_checks(fake)
+        self.assertEqual(code, 1, out + err)
+        self.assertEqual(fake.requests, [])
+        self.assertIn('  account: unknown: the saved access token has expired; its next use refreshes it\n', out)
+        self.assertIn('[codex/codex-empty] source ~/.config/baton/broker/codex-empty (broker login, read-only)\n  LOGIN REQUIRED (no saved login); fix: `', out)
+        self.assertNotIn('account: unknown: no saved login', out)
+
+    def test_the_broker_module_hands_out_only_the_current_access_never_the_refresh_token(self):
+        Account = checks.broker_accounts.Account
+        claude, codex = (Account(self.source(name).parent) for name in ('claude-x', 'codex-x'))
+        self.assertEqual(claude.access(self.now), (CLAUDE_TOKEN, None, None))
+        found = codex.access(self.now)
+        self.assertEqual((found.token, found.account_id), (CODEX_TOKEN, 'acct-1'))
+        self.assertEqual(checks.broker_accounts.Access._fields, ('token', 'id_token', 'account_id'))
+        self.assertNotIn('REFRESH', repr([claude.access(self.now), found]))
+        self.assertIsNone(claude.access(4102444800))
+
+    def test_resets_are_time_left_in_days_hours_and_minutes(self):
+        for left, words in ((59*60, 'resets in 59m'), (59*60 + 59, 'resets in 59m'), (3600, 'resets in 1h 0m'),
+                            (86400, 'resets in 1d 0h 0m'), (2*86400 + 4*3600 + 13*60, 'resets in 2d 4h 13m'),
+                            (86400 + 5*60, 'resets in 1d 0h 5m'), (30, 'resets in under 1m'), (0, 'reset time passed'), (-5, 'reset time passed')):
+            with self.subTest(left=left):
+                self.assertEqual(checks.resets_in(1000000 + left, 1000000), words)
+
+    def test_a_redirect_never_hands_the_token_to_another_host(self):
+        import urllib.request
+        handler = checks._NoRedirect()
+        request = urllib.request.Request(checks.CLAUDE_USAGE_URL, headers={'Authorization': 'Bearer ' + CLAUDE_TOKEN})
+        self.assertIsNone(handler.redirect_request(request, None, 302, 'Found', {}, 'https://elsewhere.invalid/'))
+
+    def test_a_subprocess_run_reaches_no_provider_and_still_succeeds(self):
+        """Through the real entry point the module's network guard refuses the endpoint: unknown, never a failure."""
+        self.source('claude-x')
+        env = dict(os.environ, PATH=os.environ['PATH'])
+        result = subprocess.run([sys.executable, '-B', str(ROOT / 'tools/provider_checks.py'), '--timeout', '2'],
+                                env=env, cwd=ROOT, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(result.stdout.startswith('CLAUDE\nLOGIN     ACCOUNT\nclaude-x  -        undetermined\n'), result.stdout)
+        for secret in SECRETS:
+            self.assertNotIn(secret, result.stdout + result.stderr)
 
 if __name__=='__main__':unittest.main()

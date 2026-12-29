@@ -34,8 +34,8 @@ REQUEST_ID_HELP = command_errors.REQUEST_ID_HELP
 # under the installed router (review 2026-12-15). 082: each is its exact words, rendered by `step` through the one
 # renderer (a fresh request id, every operand quoted, `<placeholder>` blanks only for what the owner chooses).
 STEPS = dict(
-    register=('catalog', 'register-project', '--instance', '{instance}', '--project', '{project}', '--name', '<name>',
-              '--team', '<team-uuid>', '--source', '<source>', '--request-id', '{request_id}'),
+    register=('catalog', 'register-project', '--instance', '{instance}', '--project', '{project}', '--name', '{name}',
+              '--team', '{team}', '--source', '{source}', '--request-id', '{request_id}'),
     # 05C (SCH-3c): a parked Job's tier and kind; a scheduled Job's retry at a tier.
     revise_tier=('job', 'revise', '{job}', '--instance', '{instance}', '--tier', '{tier}', '--fit', '{fit}', '--request-id', '{request_id}'),
     replace_tier=('job', 'replace-run', '{job}', '--instance', '{instance}', '--expect-run', '{run}', '--reason', '<reason>',
@@ -50,7 +50,15 @@ def step(name, **operands):
     if name == 'status':
         from baton_v12.job_manager import job_archive
         return job_archive.step('view', **operands)
-    return command_line.inline(command_line.filled(STEPS[name], **dict(dict(project=command_line.fresh_request_id()), **operands)))
+    return command_line.inline(words(name, **operands))
+
+
+def words(step_name, **operands):
+    """The exact words of one named command (`step` prints them): a new project's UUID is fresh, and a registration's
+    name, team and source are blanks unless given (0EQ: `catalog register-project`'s own refusal fills them)."""
+    from baton_v12 import command_line
+    blanks = dict(project=command_line.fresh_request_id(), name='<name>', team='<team-uuid>', source='<source>')
+    return command_line.filled(STEPS[step_name], **dict(blanks, **operands))
 
 
 class FileRefusal(command_errors.CommandRefusal):
@@ -199,7 +207,8 @@ def select_project(authority, owner, wanted):
     if len(usable) == 1:
         return usable[0]['project_uuid'], usable[0]['source']
     if not usable:
-        raise Refusal('this instance has no registered project for its installed source; register one with ' + step('register'))
+        raise Refusal('this instance has no registered project for its installed source; register one with ' + step('register')
+                      + ' (with no worker it registers on the instance\'s integration target, DEP-0)')
     raise Refusal('this instance has ' + str(len(usable)) + ' projects; name one with --project: '
                   + ', '.join(row['project_uuid'] + ' (' + row['display_name'] + ')' for row in usable))
 
@@ -529,7 +538,7 @@ def _checked(jobs, args, held):
 
 
 def checked_tier(store, destination, tier, *, nothing='recorded'):
-    """THE ONE CHECK of an owner tier before a request is bound (`job create`, `job revise`, `job load`): `tier`
+    """THE ONE CHECK of an owner tier before a request is bound (`job create`, `job revise`): `tier`
     against THE ONE SCALE it is recorded under (`cost_tier.owner_scale`, with the configured pool a refresh has
     already re-derived). Returns the scale facts the binding keeps (`attached`), which `cost_tier.record_asked`
     journals with the tier, so a retry records it without asking again. `nothing`: what the refused command did not do

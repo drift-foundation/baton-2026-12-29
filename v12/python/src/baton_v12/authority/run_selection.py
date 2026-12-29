@@ -165,7 +165,12 @@ def validate(core, owner, reservation):
     if current['history'][-1]['disposition'] == 'replacement-pending':
         raise Refusal('a replacement is already pending')
     prior_permit = core._store._db.execute('SELECT instance_id FROM admission_permits WHERE job_id=?', (reservation['predecessor'],)).fetchone()
-    if prior_permit is not None and prior_permit[0] != reservation['instance_id']:
+    # Rule B (DB-9 item 7): a permit an earlier build wrote names this instance by its directory (`instance_paths.is_instance`).
+    from .. import instance_paths
+    from .drain import earlier
+    if prior_permit is not None and prior_permit[0] != reservation['instance_id'] and not (
+            reservation['instance_id'] == core.authority_uuid
+            and instance_paths.is_instance(prior_permit[0], core.authority_uuid, earlier(core))):
         raise Refusal('replacement belongs to another instance')
     first = current['first_selection']
     source = reservation['source']

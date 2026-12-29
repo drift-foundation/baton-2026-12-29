@@ -6,7 +6,9 @@ from ..records import Records
 from .. import run_scope
 
 
-def load(store, jobs, *, all_records=False):
+def load(store, jobs, *, all_records=False, rows=None):
+    """0H9 r3: `rows`, a whole snapshot's tables (`all_records`) a warm reader proved are this committed version's
+    (`reading.WarmReads.rows_of`), are taken instead of read."""
     if isinstance(store._connection, Records):
         return store
     # Several composed readers can hold distinct handles for the same store.
@@ -21,6 +23,9 @@ def load(store, jobs, *, all_records=False):
     # 07F (R2): ONE LOADER for the whole read and a scoped one (`job status J`): every table, filtered by
     # Run identity when scoped (`run_scope`). What names no Run -- the workspace group's configuration act,
     # provider-context profiles and deliveries, every deployment-wide record -- always comes along.
+    if rows is not None and all_records:
+        cache[key] = Records(dict(rows))
+        return _detached(store, cache[key])
     from .schema import TABLES
     with store.snapshot():
         connection = store._connection

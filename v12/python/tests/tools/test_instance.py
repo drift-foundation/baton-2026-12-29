@@ -77,18 +77,16 @@ class EveryPathIsDerived(Fixture):
         self.assertEqual(held["destination"], destination)
         self.assertEqual(held["state"], places["state"])
 
-    def test_a_path_the_destination_does_not_derive_is_refused(self):
-        """The original K1: a selector kept at A carrying B's state passed, and
-        `stop` went to B's state root."""
+    def test_a_path_the_destination_does_not_derive_is_never_followed(self):
+        """The original K1: a selector kept at A carrying B's state passed, and `stop` went to B's state root. C2
+        (rule B, Job 0EI slice 6): no stored place is read, so A's selector naming B's places still names A's."""
         _destination, places, _ = self.prepared()
         other, elsewhere, _ = self.prepared("b")
+        held = json.loads(Path(places["instance"]).read_bytes())
         for name in ("state", "job_store", "control_store", "deployment",
                      "logs", "repository", "command"):
-            self.rewrite(places, **{name: elsewhere[name]})
-            said = self.refused(places["instance"])
-            self.assertIn(name, said, name)
-            self.assertIn("DERIVED from its", said, name)
-            self.rewrite(places, **{name: places[name]})
+            Path(places["instance"]).write_text(json.dumps(dict(held, **{name: elsewhere[name]})))
+            self.assertEqual(instance.read(places["instance"])[name], places[name], name)
 
     def test_a_derived_path_that_LINKS_out_of_the_instance_is_refused(self):
         """K1's remainder, and the subtler half: comparing RESOLVED paths made
@@ -102,29 +100,30 @@ class EveryPathIsDerived(Fixture):
         self.assertIn("outside this instance", said)
         self.assertIn(elsewhere["state"], said)
 
-    def test_a_path_that_is_not_text_is_refused_rather_than_raising(self):
-        """K1's remainder: `isabs` on an integer raised TypeError out of the
-        validator whose whole job is to turn a bad document into a refusal."""
-        _destination, places, _ = self.prepared()
-        for value in (17, None, [], {}):
-            self.rewrite(places, state=value)
-            said = self.refused(places["instance"])
-            self.assertTrue("state" in said, repr(value))
-        self.rewrite(places, state=places["state"])
+    def test_a_stored_place_is_never_read(self):
+        """C2 (rule B, Job 0EI slice 6): every place a selector names is derived from the directory it lies in. A
+        place an earlier build stored -- a number, a relative path, another instance's -- is not read, and a
+        selector this build writes stores none."""
+        destination, places, _ = self.prepared()
+        _other, elsewhere, _ = self.prepared("b")
+        for value in (17, None, "state", elsewhere["state"]):
+            held = json.loads(Path(places["instance"]).read_bytes())
+            Path(places["instance"]).write_text(json.dumps(dict(held, state=value)))   # as an earlier build stored it
+            self.assertEqual(instance.read(places["instance"])["state"], places["state"], repr(value))
+        instance.publish(places["instance"], instance.read(places["instance"]))
+        self.assertFalse(set(instance.PLACES) & set(json.loads(Path(places["instance"]).read_bytes())))
 
-    def test_a_relative_path_is_refused(self):
-        _destination, places, _ = self.prepared()
-        self.rewrite(places, state="state")
-        self.assertIn("relative", self.refused(places["instance"]))
-
-    def test_a_selector_read_from_another_place_is_refused(self):
+    def test_a_selector_read_from_another_place_names_that_place(self):
+        """C2: a selector copied into another instance's directory names THAT instance (its own places), never the
+        one it was written for: nothing drives a deployment from outside it."""
         destination, places, _ = self.prepared()
         _other, elsewhere, _ = self.prepared("b")
         copied = os.path.join(elsewhere["destination"], "copied.json")
         Path(copied).write_bytes(Path(places["instance"]).read_bytes())
-        said = self.refused(copied)
-        self.assertIn("was prepared for", said)
-        self.assertIn(destination, said)
+        held = instance.read(copied)
+        self.assertEqual((held["destination"], held["state"]), (os.path.realpath(elsewhere["destination"]),
+                                                                 os.path.realpath(elsewhere["state"])))
+        self.assertNotIn(destination, json.dumps({name: held[name] for name in instance.PLACES}))
 
     def test_an_absent_or_unreadable_selector_is_refused(self):
         self.assertIn("no instance at", self.refused(self.root / "nothing.json"))
@@ -143,6 +142,39 @@ class EveryPathIsDerived(Fixture):
         del document["runtime"]
         Path(places["instance"]).write_text(json.dumps(document))
         self.assertIn("runtime", self.refused(places["instance"]))
+
+
+class AQueuedRequestIsAnsweredWhereItsStoreIs(unittest.TestCase):
+    """Review J15B r1 EDGE (rule B): a queued owner request (settlement, Start, withdrawal, takeover) recorded the
+    selector of the place its instance served at; after a move it is answered on the instance whose Job store holds it
+    (`instance.queued_selector`), never on the place the instance left. Near miss: a store outside any instance layout
+    keeps the selector it recorded."""
+
+    def test_the_store_names_the_instance_and_a_store_outside_a_layout_keeps_the_recorded_one(self):
+        from types import SimpleNamespace
+        moved = "/srv/teams/moved/instance"
+        request = {"instance": "/srv/teams/old/instance/instance.json"}
+        store = SimpleNamespace(database=instance.layout(moved)["job_store"])
+        self.assertEqual(instance.queued_selector(store, request), instance.layout(moved)["instance"])
+        self.assertEqual(instance.queued_selector(SimpleNamespace(database="/srv/loose/jobs.sqlite3"), request), request["instance"])
+
+
+class AJournalledRequestReplaysAfterAMove(unittest.TestCase):
+    """Review J15B r2 EDGE (rule B): the same queued owner request repeated after its instance moved names another
+    selector; `instance_paths.journalled_request` answers the one journalled under its id, so it replays instead of
+    colliding. Near miss: other operands under the same id are not that request."""
+
+    def test_only_the_selector_may_differ(self):
+        from types import SimpleNamespace
+        from baton_v12 import instance_paths
+        journalled = {"request_id": "q:1", "instance": "/old/instance/instance.json", "operands": {"job_id": "job-a"}}
+        store = SimpleNamespace(operation_record=lambda one: {"result": json.dumps(journalled)} if one == "q:1" else None)
+        again = dict(journalled, instance="/new/instance/instance.json")
+        self.assertEqual(instance_paths.journalled_request(store, again), journalled)
+        other = dict(again, operands={"job_id": "job-b"})
+        self.assertIs(instance_paths.journalled_request(store, other), other)
+        fresh = dict(again, request_id="q:2")
+        self.assertIs(instance_paths.journalled_request(store, fresh), fresh)
 
 
 class TheRuntimeIsBoundWhole(Fixture):
@@ -2351,10 +2383,10 @@ class WhatARecipeAsksAnInstance(Fixture):
 
     def test_a_selector_it_would_refuse_answers_nothing(self):
         """The recipe runs what this prints. A path out of a document the
-        module would refuse is the one thing it must never print."""
+        module would refuse is the one thing it must never print. (A stored place is no longer read at all -- Rule B,
+        Job 0EI slice 6 -- so the refused member is one it still reads: its channel.)"""
         _destination, places, _ = self.prepared()
-        _other, elsewhere, _ = self.prepared("b")
-        self.rewrite(places, state=elsewhere["state"])
+        self.rewrite(places, channel="no-such-channel")
         code, said = self.answering("command", places["instance"])
         self.assertEqual((code, said), (2, ""))
 

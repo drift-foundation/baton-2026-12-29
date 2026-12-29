@@ -74,11 +74,6 @@ class Authority:
                               expected_authority_uuid=expected_authority_uuid),
                    clock=clock, new_uuid=new_uuid)
 
-    @staticmethod
-    def upgrade_store_in_place(path, *, expected_authority_uuid):
-        """Job 015: the one supported 10 -> 11 step, for `upgrade-runtime`."""
-        return Store.upgrade_in_place(path, expected_authority_uuid=expected_authority_uuid)
-
     @classmethod
     def open_readonly(cls, path, *, expected_authority_uuid=None, clock=None,
                       new_uuid=None):
@@ -157,12 +152,6 @@ class Authority:
         return capture.capture_work(self._core, owner, project_uuid=project_uuid,
                                     source=source, display_name=display_name, objective=objective,
                                     operation_id=operation_id, labels=labels)
-
-    def load_works(self, owner, *, project_uuid, source, jobs, operation_id):
-        """Job 06C: record exported Jobs (checked, all new) in one owner transaction."""
-        from . import job_load
-        return job_load.load(self._core, owner, project_uuid=project_uuid, source=source, jobs=jobs,
-                             operation_id=operation_id)
 
     def revise_work(self, owner, *, work, operation_id, display_name=None, objective=None, ended_run=None, scheduled=None):
         """Job 015: append one title/objective revision to a parked Job (0B6: or one whose Run `ended_run` ended;
@@ -289,6 +278,11 @@ class Authority:
     def work_project(self, work_id):
         from . import catalog
         return catalog.work_project(self._core, work_id)
+
+    def joined_source(self, source):
+        """A source this Authority recorded (an instance's own, relative to it: rule B) as a path of the serving one."""
+        from . import catalog
+        return catalog.joined_source(self._core, source)
 
     # -- the compact operator-facing Work ID and what it carries --------------
     #

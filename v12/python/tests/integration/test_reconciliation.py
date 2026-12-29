@@ -271,10 +271,7 @@ class ResultCase(unittest.TestCase):
         self.assignment = self.session.claim(
             {"work_id": WORK, "operation_id": "claim-integ"})["assignment"]
 
-        self.store = IntegrationStore.open(
-            os.path.join(self.root, "coordinator.sqlite3"),
-            incarnation="coordinator-1", clock=lambda: NOW)
-        self.addCleanup(self.store.close)
+        self.store = self.open_store(self.root, "coordinator-1")
         activate_target(self.store, {"schema": TARGET_SCHEMA,
                                      "canonical_target_id": TARGET,
                                      "description": "the mainline target"})
@@ -427,8 +424,22 @@ class ResultCase(unittest.TestCase):
 
     # -- the repositories ----------------------------------------------------
 
+    # Job 0EF: WHERE THIS CASE'S INSTANCE KEEPS ITS COORDINATOR STORE AND ITS
+    # INTEGRATION REPOSITORIES, relative to the instance root the store is
+    # opened with. A flat instance here; `InstalledLayout` is the installed one.
+    STORE = "coordinator.sqlite3"
+    REPOSITORIES = ""
+
+    def open_store(self, home, incarnation):
+        place = os.path.join(home, self.STORE)
+        os.makedirs(os.path.dirname(place), exist_ok=True)
+        store = IntegrationStore.open(place, incarnation=incarnation,
+                                      clock=lambda: NOW, home=home)
+        self.addCleanup(store.close)
+        return store
+
     def repository(self, name, bare=False):
-        place = os.path.join(self.root, name)
+        place = os.path.join(self.root, self.REPOSITORIES, name)
         os.makedirs(place)
         self.git(place, "init", "-q", *(("--bare",) if bare else
                                         ("-b", "main")))
@@ -1787,6 +1798,172 @@ class TheNominatedStorageIsProved(ResultCase):
         with self.assertRaises(ContractRefusal) as caught:
             self.import_account(authorized)
         self.assertIn("same repository as", caught.exception.message)
+
+
+class TheIdentityCarriesNoHostFacts(ResultCase):
+    """Owner ruling 2026-12-27 (Job 0EF, option d): a device and an inode are
+    host-local facts and never part of a published identity. A result names
+    its storage relative to the instance root; the device and inode stay
+    beside it as a check made on this host between preparation and import.
+    The move itself is `test_execution.AMovedInstanceImportsItsResult`."""
+
+    def stored_place(self, result_id, member):
+        return json.loads(self.row(result_id, member))
+
+    def test_the_identity_names_storage_by_its_home_relative_name_only(self):
+        held = self.prepare()
+        self.assertEqual(self.stored_place(held["result_id"], "workspace"),
+                         dict(self.place(self.workspace), name="workspace"))
+        self.assertEqual(self.stored_place(held["result_id"],
+                                           "target_source")["name"], "target")
+        operands = {name: held[name] for name in reconciliation._FIXED}
+        for member in ("workspace", "target_source"):
+            with self.subTest(member=member):
+                elsewhere = dict(operands)
+                elsewhere[member] = dict(operands[member], device=7, inode=9,
+                                         path="/another/host/place")
+                self.assertEqual(reconciliation.result_identity(elsewhere),
+                                 held["result_id"])
+                renamed = dict(operands)
+                renamed[member] = dict(operands[member], name="other")
+                self.assertNotEqual(reconciliation.result_identity(renamed),
+                                    held["result_id"])
+
+    def test_storage_swapped_at_the_same_place_still_refuses(self):
+        """Not moved: the target source is replaced on this host, at the path
+        its device and inode were observed at."""
+        authorized = self.through_authorization()
+        aside = self.target + "-aside"
+        os.rename(self.target, aside)
+        shutil.copytree(aside, self.target, symlinks=True)
+        with self.assertRaises(ContractRefusal) as caught:
+            self.import_account(authorized)
+        self.assertIn("replaced or misidentified storage",
+                      caught.exception.message)
+        # A near miss of the move: the same path, so the check is made.
+        self.assertEqual(self.stored_place(authorized["result_id"],
+                                           "target_source")["path"],
+                         self.target)
+
+    def import_id(self, value=None):
+        """Write the instance's import id (DB-9 item 2), as `instance import` does."""
+        from baton_v12.worker_manager import workspaces
+        held = (value or workspaces.new_import_id().decode("ascii").strip())
+        with open(os.path.join(self.store.home, workspaces.IMPORT_ID), "w") as handle:
+            handle.write(held + "\n")
+        return held
+
+    def swap_target(self):
+        """The target replaced by a byte-identical copy (new inodes); the original kept aside, once per swap."""
+        aside = self.target + "-aside-" + str(len([one for one in os.listdir(os.path.dirname(self.target))
+                                                   if one.startswith(os.path.basename(self.target) + "-aside")]))
+        os.rename(self.target, aside)
+        shutil.copytree(aside, self.target, symlinks=True)
+
+    def test_a_check_stamped_with_the_current_import_id_refuses_a_swap(self):
+        """J15C (DB-9 item 2): on an imported instance the host check is stamped
+        with its import id; a swap under the same id refuses, at the same path."""
+        current = self.import_id()
+        authorized = self.through_authorization()
+        self.assertEqual(self.stored_place(authorized["result_id"],
+                                           "target_source")["import_id"], current)
+        self.swap_target()
+        with self.assertRaises(ContractRefusal) as caught:
+            self.import_account(authorized)
+        self.assertIn("replaced or misidentified storage", caught.exception.message)
+
+    def test_a_check_made_before_an_import_is_not_compared_after_it(self):
+        """J15C (DB-9 item 2): restored storage at the ORIGINAL path after an
+        import (another import id) is not a replacement; the profile's content
+        proof decides. Near miss: the same swap with no import change refuses
+        (`test_storage_swapped_at_the_same_place_still_refuses`)."""
+        authorized = self.through_authorization()
+        self.assertNotIn("import_id", self.stored_place(authorized["result_id"],
+                                                        "target_source"))
+        self.swap_target()
+        current = self.import_id()
+        self.assertEqual(self.import_account(authorized)["result_id"],
+                         authorized["result_id"])
+        # J15C review r2 item 1: that proof measured the places afresh under the
+        # current import id and recorded them outside the result's own operands
+        # (its row and identity are unchanged)...
+        hint = reconciliation._storage_hint(self.store, authorized["result_id"], current)
+        self.assertEqual(hint["target_source"]["inode"], os.stat(self.target).st_ino)
+        self.assertNotIn("import_id", self.stored_place(authorized["result_id"], "target_source"))
+        self.assertEqual(reconciliation.result_of(self.store, authorized["result_id"])["result_id"],
+                         authorized["result_id"])
+        # ... so the same retry finds them again, and a replacement after it
+        # refuses under the same import id, identical bytes and all.
+        self.assertEqual(self.import_account(authorized)["result_id"], authorized["result_id"])
+        self.swap_target()
+        with self.assertRaises(ContractRefusal) as caught:
+            self.import_account(authorized)
+        self.assertIn("replaced or misidentified storage", caught.exception.message)
+        # A near miss: a later import (another id) measures afresh once more.
+        self.import_id()
+        self.assertEqual(self.import_account(authorized)["result_id"], authorized["result_id"])
+
+    def test_a_failed_content_proof_records_no_hint_and_restored_storage_then_imports(self):
+        """J15C round 4: a fresh measurement is recorded only after the content
+        proof passes. A wrong workspace after an import refuses and records
+        nothing; the restored one then imports and is measured; a target
+        replaced with identical bytes after that refuses."""
+        authorized = self.through_authorization()
+        current = self.import_id()
+        aside = self.workspace + "-restored"
+        os.rename(self.workspace, aside)
+        self.repository("workspace", bare=True)
+        with self.assertRaises(IntegrationProfileRefusal):   # the profile's content proof fails
+            self.import_account(authorized)
+        self.assertIsNone(reconciliation._storage_hint(self.store, authorized["result_id"], current))
+        shutil.rmtree(self.workspace)
+        os.rename(aside, self.workspace)
+        self.assertEqual(self.import_account(authorized)["result_id"], authorized["result_id"])
+        hint = reconciliation._storage_hint(self.store, authorized["result_id"], current)
+        self.assertEqual(hint["workspace"]["inode"], os.stat(self.workspace).st_ino)
+        self.swap_target()
+        with self.assertRaises(ContractRefusal) as caught:
+            self.import_account(authorized)
+        self.assertIn("replaced or misidentified storage", caught.exception.message)
+
+    def test_a_result_an_earlier_build_recorded_still_rederives_and_imports(self):
+        """An earlier build recorded each place without a name and derived the
+        identity over the whole place, inode included. Simulated by preparing
+        through that derivation; everything after it is this build's."""
+        def earlier_build(store, nominated):
+            return (reconciliation.result_identity(nominated, legacy=True),
+                    nominated)
+        with mock.patch.object(reconciliation, "_recorded_operands",
+                               earlier_build):
+            held = self.prepare()
+        self.assertNotIn("name", self.stored_place(held["result_id"],
+                                                   "workspace"))
+        operands = {name: held[name] for name in reconciliation._FIXED}
+        self.assertNotEqual(reconciliation.result_identity(operands),
+                            held["result_id"])
+        # An exact retry by this build finds the earlier record and replays it.
+        self.assertEqual(self.prepare()["result_id"], held["result_id"])
+        authorized = self.authorize(held)
+        self.assertEqual(self.import_account(authorized)["result_id"],
+                         held["result_id"])
+        # Its check is always made: the inode is part of what it was.
+        os.rename(self.workspace, self.workspace + "-aside")
+        self.repository("workspace", bare=True)
+        with self.assertRaises(ContractRefusal) as caught:
+            self.import_account(authorized)
+        self.assertIn("replaced or misidentified storage",
+                      caught.exception.message)
+
+    def test_a_portable_record_does_not_rederive_by_the_earlier_derivation(self):
+        held = self.prepare()
+        legacy = reconciliation.result_identity(
+            {name: held[name] for name in reconciliation._FIXED}, legacy=True)
+        self.store._connection.execute("PRAGMA foreign_keys = OFF")
+        self.edit(held["result_id"], "result_id", legacy)
+        with self.assertRaises(ContractRefusal) as caught:
+            reconciliation.result_of(self.store, legacy)
+        self.assertIn("does not derive its own identity",
+                      caught.exception.message)
 
 
 class TheImportedStateIsUnproved(ResultCase):

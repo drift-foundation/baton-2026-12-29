@@ -431,6 +431,18 @@ class TheLayoutSelectionIsIndependentOfTheContextMode(unittest.TestCase):
 
 
 class SingleWorkerCase(unittest.TestCase):
+    # Job 0FE: where the fixture's own trees and files lie under its root, by their fixture names (`source`, `storage`,
+    # `task.json`, `launch`, `credentials`, `checkout`, `integration.sqlite3`); a name not mapped lies at the root, as
+    # every case but an installed-layout one has it. `outside_root`, when a case sets it, is where the container-side
+    # views this fixture composes in place of a container (an attempt's credential mount, scratch, review view) lie.
+    PLACES = {}
+
+    def fixture_place(self, name):
+        return os.path.join(self.root, self.PLACES.get(name, name))
+
+    def outside_place(self, name):
+        return os.path.join(getattr(self, "outside_root", None) or self.root, name)
+
     def _release_manager_instance(self):
         """06U: the preflight's guard is a PROCESS-lifetime hold that a real
         manager drops at exit; this in-process case drops it at its end,
@@ -458,8 +470,8 @@ class SingleWorkerCase(unittest.TestCase):
         self.authority_path = os.path.join(self.root, "authority.sqlite3")
         self.job_path = os.path.join(self.root, "jobs.sqlite3")
         self.control_path = os.path.join(self.root, "control.sqlite3")
-        self.source = os.path.join(self.root, "source")
-        self.storage = os.path.join(self.root, "storage")
+        self.source = self.fixture_place("source")
+        self.storage = self.fixture_place("storage")
         os.makedirs(self.source)
         os.makedirs(self.storage)
         self.addCleanup(self._release_manager_instance)
@@ -492,7 +504,8 @@ class SingleWorkerCase(unittest.TestCase):
         # This profile is the approved one: the task document IS the input
         # manifest's human-contract artifact, and the source lands at the one
         # destination the workload stages.
-        self.task_document = os.path.join(self.root, "task.json")
+        self.task_document = self.fixture_place("task.json")
+        os.makedirs(os.path.dirname(self.task_document), exist_ok=True)
         # W71917 bumped the workload contract to `/2` and added the profile
         # and its declared base. This deployment's fixture nominates an
         # ordinary directory, so the profile is `generic` and no base is
@@ -553,8 +566,8 @@ class SingleWorkerCase(unittest.TestCase):
             "network": "none",
             "workspace_storage": self.storage,
             "workspace_group": os.getgid(),
-            "launch_home": os.path.join(self.root, "launch"),
-            "credential_home": os.path.join(self.root, "credentials"),
+            "launch_home": self.fixture_place("launch"),
+            "credential_home": self.fixture_place("credentials"),
             "credential_sources": None,
             "credential_slots": ["api"],
             "credential_profile": {
@@ -672,12 +685,11 @@ class TheHostPreparationIsAccountedForBeforeAnyTaskStart(SingleWorkerCase):
         self.assertIsNotNone(recorded, "no durable preparation account was written")
         self.assertEqual(recorded["attempt_id"], attempt_id)
         self.assertIn("task.json", recorded["published"])
-        # THE WORKSPACE IT RECORDS IS THE OBJECT THE TASK'S OWN TOKEN CONTENDS FOR,
-        # compared through the attempt row rather than through this record.
+        # Rule B (DB-9, Job 0EI slice 3): THE RECORD HOLDS NO HOST FACT, and the task's
+        # token contends for the attempt's own logical name, read from its row.
         attempt = manager_attempts._require_attempt(control, attempt_id)
-        self.assertEqual(recorded["workspace"],
-                         tokens.workspace_identity(attempt))
-        self.assertNotEqual(recorded["inputs"], recorded["workspace"])
+        self.assertFalse({"home", "inputs", "workspace"} & set(recorded))
+        self.assertEqual(tokens.workspace_identity(attempt), attempt_id)
         operations.close()
 
     def test_a_14400_second_run_is_delivered_for_its_ceiling_by_the_bootstrap_provider(self):
@@ -1465,8 +1477,7 @@ class TheTaskTOKENIsAcquiredUnderThePreparationCondition(SingleWorkerCase):
         projected = self.commanded(job, operations)
         attempt_id = projected["jobs"][0]["stages"][0]["attempt_id"]
         self.assertEqual(len(engine.starts), 1)
-        held = os.lstat(os.path.join(self.storage, attempt_id, "workspace"))
-        domain = tokens.domain_of("workspace", f"{held.st_dev}:{held.st_ino}")
+        domain = tokens.domain_of("workspace", attempt_id)
         self.assertEqual([one["execution"]
                           for one in tokens.outstanding(control, domain)],
                          [attempt_id])
@@ -1542,8 +1553,7 @@ class ALiveTaskTOKENOwnsTheRootsUntilItIsReturned(SingleWorkerCase):
         from baton_v12.worker_manager import tokens, workspaces
 
         control, attempt_id = self.with_a_live_task_token("task-owns-removal")
-        held = os.lstat(os.path.join(self.storage, attempt_id, "workspace"))
-        domain = tokens.domain_of("workspace", f"{held.st_dev}:{held.st_ino}")
+        domain = tokens.domain_of("workspace", attempt_id)
         self.assertEqual([one["execution"]
                           for one in tokens.outstanding(control, domain)],
                          [attempt_id])
@@ -1834,8 +1844,7 @@ class TheConnectedHANDOFFIsProvedEndToEnd(SingleWorkerCase):
         self.assertEqual(len([one for one in engine.vectors
                               if activating(one)]), 1,
                          "the bound container must be activated exactly once")
-        held = os.lstat(os.path.join(self.storage, attempt_id, "workspace"))
-        domain = tokens.domain_of("workspace", f"{held.st_dev}:{held.st_ino}")
+        domain = tokens.domain_of("workspace", attempt_id)
         outstanding = tokens.outstanding(control, domain)
         self.assertEqual([one["execution"] for one in outstanding], [attempt_id])
         current = tokens.token_of(control, domain, outstanding[0]["generation"])
@@ -2015,8 +2024,7 @@ class TheConnectedHANDOFFIsProvedEndToEnd(SingleWorkerCase):
         self.assertEqual(published[:1], [True])
         # WHAT DID NOT: no completion, no token, no launch.
         self.assertIsNone(workspaces.preparation_completed(control, attempt_id))
-        held = os.lstat(os.path.join(self.storage, attempt_id, "workspace"))
-        domain = tokens.domain_of("workspace", f"{held.st_dev}:{held.st_ino}")
+        domain = tokens.domain_of("workspace", attempt_id)
         self.assertEqual(tokens.outstanding(control, domain), [])
         self.assertEqual(engine.starts, [])
         # AND THE WINDOW IS RELEASED, because this writer RETURNED -- the refusal ran
@@ -2106,8 +2114,7 @@ class TheConnectedHANDOFFIsProvedEndToEnd(SingleWorkerCase):
             "H7-composed-reentry")
         account = workspaces.preparation_completed(control, attempt_id)
         self.assertIsNotNone(account)
-        held = os.lstat(os.path.join(self.storage, attempt_id, "workspace"))
-        domain = tokens.domain_of("workspace", f"{held.st_dev}:{held.st_ino}")
+        domain = tokens.domain_of("workspace", attempt_id)
         before = tokens.outstanding(control, domain)
         logs = os.path.join(self.config["launch_home"], "logs")
         marked = os.lstat(logs)
@@ -2234,8 +2241,7 @@ class TheConnectedHANDOFFIsProvedEndToEnd(SingleWorkerCase):
         self.assertFalse(os.path.lexists(place))
         # AND NOTHING WAS ACCOUNTED FOR, TOKENED OR STARTED.
         self.assertIsNone(workspaces.preparation_completed(control, attempt_id))
-        held = os.lstat(os.path.join(self.storage, attempt_id, "workspace"))
-        domain = tokens.domain_of("workspace", f"{held.st_dev}:{held.st_ino}")
+        domain = tokens.domain_of("workspace", attempt_id)
         self.assertEqual(tokens.outstanding(control, domain), [])
         self.assertEqual(engine.starts, [])
 
@@ -2528,8 +2534,7 @@ class AnABRUPTDeathLeavesTheWindowStandingAndLaunchesNothing(SingleWorkerCase):
             control, attempt_id)], [1])
         self.assertIsNone(workspaces.preparation_completed(control, attempt_id))
         # NOTHING WAS LAUNCHED: no token was ever acquired over the workspace object.
-        held = os.lstat(os.path.join(self.storage, attempt_id, "workspace"))
-        domain = tokens.domain_of("workspace", f"{held.st_dev}:{held.st_ino}")
+        domain = tokens.domain_of("workspace", attempt_id)
         self.assertEqual(tokens.outstanding(control, domain), [])
         # AND NOTHING MAY REUSE THESE ROOTS: every ownership-transferring admission and
         # the start gate refuse, naming the window nobody closed.
@@ -2790,8 +2795,7 @@ class EveryHOSTPREPARATIONPHASEIsRecoveredOrHeld(SingleWorkerCase):
         # are -- are not an account that anything may consume.
         self.assertIsNone(workspaces.preparation_completed(control, attempt_id))
         # NO TASK TOKEN WAS EVER ACQUIRED over the workspace object.
-        held = os.lstat(os.path.join(self.storage, attempt_id, "workspace"))
-        domain = tokens.domain_of("workspace", f"{held.st_dev}:{held.st_ino}")
+        domain = tokens.domain_of("workspace", attempt_id)
         self.assertEqual(tokens.outstanding(control, domain), [])
         # THE HOLD IS ACTIONABLE AND NAMES THE RESOURCE: every act that would take
         # these roots over refuses, naming the window nobody closed.
@@ -2933,8 +2937,7 @@ class EveryHOSTPREPARATIONPHASEIsRecoveredOrHeld(SingleWorkerCase):
         self.assertIsNotNone(account)
         self.assertEqual(workspaces.standing_preparation(control, attempt_id), [])
         # AND NO TASK EXISTS YET: the completion is not admission.
-        held = os.lstat(os.path.join(self.storage, attempt_id, "workspace"))
-        domain = tokens.domain_of("workspace", f"{held.st_dev}:{held.st_ino}")
+        domain = tokens.domain_of("workspace", attempt_id)
         self.assertEqual(tokens.outstanding(control, domain), [])
         engine = Engine()
         operations = self.operations(job, control, engine)
@@ -3032,7 +3035,7 @@ class EveryHOSTPREPARATIONPHASEIsRecoveredOrHeld(SingleWorkerCase):
             self.assertEqual(control.operation_record(identity), original)
         self.assertEqual(effects, [])
         self.assertIsNone(workspaces.preparation_completed(control, self.SIBLING))
-        domain = tokens.domain_of("workspace", account["workspace"])
+        domain = tokens.domain_of("workspace", attempt_id)
         self.assertEqual(tokens.outstanding(control, domain), [])
         self.assertEqual(self.identity_of(os.path.join(self.storage, self.SIBLING)), sibling)
 
@@ -3092,7 +3095,7 @@ class EveryHOSTPREPARATIONPHASEIsRecoveredOrHeld(SingleWorkerCase):
                          ("runtime-observation", "identity-mismatch"))
         self.assertIn("inputs root", str(refused.exception))
         self.assertEqual(workspaces.preparation_completed(control, attempt_id), account)
-        self.assertEqual(tokens.outstanding(control, tokens.domain_of("workspace", account["workspace"])), [])
+        self.assertEqual(tokens.outstanding(control, tokens.domain_of("workspace", attempt_id)), [])
         self.assertEqual(self.identity_of(os.path.join(self.storage, self.SIBLING)), sibling)
 
     def post_completion_change(self, change):
@@ -3102,13 +3105,8 @@ class EveryHOSTPREPARATIONPHASEIsRecoveredOrHeld(SingleWorkerCase):
         job, control, attempt_id = self.killed_at("prepared")
         account = workspaces.preparation_completed(control, attempt_id)
         pinned = single_worker.boundary_identity_of(control, attempt_id)
-        domain = tokens.domain_of("workspace", account["workspace"])
-        if change == "source":
-            os.rename(self.source, self.source + "-old")
-            os.mkdir(self.source)
-            target, method = single_worker, "pin_boundary_identity"
-            expected = "refused rather than re-pinned"
-        elif change == "claim":
+        domain = tokens.domain_of("workspace", attempt_id)
+        if change == "claim":
             rows = claimed_offers_for(control, attempt_id)
             self.assertEqual(len(rows), 1)
             patcher = mock.patch.object(single_worker, "claimed_offers_for", return_value=[])
@@ -3146,24 +3144,19 @@ class EveryHOSTPREPARATIONPHASEIsRecoveredOrHeld(SingleWorkerCase):
         self.assertEqual(single_worker.boundary_identity_of(control, attempt_id), pinned)
         self.assertEqual(self.identity_of(os.path.join(self.storage, self.SIBLING)), sibling)
 
-    def test_HP6_source_replaced_after_completion_refuses_on_restart(self):
-        self.post_completion_change("source")
-
     def test_HP6_claim_eligibility_lost_after_completion_refuses_on_restart(self):
         self.post_completion_change("claim")
 
     def test_HP6_competing_token_after_completion_refuses_on_restart(self):
         self.post_completion_change("exclusivity")
 
-    def test_HP6_a_REPLACED_root_after_the_record_refuses_and_repins_nothing(self):
-        """HP6/HP7's mismatch half, through the RECOVERY rather than in-process.
+    def test_HP6_0EI_a_root_replaced_while_down_is_the_attempts_room_by_its_place(self):
+        """HP6 under rule B (DB-9, Job 0EI slice 3; supersedes the write-once pin case).
 
-        The accepted predecessor proved a replaced root refuses before any task is
-        created; what this adds is the same substitution across an abrupt death, so the
-        manager deciding it has nothing in memory. The completion names the objects it
-        completed over by `device:inode`; a directory of the right shape at the right
-        path is a different object, and the recovery must refuse it, launch nothing,
-        and leave the account exactly as it found it -- no silent repinning.
+        The workspace is replaced at its own place while the manager is down. No device
+        or inode recorded before the death is compared after it: the restarted manager
+        proves the room by position and on the spot, so the attempt starts exactly once
+        over its own place, records no preparation failure, and the sibling is untouched.
         """
         from baton_v12.worker_manager import tokens, workspaces
 
@@ -3175,47 +3168,22 @@ class EveryHOSTPREPARATIONPHASEIsRecoveredOrHeld(SingleWorkerCase):
         workspace = os.path.join(home, "workspace")
         before = os.lstat(workspace)
         # THE HOME IS FROZEN AT 0555 by `compose_input_root`, so the substitution has
-        # to be made by the fixture acting as the host -- measured, because a rename
-        # inside the frozen home is EPERM.
+        # to be made by the fixture acting as the host.
         os.chmod(home, 0o755)
         os.rename(workspace, os.path.join(home, "workspace-moved-aside"))
-        os.mkdir(workspace, 0o770)
+        shutil.copytree(os.path.join(home, "workspace-moved-aside"), workspace, symlinks=True)
         os.chmod(home, 0o555)
-        after = os.lstat(workspace)
-        self.assertNotEqual((before.st_dev, before.st_ino),
-                            (after.st_dev, after.st_ino),
-                            "the substitution did not change the object")
+        self.assertNotEqual(before.st_ino, os.lstat(workspace).st_ino)
         engine = Engine()
         operations = self.operations(job, control, engine)
         self.addCleanup(operations.close)
         for _ in range(6):
             reconcile(job, operations, now=fixtures.NOW)
-        # ZERO TASKS, and the refusal is the recorded ending of this deployment.
-        self.assertEqual(engine.starts, [])
-        stage = status(job, operations,
-                       observed_at=fixtures.NOW)["jobs"][0]["stages"][0]
-        self.assertEqual(stage["state"], "exceptional")
-        recorded = attempt_preparation_failure_of(control, attempt_id)
-        self.assertIsNotNone(recorded)
-        # WHICH GATE CAUGHT IT, MEASURED RATHER THAN ASSUMED: on the recovery path the
-        # WRITE-ONCE BOUNDARY PIN fires first -- it re-observes the roots before the
-        # completion record is consulted -- and its refusal says the workspace became
-        # another object and will not be re-pinned. The completion record's own
-        # revalidation is the accepted predecessor's
-        # `test_a_replaced_prepared_root_refuses_before_any_task_is_created`; this row
-        # does not claim to reach it, and asserting the pin is what actually happens.
-        self.assertEqual(recorded["failure"]["code"], "operation-collision")
-        self.assertIn("a root that became another object is refused rather than "
-                      "re-pinned", recorded["failure"]["message"])
-        # NOTHING WAS REPINNED: the completion is the same account, over the same
-        # named objects, and no token was taken over the substitute.
-        self.assertEqual(workspaces.preparation_completed(control, attempt_id),
-                         account)
-        domain = tokens.domain_of("workspace", f"{after.st_dev}:{after.st_ino}")
-        self.assertEqual(tokens.outstanding(control, domain), [])
-        # AND NO WINDOW IS LEFT STANDING: the refused writer RETURNED, so it released
-        # what it opened -- a refusal is not an abandoned window.
-        self.assertEqual(workspaces.standing_preparation(control, attempt_id), [])
+        self.assertEqual(len(engine.starts), 1)
+        self.assertIsNone(attempt_preparation_failure_of(control, attempt_id))
+        self.assertEqual(workspaces.preparation_completed(control, attempt_id), account)
+        self.assertEqual([one["execution"] for one in tokens.outstanding(
+            control, tokens.domain_of("workspace", attempt_id))], [attempt_id])
         self.assertEqual(
             self.identity_of(os.path.join(self.storage, self.SIBLING)), sibling)
 
@@ -3318,8 +3286,7 @@ class EveryHOSTPREPARATIONPHASEIsRecoveredOrHeld(SingleWorkerCase):
         self.assertEqual(len(engine.starts), 1)
         self.assertEqual(len([one for one in engine.vectors
                               if activating(one)]), 1)
-        held = os.lstat(os.path.join(self.storage, attempt_id, "workspace"))
-        domain = tokens.domain_of("workspace", f"{held.st_dev}:{held.st_ino}")
+        domain = tokens.domain_of("workspace", attempt_id)
         self.assertEqual([one["execution"] for one in
                           tokens.outstanding(control, domain)], [attempt_id])
         # AND THE OTHER NAME GAINED NOTHING FROM ANY OF IT, counted separately from
@@ -3362,7 +3329,7 @@ class LostTaskRepliesKeepTheExternalExecution(SingleWorkerCase):
         attempt = status(job, operations, observed_at=fixtures.NOW)["jobs"][0]["stages"][0]["attempt_id"]
         account = workspaces.preparation_completed(control, attempt)
         self.assertIsNotNone(account)
-        domain = tokens.domain_of("workspace", account["workspace"])
+        domain = tokens.domain_of("workspace", attempt)
         self.assertEqual(len(tokens.outstanding(control, domain)), 1)
         home = os.path.join(self.storage, attempt)
         identity_of = EveryHOSTPREPARATIONPHASEIsRecoveredOrHeld.identity_of
@@ -7041,6 +7008,23 @@ class TheAnsweredEndingRunsThroughTheRealOwners(SingleWorkerCase):
         self.assertGreaterEqual(final["total"], 64 * 1024 + 4096)
         operations.close()
 
+    def test_0HI_an_unchanged_running_answer_writes_nothing_the_serving_gate_marks(self):
+        """0HI r3 (review r2 C-f): the serving runtime read of a RUNNING attempt whose engine answer is unchanged --
+        run on every tick the scheduler's gate does not sweep (`manager.refresh_live`) -- moves neither the control
+        store's facts mark nor its watermark, so it never wakes the gate. Real stores and reconciliation; only the
+        engine is simulated."""
+        from baton_v12.records import connection_watermark, facts_mark
+        from baton_v12.worker_manager import attempt_runtime_of
+        job, control, operations, attempt_id, _held = self.worked("serving-unchanged")
+        self.assertEqual(attempt_runtime_of(control, attempt_id)["execution_runtime"], "running")
+        for _ in range(3):
+            single_worker._TEMP_SPACE_MEASURED.clear()      # the measurement's pacing interval passed, every time
+            before = (facts_mark(control), connection_watermark(control._connection))
+            self.assertIsNotNone(before[0])
+            self.assertEqual(operations._worker.refresh_runtime({"attempt_id": attempt_id})["execution_runtime"], "running")
+            self.assertEqual((facts_mark(control), connection_watermark(control._connection)), before)
+        operations.close()
+
     def test_05j_the_serving_read_measures_and_stops_whatever_validation_and_reconciliation_refuse(self):
         """Review r6 findings 3 and 4, THROUGH THE REAL SERVING READ AND THE
         REAL RUNTIME RECONCILIATION (`refresh_runtime`, `reconcile_runtime`,
@@ -8997,3 +8981,38 @@ class EveryDeliveryIsProvenAtTheLaunchPath(unittest.TestCase):
                 self.assertEqual(held._credential(self.ATTEMPT, {"execution_runtime": "not-started"}, {}), (None, None))
                 self.assertEqual((asked, read, held.credential_home.materialized, held.credential_home.discarded),
                                  ([], [], [], [self.ATTEMPT]))
+
+
+class TheServingReadAsksTheExchangeOnce(unittest.TestCase):
+    """0HI r3 (review r2 #1): `refresh_runtime`'s two stage-owner hooks (`mail_refusal`, `resume_lost`) are handed
+    ONE exchange observation -- reading it twice per stage was most of a serving sweep's cost on PushCoin's store --
+    and a composition with neither hook reads none. SIMULATION LABEL: the worker's own runtime read, temp-space
+    enforcement and exchange observation are counted stand-ins; the method under test is the production one."""
+
+    def worker(self, **hooks):
+        import types
+        asked = []
+        worker = types.SimpleNamespace(
+            control=object(), stage=types.SimpleNamespace(**hooks), _temp_space_enforced=lambda attempt_id: None,
+            _refreshed_runtime=lambda attempt_id, state: {"execution_runtime": "quiescent"},
+            observed_exchange=lambda stage: asked.append(stage["attempt_id"]) or {"state": "working"})
+        return worker, asked
+
+    def test_both_hooks_share_one_read_and_no_hook_reads_nothing(self):
+        seen = []
+        worker, asked = self.worker(mail_refusal=lambda stage, observed: seen.append(("mail", observed)),
+                                    resume_lost=lambda owner, stage, observed: seen.append(("lost", observed)))
+        with mock.patch.object(single_worker, "attempt_runtime_of", return_value={"runtime_id": "r"}):
+            answered = single_worker._SingleWorker.refresh_runtime(worker, {"attempt_id": "a-1"})
+            self.assertEqual(answered, {"execution_runtime": "quiescent"})
+            self.assertEqual(asked, ["a-1"], "one exchange read")
+            self.assertEqual(seen, [("mail", {"state": "working"}), ("lost", {"state": "working"})])
+            for hooks in ({}, {"mail_refusal": lambda stage, observed: seen.append("mail-only")}):
+                bare, read = self.worker(**hooks)
+                single_worker._SingleWorker.refresh_runtime(bare, {"attempt_id": "a-2"})
+                self.assertEqual(read, ["a-2"] if hooks else [], "a read only for a hook: %s" % hooks)
+            # Near miss: a recovery observation (`enforce=False`) asks no hook and reads no exchange.
+            quiet, read = self.worker(mail_refusal=lambda stage, observed: seen.append("never"))
+            single_worker._SingleWorker.refresh_runtime(quiet, {"attempt_id": "a-3"}, enforce=False)
+            self.assertEqual(read, [])
+        self.assertNotIn("never", seen)

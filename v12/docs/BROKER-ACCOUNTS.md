@@ -411,10 +411,10 @@ Rules every release follows:
    opened. The fix is a release whose broker contract is at least
    `compatible_with`. **This page gives no upgrade command.** No command
    upgrades a release installation in place. A team
-   moves to a later release by exporting its Jobs and loading them into a
-   fresh installation of that release (`job export`, then `job load`; INSTALL.md,
-   "Move to a later release"). Do not move or copy the
-   instance directory to make the new one; its records hold absolute paths.
+   moves its instance to a later release by `instance export`, `instance
+   convert` and `instance import` (INSTALL.md, "Move to a later release"). Do
+   not move or copy the instance directory to make the new one; its records
+   hold absolute paths.
    The refusing release never writes the source, the markers or the contract file.
 3. Before it writes a source (a refresh or a login), a release stamps the
    contract file, only ever raising `version` to its own and `compatible_with`

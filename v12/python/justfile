@@ -228,6 +228,7 @@ test-group GROUP JOBS='' SUMMARY='':
     # 06I: GROUP, JOBS and SUMMARY are this script's arguments, never text of its source; a relative SUMMARY is
     # resolved ONCE, where the command was typed.
     GROUP="$1" JOBS="$2" SUMMARY="$3"
+    baton_test_tmpdir
     if [[ -n "$SUMMARY" ]]; then SUMMARY="$(baton_full "$SUMMARY")"; fi
     # Owner-controlled paths refuse group-writable directories: a caller's
     # umask 0002 must not turn a full run into hundreds of path refusals.
@@ -251,7 +252,7 @@ test-group GROUP JOBS='' SUMMARY='':
 # Run named unittest ids (package.module[.Class[.method]]) on the prepared interpreter.
 [positional-arguments]
 test-one +IDS:
-    umask 022 && . {{quote(justfile_directory())}}/tools/typed-paths.bash {{quote(invocation_directory())}} && cd {{quote(justfile_directory())}} && PREPARED="$(python3 -m tools.environment interpreter)" && NOSYNC="$([ -z "${BATON_V12_TEST_SYNC:-}" ] && command -v eatmydata || true)" && PYTHONPATH=src exec $NOSYNC "$PREPARED" -m unittest -v "$@"
+    umask 022 && . {{quote(justfile_directory())}}/tools/typed-paths.bash {{quote(invocation_directory())}} && baton_test_tmpdir && cd {{quote(justfile_directory())}} && PREPARED="$(python3 -m tools.environment interpreter)" && NOSYNC="$([ -z "${BATON_V12_TEST_SYNC:-}" ] && command -v eatmydata || true)" && PYTHONPATH=src exec $NOSYNC "$PREPARED" -m unittest -v "$@"
 
 # THE full supported run, with a retained log. LOG is a path outside /tmp, a relative one resolved once where the
 # command was typed; the JSON ledger lands beside it as LOG-with-.summary.json and the
@@ -278,6 +279,7 @@ test-all LOG JOBS='':
     # 06I: LOG and JOBS are this script's arguments, never text of its source; a relative LOG is resolved ONCE,
     # where the command was typed, and only that full path is used.
     LOG="$1" JOBS="$2"
+    baton_test_tmpdir
     if [[ -z "$LOG" ]]; then echo "error: name the LOG file: just test-all <path/to/test-all.log>" >&2; exit 1; fi
     LOG="$(baton_full "$LOG")"
     case "$LOG" in

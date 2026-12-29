@@ -4,6 +4,7 @@ No output buffering: serving commands and monitors keep streaming normally.
 The context is scoped to one invocation and restored even on an exception.
 """
 import argparse
+import contextlib
 from contextvars import ContextVar
 import json
 import sys
@@ -19,6 +20,17 @@ class CommandRefusal(Exception):
 
 def active():
     return _ACTIVE.get()
+
+
+@contextlib.contextmanager
+def captured():
+    """0G8: diagnostics go to each caller's own stream, as a library's do, inside an installed command (the serving
+    manager performing a pool change whose printed lines are the request's answer)."""
+    token = _ACTIVE.set(False)
+    try:
+        yield
+    finally:
+        _ACTIVE.reset(token)
 
 
 def _line(message):

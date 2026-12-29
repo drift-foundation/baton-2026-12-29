@@ -65,6 +65,10 @@ RENAMES = (
            "tools.admission_control:main", (("command", "lossless-stop"),)),
     Rename(("manager", "resume-execution"), ("instance", "resume-execution"), "Resume execution after a lossless stop.",
            "tools.admission_control:main", (("command", "resume-execution"),)),
+    # 0H4 (Drift 2026-12-27): a new verb, no old spelling.
+    Rename((), ("instance", "release-unstarted"),
+           "Under an open stop, release every attempt reserved but never started; its phase stays queued.",
+           "tools.admission_control:main", (("command", "release-unstarted"),)),
     Rename(("manager", "credential-sweep"), ("instance", "credential-sweep"),
            "Remove credential slots of attempts the store shows ended.",
            "tools.credential_sweep:main", (("command", "credential-sweep"),)),
@@ -145,7 +149,7 @@ _JOB_WORK = (
     (("disposition", "deny"), ("job", "reject"), "Reject the exact reviewed candidate.", "tools.disposition_command:main",
      _words("deny"), "work"),
     (("disposition", "integrated"), ("job", "integrated"), "Low-level: record the human integration of approved bytes; "
-     "use `job record-integration`, which closes and archives the Job.",
+     "use `job record-integration`, which closes the Job.",
      "tools.disposition_command:main", _words("integrated"), "work"),
     (("disposition", "satisfied-elsewhere"), ("job", "satisfied-elsewhere"),
      "Close a Job already delivered elsewhere, with owner-attested evidence.", "tools.disposition_command:main",
@@ -173,7 +177,7 @@ _JOB = tuple(Rename(old, new, purpose, handler, extra, slot, "--work" if slot el
     Rename(("manager", "start-work"), ("job", "schedule"), "Schedule a captured Job's first Run; exact replay keeps that Run.",
            "tools.start_work:main", (), "work", "--work"),
     Rename(("manager", "mark-done"), ("job", "mark-done"), "Low-level: record the Job's current Run as successfully DONE "
-           "(manual recovery); an integrated candidate uses `job record-integration`, which closes and archives the Job.",
+           "(manual recovery); an integrated candidate uses `job record-integration`, which closes the Job.",
            "tools.prerequisite_command:main", _words("mark-done"), "run", "--job"),
     Rename(("manager", "cancel-job"), ("job", "cancel"), "Cancel the Job's current Run.",
            "tools.job_cancellation:main", _words("cancel-job"), "run", "--job"),
@@ -183,7 +187,7 @@ _JOB = tuple(Rename(old, new, purpose, handler, extra, slot, "--work" if slot el
            "Pin the current Run under owner control and fence automatic admission.",
            "tools.manual_takeover:main", (), "run", "--job"),
     Rename(("manager", "record-integration"), ("job", "record-integration"),
-           "Record that the current Run's accepted candidate was integrated, then close and archive the Job.",
+           "Record that the current Run's accepted candidate was integrated, then close the Job (never archives it).",
            "tools.job_integration_command:main", _words("record-integration"), "run", "--job"),
     Rename(("manager", "decline-integration"), ("job", "decline-integration"),
            "Record that the current Run's accepted candidate will not be integrated.",
@@ -191,10 +195,10 @@ _JOB = tuple(Rename(old, new, purpose, handler, extra, slot, "--work" if slot el
     # 059 (owner ruling 2026-12-16): the Job ID is the whole command. A row
     # with no old spelling (`old` empty) is a new verb with nothing to refuse.
     Rename((), ("job", "finish"),
-           "Record the Job's outcome from main (accepted candidate, host fix, or already closed), then archive it.",
+           "Record the Job's outcome from main (accepted candidate, host fix, or already closed) and close it; job archive J archives.",
            "tools.job_finish:finish", (), "pin"),
     Rename(("manager", "archive-work"), ("job", "archive"),
-           "Hide a Job with a terminal outcome and all its Runs; ends its MANUAL host Runs.",
+           "Hide a Job with a terminal outcome and all its Runs (no close archives; this is the one archive); ends its MANUAL host Runs.",
            "tools.job_finish:archive", (), "pin", "--job"),
     Rename(("manager", "restore-work"), ("job", "restore"), "Bring an archived Job and its Runs back; reopens nothing.",
            "tools.job_finish:restore", (), "pin", "--job"),
@@ -209,13 +213,37 @@ _JOB = tuple(Rename(old, new, purpose, handler, extra, slot, "--work" if slot el
            "End the Job's open MANUAL host Runs and keep the Job open (it shows PARKED again); reopen with job open-host-run.",
            "tools.job_finish:end_host_run", (), "pin"),
     # 07H (owner rulings 2026-12-17/18): the owner's free-text completion of a Run that is not live. A new verb.
-    # 06C (owner rulings 2026-12-17/19): the release upgrade path, export -> fresh install -> load. New verbs.
+    # 06C, retired by 0DY S5 (owner Q8 2026-12-26): both refuse, naming instance export, convert and import.
     Rename((), ("job", "export"),
-           "Write every Job (open, parked, closed, archived) with its threads to one versioned JSON file; read-only.",
+           "Retired: refuses, naming the whole-instance move (instance export, instance convert, instance import).",
            "tools.job_export:main", (("verb", "export"),)),
     Rename((), ("job", "load"),
-           "Load a `job export` file of this release's export version: closed Jobs closed, open ones parked; replays.",
+           "Retired: refuses, naming the whole-instance move (instance export, instance convert, instance import).",
            "tools.job_export:main", (("verb", "load"),)),
+    # 0DY S2 (owner rulings 2026-12-26/27, DESIGN DEP-3a): the whole-instance move's first piece. A new verb.
+    Rename((), ("instance", "export"),
+           "Dump a stopped instance whole (stores, configuration, workspaces, evidence, history) into a new directory; read-only, credentials never carried.",
+           "tools.instance_export:main"),
+    # 0DY S3 (owner rulings 2026-12-26/27, DEP-3a): export -> convert -> import moves an instance whole. A new verb.
+    Rename((), ("instance", "convert"),
+           "Convert an instance dump to this release's versions by the registered converter steps; writes a new dump, reads the input only.",
+           "tools.instance_convert:main"),
+    # 0DY S4a (owner R10 as amended 2026-12-27, DEP-3a): the container, then each part by its owner; --seal its one write.
+    Rename((), ("instance", "check-dump"),
+           "Check an instance dump: the container (digests, versions), each part by its owner (store DDL and schema_version, document validator, tree archive), then the round trip; --seal writes the digests of a dump that otherwise validates.",
+           "tools.dump_check:main"),
+    # 0DY S4b (owner R6, R7 2026-12-27, DEP-3a "Import is clean"): checked as check-dump checks, written as dumped, the round trip last.
+    Rename((), ("instance", "import"),
+           "Recreate an instance exactly as a dump describes it, at the dump's own free destination: checked as check-dump checks, exported again and compared before anything is published; nothing started.",
+           "tools.instance_import:main"),
+    # 0HR (host rule, owner 2026-12-28): where every Baton process of the instance puts its temporary files. A new verb.
+    Rename((), ("instance", "set-temp-root"),
+           "Set (or --default: /tmp/<team>/) the directory every Baton process of the instance puts its temporary files in.",
+           "tools.instance:set_temp_root"),
+    # 0HF (Drift 2026-12-28): a certified release's own in-place upgrade, the team path; `just deploy`'s one deploy. A new verb.
+    Rename((), ("instance", "deploy"),
+           "Upgrade an instance in place to the certified release in a directory (--release DIR), run by that release's own command: verify, refuse what a move could lose, stop, upgrade-runtime, start, check the identity.",
+           "tools.release:installed_main"),
     # 094 (owner 2026-12-22): the implementer/reviewer exchange in plain words, read-only. A new verb.
     Rename((), ("job", "rounds"),
            "Print the Job's current Run (or --run R) round by round: the implementer's report and the review's verdict and findings, whole.",
@@ -593,16 +621,19 @@ def _close_job_refusal(operands, run):
     """`manager close-job` of a Run a Job owns (or may own): that Run closes
     with its Job. Show `job close J`'s own operands, not the old ones; J is
     filled in when the instance names the owning Job."""
+    from baton_v12 import command_line
     job = _job_of_run(operands, run) if run else None
     comment, _ = _take(operands, "--comment")
-    line = runnable(["job", "close", job or "<J>", "--instance", _take(operands, "--instance")[0] or "<instance.json>",
+    # 0E8: the selector as the operator gave it (`command_line.instance`), else this invocation's, else the blank.
+    selector = command_line.instance(_take(operands, "--instance")[0])
+    line = runnable(["job", "close", job or "<J>", "--instance", selector,
                     "--participant", "<owner-participant>", "--request-id", "<new-uuid>", "--outcome", "<outcome>",
                     "--rationale", comment or "<text>"])
     said = ("renamed: `manager close-job` is now `job close J`: a Run that a Job owns closes with its Job (its ended or "
             "owner-held Runs first, then the Job), with the operands below; use `" + line + "`")
     if job is None:
         said += ("; J is the Job that owns Run " + (run or "R") + ", which this refusal could not read: list Jobs with their Runs with `"
-                 + runnable(["status", "--instance", "<instance.json>"]) + "`")
+                 + runnable(["status", "--instance", selector]) + "`")
     return said + "; a MANUAL research container that belongs to no Job closes with `" + run_close_spelling(operands, run or "R") + "`"
 
 
@@ -673,8 +704,9 @@ def refusal(argv, moved_only=False):
         return _close_job_refusal(operands, run)
     said = "renamed: `" + " ".join(row.old) + "` is now `" + " ".join(row.new) + _item(row) + "`; use `" + runnable(flag_user(request_spelling(new))) + "`"
     if row.flag in ("--job", "--prior-job") and any(word.startswith("<Job-of-Run-") for word in new):
+        from baton_v12 import command_line
         said += ("; J is the Job that owns that Run, which this refusal could not read: list Jobs with their Runs with `"
-                 + runnable(["status", "--instance", "<instance.json>"]) + "`")
+                 + runnable(["status", "--instance", command_line.instance(_take(new, "--instance")[0])]) + "`")
     return said
 
 

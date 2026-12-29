@@ -319,8 +319,9 @@ class AbsoluteInstance(unittest.TestCase):
             'job reject', 'job integrated', 'job satisfied-elsewhere', 'job record bind', 'job record read',
             'job record cite', 'job record verify', 'attempt logs locators', 'attempt logs read', 'attempt logs follow',
             'view', 'admin writer-preflight', 'run credential-recovery-withdraw', 'run review-uncertainty-items',
-            'scheduler serve', 'admin recovery-check', 'attempt diagnostics']))
-        self.assertEqual(len(checked), 142)  # 0DM: + job set-resources; 0A9: + pool set-provider-turn; 14.6 (092 M1, M2): + mail setup, send, list, show, receive; (M3): + mail settle; 14.5: + pool set-resources, pool models, job rounds; 07D: + job end-host-run; 07H: + job complete-run; 07Y: + pool set-verification; 06C: + job export, job load; 07V: + pool set-candidate-cap; 084: + pool set-tier, template add, template check, template list, template show
+            'scheduler serve', 'admin recovery-check', 'attempt diagnostics',
+            'instance check-dump', 'instance convert', 'instance import']))  # 0DY S4a/S4b: they read a dump, never an instance
+        self.assertEqual(len(checked), 147)  # 14.15 join (J15H): + instance release-unstarted (0H4), instance export (0DY S2), instance set-temp-root (0HR), instance deploy (0HF), each taking --instance; 0G9: + mail away (the base already held 143, masked by the skipped-list failure); 0DM: + job set-resources; 0A9: + pool set-provider-turn; 14.6 (092 M1, M2): + mail setup, send, list, show, receive; (M3): + mail settle; 14.5: + pool set-resources, pool models, job rounds; 07D: + job end-host-run; 07H: + job complete-run; 07Y: + pool set-verification; 06C: + job export, job load; 07V: + pool set-candidate-cap; 084: + pool set-tier, template add, template check, template list, template show
         for must in ('account list', 'pool check', 'job status', 'status', 'instance start', 'admin run-store show', 'job end-host-run',
                      'pool set-verification', 'job rounds', 'job set-resources'):
             self.assertIn(must, checked)
@@ -338,6 +339,8 @@ class AbsoluteInstance(unittest.TestCase):
         'run credential-recovery-withdraw': 'names its Run store (--store/--authority-uuid)',
         'run review-uncertainty-items': 'names its Run store (--store/--authority-uuid)',
         'scheduler serve': 'the serving process, started by `instance start` with its stores',
+        'instance check-dump': 'checks a dump directory it is given', 'instance convert': 'converts a dump it is given (--input/--output)',
+        'instance import': 'creates an instance from a dump it is given (--input/--destination)',
     }
 
     # 09K: a leaf that takes an instance operand it never needs, so from a release it refuses for its own reason.
@@ -523,7 +526,7 @@ class AbsoluteInstance(unittest.TestCase):
             for selector in (self.selector, typed):
                 reads = []
                 with self.subTest(argv=argv, selector=selector), \
-                        mock.patch.object(instance, 'read', side_effect=lambda path: reads.append(str(path)) or read(path)):
+                        mock.patch.object(instance, 'read', side_effect=lambda path, **given: reads.append(str(path)) or read(path, **given)):
                     results.append(self.installed([*argv, selector]))
                     self.assertTrue(reads)
                     self.assertEqual(set(reads), {self.selector})

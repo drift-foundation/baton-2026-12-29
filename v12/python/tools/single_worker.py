@@ -331,8 +331,12 @@ def layout_delivery(given, group, *, idle_proof=None):
             adapter_digest=given["adapter_digest"]))
 
 
-def _held(document, *, roles=("implementation",)):
-    """Own and relate every static deployment choice before an offer exists."""
+def _held(document, *, roles=("implementation",), host=True):
+    """Own and relate every static deployment choice before an offer exists.
+
+    `host=False` is its CONTENT part alone (DESIGN DEP-3a: a dump is checked on any host): no question is asked of
+    this host -- its uid, its home, the nominated source's directory entry, the task document's bytes -- and
+    `source_nomination` and `task_bytes` are then None. Every startup path keeps both (the default)."""
     said = document.get("schema") if type(document) is dict else None
     # W325695 review 2026-10-28T18-29-29Z: LAYOUT SELECTION IS INDEPENDENT OF
     # THE CONTEXT MODE, and my first cut conflated them. Treating `/6` as
@@ -465,14 +469,14 @@ def _held(document, *, roles=("implementation",)):
                     or profile.get("provider") != selected["provider"]
                     or profile.get("reported_identity") != selected.get("reported_identity")
                     or profile.get("cli_build") != selected["cli_build"]
-                    or profile.get("runtime_uid") != os.getuid()):
+                    or (host and profile.get("runtime_uid") != os.getuid())):
                 raise ValueError("provider runtime profile or shared execution identity disagrees")
             root = os.path.join(os.path.dirname(given["workspace_storage"]), "job-work")
             if given["provider_home_root"] != root:
                 raise ValueError("provider home root must derive from instance state")
             provider_home.check_placement(root, [given[key] for key in
                 ("workspace_storage", "nominated_source", "launch_home", "credential_home")]
-                + [os.path.expanduser("~/.claude"), os.path.expanduser("~/.codex")])
+                + ([os.path.expanduser("~/.claude"), os.path.expanduser("~/.codex")] if host else []))
         except (ValueError, TypeError, KeyError) as failure:
             _refuse("provider contract refused: " + str(failure))
     # W81857: THE RETENTION DISPOSITION IS THE MANAGER'S OWN CLOSED
@@ -533,11 +537,13 @@ def _held(document, *, roles=("implementation",)):
     # configuration mistake, and finding it here means no attempt root exists
     # to leave partial. What it costs is one `lstat` and one `fstat` whatever
     # is inside the tree.
+    if not host:
+        source_boundary.nominated_spelling(given["nominated_source"])
     given["source_nomination"] = source_boundary.nominate_source(
-        given["nominated_source"])
+        given["nominated_source"]) if host else None
     given["workspace_capacity"] = _capacity(given["workspace_capacity"])
     given["task_bytes"] = _task_bytes(given["task_document"],
-                                      manifest["human_contract"])
+                                      manifest["human_contract"]) if host else None
     if type(given["credential_slots"]) is not list:
         _refuse("the configuration's credential_slots is one list")
     if type(given["credential_profile"]) is not dict:
@@ -3579,9 +3585,11 @@ class _SingleWorker:
                     # Work 00H: a seeded-refreshed attempt on an already
                     # initialized retained home still materializes the CURRENT
                     # subscription credential and replaces only the leaf.
+                    from baton_v12.worker_manager import workspaces
                     return mount.initialize_credential(
                         rule["path"], initialize,
-                        refresh=(lambda: initialize(False)) if rule["mode"] == "seeded-refreshed" else None), None
+                        refresh=(lambda: initialize(False)) if rule["mode"] == "seeded-refreshed" else None,
+                        import_id=workspaces.import_id(self.control)), None
                 except BaseException as failure:
                     if delivery is not None:
                         self.credential_home.tear_down(delivery)
@@ -3777,7 +3785,7 @@ class _SingleWorker:
                 str(failure),
                 "the configured credential source refused, and its own "
                 "diagnostic quoted a value the secret registry holds live, "
-                "so it is not carried"))
+                "so it is not carried"), exits=self._recovery_exits())
         except ContractRefusal as failure:
             refusal = failure
         if unproved is not None:
@@ -3821,6 +3829,17 @@ class _SingleWorker:
         refuse_runtime_preparation(self.control, attempt_id=attempt_id,
                                    refusal=refusal,
                                    adapter=self._naming(attempt_id))
+
+    def _recovery_exits(self):
+        """Job 0ET round 7 (DESIGN DEP-0): the structured recovery exits of a credential this launch found missing
+        (`account add` / `account login`), from the shared builder availability uses (`account_identities.launch_exits`,
+        through the composed provider). None when this composition has no Job store behind it or they cannot be read:
+        the refusal is then its message alone, as before."""
+        ask = getattr(type(self.credential_provider), "recovery_exits", None)
+        try:
+            return (ask(self.credential_provider) or None) if callable(ask) else None
+        except Exception:                                   # noqa: BLE001 -- the refusal stands; only its exits are missing
+            return None
 
     def _naming(self, attempt_id):
         """An adapter that can only IDENTIFY, for an attempt that may have one.
@@ -4110,28 +4129,10 @@ class _SingleWorker:
         # same operands, and the ordering rule this comment states is kept by
         # allocating and composing before the two lines below rather than by
         # where the call is spelled.
-        # W71917: AND THE OBJECT IT PROVED IS PINNED DURABLY, immediately.
-        #
-        # The composition above pins the source's (device, inode) IN MEMORY,
-        # which is enough for this incarnation and nothing at all for the next
-        # one: a restarted manager recomposes the boundary from configuration,
-        # so the pre-start comparison would compare a fresh reading with
-        # itself. Run7 review [P1] is exactly that hole -- a directory replaced
-        # while the manager was down is re-nominated and accepted.
-        #
-        # WRITE-ONCE, AND AN EXACT REPEAT IS NOT A WRITE, so every later
-        # incarnation reaching this line for the same attempt either re-observes
-        # the same object or is refused here rather than silently re-pinning
-        # the replacement over the evidence that would have caught it.
-        pin_boundary_identity(
-            self.control, attempt_id=attempt_id,
-            source=(boundary.device, boundary.inode),
-            # W71917 THIRD REVIEW [P1]: BOTH ROOTS. The source was pinned and
-            # the workspace was not, so a real directory created at the
-            # workspace's pathname was adopted with nothing to compare it
-            # against -- and the workspace is the half this assignment's answer
-            # is collected out of.
-            workspace=(boundary.workspace_device, boundary.workspace_inode))
+        # Rule B (DB-9, Job 0EI slice 3): the composed boundary's (device, inode)
+        # are checked ON THE SPOT, in memory, by the adoption gate before the start
+        # below; they are never recorded or compared across a restart or a move. A
+        # restarted manager recomposes and proves the boundary again where it stands.
         self.checkpoint("boundary")
         assignment = _assignment_manifest(given, row, attempt_id,
                                           stage["offer_id"])
@@ -4191,12 +4192,7 @@ class _SingleWorker:
             # answered the adopted roots, the boundary was composed over them
             # again, and this proves the topology a second incarnation is about
             # to start over is the one it just proved.
-            boundary = source_boundary.adopt_source_boundary(
-                boundary, roots,
-                # READ UNCONDITIONALLY. A caller that has a pinned identity and
-                # does not pass it gets the weaker in-memory gate, which after a
-                # restart compares a fresh reading with another fresh reading.
-                pinned=boundary_identity_of(self.control, attempt_id))
+            boundary = source_boundary.adopt_source_boundary(boundary, roots)
             self.checkpoint("adopted-boundary")
             # W202663: the per-attempt disk-backed scratch travels with the
             # START path only -- identification and recovery adapters compose
@@ -4222,7 +4218,7 @@ class _SingleWorker:
                 # FINISH, AND NOT OVER A REPLACED RESOURCE. The gate asks the
                 # journal three things -- is any preparation writer still able to
                 # complete, did the preparation finish at all, and are the inputs
-                # and workspace the very objects it completed over -- and refuses
+                # and workspace the attempt's own roots -- and refuses
                 # before any container is created. A deadline is not cessation, so
                 # nothing here infers an ending from elapsed time.
                 workspaces.require_prepared(
@@ -4503,13 +4499,15 @@ class _SingleWorker:
             # 09S: A LAUNCH THE WORKER REFUSED OVER THE MAIL BOUND is held by the stage owner (`mail_refusal`), from
             # this attempt's own exchange observation, on the serving read that already follows a faulted worker.
             refused = getattr(getattr(self, "stage", None), "mail_refusal", None)
-            if refused is not None:
-                refused(stage, self.observed_exchange(stage))
             # Job 05T: a resume whose worker was restarted inside its turn is reconciled by the stage owner, on
             # Docker's recorded answer and this attempt's own exchange (`StageComposition.resume_lost`).
             lost = getattr(getattr(self, "stage", None), "resume_lost", None)
+            # 0HI r3: the exchange is read once for both (the read was most of a serving sweep's cost).
+            observed = None if refused is None and lost is None else self.observed_exchange(stage)
+            if refused is not None:
+                refused(stage, observed)
             if lost is not None:
-                lost(self, stage, self.observed_exchange(stage))
+                lost(self, stage, observed)
         if enforcement is not None:
             raise enforcement
         return answered
@@ -4883,8 +4881,9 @@ class _SingleWorker:
         if runtime is None:
             _refuse(f"attempt {attempt_id!r} has no runtime record", category="refused", code="precondition")
         expect = runtime["assignment"]
+        # 0F6: a settled attempt whose room removal is still owed (`destroyed`, cleanup `pending`) holds no review.
         released = intake.release_prelaunch_review(self.control, attempt_id=attempt_id) \
-            if runtime["cleanup"] == "pending" else None
+            if runtime["cleanup"] == "pending" and runtime["execution_runtime"] != "destroyed" else None
         if runtime["execution_runtime"] == "not-started" and runtime["cleanup"] == "pending":
             # 0EB: one that already ended with nothing started (`attempts.ended_without_start`) is finished below.
             if self._assignment_ended(expect):
@@ -4893,6 +4892,10 @@ class _SingleWorker:
                 return dict(released=released, finished=finished)
             # Absent, live or unreadable: uncertain, so the Authority fences it.
             self.fence_unstarted_attempt(stage, reason=reason)
+        elif runtime["execution_runtime"] == "cancel-requested" and runtime["cleanup"] == "pending":
+            # 0IQ (review r1 3): a fence declared and never answered (a death between its declaration and the
+            # Authority's answer) is carried to the Authority again before the settlement discharges its gate.
+            self.refence_unstarted_attempt(stage)
         settled = intake.settle_fenced_unstarted(self.control, self.port, attempt_id=attempt_id)
         self._credential_converged(attempt_id)
         return dict(released=released, settled=settled)
@@ -4990,11 +4993,13 @@ class _SingleWorker:
                         adapter.stop({"runtime_id": runtime_id, "operation_id": "cancel-cleanup:" + attempt_id})
                 found = listed()
             except (ContractRefusal, OSError, subprocess.TimeoutExpired) as refused:
-                return answer("pending", f"Docker has not answered for it yet ({refused})")
+                return answer("pending", f"Docker has not answered for it yet ({refused})", unanswered=True)
             current, held = attempt_runtime_of(self.control, attempt_id), token()
             if found or current["cleanup"] not in ("retained", "complete") or (held and not held["returned"]):
                 return answer("pending", "its held-unable retirement settles its custody (03U)", deferred=True)
-            return answer("released", acted=False)
+            # 0JJ (Drift 01D): the retirement removed its runtime and settled its custody; the fence's gate is
+            # carried as for any cancelled attempt (`_carried_gate`), never left holding the Run.
+            return self._carried_gate(attempt_id, current, answer, [], reason=reason, keep_gate=keep_gate)
         try:
             found = listed()
             if found:
@@ -5065,13 +5070,19 @@ class _SingleWorker:
                 acted.append("token-returned")
             self._credential_converged(attempt_id)
         except (ContractRefusal, OSError, subprocess.TimeoutExpired) as refused:
-            return answer("pending", f"Docker has not answered for it yet, or its cleanup was refused ({refused})")
+            return answer("pending", f"Docker has not answered for it yet, or its cleanup was refused ({refused})",
+                          unanswered=True)
         current = attempt_runtime_of(self.control, attempt_id)
         if current["cleanup"] not in ("retained", "complete"):
             return answer("pending", "its custody is not settled yet")
         held = token()
         if held and not held["returned"]:
             return answer("pending", f"its workspace token generation {held['generation']} is not given back yet")
+        return self._carried_gate(attempt_id, current, answer, acted, reason=reason, keep_gate=keep_gate)
+
+    def _carried_gate(self, attempt_id, current, answer, acted, *, reason, keep_gate):
+        """`clean_up_cancelled`'s last step, for an attempt whose runtime is gone and whose custody is settled
+        (CURRENT, its runtime facts): its fence's `runtime-quiescence` gate is carried, then `released`."""
         # 09S: THE CANCELLATION'S FENCE INSTALLED `runtime-quiescence` and an attempt that never reached its ending
         # (a worker that faulted -- a launch refused over the mail bound, say) has no ending to carry its absence
         # proof across. Its runtime is now positively gone and its custody settled by the owner settlement above, so
@@ -5084,6 +5095,16 @@ class _SingleWorker:
         # needs the original gate.
         fixed = current["assignment"]
         if (fixed is not None and current["runtime_id"] is not None and current["execution_runtime"] == "destroyed"
+                and self.port.assignment_of(fixed["work_ref"]["work_id"], fixed["work_ref"]["authority_uuid"]) == fixed):
+            # Job 0FE: A RUNTIME THAT CEASED BEFORE THE CANCEL WITH ITS LEASE STILL LIVE (its container gone -- a force
+            # stop, a reboot -- and its custody settled by the reclaim pass): the cancellation orders no stop to a
+            # ceased attempt, so its fence is taken here, now that Docker lists nothing; the gate it installs is carried
+            # below like any.
+            try:
+                attempts.fence_cancellation(self.control, self.port, attempt_id=attempt_id, reason=reason)
+            except ContractRefusal as refused:
+                return answer("pending", f"its live assignment is not fenced yet ({refused})")
+        if (fixed is not None and current["runtime_id"] is not None and current["execution_runtime"] == "destroyed"
                 and not (keep_gate is not None and keep_gate()) and intake._holds_quiescence_gate(self.port.project_work(fixed["work_ref"]["work_id"]), fixed)):
             # 0BF: carrying the gate is not an act that ended the attempt, so it is not `acted` (an attempt that
             # ended before the cancel stays `ended-before-request`); the answer says it separately.
@@ -5092,7 +5113,8 @@ class _SingleWorker:
                     self.control, self.port, attempt_id=attempt_id,
                     retention_policy_digest=self.given["retention_policy_digest"]) is not None
             except ContractRefusal as refused:
-                return answer("pending", f"its runtime-quiescence gate is not discharged yet ({refused})")
+                return answer("pending", f"its runtime-quiescence gate is not discharged yet ({refused})",
+                              gate=intake._quiescence_gate_token(fixed))
             return answer("released", acted=bool(acted), gate_discharged=discharged)
         return answer("released", acted=bool(acted))
 
@@ -6292,6 +6314,11 @@ class _Operations(ManagerOperations):
                                             seconds=seconds, reclaim=reclaim)
 
     def close(self):
+        # 0HB: a preparation window this worker's act opened and never released (its writer died without its
+        # `finally`) is no live act once the composition closes (`workspaces.ended_with_composition`).
+        naming, self._worker._releasing = getattr(self._worker, "_releasing", None), None
+        if naming is not None:
+            workspaces.ended_with_composition(self._worker.control, naming[1])
         dispose, self._dispose = self._dispose, None
         if dispose is not None:
             dispose()
@@ -7919,7 +7946,9 @@ def _context_preflight(given, control):
     from baton_v12.worker_manager import provider_context, context_delivery
     profile = provider_context.context_profile_of(control, selected["profile_digest"])
     storage = context_delivery.configured_context_storage(control)
-    if storage.path != selected["storage"] or any(profile[key] != given[other] for key, other in (("runtime_profile_digest", "profile_digest"), ("adapter_digest", "adapter_digest"), ("image_digest", "image_digest"), ("retention_policy_digest", "retention_policy_digest"))):
+    # Rule B (DB-9 item 1, Job 0EI slice 4): the worker's runtime profile digest is provenance, so a recomposed worker
+    # (`pool set-resources`) keeps its context; the profile certifies the image and adapter, both content.
+    if storage.path != selected["storage"] or any(profile[key] != given[key] for key in ("adapter_digest", "image_digest", "retention_policy_digest")):
         _refuse("required context configuration disagrees with its preconfigured owner")
     if profile["argv_policy_digest"] != digest(provider_context.ARGV_POLICY) or profile["environment_policy_digest"] != digest(provider_context.ENVIRONMENT_POLICY):
         _refuse("required context profile lacks the selected serving policy")

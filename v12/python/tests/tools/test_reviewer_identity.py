@@ -182,6 +182,60 @@ class ReviewerChoice(scheduling.PoolCase):
         self.assertEqual(impossible["filter"], "provider-diversity")
         self.assertIn("implementer runs vendor openai", impossible["cause"])
 
+    def published(self, stage_id):
+        """0EZ: STAGE_ID's published stage document, as `status --json` carries it."""
+        from baton_v12.job_manager import status
+        document = status(self.jobs, fixtures.FakeOperations(), observed_at=fixtures.NOW)
+        return next(stage for job in document["jobs"] for stage in job["stages"] if stage["stage_id"] == stage_id)
+
+    def assert_published_as_start_judges(self, stage, exclusion, allowed):
+        """The published exclusion is the scheduler's own: a Start nominating an excluded provider is refused, the
+        ALLOWED provider is eligible (`manual_direction.provider_workers`, the one pass)."""
+        from baton_v12.job_manager import manual_direction
+        self.assertEqual(self.published(stage["stage_id"])["provider_exclusion"], exclusion)
+        for provider in exclusion["providers"]:
+            with self.assertRaisesRegex(ContractRefusal, "eligible independent worker"):
+                manual_direction.provider_workers(self.jobs, stage, provider)
+        self.assertTrue(manual_direction.provider_workers(self.jobs, stage, allowed))
+
+    def test_a_review_under_required_diversity_publishes_its_producers_vendor_excluded(self):
+        """0EZ (a refused Codex review of a Claude implementation): the review's exclusion of every Claude worker its
+        lane serves (084L: a configured role restricts nothing, so the Claude implementer impl-a is one)."""
+        review = self.prepare(self.REVIEWERS, diversity="required")
+        self.assert_published_as_start_judges(review, {"filter": "provider-diversity", "direction": "review",
+                                                       "workers": ["impl-a", "review-fable", "review-opus"], "providers": ["claude"]}, "codex")
+        self.assertNotIn("provider_exclusion", self.published("one/implementation"))
+
+    def test_an_implementation_with_a_bound_claude_reviewer_publishes_claude_excluded(self):
+        """0EZ (review r3 item 7, a refused Codex implementation): a Claude delivery reviewer bound before its first
+        allocation excludes every Claude worker the producer lane serves under required diversity (084L: the Claude
+        reviewer review-opus too) -- the delivering direction."""
+        workers = [scheduling.worker("impl-codex", "implementation", "baton.impl-codex", ["implementation"]),
+                   scheduling.worker("impl-claude", "implementation", "baton.impl-claude", ["implementation"]),
+                   scheduling.worker("review-opus", "review", "baton.review-opus", ["review"])]
+        identities = {"impl-codex": ("codex", ident("openai", "astra", "gpt-6-astra", "codex-a", "impl-codex")),
+                      "impl-claude": ("claude", ident("anthropic", "fable", "claude-fable-5", "max-1", "impl-claude")),
+                      "review-opus": self.REVIEWERS["review-opus"]}
+        for one in workers:
+            one["provider"], one["identity"] = identities[one["worker_id"]]
+        self.activate(scheduling.pool(workers=workers))
+        review = fixtures.stage("review", "work:one", depends_on=[{"job_id": "one", "kind": "implementation"}])  # delivery review
+        review["provider_diversity"] = "required"
+        admitted_submit(self.jobs, fixtures.submission(jobs=[fixtures.job("one", stages=[fixtures.stage("implementation", "work:one"), review])]))
+        implementation = self.attempting(self.jobs, "one/implementation")
+        from baton_v12.job_manager import submission
+        reviewing = next(one for one in submission.stages_of(self.jobs, "one") if one["kind"] == "review")
+        bound = next(row for row in scheduler.lane_workers(self.jobs._connection, scheduler.active_generation(self.jobs)["generation"],
+                                                           scheduler.stage_record(self.jobs, reviewing)) if row["worker_id"] == "review-opus")
+        with self.jobs._connection:
+            scheduler.bind_role(self.jobs._connection, reviewing, bound, fixtures.NOW)
+        self.assert_published_as_start_judges(implementation, {"filter": "provider-diversity", "direction": "delivering",
+                                                               "workers": ["impl-claude", "review-opus"], "providers": ["claude"]}, "codex")
+
+    def test_a_review_given_no_provider_diversity_publishes_no_exclusion(self):
+        self.prepare(self.REVIEWERS)
+        self.assertNotIn("provider_exclusion", self.published("one/review"))
+
     def test_required_diversity_waits_for_a_busy_other_vendor_reviewer_rather_than_taking_claude(self):
         review = self.prepare(self.REVIEWERS, diversity="required")
         self.hold("review-codex")
@@ -352,7 +406,7 @@ class TheReasoningLevel(unittest.TestCase):
         # R144 (review r2 #9): `empty_cause` is prose only; its commands travel as the DECISION's exits
         # (`empty_exits`), each of which, with no instance path, says so plainly in place of a command.
         tiering = {"infeasible": "stage x", "catalog": {}}
-        prose = " ".join(cost_tier.empty_cause({"kind": "implementation"}, tiering, "implementation", "reference"))
+        prose = " ".join(cost_tier.empty_cause({"kind": "implementation"}, tiering, "implementation"))
         self.assertNotIn("<instance", prose)
         self.assertNotIn("`", prose)
         commandless = [one["text"] for one in cost_tier.empty_exits(tiering) if one["command"] is None
@@ -426,8 +480,9 @@ class TheReasoningLevel(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             catalog = self.overlay(root, {"start_tier": 2, "models": []})
             self.assertEqual(model_catalog.frozen(catalog, root, held), {
-                "version": 2, "start_tier": 2, "tiers": [2, 5], "instance": os.path.join(root, "instance.json"),
-                "overlay": model_catalog.overlay_path(root), "tier_map": held})
+                # 0EI rule B: the instance's places are frozen relative to it (`model_catalog.frozen`).
+                "version": 2, "start_tier": 2, "tiers": [2, 5], "instance": model_catalog.INSTANCE_FILE,
+                "overlay": model_catalog.OVERLAY, "tier_map": held})
             # An empty map freezes none: such a generation applies no selection.
             self.assertNotIn("tier_map", model_catalog.frozen(catalog, root, {}))
             self.assertEqual(model_catalog.start_tier(), 1)

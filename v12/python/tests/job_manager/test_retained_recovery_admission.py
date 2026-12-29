@@ -250,7 +250,7 @@ class WorkPort:
         owner = _Owner(self._authority.authority_uuid, "fixture.owner", "principal:owner", 0, (root,))
         self._authority.select_job_project(owner, project_uuid, root)
         return dict(project_uuid=project_uuid, source=root, revision=source_commit,
-                    authority_uuid=self._authority.authority_uuid, instance_id=root)
+                    authority_uuid=self._authority.authority_uuid, instance_id=self._authority.authority_uuid)  # rule B (DB-9 item 6)
 
     def work_project(self, work_id):
         return self._authority.work_project(work_id)
@@ -262,7 +262,7 @@ class WorkPort:
         owner = _Owner(self._authority.authority_uuid, "fixture.owner", "principal:owner", 0, (root,))
         from baton_v12.authority import Authority
         with Authority.open(self.instance()["authority_store"]) as authority:
-            return drain.recovery_permit(authority._core, instance_id=root, owner=owner, **operands)
+            return drain.recovery_permit(authority._core, instance_id=authority.authority_uuid, owner=owner, **operands)  # rule B
 
     def work_of(self, work_id):
         from baton_v12.authority import Refusal

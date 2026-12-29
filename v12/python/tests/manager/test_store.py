@@ -1333,7 +1333,10 @@ class ReadonlyAcquisition(StoreCase):
             self.read(garbage)
         said = str(caught.exception)
         self.assertIn('the existing manager store at', said)
-        self.assertIn('garbage.sqlite3', said)
+        # Named through the one bounded namer: under a long test TMPDIR (0HR's TTL bucket) the whole path is
+        # longer than its budget and ends elided, so the store is matched as `name_value` renders it.
+        from baton_v12.contracts.errors import name_value
+        self.assertIn(name_value(garbage), said)
         self.assertIn('DatabaseError', said)
         self.assertIn('SQLITE_NOTADB', said)
         self.assertIn('file is not a database', said)

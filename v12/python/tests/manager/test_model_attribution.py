@@ -388,3 +388,43 @@ class TheAssignmentsSelectionIsTheOneRead(unittest.TestCase):
         self.assertEqual((selection["requested_model"], selection["reasoning_level"]), ("fixture-assigned", "max"))
         self.assertEqual((trailers["model"], trailers["level"], trailers["job"], trailers["run"]),
                          ("fixture-assigned", "max", "W", "R"))
+
+
+class AnEarlierSelectionAtItsOwnDirectory(unittest.TestCase):
+    """Job 0EI slice 6a (DB-9 item 7): a pre-start selection an earlier build recorded names its roots absolutely;
+    retried by this build at the instance's own directory it is that record, verbatim (the journal unchanged), while
+    a new selection is recorded relative to the instance. A real control store at `D/db/`; SIMULATED: the attempt's
+    runtime fact (not started) and the instance anchor (`D`, which a configured workspace store under it gives)."""
+
+    def test_a_legacy_pre_start_selection_is_retried_at_the_original_path(self):
+        import os
+        import sqlite3
+        import tempfile
+        from unittest import mock
+        from baton_v12.worker_manager import ControlStore, attempts, model_attribution, workspaces
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = os.path.join(temp.name, "instance")
+        os.makedirs(os.path.join(root, "db"))
+        place = os.path.join(root, "db", "control.sqlite3")
+        control = ControlStore.open(place, incarnation="earlier", clock=lambda: "2026-12-28T00:00:00.000Z")
+        self.addCleanup(control.close)
+        roots = dict(logs_root=root + "/state/logs", home_root=root + "/state/homes")
+        earlier, fresh = fixture.delivery(attempt="attempt-earlier"), fixture.delivery(attempt="attempt-fresh")
+        # As the earlier build recorded it: the roots as given.
+        recorded = model_attribution._write(control, "provider.selection", "attempt-earlier",
+                                            dict(delivery=earlier, phase="implementation", **roots))
+
+        def journal():
+            with sqlite3.connect(place) as db:
+                return db.execute("SELECT * FROM operations ORDER BY rowid").fetchall()
+        before = journal()
+        with mock.patch.object(attempts, "attempt_runtime_of", lambda store, attempt: {"execution_runtime": "not-started"}), \
+                mock.patch.object(workspaces, "_instance_anchor", lambda store: root):
+            self.assertEqual(model_attribution.select(control, earlier, phase="implementation", **roots), recorded)
+            self.assertEqual(journal(), before)
+            # A new selection is recorded relative to the instance, and read joined.
+            answered = model_attribution.select(control, fresh, phase="implementation", **roots)
+            self.assertEqual((answered["logs_root"], answered["home_root"]), (roots["logs_root"], roots["home_root"]))
+            held = model_attribution._read(control, "provider.selection", "attempt-fresh")
+            self.assertEqual((held["logs_root"], held["home_root"]), ("state/logs", "state/homes"))

@@ -37,13 +37,15 @@ it imports neither module.
 
 WHAT IT WILL NOT DO. It creates no Work -- `manager create --label` is where a
 Work's create-time labels are stated, because that is the one act that makes
-one. It reads no repository file, opens no Job or control store, and starts
-nothing. The read verbs take the read-only authority handle, so asking a
+one. It reads no repository file, opens no control store, and starts
+nothing; `list` reads the instance's Job store only for its `--archive`
+filter (0G0), read-only. The read verbs take read-only handles, so asking a
 serving deployment what it carries takes no write lock on it.
 """
 from tools import command_errors
 import argparse
 import json
+import os
 import sys
 import uuid
 
@@ -313,7 +315,6 @@ def _installed(taken):
     `<destination>/stores/authority.sqlite3`), else the CLI's own instance --
     and only when it records this store and this UUID. `findings` says what
     discovery established about each candidate when none qualified."""
-    import os
     from pathlib import Path
     from tools import instance
 
@@ -434,8 +435,8 @@ def _list(taken):
     the two compose. That is the accepted predicate's rule and deliberately
     not an implicit OR: a disjunction would get its own named operand rather
     than silently changing what a repeated filter has always meant. An empty
-    filter is every Work, which is what this verb answered before any label
-    existed and still answers.
+    label filter is every Work the `--archive` filter keeps (0G0: by default
+    every Work not archived, as status shows; `--archive all` is every Work).
 
     THE OPERANDS GO TO `works_with_labels` AS GIVEN, so the normalization, the
     duplicate refusal and the "cannot both carry and not carry" contradiction
@@ -450,9 +451,11 @@ def _list(taken):
         matched = authority.works_with_labels(
             all_of=list(taken.label or ()),
             none_of=list(taken.without_label or ()))
+        matched = _visible(taken, matched)
         _say({"authority_uuid": authority.authority_uuid,
               "filter": {"all_of": list(taken.label or ()),
                          "none_of": list(taken.without_label or ())},
+              "archive_filter": taken.archive,
               "work": matched, "matched": len(matched),
               # The compact spelling beside each full identity, so the listing
               # is navigable with the ID operators actually use; None names a
@@ -460,6 +463,25 @@ def _list(taken):
               "display": {one: authority.work_display_id(one)
                           for one in matched}})
     return 0
+
+
+def _visible(taken, works):
+    """0G0 (owner 2026-12-27): the WORKS `--archive` keeps, by THE archive filter (`job_archive.select`) over the one
+    visibility reader (`job_archive.states` of the instance's Job store, as status reads it). A closed Job stays listed
+    until the owner's `job archive J`. The Job store is read through THE read-only opener (`instance.read_stores`): only
+    a Job store proven absent (`instance.job_store_place`) means no archive decision, and an inaccessible one (a
+    dangling link, say) refuses. With no installed instance for this Authority (`_installed`), no Job store and so no
+    archive decision exists, and every Work is visible."""
+    from baton_v12.job_manager import job_archive
+    from tools import instance
+    selector, _ = _installed(taken)
+    decisions = {}
+    if selector is not None:
+        with instance.read_stores(selector, incarnation="work-list-reader") as (_authority, jobs):
+            decisions = {} if jobs is None else job_archive.states(jobs)
+    shown = job_archive.select(dict(works=[dict(work_id=one, archived=bool((decisions.get(one) or {}).get("archived")))
+                                           for one in works]), taken.archive)
+    return [one["work_id"] for one in shown["works"]]
 
 
 def _resolve(taken, *, acting):
@@ -623,6 +645,8 @@ def main(argv=None):
                          metavar="LABEL",
                          help="exclude this label; repeatable, and repeated "
                               "operands are NONE-OF")
+    from baton_v12.job_manager import job_archive
+    job_archive.arguments(listing)
 
     taken = parser.parse_args(argv)
     from baton_v12.authority.errors import Refusal

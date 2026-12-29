@@ -977,26 +977,46 @@ class TheDocsNameInstancesByProject(unittest.TestCase):
         # in round 2 cannot run as written (it needs the new and the old executable at once, and its snapshot
         # is not named -pre-<version>). So the shipped pages say plainly that they give NO upgrade command
         # and name neither that one nor a bare `instance upgrade-runtime`. Round 4: the owner ruled on decision C
-        # (2026-12-17): no command upgrades a release installation in place; a team moves to a later release by
-        # `job export` and `job load` (Job 06C). The pages say that instead of "decision pending", and (06C, built)
-        # point at INSTALL.md's "Move to a later release", which gives both commands.
-        for page in (V12 / "docs" / "BROKER-ACCOUNTS.md", V12 / "INSTALL.md", V12 / "README.md"):
+        # (2026-12-17): no command upgrades a release installation in place; a team moves its instance by export,
+        # convert and import (Job 0DY S5; before it `job export` and `job load`, Job 06C). The pages say that instead
+        # of "decision pending" and point at INSTALL.md's "Move to a later release", which gives the commands.
+        # 0EQ (mariadb 0F9, 2026-12-27) asked for in-place move steps instead of "no in-place upgrade"; copilot ruling
+        # (J15A r2, DESIGN Q7, Q8): the move is export, convert and import, and COPILOT.md (0EL) says the same.
+        for page in (V12 / "docs" / "BROKER-ACCOUNTS.md", V12 / "INSTALL.md", V12 / "README.md", V12 / "docs" / "COPILOT.md"):
             shipped = page.read_text()
             self.assertNotIn("upgrade-runtime", shipped, page.name)
             self.assertNotIn("baton-v12-stack upgrade ", shipped, page.name)
         broker = (V12 / "docs" / "BROKER-ACCOUNTS.md").read_text()
         flat = lambda text: " ".join(text.split())                                      # noqa: E731
-        ruled = ("(owner ruling 2026-12-17). A team moves to a later release by exporting its Jobs and loading them "
-                 "into a fresh installation of that release (`job export`, then `job load`; ")
-        # 07R (Drift 7): the broker page is written for any team and carries no ruling date.
+        # Job 0DY S5 (owner Q8 2026-12-26): the move is the whole instance by export, convert and import; no shipped
+        # page names the retired `job export` / `job load`.
         self.assertIn("**This page gives no upgrade command.** No command upgrades a release installation in place. "
-                      + ruled.split(". ", 1)[1] + "INSTALL.md, \"Move to a later release\").", flat(broker))
+                      "A team moves its instance to a later release by `instance export`, `instance convert` and "
+                      "`instance import` (INSTALL.md, \"Move to a later release\").", flat(broker))
         install = flat((V12 / "INSTALL.md").read_text())
-        self.assertIn("This guide gives no command that upgrades it in place " + ruled + "see \"Move to a later release\" below).",
-                      install)
+        self.assertIn("never after a Baton version, because it keeps that folder across releases.", install)   # 0EQ
+        # 0HF (owner Job, Drift 2026-12-28; refines decision C): a release serving the same store schemas upgrades in
+        # place with its OWN command, the team path; across a schema change the instance moves.
+        self.assertIn("A later release that serves the same store schemas upgrades it in place with that release's own "
+                      "`instance deploy`; see \"Upgrade in place to a later release\" below. Across a schema change a "
+                      "team moves its whole instance to the other release by `instance export`, `instance convert` and "
+                      "`instance import`; see \"Move to a later release\" below.", install)
+        self.assertIn("## Upgrade in place to a later release", install)
+        self.assertIn('"$release_dir/distro/baton-v12-stack" instance deploy --instance "$instance_dir/instance.json" '
+                      '--release "$PWD"', install)
         self.assertIn("## Move to a later release", install)
-        for command in ('"$release_dir/distro/baton-v12-stack" job export --instance "$old_instance_dir/instance.json" \\', '"$baton" job load --instance "$selector" --input'):
-            self.assertIn(command, install)
+        for command in ('"$new" instance export --instance "$old_instance_dir/instance.json" --output "$HOME/move/dump"',
+                        '"$new" instance convert --input "$HOME/move/dump" --output "$HOME/move/converted"',
+                        'mv -- "$old_instance_dir" "$old_instance_dir.before-import"',
+                        '"$new" instance import --input "$HOME/move/converted"'):
+            self.assertIn(command, (V12 / "INSTALL.md").read_text())
+        for page in (V12 / "docs" / "BROKER-ACCOUNTS.md", V12 / "INSTALL.md", V12 / "README.md", V12 / "docs" / "STACK.md",
+                     V12 / "docs" / "RELEASING.md", V12 / "docs" / "ADMISSION-DRAIN-OPERATIONS.md", V12 / "python" / "DEPLOYMENT.md"):
+            self.assertNotRegex(page.read_text(), r"job (export|load) --", page.name)
+        copilot = flat((V12 / "docs" / "COPILOT.md").read_text())
+        for command in ("`instance export`", "`instance check-dump`", "`instance convert`", "`instance import`",
+                        "(../INSTALL.md#move-to-a-later-release)"):
+            self.assertIn(command, copilot)
         for page in (V12 / "docs" / "BROKER-ACCOUNTS.md", V12 / "INSTALL.md", V12 / "docs" / "STACK.md"):
             self.assertNotIn("decision pending", page.read_text(), page.name)
         # Review r3: the packaged converting `upgrade` could not reach its own snapshot. The guide no longer
@@ -1008,8 +1028,9 @@ class TheDocsNameInstancesByProject(unittest.TestCase):
         self.assertIn("(#a-release-that-needs-a-store-conversion)", stack)
         self.assertIn("No upgrade in place crosses a store conversion, and this guide gives no command for one (owner "
                       "ruling 2026-12-17).", flat(stack))
-        self.assertIn("`job export`, then `job load` (Job 06C). Export on the old instance, install the new version fresh and "
-                      "load there ([INSTALL.md](../INSTALL.md#move-to-a-later-release)).", flat(stack))
+        self.assertIn("A team crosses such a release by moving the instance whole: `instance export`, `instance convert` "
+                      "and `instance import` (DEP-3a, Job 0DY), each with the new version's command "
+                      "([INSTALL.md](../INSTALL.md#move-to-a-later-release)).", flat(stack))
         # Rule B (owner 2026-12-17): the guide states that a recipe takes the project name and never a path, the
         # one link a recipe follows, and the safe link removal.
         self.assertIn("**No recipe takes a path** (owner ruling 2026-12-17). A word with a `/` in it is refused as it "
@@ -1026,7 +1047,7 @@ class TheDocsNameInstancesByProject(unittest.TestCase):
         self.assertNotIn("|| rm", stack)
         self.assertIn("`BATON_INSTANCES_ROOT` must be absolute as you typed it.", stack)
         # Review r3 (N1, N4): the guide states the project name, the validated root and that nothing names `current`.
-        from tools import instance_name
+        from tools import instance_import, instance_name
         for page in (stack, (V12 / "docs" / "DESIGN.md").read_text()):
             self.assertIn("`" + instance_name.NAME.pattern + "`", page)
         self.assertIn("lowercase letters, digits, `.`, `_` and `-`", flat((V12 / "INSTALL.md").read_text()))
@@ -1045,6 +1066,11 @@ class TheDocsNameInstancesByProject(unittest.TestCase):
         self.assertIn("Nothing renames or moves an installation (owner ruling 2026-12-17).", flat(stack))
         for page in ("docs/STACK.md", "docs/RELEASING.md", "docs/DESIGN.md", "INSTALL.md", "README.md", "docs/QUICKSTART.md", "docs/BROKER-ACCOUNTS.md"):
             text = (V12 / page).read_text()
+            if page == "INSTALL.md":  # Job 0DY S5 (DEP-3a): the import's own move-aside exit and its undo, never a rename
+                aside = '"$old_instance_dir" "$old_instance_dir' + instance_import.ASIDE + '"\n'
+                back = '"$old_instance_dir' + instance_import.ASIDE + '" "$old_instance_dir"\n'
+                self.assertEqual((text.count("mv -- "), text.count("mv -- " + aside), text.count("mv -- " + back)), (2, 1, 1))
+                text = text.replace("mv -- " + aside, "").replace("mv -- " + back, "")
             for gone in ("mv -- ", "ln -s -- <project>", "Rename it", "renamed installation", "to run instead", "is not refused again", "prints both exports"):
                 self.assertNotIn(gone, text, page)
         self.assertIn("the whole word, and is not `current`. There is no path selector", flat((V12 / "docs" / "DESIGN.md").read_text()))
@@ -1269,6 +1295,12 @@ if interrupt("after:" + worker):
             self.assertEqual(code, 2, said)
             self.assertNotIn("pool check", calls)
             self.assertFalse((top / "switched").exists())
+            # 0DY S2: the plan is stamped in band when it is written, before the first switch (here refused).
+            import json
+            from tools import worker_image_upgrade
+            self.assertTrue(plan.exists())
+            self.assertEqual(json.loads((plan.parent / worker_image_upgrade.SWITCHES_MARKER).read_bytes()),
+                             {"schema": worker_image_upgrade.SWITCHES_SCHEMA})
 
     def test_an_interruption_at_every_position_replays_to_exit_0_switching_each_worker_once(self):
         """Review r1/r2 C3: the operands are recorded once; a replay resumes at the first unfinished worker, never
@@ -1382,30 +1414,27 @@ if interrupt("after:" + worker):
             self.assertEqual([one for one in calls if not one.startswith("docker")], [])
 
 
-class TheInstallGuideSaysWhyTheProjectNameChanges(unittest.TestCase):
-    """08A (PushCoin D48): "Move to a later release" says why a fresh install takes a new project name, and the
-    reason is the installer's own: the old instance keeps its directory, and `instance bootstrap` refuses a
-    destination that already holds a runtime, in the words the guide quotes."""
+class TheInstallGuideMovesTheInstanceAside(unittest.TestCase):
+    """Job 0DY S5 (DEP-3a; supersedes 08A's "the project name changes"): "Move to a later release" imports at the
+    instance's own place, so it moves the old instance aside with exactly the command the import's own refusal names
+    for an occupied place, then imports; it never installs a new project name."""
 
-    QUOTED = "there is already a runtime at ...; nothing here upgrades a deployment in place"
-
-    def test_the_guide_quotes_the_refusal_the_installer_prints_for_a_taken_name(self):
-        import tempfile
-        from tools import bootstrap, instance
+    def test_the_guide_moves_aside_with_the_import_refusals_own_command(self):
+        from tools import instance_import
         section = (V12 / "INSTALL.md").read_text().split("## Move to a later release\n", 1)[1].split("\n## ", 1)[0]
+        [aside] = [one for one in instance_import._aside("D", ["again"]) if one["command"][0] == "mv"]
+        self.assertEqual(aside["command"], ["mv", "--", "D", "D" + instance_import.ASIDE])
+        self.assertIn('mv -- "$old_instance_dir" "$old_instance_dir' + instance_import.ASIDE + '"', section)
+        self.assertLess(section.index("mv -- "), section.index('instance import --input'))
+        # Review r1 (R9): going back exports with the current release B and imports with the earlier A.
         flat = " ".join(section.split())
-        self.assertIn("The old name is still taken", flat)
-        self.assertIn('("' + self.QUOTED + '")', flat)
-        self.assertIn("Baton has no command that retires an instance", flat)
-        with tempfile.TemporaryDirectory() as held:
-            destination = os.path.join(os.path.realpath(held), "pushcoin", "instance")
-            places = instance.layout(destination)
-            os.makedirs(places["distro"])
-            with self.assertRaises(bootstrap.BootstrapRefusal) as refused:
-                bootstrap.custody(places, destination)
-        before, after = self.QUOTED.split(" ...")
-        said = str(refused.exception)
-        self.assertTrue(said.startswith(before + " " + places["distro"] + after), said)
+        self.assertIn('"$current" instance export --instance "$old_instance_dir/instance.json" --output "$HOME/move/back"', section)
+        self.assertIn('"$earlier" instance import --input "$HOME/move/back"', section)
+        self.assertLess(section.index('"$current" instance export'), section.index('"$earlier" instance import'))
+        self.assertIn('mkdir -p "$HOME/move"', section)
+        # Near miss: the retired fresh install under a new project name is gone from the section.
+        for gone in ("The old name is still taken", "new project name", "job load", "job export"):
+            self.assertNotIn(gone, flat)
 
 
 class TheInstallGuideNamesTheCreationReplyIds(unittest.TestCase):
@@ -1456,20 +1485,23 @@ class TheFinishPageWorksOneIntegrationSequence(unittest.TestCase):
                  "job candidate 0AC --instance I --diff /tmp/0AC.diff",
                  "git -C /srv/project commit -m 'Second change (0AC)'",
                  "--repository /srv/project --reference refs/heads/main",
-                 "Each `job record-integration` above closed its Job `satisfying` and archived it",
+                 "Each `job record-integration` above closed its Job `satisfying`;",
                  "An edit of your own (a fix-up, a rename, a merge resolution) is a separate commit after it",
                  "instance repository update --instance I", "`job integrated` and `job mark-done` are low-level"]
         at = [flat.index(one) for one in steps]
         self.assertEqual(at, sorted(at))
         self.assertNotIn("0AB --instance I --candidate <0AB head> --commit <the new main commit> --repository /srv/project "
                          "--reference", flat)       # the first Job, still on its base, needs no --reference
+        # 0G0 (owner 2026-12-27): no close archives; archive is the separate, deliberate `job archive J`.
+        self.assertIn("Closing never archives", flat)
+        self.assertNotIn("closes and archives", flat)
 
     def test_help_marks_integrated_and_mark_done_low_level(self):
         from tools import cli_renames
         purposes = {row.new: row.purpose for row in cli_renames.RENAMES if row.purpose}
         for verb in (("job", "integrated"), ("job", "mark-done")):
             self.assertTrue(purposes[verb].startswith("Low-level: "), purposes[verb])
-            self.assertIn("`job record-integration`, which closes and archives the Job", purposes[verb])
+            self.assertIn("`job record-integration`, which closes the Job.", purposes[verb])
         self.assertIn("base, head, tree, author", purposes[("job", "candidate")])
 
 
@@ -1549,10 +1581,9 @@ class LivingDocsStateNoReleaseVersion(unittest.TestCase):
         releasing = (V12 / "docs" / "RELEASING.md").read_text()
         self.assertEqual((releasing.count(self.BEGIN), releasing.count(self.END)), (1, 1))
         self.assertIn(self.BEGIN + "\n## Release history\n", releasing)
-        # INSTALL's move note tells the open-after-integration case by its behaviour, so INSTALL keeps no history.
+        # INSTALL keeps no history (its move section is the three commands, Job 0DY S5).
         install = (V12 / "INSTALL.md").read_text()
         self.assertNotIn(self.BEGIN, install)
-        self.assertIn("still\nshows a Job open after `job record-integration` recorded its commit", install)
 
     def test_the_scan_flags_concrete_versions_and_spares_placeholders(self):
         for text in ("baton 12.0.0 (3c0dd082)", "VERSION=" + release_fixture.EXAMPLES[0], "the rc.13 batch", "12.0.0-rc.11", "v12.3.1.",
@@ -1709,9 +1740,9 @@ class TheUserVocabularyIsJobAndRun(unittest.TestCase):
 class EveryPrintedRecipeRunsFromTheRepositoryRoot(unittest.TestCase):
     """061 review r2 (R3): every `just ...` line a tool prints runs from the repository root.
 
-    The repository root has its own justfile (v11's `start`, `stop` and `status`, and no `deploy`, `releases`
-    or `setup`), so a bare `just deploy ...` printed by a v12 tool is a dead end there, and a bare `just stop`
-    reaches another product. One function makes every such line, `tools.instance_name.command`, naming the
+    The repository root has its own justfile (0H8: it forwards only `start`, `stop`, `status`, `provider-checks`
+    and `promote` to v12/justfile, and has no `deploy`, `releases` or `setup`), so a bare `just deploy ...`
+    printed by a v12 tool is a dead end there. One function makes every such line, `tools.instance_name.command`, naming the
     v12 justfile by absolute path; this reads all of `tools/`, finds every recipe handed to it, asks `just
     --show` for each FROM THE REPOSITORY ROOT, and holds the remaining bare mentions to a named list."""
 
@@ -1769,9 +1800,10 @@ class EveryPrintedRecipeRunsFromTheRepositoryRoot(unittest.TestCase):
         with mock.patch.object(instance_name, "source_justfile", return_value=None):
             self.assertEqual(store.SOURCE_DEPLOY, instance_name.command(["deploy", instance_name.PROJECT, instance_name.Blank("<version>")]))
         source = (self.PACKAGE / "authority" / "store.py").read_text()
-        # 07Z: printed once, by `_upgrade_fix`, which both refusals use -- and only on a source run.
+        # 07Z: printed once, by `_upgrade_fix`, which the newer-store refusal uses -- and only on a source run. (Its
+        # in-place-step refusal retired, Job 0DY S5.)
         self.assertEqual(source.count("{SOURCE_DEPLOY}"), 1)
-        self.assertEqual(source.count("_upgrade_fix("), 3)
+        self.assertEqual(source.count("_upgrade_fix("), 2)
         self.assertNotIn("just deploy", source)
         line = store.SOURCE_DEPLOY.replace(instance_name.CHECKOUT, str(V12.parent)).replace(" deploy ", " --show deploy ")
         done = subprocess.run(["bash", "-c", line.split(" <")[0]], capture_output=True, text=True, timeout=60, cwd=str(self.root))

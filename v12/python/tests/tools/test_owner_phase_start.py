@@ -22,14 +22,29 @@ from baton_v12.job_manager.manager import sweep as manager_sweep
 from tests.tools.test_command_refusals import installed  # 01L S6b: old argv -> job VERB J
 
 
+def reclaimed_after_expiry(test, case, attempt):
+    """The serving manager's reclaim pass (`job_manager`'s `pass_over_attempts`: `intake.reclaim_expired_resource`,
+    then `settle_revoked_resource`) over CASE's ATTEMPT, whose container is gone, once its workspace token's lifetime
+    has passed, then three sweeps; the fixture's clock stays at that later instant for the rest of TEST (answered)."""
+    from datetime import datetime, timedelta
+    from baton_v12.job_manager import sweep
+    from baton_v12.worker_manager import intake, tokens
+    later = (datetime.fromisoformat(fixtures.NOW.replace('Z', '+00:00')) + timedelta(seconds=tokens.LIFETIME_SECONDS + 60)).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+    adapter = job_manager._ReclaimAdapter('docker', case.engine, custodian_image_digest='sha256:' + 'c' * 64)
+    with mock.patch.object(case.control, '_clock', return_value=later):
+        intake.reclaim_expired_resource(case.control, adapter, attempt_id=attempt, govern=tokens.workspace_governance())
+        intake.settle_revoked_resource(case.control, adapter, attempt_id=attempt, govern=tokens.workspace_governance())
+        for _ in range(3):
+            sweep(case.job, case.ops, now=later)
+    test.enterContext(mock.patch.object(fixtures, 'NOW', later))
+    return later
+
+
 def settlement_composition(case):
     """The installed settlement's composition over CASE's fixture engine (`stopped_settlement._composed`), and the
     engine's `ps` answering no containers: what `run settle-attempt` and the stop/resume commands run against here.
-    Shared by every case that runs them (0H7 review r3 D)."""
-    from tools import stopped_settlement
-    case.enterContext(mock.patch.object(stopped_settlement, '_composed', side_effect=lambda config, jobs, control:
-        stage_execution.operations_from(config, jobs, control, engine_run=case.engine,
-            credential_provider=lambda *_: case.secret, clock=lambda: fixtures.NOW, checkout=case.checkout)))
+    Shared by every case that runs them (0H7 review r3 D); the composition is `OwnerPhaseStart.seamed_settlement` (0GZ)."""
+    OwnerPhaseStart.seamed_settlement(case)
     original_engine = type(case.engine).__call__
     def engine_run(engine, argv, **kwargs):
         if argv[1] == 'ps' and argv[-1] == '{{.ID}}':
@@ -87,6 +102,12 @@ def installed_view(case, *words):
     return shown
 
 
+def answered(out):
+    """0H4: the JSON answer `instance release-unstarted` printed in OUT (beside its stderr diagnostics)."""
+    [line] = [line for line in out.splitlines() if line.startswith('{')]
+    return json.loads(line)
+
+
 def review_report(verdict, findings='Checked.'):
     """THE review turn's edits in this module: its `baton.review-report/1` document with VERDICT and FINDINGS
     (0H7 review r4 D)."""
@@ -100,7 +121,7 @@ class OwnerPhaseStart(native.HandoffJobCase):
     def setUp(self):
         super().setUp()
         self.places = instance.layout(self.root)
-        Path(self.places['stores']).mkdir(mode=0o700)
+        Path(self.places['stores']).mkdir(mode=0o700, exist_ok=True)  # 0FE: an installed-layout case's integration store is there
         os.rename(self.authority_path, self.places['authority_store'])
         self.authority_path = self.config['authority_store'] = self.places['authority_store']
         self.job_path, self.control_path = self.places['job_store'], self.places['control_store']
@@ -134,17 +155,27 @@ class OwnerPhaseStart(native.HandoffJobCase):
             self.assertEqual(stack_command.main(installed(['manager', *args])), 0)
         return json.loads(stream.getvalue())
 
+    def seamed_settlement(self):
+        """The installed owner commands' stopped settlement, composed with this case's seams (engine, credentials)."""
+        from tools import stopped_settlement
+        self.enterContext(mock.patch.object(stopped_settlement, '_composed', side_effect=lambda config, jobs, control:
+            stage_execution.operations_from(config, jobs, control, engine_run=self.engine,
+                credential_provider=lambda *_: self.secret, clock=lambda: fixtures.NOW, checkout=self.checkout)))
+
+    def served_document(self):
+        """The deployment configuration `reconnect` serves (0GZ: an installed instance's own)."""
+        return self.composed_document(line_declared_base=self.base)
+
     def reconnect(self):
-        self.ops = stage_execution.operations_from(self.composed_document(line_declared_base=self.base), self.job, self.control,
+        self.ops = stage_execution.operations_from(self.served_document(), self.job, self.control,
             engine_run=self.engine, credential_provider=lambda *_: self.secret, clock=lambda: fixtures.NOW, checkout=self.checkout)
         self._composed = self.ops
         self.addCleanup(self.ops.close)
 
     def ended_answer(self, phase, *, collect_before_expiry=False):
         """Simulate fdc759f8's answered exchange, then expired runtime reclamation."""
-        from datetime import datetime, timedelta
         from baton_v12.job_manager import sweep, scheduler
-        from baton_v12.worker_manager import attempts, intake, tokens
+        from baton_v12.worker_manager import attempts, intake
         self.reconnect()
         self.drive(self.job, self.ops, 'implementation', 'waiting')
         producer = self.only_attempt(self.ops, 'implementation')
@@ -167,17 +198,10 @@ class OwnerPhaseStart(native.HandoffJobCase):
         self.ended_bytes = {str(p.relative_to(self.ended_workspace)): p.read_bytes() for p in self.ended_workspace.rglob('*') if p.is_file() and '.git' not in p.parts}
         runtime = attempts.attempt_runtime_of(self.control, attempt)['runtime_id']
         self.engine.__dict__.setdefault('gone', set()).add(runtime)
-        later = (datetime.fromisoformat(fixtures.NOW.replace('Z', '+00:00')) + timedelta(seconds=tokens.LIFETIME_SECONDS + 60)).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
-        adapter = job_manager._ReclaimAdapter('docker', self.engine, custodian_image_digest='sha256:' + 'c' * 64)
-        with mock.patch.object(self.control, '_clock', return_value=later):
-            intake.reclaim_expired_resource(self.control, adapter, attempt_id=attempt, govern=tokens.workspace_governance())
-            intake.settle_revoked_resource(self.control, adapter, attempt_id=attempt, govern=tokens.workspace_governance())
-            for _ in range(3):
-                sweep(self.job, self.ops, now=later)
+        reclaimed_after_expiry(self, self, attempt)
         self.assertEqual(attempts.attempt_runtime_of(self.control, attempt)['execution_runtime'], 'destroyed')
         self.assertEqual(scheduler.allocation_of(self.job, attempt)['allocation_state'], 'reserved')
         self.ops.close()
-        self.enterContext(mock.patch.object(fixtures, 'NOW', later))
         return attempt
 
     def stopped_field(self, phase='review'):
@@ -2423,38 +2447,24 @@ class OwnerPhaseStart(native.HandoffJobCase):
         self.assertEqual(job_integration.record(self.job, 'job-a', **args), receipt)
         self.assertEqual(job_integration.receipt_of(self.job, 'job-a'), receipt)
 
-    def test_schema19_read_and_start_upgrade_preserve_old_verdict_and_receipts(self):
-        from baton_v12.worker_manager import ControlStore, review_cycles
-        from baton_v12.worker_manager.schema import SCHEMA
-        old = self.completed_review('accepted')
-        saved = review_cycles.verdict_of(self.control, old['verdict_id'])
-        # Construct the actual predecessor table in disposable fixture state,
-        # copying only real product-produced rows and receipts unchanged.
+    def test_a_schema19_control_store_is_refused_and_left_unchanged(self):
+        """Job 0DY S5 (DEP-3a, Q7): the in-place 19 -> 20 verdict step retired; a control store at 19 is refused by
+        every opener, naming both versions, and an owner Start changes nothing in it (the instance moves instead)."""
+        from baton_v12 import command_line, exits
+        from baton_v12.worker_manager import ControlStore
+        from baton_v12.worker_manager import store as control_store
         connection = self.control._connection
-        connection.execute('PRAGMA foreign_keys=OFF')
-        definition = SCHEMA[SCHEMA.index('CREATE TABLE checkpoint_verdicts ('):]
-        definition = definition[:definition.index(') STRICT;') + len(') STRICT;')]
-        definition = definition.replace('checkpoint_verdicts (', 'old_verdicts (', 1).replace(
-            'checkpoint_id         TEXT NOT NULL REFERENCES', 'checkpoint_id         TEXT NOT NULL UNIQUE REFERENCES')
-        connection.execute('BEGIN IMMEDIATE')
-        connection.execute(definition)
-        connection.execute('INSERT INTO old_verdicts SELECT * FROM checkpoint_verdicts')
-        connection.execute('DROP TABLE checkpoint_verdicts')
-        connection.execute('ALTER TABLE old_verdicts RENAME TO checkpoint_verdicts')
         connection.execute("UPDATE meta SET value='19' WHERE key='schema_version'")
-        connection.execute('COMMIT')
-        connection.execute('PRAGMA foreign_keys=ON')
-        with ControlStore.open_readonly(self.control_path, incarnation='legacy-reader', clock=lambda: fixtures.NOW) as old_store:
-            self.assertEqual(review_cycles.verdict_of(old_store, old['verdict_id']), saved)
-        selected = self.select('review', 'upgrade-rerun')
-        self.assertEqual(connection.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], '20')
-        self.assertEqual(review_cycles.verdict_of(self.control, old['verdict_id']), saved)
-        self.assertEqual(connection.execute('PRAGMA foreign_key_check').fetchall(), [])
-        self.reconnect()
-        self.drive(self.job, self.ops, 'review', 'waiting')
-        self.finish_review(selected['attempt_id'], 'accepted')
-        self.assertEqual(review_cycles.verdict_of(self.control, old['verdict_id']), saved)
-        self.assertNotEqual(review_cycles.integration_checkpoint(self.control, old['line_id'])['verdict_id'], old['verdict_id'])
+        for opening in (ControlStore.open_readonly, ControlStore.open):
+            with self.assertRaisesRegex(ContractRefusal, "control store at .* is schema '?19'?; this build is "
+                                        + str(control_store.SCHEMA_VERSION)) as raised:
+                opening(self.control_path, incarnation='old-reader', clock=lambda: fixtures.NOW)
+            # Review r2 #10: the move travels as the one set of structured exits.
+            self.assertEqual(exits.exits_of(raised.exception), command_line.move_exits())
+        # Near miss: the current version itself passes the same check.
+        control_store.ControlStore._validate({"store_kind": control_store.STORE_KIND,
+                                              "schema_version": str(control_store.SCHEMA_VERSION)}, "p")
+        self.assertEqual(connection.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], '19')
 
     def test_pending_start_crash_holds_old_acceptance_and_replays_after_restart(self):
         from baton_v12.job_manager import JobStore, job_integration, owner_phase_start
@@ -2689,6 +2699,43 @@ class OwnerPhaseStart(native.HandoffJobCase):
         self.assertEqual(implementation_recovery.of_operation(self.control, selected['operation_id'], selection=selected), recovered)
         self.ops.close()
         self.assertEqual(self.select(operation='recover-failure'), selected)
+
+    def test_0f4_the_trailer_block_names_every_producer_a_recovered_one_included_and_every_reviewer(self):
+        """0F4 over real Runs: a first producer and its accepted review, a second producer that fails, its retained
+        changes completed by a successor, then an accepted review. Every one is named -- the failed producer too, though
+        it froze nothing -- each as its own attempt's records attribute it, and an earlier checkpoint names only who
+        came before it. (This fixture dispatches with no provider selection, so each is unknown; known models at the
+        provider boundary: tests.tools.test_provider_selection.CodexToClaude.test_0f4_...)"""
+        from baton_v12.checkpoint_profiles import model_label
+        from baton_v12.worker_manager import model_attribution, review_cycles
+        from tools import job_finish
+        old, producer, line = self.failed_after_checkpoint()
+        first = review_cycles.writer_of(self.control, review_cycles.checkpoint_of(self.control, old['checkpoint_id'])['writer_id'])['runtime_attempt_id']
+        first_review = review_cycles.review_of(self.control, review_cycles.verdict_of(self.control, old['verdict_id'])['attachment_id'])['runtime_attempt_id']
+        selected = self.select(operation='recover-failure')
+        self.engine.stopped = False
+        self.reconnect()
+        self.drive(self.job, self.ops, 'implementation', 'waiting')
+        self.assertEqual(self.turn(self.control, 'implementation', selected['attempt_id'],
+            self.mounted(self.ops, 'implementation', selected['attempt_id']), edits={'harness.py': "print('corrected')\n"}), 0)
+        self.drive(self.job, self.ops, 'review', 'waiting')
+        review = self.only_attempt(self.ops, 'review')
+        self.finish_review(review, 'accepted')
+        current = review_cycles.integration_checkpoint(self.control, line['line_id'])
+        held = model_attribution.line_attribution(self.control, line['line_id'], current['checkpoint_id'])
+        self.assertEqual([one['attempt'] for one in held['implementers']], [first, producer, selected['attempt_id']])
+        self.assertEqual([one['attempt'] for one in held['reviewers']], [first_review, review])
+        for one in held['implementers'] + held['reviewers']:
+            self.assertEqual({key: one[key] for key in ('model', 'vendor', 'level')},
+                             {key: model_attribution.recorded_turn_attribution(self.control, one['attempt'])[key] for key in ('model', 'vendor', 'level')})
+        block = job_finish.run_trailers(None, 'J', self.JOB_ID, current, None, control=self.control)
+        self.assertEqual(block, ['Baton-Job: J', 'Baton-Run: ' + self.JOB_ID]
+                         + ['Co-Authored-By: ' + label for label in dict.fromkeys(model_label(one) for one in held['implementers'])]
+                         + ['Reviewed-By-Model: ' + label for label in dict.fromkeys(model_label(one) for one in held['reviewers'])])
+        early = model_attribution.line_attribution(self.control, line['line_id'], old['checkpoint_id'])
+        self.assertEqual(([one['attempt'] for one in early['implementers']], [one['attempt'] for one in early['reviewers']]),
+                         ([first], [first_review]))
+        self.ops.close()
 
     def test_failed_input_recovery_keeps_the_original_captured_head_after_later_edits(self):
         """06O rule C/F: the failed turn's input is the head Baton captured for
@@ -2980,6 +3027,20 @@ class OwnerPhaseStart(native.HandoffJobCase):
         for record in (first['recovery_input'], second['recovery_input']):
             profile.validate(line['line_path'], record['evidence'])
         self.assertEqual(self.select(operation='first-recovery'), first)
+        # 0F4: the second successor completes, its review accepts; the trailer block credits the whole chain -- the
+        # first producer, the producer that failed, the first recovery that failed again, the second recovery.
+        from baton_v12.worker_manager import model_attribution
+        self.reconnect()
+        self.drive(self.job, self.ops, 'implementation', 'waiting')
+        self.assertEqual(self.turn(self.control, 'implementation', second['attempt_id'],
+            self.mounted(self.ops, 'implementation', second['attempt_id']), edits={'harness.py': "print('corrected')\n"}), 0)
+        self.drive(self.job, self.ops, 'review', 'waiting')
+        self.finish_review(self.only_attempt(self.ops, 'review'), 'accepted')
+        current = review_cycles.integration_checkpoint(self.control, line['line_id'])
+        held = model_attribution.line_attribution(self.control, line['line_id'], current['checkpoint_id'])
+        initial = review_cycles.writer_of(self.control, review_cycles.checkpoint_of(self.control, old['checkpoint_id'])['writer_id'])['runtime_attempt_id']
+        self.assertEqual([one['attempt'] for one in held['implementers']], [initial, producer, first['attempt_id'], second['attempt_id']])
+        self.ops.close()
 
     def test_failed_input_equal_and_different_contenders_never_duplicate_admission(self):
         from concurrent.futures import ThreadPoolExecutor
@@ -3347,6 +3408,164 @@ class NeverStartedSettlementRequeues(OwnerPhaseStart):
         admitted = sum(one['admission'] == 'admitted' for one in review_phase['attempts'])
         self.assertEqual(job_observation.open_admitted(review_phase), admitted - 1, review_phase['attempts'])
 
+    def test_one_release_frees_every_unstarted_attempt_under_a_stop(self):
+        """0H4 (Drift 2026-12-27): under an open prepare-stop, a reserved never-started attempt blocks lossless-stop
+        and would launch at resume. lossless-stop's refusal names it and carries ONE command, `instance
+        release-unstarted`; run as printed it settles the attempt (no start can commit), releases its allocation,
+        and the stop no longer waits for it; the same command replays; after resume its phase is queued again as a
+        new attempt. Near miss: with no stop epoch open it refuses, naming prepare-stop, and releases nothing."""
+        from baton_v12.job_manager import owner_settlement, scheduler
+        from tests.tools.test_cancel_retained_proposal import _installed, _printed
+        self.handed_in()
+        review = self.unlaunched('review')
+        self.ops.close()
+        code, out = _installed(self, 'instance', 'release-unstarted', '--request-id', 'release-early')
+        self.assertEqual(code, 2, out)
+        self.assertIn('no execution stop epoch is open', out)
+        self.assertIn('instance prepare-stop', out)
+        self.assertIn('instance release-unstarted --request-id release-early', out)    # review r1: its own noun
+        self.assertNotIn('manager release-unstarted', out)
+        self.assertEqual(scheduler.allocation_of(self.job, review)['allocation_state'], 'reserved')
+        self.assertEqual(_installed(self, 'instance', 'prepare-stop', '--request-id', 'stop', '--reason', 'deploy')[0], 0)
+        code, refused = _installed(self, 'instance', 'lossless-stop', '--request-id', 'lossless')
+        self.assertEqual(code, 2, refused)
+        self.assertIn('Reserved but never started: ' + review, refused)
+        code, released = _printed(self, refused, ' instance release-unstarted ')
+        self.assertEqual(code, 0, released)
+        answer = answered(released)
+        self.assertEqual(([one['attempt_id'] for one in answer['released']], answer['pending'], answer['refused'],
+                          answer['left'], answer['epoch']), ([review], [], [], [], 1), released)
+        self.assertEqual(scheduler.allocation_of(self.job, review)['allocation_state'], 'released')
+        self.assertIn(review, owner_settlement.unstarted_settlements(self.job))
+        code, out = _installed(self, 'instance', 'lossless-stop', '--request-id', 'lossless-again')
+        self.assertEqual(code, 0, out)      # nothing else runs here: the stop no longer waits for the released attempt
+        self.assertNotIn(review, out)
+        self.assertNotIn('release-unstarted', out)
+        code, again = _printed(self, refused, ' instance release-unstarted ')   # the same command replays its selection
+        self.assertEqual(code, 0, again)
+        self.assertEqual([one['attempt_id'] for one in answered(again)['released']], [review], again)
+        self.resumed()
+        # Review r1 (EDGE): after the resume neither the same request nor another act's request id (the prepare-stop's)
+        # acts: only an open stop epoch does.
+        for request in ('release-early', 'stop'):
+            code, out = _installed(self, 'instance', 'release-unstarted', '--request-id', request)
+            self.assertEqual(code, 2, out)
+            self.assertIn('no execution stop epoch is open', out)
+        self.reconnect()
+        self.assertNotEqual(self.requeued('review', review), review)
+
+    def withheld_act(self, act, phase='review'):
+        """Sweep with PHASE's owed ACT (`admit` or `claim`) refused at the pooled worker (SIMULATED: the worker has not
+        answered it -- the ordinary refusal the manager answers `deferred`), so its attempt stays reserved before it.
+        Answers that attempt."""
+        from baton_v12.job_manager import scheduler, sweep
+        original = getattr(scheduler.PooledManagerOperations, act)
+        def refused(composition, stage, *given, **named):
+            if stage['stage_id'] == self.JOB_ID + '/' + phase:
+                if act == 'admit':
+                    composition._allocation(stage, create=True)    # the real reserve-before-offer, as `admit` makes it
+                raise ContractRefusal('refused', 'precondition', 'SIMULATED: the worker has not answered the ' + act + ' of ' + stage['stage_id'])
+            return original(composition, stage, *given, **named)
+        with mock.patch.object(scheduler.PooledManagerOperations, act, refused):
+            for _ in range(8):
+                sweep(self.job, self.ops, now=fixtures.NOW)
+        attempt = episodes.live_of(self.job, self.JOB_ID + '/' + phase)['attempt_id']
+        self.assertEqual(scheduler.allocation_of(self.job, attempt)['allocation_state'], 'reserved')
+        return attempt
+
+    def test_release_frees_a_reservation_never_admitted(self):
+        """0H4 review r2 (2, C-f): a review reserved whose admission was deferred (`withheld_act('admit')`) holds
+        worker capacity and nothing at its runtime owner. Without a stop its settlement refuses, naming prepare-stop
+        (near miss); under the stop release-unstarted releases its capacity, queues the phase again on the same Run,
+        lossless-stop succeeds, and after resume the review is admitted as a new attempt."""
+        from baton_v12.job_manager import scheduler
+        from baton_v12.worker_manager import offers
+        from tests.tools.test_cancel_retained_proposal import _installed
+        self.handed_in()
+        review = self.withheld_act('admit')
+        self.assertEqual(offers.offers_for(self.control, review), [])
+        self.ops.close()
+        from baton_v12 import exits
+        with self.assertRaisesRegex(ContractRefusal, 'never admitted') as refused:
+            _installed(self, 'run', 'settle-attempt', self.JOB_ID, '--phase', 'review', '--attempt', review, '--request-id', 'early')
+        self.assertIn(['instance', 'prepare-stop'], [one['command'][1:3] for one in exits.exits_of(refused.exception)])
+        self.assertEqual(scheduler.allocation_of(self.job, review)['allocation_state'], 'reserved')
+        self.assertEqual(_installed(self, 'instance', 'prepare-stop', '--request-id', 'stop', '--reason', 'deploy')[0], 0)
+        code, out = _installed(self, 'instance', 'release-unstarted', '--request-id', 'release')
+        self.assertEqual(code, 0, out)
+        self.assertEqual([one['attempt_id'] for one in answered(out)['released']], [review], out)
+        allocation = scheduler.allocation_of(self.job, review)
+        self.assertEqual((allocation['allocation_state'], allocation['release_reason']), ('released', 'released-before-admission'))
+        history = episodes.episodes_of(self.job, self.JOB_ID + '/review')
+        ended = next(one for one in history if one['attempt_id'] == review)
+        self.assertEqual(ended['ended_state'], 'never-started-settled')
+        self.assertIsNone(history[-1]['ended_state'])
+        self.assertEqual(history[-1]['episode'], ended['episode'] + 1)
+        code, out = _installed(self, 'instance', 'lossless-stop', '--request-id', 'lossless')
+        self.assertEqual(code, 0, out)
+        self.resumed()
+        self.reconnect()
+        self.assertNotEqual(self.requeued('review', review), review)
+
+    def test_release_names_an_unclaimed_offer_until_it_settles(self):
+        """0H4 reviews r1/r2 (9, C-f): a review admitted and never claimed (`withheld_act('claim')`) holds an offer no
+        fence ends. release-unstarted releases nothing of it, refuses naming it and why, and carries the same command
+        again. Once the serving manager settles the offer past its settle-by instant, its capacity is released, the
+        refused claim's intent is reconciled (it started nothing), lossless-stop succeeds and the command has nothing
+        left."""
+        from datetime import datetime, timedelta
+        from baton_v12.job_manager import scheduler, sweep
+        from baton_v12.worker_manager import offers
+        from tests.tools.test_cancel_retained_proposal import _installed, _printed
+        self.handed_in()
+        review = self.withheld_act('claim')
+        self.assertIn(review, {one['runtime_attempt_id'] for one in offers.outstanding_offers(self.control) if one['state'] != 'claimed'})
+        self.ops.close()
+        self.assertEqual(_installed(self, 'instance', 'prepare-stop', '--request-id', 'stop', '--reason', 'deploy')[0], 0)
+        code, out = _installed(self, 'instance', 'release-unstarted', '--request-id', 'release')
+        self.assertEqual(code, 2, out)
+        answer = answered(out)
+        self.assertEqual((answer['released'], [one['attempt_id'] for one in answer['left']], answer['left'][0]['hold']),
+                         ([], [review], 'offered'), out)
+        self.assertIn('no fence ends an unclaimed offer', ' '.join(out.split()))
+        self.assertEqual(scheduler.allocation_of(self.job, review)['allocation_state'], 'reserved')
+        code, again = _printed(self, out, ' instance release-unstarted ', '--request-id release ')
+        self.assertEqual(code, 2, again)    # the same request replays its selection: still nothing to release
+        later = (datetime.fromisoformat(fixtures.NOW.replace('Z', '+00:00'))
+                 + timedelta(seconds=offers.OFFER_TTL_SECONDS + offers.SETTLE_SECONDS + 60)).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+        self.reconnect()
+        with mock.patch.object(self.control, '_clock', return_value=later), mock.patch.object(self.job, '_clock', return_value=later):
+            for _ in range(3):
+                sweep(self.job, self.ops, now=later)
+        self.ops.close()
+        self.enterContext(mock.patch.object(fixtures, 'NOW', later))
+        self.assertEqual(scheduler.allocation_of(self.job, review)['allocation_state'], 'released')
+        code, out = _installed(self, 'instance', 'lossless-stop', '--request-id', 'lossless')
+        self.assertEqual(code, 0, out)
+        code, out = _installed(self, 'instance', 'release-unstarted', '--request-id', 'release-after')
+        self.assertEqual(code, 0, out)
+        self.assertEqual((answered(out)['released'], answered(out)['left']), ([], []), out)
+        # review r3 (9, C-f): the expired settlement ends the episode replaceably -- status shows the phase queued on
+        # the same Run, never exceptional -- and after resume the next pass admits it as a new attempt.
+        from baton_v12.job_manager import projection
+        def history():
+            found = episodes.episodes_of(self.job, self.JOB_ID + '/review')
+            return found, projection.receipts_of(self.job, self.JOB_ID + '/review', found[-1]['episode']).get('admit')
+        found, admitted = history()     # its successor is opened at once; the stop's fence holds its admission
+        self.assertEqual([(one['attempt_id'] == review, one['ended_state']) for one in found], [(True, 'settlement-expired'), (False, None)])
+        self.assertIsNone(admitted)
+        _job, view, actions, printed = self.view()
+        phase = next(one for one in view['phases'] if one['stage_id'] == self.JOB_ID + '/review')
+        self.assertEqual(phase['state'], 'queued', phase)
+        self.assert_no_dead_advice(view, actions, printed)
+        self.resumed()
+        self.reconnect()
+        with mock.patch.object(self.control, '_clock', return_value=later), mock.patch.object(self.job, '_clock', return_value=later):
+            sweep(self.job, self.ops, now=later)
+        again, admitted = history()
+        self.assertEqual(again, found)
+        self.assertIn((admitted or {}).get('state'), ('performed', 'adopted'), admitted)
+
     def test_an_implementation_correction_never_started_is_queued_again_keeping_its_checkpoint(self):
         from baton_v12.worker_manager import review_cycles
         self.completed_review('changes-requested')
@@ -3520,6 +3739,180 @@ class NeverStartedSettlementRequeues(OwnerPhaseStart):
         self.assertEqual(receipt['opened'][self.JOB_ID + '/review']['attempt_id'], history[-1]['attempt_id'])
 
 
+class NeverStartedWriterReleased(NeverStartedSettlementRequeues):
+    """0IQ (Drift 039, 12.14.14): a correction attempt settled never-started was then PREPARED by an earlier release
+    (12.14.13), which granted it the line's writer that no settlement revisits; 0H7's requeue then opened a successor
+    whose preparation was refused "line state 'writing' does not admit a writer" and the Run read FAILED. Now no
+    writer is granted to an ended attempt, every pass releases a writer an attempt proven never-started holds, and a
+    preparation refused over such a writer has its phase queued again, keeping attempt 1's checkpoint and the review.
+    Real installed commands, stores and manager; the provider and engine are this suite's simulations, and the earlier
+    releases' launch pass is SIMULATED (`under_legacy`, `leaky`). Only this class's own tests run here."""
+    for _name in [one for one in dir(NeverStartedSettlementRequeues) if one.startswith('test_')]:
+        locals()[_name] = None
+    del _name
+
+    def settled_correction(self):
+        """A changes-requested review, then its correction reserved and never started, settled by its printed exit
+        and resumed. Answers (correction attempt, line row)."""
+        self.completed_review('changes-requested')
+        self.select('implementation', 'continue', 'Address the findings.')
+        self.reconnect()
+        correction = self.unlaunched('implementation')
+        [line] = self.control._connection.execute('SELECT line_id, current_checkpoint_id FROM review_lines').fetchall()
+        self.stopped_and_settled(correction)
+        self.resumed()
+        self.reconnect()
+        return correction, line
+
+    def line_state(self, line):
+        from baton_v12.worker_manager import review_cycles
+        return review_cycles.line_of(self.control, line['line_id'])['state']
+
+    def active_writers(self):
+        from baton_v12.worker_manager import review_cycles
+        return review_cycles.active_writers(self.control, authority_uuid=self.job.authority_uuid, work_id=self.work)
+
+    def leaky(self):
+        """SIMULATED 12.14.13: the grant does not ask whether its attempt already ended."""
+        from baton_v12.worker_manager import review_cycles
+        return mock.patch.object(review_cycles, '_ended_before_grant', return_value=False)
+
+    def leaked(self):
+        """The Drift 039 shape: 12.14.13 prepared the settled correction (`under_legacy` + `leaky`), leaving its writer
+        active; then 12.14.14 (no writer release, no refused-preparation requeue: SIMULATED) requeued it and its
+        successor's preparation was refused over that writer. Answers (settled, refused successor, line)."""
+        from baton_v12.worker_manager import attempts, review_cycles
+        from baton_v12.job_manager import sweep
+        correction, line = self.settled_correction()
+        with self.leaky():
+            self.under_legacy()
+        [writer] = self.active_writers()
+        self.assertEqual((writer['attempt_id'], self.line_state(line)), (correction, 'writing'))
+        with mock.patch.object(review_cycles, 'release_unstarted_writers', return_value=[]), \
+                mock.patch.object(review_cycles, 'held_line_preparations', return_value=[]):
+            for _ in range(4):
+                sweep(self.job, self.ops, now=fixtures.NOW)
+        refused = episodes.live_of(self.job, self.JOB_ID + '/implementation')['attempt_id']
+        self.assertNotEqual(refused, correction)
+        failure = attempts.attempt_preparation_failure_of(self.control, refused)
+        self.assertTrue(review_cycles.held_line_refusal(failure['failure']), failure)
+        self.assertEqual(self.view()[1]['headline'], 'FAILED')
+        return correction, refused, line
+
+    def test_a_settled_correction_is_granted_no_writer(self):
+        """Cause (1): the earlier release's launch pass reaches the settled correction (SIMULATED, `under_legacy`); the
+        grant refuses it, so no writer is left and the line stays `correction-ready`; the phase is queued again and
+        its successor writes the line from the same checkpoint."""
+        correction, line = self.settled_correction()
+        self.under_legacy()
+        self.assertEqual(self.active_writers(), [])
+        self.assertEqual(self.line_state(line), 'correction-ready')
+        successor = self.requeued('implementation', correction)
+        [writer] = self.active_writers()
+        self.assertEqual((writer['attempt_id'], writer['checkpoint_id']), (successor, line['current_checkpoint_id']))
+
+    def test_a_run_stuck_on_a_leaked_writer_recovers_at_the_next_pass(self):
+        """Recovery (2, 3): the Drift 039 shape (`leaked`) reads FAILED before this change. The next pass revokes the
+        never-started attempt's writer (line back to `correction-ready` on attempt 1's checkpoint), settles the
+        refused successor and queues the phase again: no round spent, the review's verdict kept, never FAILED. A
+        writer whose attempt may still run is never released (negative)."""
+        from baton_v12.worker_manager import review_cycles
+        from baton_v12.job_manager import sweep
+        correction, refused, line = self.leaked()
+        verdicts = self.control._connection.execute('SELECT * FROM checkpoint_verdicts').fetchall()
+        rounds = job_control.rounds_used_in(self.job._connection, self.JOB_ID)
+        successor = self.requeued('implementation', refused)
+        self.assertNotIn(successor, (correction, refused))
+        self.assertEqual(review_cycles.line_of(self.control, line['line_id'])['current_checkpoint_id'], line['current_checkpoint_id'])
+        self.assertEqual(job_control.rounds_used_in(self.job._connection, self.JOB_ID), rounds)
+        self.assertEqual([tuple(one) for one in self.control._connection.execute('SELECT * FROM checkpoint_verdicts').fetchall()],
+                         [tuple(one) for one in verdicts])
+        [revoked] = self.control._connection.execute("SELECT state, revocation_reason FROM line_writers WHERE runtime_attempt_id=?", (correction,)).fetchall()
+        self.assertEqual(tuple(revoked), ('revoked', 'never-started'))
+        endings = [one['ended_state'] for one in episodes.episodes_of(self.job, self.JOB_ID + '/implementation')]
+        self.assertEqual(endings[-3:], ['never-started-settled', 'never-started-settled', None])
+        _job, view, actions, printed = self.view()
+        self.assert_no_dead_advice(view, actions, printed)
+        phase = next(one for one in view['phases'] if one['stage_id'] == self.JOB_ID + '/implementation')
+        self.assertEqual([one['ending'] for one in phase['attempts']][-3:-1], ['never-started-settled'] * 2)
+        # Negative: the successor's writer (prepared, not proven never-started) is left holding.
+        [writer] = self.active_writers()
+        self.assertEqual(writer['attempt_id'], successor)
+        self.assertEqual(review_cycles.release_unstarted_writers(self.control, authority_uuid=self.job.authority_uuid, work_id=self.work),
+                         [writer])
+        with self.assertRaisesRegex(ContractRefusal, 'not proven never-started'):
+            review_cycles.revoke_unstarted_writer(self.control, writer_id=writer['writer_id'])
+        self.assertEqual(self.line_state(line), 'writing')
+
+    def test_an_interrupted_recovery_completes_once_at_the_next_pass(self):
+        """Retry: the recovery is killed after the refused attempt's settlement and before its requeue (SIMULATED:
+        `episodes.requeue_unstarted` raises once); the next pass completes it exactly once."""
+        from baton_v12.job_manager import sweep
+        _correction, refused, _line = self.leaked()
+        with mock.patch.object(episodes, 'requeue_unstarted', side_effect=KeyboardInterrupt('SIMULATED: killed before the requeue')), \
+                self.assertRaises(KeyboardInterrupt):
+            sweep(self.job, self.ops, now=fixtures.NOW)
+        self.assertEqual(self.active_writers(), [])
+        self.assertEqual(episodes.live_of(self.job, self.JOB_ID + '/implementation')['attempt_id'], refused)
+        self.reconnect()
+        successor = self.requeued('implementation', refused)
+        sweep(self.job, self.ops, now=fixtures.NOW)
+        history = episodes.episodes_of(self.job, self.JOB_ID + '/implementation')
+        self.assertEqual([one['attempt_id'] for one in history].count(successor), 1)
+        self.assertEqual(history[-1]['attempt_id'], successor)
+
+    def test_the_pass_after_the_launch_queues_it_again_in_the_same_tick(self):
+        """Review r1 2: the refused phase is queued again by the pass AFTER this tick's launch, so it is never projected
+        FAILED until a later tick: here the pass before the launch is withheld (SIMULATED: every first call per tick)."""
+        from baton_v12.job_manager import manager, sweep
+        _correction, refused, _line = self.leaked()
+        real, calls = manager._requeue_unstarted, []
+
+        def after_launch_only(*given):
+            calls.append(given)
+            return real(*given) if len(calls) % 2 == 0 else []
+        with mock.patch.object(manager, '_requeue_unstarted', after_launch_only):
+            sweep(self.job, self.ops, now=fixtures.NOW)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.active_writers(), [])
+        live = episodes.live_of(self.job, self.JOB_ID + '/implementation')
+        self.assertNotEqual(live['attempt_id'], refused)
+        self.assertNotEqual(self.view()[1]['headline'], 'FAILED')
+
+    def test_a_fence_interrupted_before_the_authority_answered_is_carried_again(self):
+        """Review r1 3 (EDGE): the recovery's settlement dies between the pre-attach fence's declaration and the
+        Authority's answer (SIMULATED: the port's cancel raises once). The next pass carries the SAME fence to the
+        Authority again (`refence_unstarted_attempt`) before the settlement, then queues the phase again."""
+        from baton_v12.job_manager import sweep
+        from baton_v12.worker_manager import attempts, authority_port
+        _correction, refused, _line = self.leaked()
+        real, raised = authority_port.AuthorityPort.cancel, []
+
+        def dies_once(port, *given, **named):
+            if not raised:
+                raised.append(given)
+                raise RuntimeError('SIMULATED: died before the Authority answered')
+            return real(port, *given, **named)
+        with mock.patch.object(authority_port.AuthorityPort, 'cancel', dies_once):
+            with self.assertRaises(RuntimeError):
+                sweep(self.job, self.ops, now=fixtures.NOW)
+            self.assertEqual(attempts.attempt_runtime_of(self.control, refused)['execution_runtime'], 'cancel-requested')
+            self.reconnect()
+            successor = self.requeued('implementation', refused)
+        self.assertEqual(len(raised), 1)
+        self.assertNotEqual(successor, refused)
+        self.assertEqual(attempts.attempt_runtime_of(self.control, refused)['execution_runtime'], 'destroyed')
+
+    def test_only_the_exact_held_line_refusal_is_recoverable(self):
+        """Exactness: only `grant_writer`'s own `writing` refusal is the recoverable cause; a near miss is not."""
+        from baton_v12.worker_manager import review_cycles
+        exact = dict(kind='refusal', category='refused', code='precondition', message="line state 'writing' does not admit a writer")
+        self.assertTrue(review_cycles.held_line_refusal(exact))
+        for near in (dict(exact, message="line state 'reviewing' does not admit a writer"), dict(exact, code='schema'),
+                     dict(exact, message=exact['message'] + '.'), dict(exact, kind='exception'), dict(exact, extra=1), None):
+            self.assertFalse(review_cycles.held_line_refusal(near), near)
+
+
 from tests.tools import test_design_approval as design_fixture
 
 
@@ -3659,10 +4052,11 @@ class OneStopOverFourUnstartedPhases(design_fixture.NineWorkerCase):
     def profiles(self, name):
         return ['--implementation-profile', self.RUNS[name][1], '--review-profile', self.RUNS[name][2]]
 
-    def test_one_stop_over_a_running_attempt_and_four_never_started_phases(self):
+    def four_unstarted_and_one_running(self):
+        """Runs A-D each with one phase reserved and never started, Run E's implementation RUNNING (the class's
+        shape). Answers (held, {name: unstarted attempt}, the running attempt, its roots, the withheld set)."""
         from baton_v12.job_manager import role_contract, scheduler
         from baton_v12.worker_manager import attempts
-        from tools import job_observation
         spared, killed = set(), set()
         self.enterContext(launches_withheld(killed, spared))
         self.job_id = self.RUNS['A'][0]
@@ -3699,12 +4093,73 @@ class OneStopOverFourUnstartedPhases(design_fixture.NineWorkerCase):
         self.assertEqual(attempts.attempt_runtime_of(held.control, running)['execution_runtime'], 'running')
         workers.append(scheduler.allocation_of(held.job, running)['worker_id'])
         self.assertEqual(len(set(workers)), 5, workers)
+        return held, unstarted, running, roots, killed
+
+    def test_one_stop_over_a_running_attempt_and_four_never_started_phases(self):
+        from tools import job_observation
+        held, unstarted, running, roots, killed = self.four_unstarted_and_one_running()
         # ONE stop epoch; resume-execution refuses naming the four never-started attempts, never the running one.
         held.composed.close()
         stopped_and_settled(self, unstarted.values(), running=[running])
         resumed(self)
         killed.clear()
         self.reconnected(held)
+        self.requeued_and_finished(held, unstarted, running, roots, job_observation)
+
+    def test_one_release_over_a_running_attempt_and_four_never_started_phases(self):
+        """0H4 (review r1 C-d, C-f, EDGE 4): the same shape through the ONE bulk command. lossless-stop refuses naming
+        the four, never the running attempt; its printed `instance release-unstarted` releases three and reports the
+        fourth, whose settlement met an I/O fault (SIMULATED at the worker's pre-launch settlement), with the command
+        repeating it, the batch's answer printed whole; the same command again releases it; lossless-stop then names
+        only the running attempt. After resume all four are queued again and the running attempt finishes."""
+        from tests.tools.test_cancel_retained_proposal import _installed, _printed
+        from baton_v12.job_manager import scheduler
+        from tools import job_observation
+        held, unstarted, running, roots, killed = self.four_unstarted_and_one_running()
+        held.composed.close()
+        self.assertEqual(_installed(self, 'instance', 'prepare-stop', '--request-id', 'stop', '--reason', 'deploy')[0], 0)
+        code, refused = _installed(self, 'instance', 'lossless-stop', '--request-id', 'lossless')
+        self.assertEqual(code, 2, refused)
+        [named] = [line for line in refused.splitlines() if 'Reserved but never started: ' in line]
+        self.assertEqual(sorted(named.split('Reserved but never started: ')[1].split(';')[0].split(', ')),
+                         sorted(unstarted.values()), refused)
+        faulted = unstarted['B']
+        original = stage_execution.StageExecution.settle_prelaunch_custody
+        def settle(composition, stage, *, reason):
+            if stage['attempt_id'] == faulted:
+                raise OSError('SIMULATED: the worker home is unreadable')
+            return original(composition, stage, reason=reason)
+        with mock.patch.object(stage_execution.StageExecution, 'settle_prelaunch_custody', settle):
+            code, out = _printed(self, refused, ' instance release-unstarted ')
+        self.assertEqual(code, 2, out)
+        answer = answered(out)
+        self.assertEqual(sorted(one['attempt_id'] for one in answer['released']),
+                         sorted(one for one in unstarted.values() if one != faulted), out)
+        self.assertEqual([one['attempt_id'] for one in answer['refused']], [faulted], out)
+        self.assertIn('OSError: SIMULATED', answer['refused'][0]['message'])
+        self.assertIn('settle-attempt', json.dumps(answer['refused'][0]['exits']))
+        self.assertNotIn(running, out)
+        code, again = _printed(self, refused, ' instance release-unstarted ')
+        self.assertEqual(code, 0, again)
+        # The same request replays its selection: three replayed, the faulted one settled now.
+        self.assertEqual(sorted(one['attempt_id'] for one in answered(again)['released']), sorted(unstarted.values()), again)
+        for attempt in unstarted.values():
+            self.assertEqual(scheduler.allocation_of(held.job, attempt)['allocation_state'], 'released', attempt)
+        self.assertEqual(scheduler.allocation_of(held.job, running)['allocation_state'], 'reserved')
+        code, out = _installed(self, 'instance', 'lossless-stop', '--request-id', 'lossless-again')
+        self.assertEqual(code, 2, out)
+        self.assertIn(running, out)
+        self.assertNotIn('Reserved but never started', out)
+        for attempt in unstarted.values():
+            self.assertNotIn(attempt, out)
+        resumed(self)
+        killed.clear()
+        self.reconnected(held)
+        self.requeued_and_finished(held, unstarted, running, roots, job_observation)
+
+    def requeued_and_finished(self, held, unstarted, running, roots, job_observation):
+        from baton_v12.job_manager import scheduler
+        from baton_v12.worker_manager import attempts
         # Both installed views, for every Run: no FAILED, no cancel/replace; each settled phase names the requeue.
         views = {'status': installed_view(self, 'status')}
         shown = views['status']
@@ -4939,7 +5394,7 @@ class PrelaunchDone(design_fixture.DedicatedDesignCase):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = stack_command.cli(['job', 'finish', self.work, '--instance', self.places['instance'], '--json'])
         self.assertEqual(code, 0, err.getvalue())
-        self.assertEqual((json.loads(out.getvalue())['outcome'], json.loads(out.getvalue())['archived']), ('satisfied-elsewhere', True))
+        self.assertEqual((json.loads(out.getvalue())['outcome'], json.loads(out.getvalue())['archived']), ('satisfied-elsewhere', False))  # 0G0: no close archives
 
     def test_preclaim_expiry_missing_or_inconsistent_proof_refuses(self):
         from uuid import uuid4

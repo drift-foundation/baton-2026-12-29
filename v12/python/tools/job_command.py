@@ -786,11 +786,25 @@ def _evidence_kinds():
     return KINDS
 
 
+def _evidence_references():
+    from baton_v12.authority.satisfied_elsewhere import references
+    return references()
+
+
+def closing_outcomes():
+    """0ES: the outcomes `job close --outcome` takes by itself, as its help and its refusal name them
+    (satisfied-elsewhere comes with --evidence)."""
+    from baton_v12.authority.core import INTAKE_OUTCOMES
+    return ", ".join(sorted(set(INTAKE_OUTCOMES) - {"satisfied-elsewhere"}))
+
+
 def _close_options(parser):
     parser.add_argument("--instance", required=True, help="installed instance.json selector")
     parser.add_argument("--participant", required=True, help="the owner participant closing the Job")
     command_errors.request_id(parser, dest="operation_id", required=True)
-    parser.add_argument("--outcome", required=True, help="the Job's closing outcome, recorded as given (never converted to DONE)")
+    parser.add_argument("--outcome", required=True,
+                        help="the Job's closing outcome, one of " + closing_outcomes() + " (satisfied-elsewhere with --evidence); "
+                             "recorded as given (never converted to DONE)")
     parser.add_argument("--rationale", required=True, help="the owner's reason; also the Run closure comment")
     parser.add_argument("--proposal", default=None)
     parser.add_argument("--expect-candidate-digest", default=None)
@@ -798,14 +812,15 @@ def _close_options(parser):
     parser.add_argument("--expect-assignment", default=None,
                         help="a JSON document holding the exact assignment identity this close ends, when one is live")
     parser.add_argument("--evidence", default=None, metavar="REF",
-                        help="delivery evidence (default kind: a full main commit hash): closes a host-fixed Job, or a "
+                        help="delivery evidence, what --evidence-kind names (default: a full main commit hash; owner-statement: "
+                             "the closing participant's own name, the rationale its statement): closes a host-fixed Job, or a "
                              "satisfied-elsewhere one, with no Baton candidate; --outcome satisfying --evidence on a host Job "
                              "is recorded as satisfied-elsewhere (no Baton candidate)")
     parser.add_argument("--integration-run", default=None, metavar="R",
                         help="093: close satisfying on Run R's recorded integration (job record-integration), its receipt "
                              "the acceptance; what job finish does for an integrated Job")
     parser.add_argument("--evidence-kind", default="main-commit", choices=_evidence_kinds(),
-                        help="the kind of --evidence (as `job satisfied-elsewhere`); work takes a Job ID, display (04J) or full")
+                        help="the kind of --evidence (as `job satisfied-elsewhere`), and what --evidence holds: " + _evidence_references())
 
 
 def run_states(pin, selector, *, clock, runs=None):
@@ -975,8 +990,7 @@ def _job_closure_refusal(pin, args, authority, runs=None, refused=None, selector
         return ("Job " + job + "'s only Runs are MANUAL host Runs, which have no Baton candidate to accept; close it in one command "
                 "with its delivering commit: `" + host_close_step(job, place) + "`")
     if args.outcome not in INTAKE_OUTCOMES:
-        return (repr(args.outcome) + " is not a Job closing outcome; use --outcome one of "
-                + ", ".join(sorted(set(INTAKE_OUTCOMES) - {"satisfied-elsewhere"})))
+        return repr(args.outcome) + " is not a Job closing outcome; use --outcome one of " + closing_outcomes()
     if not args.rationale.strip():
         return "--rationale must say why the Job closes (it is also every Run closure's comment)"
     if disposition_command.ACCEPTANCE_MARKER in args.rationale:

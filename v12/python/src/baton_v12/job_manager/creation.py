@@ -83,6 +83,7 @@ recorded, bound, servable Job.
 """
 
 from ..records import read_rows
+from .. import instance_paths
 
 import json
 import sqlite3
@@ -333,7 +334,8 @@ def create_template_job(store, operations, *, request, derivation,
                                   if hasattr(binding, "source_binding") else None)
             derived, resolution = _resolved(asked, derivation, project_source=project_source)
             if project_source is not None:
-                derived["project_source"] = project_source
+                # Rule B (DB-9; Job 0EI slice 6): recorded relative to the instance; `project_source_of` joins it.
+                derived["project_source"] = instance_paths.written_member(instance_paths.instance_of(store), "project_source", project_source)
                 derived["project_pool"] = "implementation_worker" not in asked["request"]
         if nomination is not None and resolution["task"]["work_id"] != nomination["work_id"]:
             _refuse("nomination derivation changed the captured Work")
@@ -512,7 +514,9 @@ def _owned(store, *, resolution, operands, derived, authorization,
     #    the binding is inert until the Job exists.
     project_binding = project_admission.bind(operands)
     _record_project_binding(store, operands, project_binding)
-    if "project_source" in operands and any(operands["project_source"][key] != project_binding[key] for key in ("project_uuid", "source")):
+    if "project_source" in operands and not instance_paths.same(
+            instance_paths.instance_of(store), {key: operands["project_source"][key] for key in ("project_uuid", "source")},
+            {key: project_binding[key] for key in ("project_uuid", "source")}, "project_source"):
         _refuse("retained project source differs from Authority binding")
     if "capture" in operands:
         operands = dict(operands, work_selection=project_binding)
@@ -520,7 +524,7 @@ def _owned(store, *, resolution, operands, derived, authorization,
     else:
         authorized = _authorized(authorization, operands)
         authorized["state"] = "created"
-    bound = _bound(binding, operands, resolution=resolution)
+    bound = _bound(binding, operands, resolution=resolution, root=instance_paths.instance_of(store))
 
     # -- THE SELECTOR DECIDES SERVABILITY, not this module and not the
     #    derivation port. Asked AFTER the binding is published, because
@@ -1427,7 +1431,7 @@ def _unrelated_after_reservation(authorization, operands, held):
         f"and no submission was recorded for it", durable=True)
 
 
-def _bound(binding, operands, *, resolution):
+def _bound(binding, operands, *, resolution, root=None):
     """This Job's deployment binding, published through its owner.
 
     IDEMPOTENT AND INERT. `bootstrap.prepare` revalidates the whole deployment
@@ -1441,9 +1445,10 @@ def _bound(binding, operands, *, resolution):
     if existing is not None:
         if existing.get("project_pool", False) != operands.get("project_pool", False):
             raise _incomplete("deployment execution selection differs from retained admission", reserved=job_id)
-        if existing.get("project_source") != operands.get("project_source"):
+        # Rule B (DB-9; Job 0EI slice 6): the deployment document joins what the Job store keeps relative.
+        if not instance_paths.same(root, existing.get("project_source"), operands.get("project_source"), "project_source"):
             raise _incomplete("deployment project source differs from retained admission", reserved=job_id)
-        if existing.get("work_selection") != operands.get("work_selection"):
+        if not instance_paths.same(root, existing.get("work_selection"), operands.get("work_selection"), "work_selection"):
             raise _incomplete("deployment nomination differs from its durable selection", reserved=job_id)
         if selected is not None and existing.get("source_worker_id") != selected:
             raise _incomplete(f"Job {job_id!r} is already bound to another implementation worker", reserved=job_id)
@@ -2077,7 +2082,8 @@ def project_source_of(store, job_id):
             return project_source_of(store, nomination['job_id'])
         binding = project_binding_of(store, job_id)
         if binding is not None and binding.get("revision") is not None:
-            return {key: binding[key] for key in ("project_uuid", "source", "revision")}
+            return instance_paths.loaded_member(instance_paths.instance_of(store), "project_source", {
+                key: binding[key] for key in ("project_uuid", "source", "revision")})
         return None
     if len(snapshots) != 1 or snapshots[0]["state"] != "committed":
         _refuse("the Job source admission snapshot is inconsistent")
@@ -2087,9 +2093,12 @@ def project_source_of(store, job_id):
         return None
     boundaries.document(source, "a retained Job project source", required=("project_uuid", "source", "revision"))
     receipt = project_binding_of(store, job_id)
-    if receipt is None or any(receipt[key] != source[key] for key in ("project_uuid", "source")):
+    if receipt is None or not instance_paths.same(
+            instance_paths.instance_of(store), {key: receipt[key] for key in ("project_uuid", "source")},
+            {key: source[key] for key in ("project_uuid", "source")}, "project_source"):
         _refuse("the Job source admission differs from its project binding")
-    return source
+    # Rule B (DB-9): kept relative to the instance (an earlier build's absolutely, used as recorded); joined.
+    return instance_paths.loaded_member(instance_paths.instance_of(store), "project_source", source)
 
 
 def project_binding_of(store, job_id):
@@ -2170,7 +2179,7 @@ def admit_replacement(store, binding):
     if task is not None:
         derived = dict(derived, **{key: task[key] for key in ('task_document', 'input_manifest', 'input_digest')})
     _task_agrees(resolution, derived, recorded=True)
-    derived = dict(derived, project_source=reserved['source'])
+    derived = dict(derived, project_source=instance_paths.written_member(instance_paths.instance_of(store), "project_source", reserved['source']))
     prior_binding = project_binding_of(store, prior['job_id'])
     project = dict(prior_binding, job_id=reserved['job_id'], request_digest=reserved['request_digest'],
                    operation_id=binding['selection']['operation_id'], **reserved['source'])

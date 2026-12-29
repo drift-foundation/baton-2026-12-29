@@ -45,6 +45,7 @@ Prerequisites by what you run:
 | `BATON_W32577_IMAGE_DIGEST=sha256:…` the reference-worker image (`worker/Dockerfile`), printed by `just engine-images` | supervised group, `test-all` | `test-all` refuses when unset |
 | `BATON_V12_INITIAL_ACCESS_ENGINE=1`, `BATON_V12_PRIVATE_LINE_IMAGE=sha256:…` (`tests/fixtures/engine-images/Dockerfile.private-line`), `BATON_V12_WORKSPACE_GROUP=<gid>`, printed by `just engine-images` | the four initial-access engine cases (`tests.manager.test_private_line_access_engine`) | `test-all` refuses when any is unset; run alone, the cases fail when the first is unset and assert the other two |
 | real (non-tmpfs) storage | workspace fixtures | `BATON_V12_DISK_ROOT` names it; otherwise `$TMPDIR`, then `/var/tmp` are tried; enclosing Git repositories refuse |
+| nothing at the top of `/tmp` (host rule, Job 0HR) | every test run | `just test-one`, `test-group` and `test-all` default `TMPDIR` to a 4h ttl bucket of the running team (`tools/typed-paths.bash` `baton_test_tmpdir`: a bucket kept as it is; the team of a `TMPDIR` under `/tmp/<team>/`; else `/tmp/baton/ttl/4h`; a `TMPDIR` off `/tmp` kept) and `BATON_V12_TEMP_BASE`, where a fixture instance's default temp root is made, to the same bucket |
 
 The engine test images and the workspace group come from this checkout (Job 04P).
 From `v12/`, once per machine and again whenever a recipe or its pinned base changes:
@@ -1816,8 +1817,8 @@ gain the four `mail` leaves. `tests.authority.test_identity` pins `derived`, whi
 **`tests.tools.test_mail_intake`** is in `tools-pure`, registered PARALLEL in `tools/parallel_test.py`. It uses the
 fixture of `test_mail_send` (one really installed instance, its real Authority, HOME and XDG_CONFIG_HOME under the
 case's root). Another team's messages are envelopes composed by `mail.envelope` and published into this team's
-`new/` as its send would. A move is the real `job export` and `job load` into a second fixture instance under the
-case's root. It covers:
+`new/` as its send would. A move is the real `instance export` and `instance import` of the instance at its own
+destination (`instance_dump_fixture.moved`; Job 0DY S5). It covers:
 - routing: a first message captures a parked `mail`/`later` Job titled with the subject; a later message and the
   reply to our own send go to the Job holding the thread; `regarding` attaches to the one open local Job; a closed
   holder continues on a new Job with the history copied; a `closes` message, then a later one, reopens the thread;
@@ -1841,9 +1842,9 @@ for both teams, as on one host. It covers:
   - five questions answered by one reply, with both sides holding the whole exchange and agreeing on the turn;
   - an idle team registered at serve start and then receiving;
   - an interrupted send, stopped after and before recording, received once with the bytes it recorded;
-  - an interrupted receive across a move (real `job export`, a fresh install, `job load --template`, `mail setup`
-    there): one Job and one post per message, the old instance refused, and the reply from the loaded Job coming
-    back to alpha;
+  - an interrupted receive across a move (the real `instance export` and `instance import`, Job 0DY S5): one Job
+    and one post per message, the moved-aside instance never selected again, and the reply from the moved Job
+    coming back to alpha;
 - urgent cancel then `job replace-run` on the installed, serving receiver of `JoinedNomination`, through its own
   `mail receive`: the replacement's first attempt is delivered the message;
 - a held phase receiving the message at its next launch, and mid-turn continuation (the same session resumed with the
@@ -1871,14 +1872,8 @@ shows the published `5/5` in its list and on its Messages tab (0AF: the tab's co
 next publication says `6/0` on both. The composed `HeldAndMidTurn`
 receiver has no status or publisher of its own.
 
-`tests.tools.test_job_export` also covers conversation Jobs in the 084S/09J format:
-- `ExportAndLoad.test_092_a_parked_conversation_job_carries_its_mail_and_loads_with_template`: a parked one exports a
-  null template and needs `--template`;
-- `LoadedJobsSchedule.test_092_a_scheduled_conversation_job_carries_its_runs_template_and_its_mail`: a scheduled one
-  carries its Run's template.
-
-Both keep their `mail-<thread>` records, and each post's whole bytes, where `mail receive` and `mail send` look for
-them.
+`tests.tools.test_job_export` covered conversation Jobs in the Jobs-only export format until Job 0DY S5 retired
+`job export` and `job load`; `test_instance_import.MailImport` covers mail across the whole-instance move.
 
 Review r1 (0AA) changes:
 - One `mail` command runner is shared: `test_mail_send.run_mail`, which `MailCase.run_mail`, `IntakeCase.receive` and
@@ -1951,3 +1946,34 @@ store, pool activation and `scheduler.reserve`: the first dispatch binds the who
 tier and the map's selection (`cost_tier.assigned_selection`, what the assignment context delivers), the infeasible
 pair is a DECISION naming `pool set-tier` and reserves nothing, a generation without a tier map applies no selection,
 and the frozen map is validated with its tiers. No engine or provider.
+
+## Retired Jobs-only move; one home for version knowledge (Job 0DY S5)
+
+`tests.tools.test_job_export` (`tools-pure`, PARALLEL) now pins the retirement: `job export` and `job load` refuse
+through the installed CLI, reading and writing nothing, with `instance export`, `instance convert` and `instance
+import` as their exits (`command_line.move_exits`, the one set every move refusal carries). Its Jobs-only round-trip
+cases are removed with the code they covered; `test_own_instance` creates its parked Job directly, `test_terminal_job_archive`
+keeps the 093 finish case without its export, `test_instance_export` keeps the genuine schema-19 Job store
+(`as_schema_19`, moved there), and
+the mail move cases (`test_mail_intake`, `test_mail_two_instances`) move by export and import
+(`instance_dump_fixture.moved`, shared with `test_instance_import`). Move refusals in `test_store`,
+`test_store_readonly`, `test_instance_maintenance` and `test_job_store_conversion` assert the three exits.
+`tests.manager.test_source_boundary.OnlyTheConverterReadsAnEarlierVersion` scans `src/` and `tools/`: outside
+`tools/convert_steps/` no module widens what an opener reads (`readable`), names a retired version facility or a
+prior shape (`SCHEMA_<n>`, `SOURCE_VERSION`), computes `SCHEMA_VERSION - N`, accepts a store version beside
+`SCHEMA_VERSION`, or accepts two generations of one versioned document; its exact REMAINING list is the per-store
+converters with `instance upgrade` and the document generations still read (owner decisions). Review r1 (Q7): every
+in-place store step is retired, so `tests.integration.test_managed_storage` (`AnEarlierSchemaIsRefusedByEveryOpener`),
+`tests.tools.test_owner_phase_start` (schema-19 control store refused), `tests.tools.test_runtime_upgrade`
+(`TheAuthorityIsNotSteppedInPlace`), `tests.tools.test_deploy` (any other schema is a move, with the three exits) and
+`tests.authority.test_boundary` drop their upgrade cases; `test_instance_convert` and `test_instance_export` pin R8's
+one unstamped version, `baton.v12.unstamped/1` (never a release label). Review r2: those three store refusals carry
+`command_line.move_exits` (asserted equal); `test_instance_export` exports a stopped instance whose control store is
+at schema 19; `test_authority_conversion` asserts the historical Authority's converter refusal carries the move exits (the 7 -> 9
+copy and its `test_admission_drain` case are deleted); `tests.manager.test_provider_home` refuses the retired `/1`
+credential receipt; the scan counts two generations of one document anywhere in a module (one site per earlier
+generation, review r3); `test_instance_convert` has the registered step (`control_21` since the 14.15 join) stamp an unstamped worker-image or pool-policy
+receipt, which the current table no longer accepts, and refuse any other unstamped form (another schema value, a
+list, null, bytes that are not JSON) naming the part with the team's exits;
+`test_instance_import` names a free aside name when an earlier `.before-import` is there; `test_deploy` names the
+release serving the stores, never one that converts them. No Docker, engine or provider.

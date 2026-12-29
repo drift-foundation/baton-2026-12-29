@@ -90,8 +90,10 @@ class GitSource:
             destination = os.path.join(view, contract._relative(context['candidate_destination']))
             os.makedirs(destination, mode=0o700)
             metadata = os.path.join(root, 'objects')
+            from baton_v12 import host_git
             env = {'HOME': root, 'PATH': '/usr/local/bin:/usr/bin:/bin', 'LANG': 'C.UTF-8',
-                   'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_TERMINAL_PROMPT': '0'}
+                   'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_TERMINAL_PROMPT': '0',
+                   **host_git.temp_dir()}
             def run(words):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -273,8 +275,10 @@ class GitSource:
             tree = []
 
             def run(argv, **kwargs):
+                from baton_v12 import host_git
                 env = {"HOME": home, "PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8",
-                       "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0"}
+                       "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0",
+                       **host_git.temp_dir()}
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     contract.refuse("verifier source preparation deadline has elapsed")

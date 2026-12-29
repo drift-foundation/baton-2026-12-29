@@ -8,6 +8,7 @@ from copy import deepcopy
 import hashlib
 import json
 import os
+import re
 
 from .codex import SUPPORTED_BUILDS as CODEX_BUILDS
 
@@ -115,6 +116,10 @@ Does not apply to you:
 This label states which instructions apply. It grants no permission and
 removes no restriction.
 """
+# 0EK (owner 2026-12-27): the paragraph of the worker instructions saying what a
+# correction may ask and that the method is the worker's. The correction turn
+# quotes it (`correction_outcome`), so the instructions are its one wording source.
+CORRECTION_PARAGRAPH = "A correction may ask"
 # Participation sources are bound separately to the evidenced CLI build.
 # Job 068: 2.1.351 is the build the release's worker image installs; older
 # builds stay listed because existing workers, attempts and records name them.
@@ -193,6 +198,13 @@ def content_named(profile, prefix, *, digest=digest):
                                                      if key != "name"})[7:])
 
 
+def content_prefix(name):
+    """The PREFIX `content_named` gave the profile named NAME (a provider, or `publication`), or None when NAME is not
+    content-named."""
+    found = re.fullmatch(r"(.+)-[0-9a-f]{64}", name) if type(name) is str else None
+    return found.group(1) if found else None
+
+
 def _text(value, what):
     if type(value) is not str or not value or len(value) > 256 or any(ord(c) < 32 for c in value):
         raise PolicyRefusal(what + " must be explicit bounded text")
@@ -201,6 +213,16 @@ def _text(value, what):
 
 def _sha256(raw):
     return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+
+def correction_outcome():
+    """The worker instructions' correction paragraph as one line (0EK), quoted
+    by both twins of the correction turn: the manager's
+    `provider_context.context_prompt` and the worker's `_prompt`."""
+    for paragraph in worker_instructions().decode("utf-8").split("\n\n"):
+        if paragraph.startswith(CORRECTION_PARAGRAPH):
+            return " ".join(paragraph.split())
+    raise PolicyRefusal("packaged worker instructions carry no correction paragraph")
 
 
 def worker_instructions():

@@ -311,13 +311,20 @@ def _text(value, what):
     return value
 
 
-def _jwt_claim(token, name):
+def _jwt_claims(token, what="the codex access token"):
+    """THE one local decode of a JWT's claims (never verified); a non-object is refused too."""
     try:
         body = token.split(".")[1]
         claims = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
-    except (IndexError, ValueError, TypeError):
-        raise BrokerRefusal("the codex access token is not a readable JWT") from None
-    value = claims.get(name) if type(claims) is dict else None
+    except (IndexError, ValueError, TypeError, AttributeError, RecursionError):
+        claims = None
+    if type(claims) is not dict:
+        raise BrokerRefusal(what + " is not a readable JWT") from None
+    return claims
+
+
+def _jwt_claim(token, name):
+    value = _jwt_claims(token).get(name)
     if type(value) is not int or type(value) is bool:
         _refuse(f"the codex access token carries no integer {name} claim")
     return value
@@ -382,9 +389,9 @@ def _contract_fix(compatible):
     return (f"the broker root requires broker contract {compatible} or newer and this release implements "
             f"{BROKER_CONTRACT_VERSION}; nothing was read or written. The fix is a release whose broker contract is "
             f"at least {compatible}. No command upgrades a release installation in place (owner ruling 2026-12-17): "
-            "a team moves to a later release by exporting its Jobs and loading them into a fresh installation of "
-            "that release (`job export`, then `job load`; INSTALL.md, \"Move to a later release\"). Do "
-            "not move or copy the instance directory to make the new one; its records hold absolute paths")
+            "a team moves its instance to a later release by `instance export`, `instance convert` and `instance "
+            "import` (INSTALL.md, \"Move to a later release\"). Do not move or copy the instance directory to make "
+            "the new one; its records hold absolute paths")
 
 
 def check_contract(root, *, dir_fd=None):

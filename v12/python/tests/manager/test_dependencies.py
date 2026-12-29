@@ -401,6 +401,9 @@ class NoPublicOperationTakesInternalState(unittest.TestCase):
     # deriving "is this an operand" from a name is the guessing this case exists
     # to stop -- and an entry here is a claim somebody has to make deliberately.
     OPERANDS = {
+        # Job 0EI slice 4 (DB-9 item 2): the instance's import id (`workspaces.import_id`) a credential receipt is
+        # stamped with and read under (`provider_home.initialize_credential`); the caller's instance, not bookkeeping.
+        "import_id",
         # 02U (owner ruling 2026-12-12): the owner's typed absence
         # confirmation, bound to the exact runtime id and the preview digest
         # the owner approved; it is the operator's act, not internal state.
@@ -408,6 +411,10 @@ class NoPublicOperationTakesInternalState(unittest.TestCase):
         # The status materializer selects the complete instance or the Job's
         # related attempt set; this is read scope, not traversal bookkeeping.
         "all_records",
+        # 0H9 r3 (J15E): `rows` is a whole snapshot's tables the warm status reader proved are this committed
+        # version's (`reading.WarmReads.rows_of`), handed to the materializers (`read_snapshot.load`) instead of a read:
+        # read input the caller supplies, like `all_records`, not traversal bookkeeping.
+        "rows",
         # The retained checkpoint passed to freeze_recovered_checkpoint is an
         # externally selected candidate, not traversal bookkeeping.
         "candidate",
@@ -1041,6 +1048,9 @@ class NoPublicOperationTakesInternalState(unittest.TestCase):
         # (`implementation_recovery.prepare`); `advancing` and `intermediate` that the writer's producer follows the
         # line's current checkpoint and is not the delivering one (`review_cycles.grant_writer`).
         "stage_class", "advancing", "intermediate",
+        # J15A r2 (DESIGN Q7): the converter step's literal target schema version for the control store's one
+        # line-table upgrade (`review_cycles.upgrade_lines`); only `tools/convert_steps` passes it.
+        "stamp",
     }
 
     # Names that are BOOKKEEPING whatever they are attached to. This is the

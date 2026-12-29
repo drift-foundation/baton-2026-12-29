@@ -19,6 +19,7 @@ from unittest import mock
 _DISTRIBUTION = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_DISTRIBUTION))
 sys.path.insert(1, str(_DISTRIBUTION / "src"))
+from baton_v12 import instance_paths  # noqa: E402
 from tools import instance, runtime_upgrade, stack, stack_command  # noqa: E402
 
 
@@ -555,6 +556,7 @@ class EndedExecutionCanKeepItsWorkflowHold(Fixture):
         submit(fixture.job, fixture.submission)
         fixture.ops.close()
         fixture.reconnect = MethodType(test_owner_phase_start.OwnerPhaseStart.reconnect, fixture)
+        fixture.served_document = MethodType(test_owner_phase_start.OwnerPhaseStart.served_document, fixture)  # 0GZ: `reconnect` serves it
         cls.attempt = test_owner_phase_start.OwnerPhaseStart.ended_answer(fixture, 'review')
         cls.settings = instance.settings(instance.read(cls.job_fixture.places['instance']))
         cls.status = job_status.read(cls.settings)
@@ -1453,7 +1455,7 @@ class AdapterPolicyCutover(unittest.TestCase):
         self.assertEqual(self.upgrade(), 0)
         self.assertEqual(self.upgrade(), 0)
         self.case.assert_new_layouts_and_prior_evidence(self.held, self.places, self.layouts, self.prior, self.allocation)
-        installed = json.loads(Path(self.places["deployment"]).read_bytes())
+        installed = instance_paths.load(self.places["deployment"])     # Rule B: read joined with `D`
         for row in json.loads(self.request.read_bytes())["workers"]:
             deployment = images.worker_in(installed, row["worker"])["deployment"]
             self.assertEqual(deployment["image_digest"], row["image"])
@@ -1661,27 +1663,6 @@ def schema_10_store(path, authority_uuid):
     return authority_uuid[:8] + "-W7"
 
 
-def schema_11_store(path, authority_uuid):
-    """An rc.10-shaped (schema 11) Authority store holding one parked Work:
-    this build's store less exactly what schema 12 added, checked against
-    `SCHEMA_11`."""
-    import sqlite3
-    from contextlib import closing
-    from baton_v12.authority import Authority, schema
-    from baton_v12.authority.identity import V12
-    from baton_v12.job_manager import JobStore
-    with Authority.create(path, authority_uuid=authority_uuid) as authority:
-        authority.create_work(authority_uuid[:8] + "-W7", "impl", contract=V12, phase="parked", operation_id="held-work")
-    with closing(sqlite3.connect(path, isolation_level=None)) as connection:
-        connection.execute("DROP TABLE work_progress")
-        connection.execute("UPDATE meta SET value='11' WHERE key='schema_version'")
-    with closing(sqlite3.connect(path)) as connection, closing(sqlite3.connect(":memory:")) as model:
-        connection.row_factory = model.row_factory = sqlite3.Row
-        model.executescript(schema.SCHEMA_11)
-        assert JobStore._schema_shape(connection) == JobStore._schema_shape(model), "not the schema-11 shape"
-    return authority_uuid[:8] + "-W7"
-
-
 class AWorkerWithNoRoleIsUpgradedInPlace(unittest.TestCase):
     """084B1c: `pool upgrade-image` and the adapter-policy probe take a worker naming no role and no model: its
     replacement keeps its adapter's own variant (`provider_policy.adapter_options`, never the role), and its stage
@@ -1750,119 +1731,10 @@ class AWorkerWithNoRoleIsUpgradedInPlace(unittest.TestCase):
                 images.replacement(self.worker("w", role), self.NEW, self.BUILDS["claude"][1])
             self.assertIn("serves template stages", str(raised.exception))
 
-    def frozen(self, records, keys):
-        """Each key's stage row annotated as `upgrade_stages` annotates it, from the Job's own RECORDS."""
-        from tools import worker_image_upgrade as images
-        from baton_v12.job_manager import stage_roles
-        old = self.worker("any-a", None)["deployment"]
-        stages = [{"stage_id": "job-a/" + key, "job_id": "job-a", "kind": key, "profile_name": old["profile_name"],
-                   "profile_digest": old["profile_digest"]} for key in keys]
-        with mock.patch.object(stage_roles, "job_stages", return_value=records):
-            return images.frozen_stages(None, "job-a", stages)
 
-    def replaced(self, stages, workers):
-        from tools import worker_image_upgrade as images
-        document = {"workers": workers}
-        after, inputs = copy.deepcopy(document), copy.deepcopy(document)
-        images._replace_worker(document, copy.deepcopy(document), stages,
-                               {"worker": "any-a", "from_image": self.OLD, "image": self.NEW,
-                                "cli_build": self.BUILDS["claude"][1]}, after, inputs)
-        self.assertEqual(images.worker_in(after, "any-a")["deployment"]["image_digest"], self.NEW)
-        self.assertEqual(images.worker_in(inputs, "any-a")["deployment"]["image_digest"], self.NEW)
-        return after.get("stage_image_upgrades", {})
-
-    @staticmethod
-    def record(key, role, kind, depends_on=(), **facts):
-        return dict({"key": key, "name": key.title(), "role": role, "kind": kind, "depends_on": tuple(depends_on)},
-                    **facts)
-
-    def test_a_team_templates_stages_are_reserved_from_its_frozen_records(self):
-        """Review r1 item 7: Drift's ordinary `research` producer and a validated `draft` -> `qa` template are
-        template stages of the Job, whatever their keys; an operation (integration) is not."""
-        records = (self.record("research", "researcher", "produce"),
-                   self.record("draft", "writer", "produce", ["research"]),
-                   self.record("qa", "critic", "review", ["draft"]))
-        stages = self.frozen(records, ("research", "draft", "qa", "integration"))
-        self.assertFalse(any(one["approval_gated"] for one in stages))
-        # 084L (DESIGN SCH-1c, owner 2026-12-21, superseding "a configured role serves its own role's stages"): a
-        # worker configured `review` serves every template stage too; an operation worker (integration) serves none.
-        updates = self.replaced(stages, [self.worker("any-a", None), self.worker("rev-a", "review"),
-                                         self.worker("int-a", "integration")])
-        self.assertEqual(sorted(updates), ["job-a/draft", "job-a/qa", "job-a/research"])
-        self.assertEqual(updates["job-a/research"]["worker_ids"], ["any-a", "rev-a"])
-        self.assertEqual(updates["job-a/qa"]["worker_ids"], ["any-a", "rev-a"], "a configured role serves every stage")
-
-    def test_approval_membership_comes_from_the_jobs_own_approval_review(self):
-        """Review r1 item 10: a `design` producer of a template with no approval is not gated; design-code/2's
-        design pair is, by its own records."""
-        from baton_v12.job_manager import stage_roles, templates
-        ungated = self.frozen((self.record("design", "designer", "produce"),
-                               self.record("review", "critic", "review", ["design"])), ("design", "review"))
-        self.assertEqual([one["approval_gated"] for one in ungated], [False, False])
-        gated = self.frozen(stage_roles.template_stages(templates.DESIGN_CODE_2),
-                            ("design", "design-review", "implementation", "review"))
-        self.assertEqual([one["approval_gated"] for one in gated], [True, True, False, False])
-        # 084L (SCH-1c): a `review` worker would serve every stage here, so the second worker is an operation's,
-        # which serves none, leaving one serving worker: only the gated pair records it as membership.
-        updates = self.replaced(gated, [self.worker("any-a", None), self.worker("int-a", "integration")])
-        self.assertEqual(updates["job-a/design"]["worker_ids"], ["any-a"], "an approval-gated stage keeps membership")
-        self.assertEqual(updates["job-a/design-review"]["worker_ids"], ["any-a"])
-        self.assertEqual(updates["job-a/implementation"]["worker_id"], "any-a")
-        self.assertEqual(updates["job-a/review"]["worker_id"], "any-a")
-
-    def test_an_approval_on_a_producer_gates_it(self):
-        """Review r2 item 10: Drift's `design` producer carries `approval: owner` itself, so its reservation keeps
-        membership; the review after it is not approved and stays ungated."""
-        stages = self.frozen((self.record("design", "designer", "produce", approval="owner"),
-                              self.record("critique", "critic", "review", ["design"])), ("design", "critique"))
-        self.assertEqual([one["approval_gated"] for one in stages], [True, False])
-        updates = self.replaced(stages, [self.worker("any-a", None)])
-        self.assertEqual(updates["job-a/design"]["worker_ids"], ["any-a"])
-        self.assertEqual(updates["job-a/critique"]["worker_id"], "any-a")
-
-
-class TheAuthorityStepsFromElevenToTwelveInPlace(Fixture):
-    """Job 05N: the progress table arrives only through upgrade-runtime (11 -> 12),
-    an older store stays readable, and an open never adds it."""
-
-    def setUp(self):
-        super().setUp()
-        self.authority_uuid = instance.read(self.places["instance"])["authority_uuid"]
-        self.work = schema_11_store(self.places["authority_store"], self.authority_uuid)
-
-    version = lambda self: TheAuthorityStepsFromTenToElevenInPlace.version(self)
-
-    def test_an_rc10_store_reads_without_progress_refuses_writing_and_steps_once(self):
-        import sqlite3
-        from contextlib import closing
-        from baton_v12.authority import Authority, Refusal
-        with Authority.open_readonly(self.places["authority_store"], expected_authority_uuid=self.authority_uuid) as authority:
-            self.assertEqual(authority.work_progress(self.work)["progress"], [])
-            self.assertIsNone(next(one for one in authority.work_snapshot()["works"] if one["work_id"] == self.work)["progress"])
-        with self.assertRaisesRegex(Refusal, "schema '11'.*instance upgrade-runtime"):
-            Authority.open(self.places["authority_store"], expected_authority_uuid=self.authority_uuid)
-        with closing(sqlite3.connect(Path(self.places["authority_store"]).as_uri() + "?mode=ro", uri=True)) as connection:
-            self.assertIsNone(connection.execute("SELECT name FROM sqlite_master WHERE name='work_progress'").fetchone())
-        self.assertEqual(self.version(), "11")
-        code, said_out = self.upgrade()
-        self.assertEqual(code, 0, said_out)
-        self.assertIn("migrated   authority store schema 11 -> 12 in place", said_out)
-        self.assertEqual(self.version(), "12")
-        with closing(sqlite3.connect(Path(self.places["authority_store"]).as_uri() + "?mode=ro", uri=True)) as connection:
-            self.assertEqual({row[0] for row in connection.execute(
-                "SELECT name FROM sqlite_master WHERE name LIKE 'work_progress%'")}, {"work_progress", "work_progress_by_work"})
-        self.assertIsNone(Authority.upgrade_store_in_place(self.places["authority_store"],
-                                                           expected_authority_uuid=self.authority_uuid))
-
-    def test_a_schema_12_store_is_too_new_for_an_rc10_runtime(self):
-        from tools import release
-        self.assertEqual(release.compatibility({"authority_store": 12}, {"authority_store": 11})[0], "too-old")
-        self.assertEqual(release.compatibility({"authority_store": 11}, {"authority_store": 12}), ("ok", ""))
-        self.assertEqual(release.compatibility({"authority_store": 10}, {"authority_store": 12}), ("ok", ""))
-
-
-class TheAuthorityStepsFromTenToElevenInPlace(Fixture):
-    """Job 015 (owner ruling 2026-12-15 (b)): the forward path migrates 10 -> 11."""
+class TheAuthorityIsNotSteppedInPlace(Fixture):
+    """Job 0DY S5 (DEP-3a, Q7; supersedes Job 015 and 05N's in-place 10 -> 11 -> 12 steps): an Authority at an
+    earlier schema is read by no opener and stepped by no runtime upgrade; every refusal names the move."""
 
     def setUp(self):
         super().setUp()
@@ -1875,42 +1747,35 @@ class TheAuthorityStepsFromTenToElevenInPlace(Fixture):
         with closing(sqlite3.connect(Path(self.places["authority_store"]).as_uri() + "?mode=ro", uri=True)) as connection:
             return connection.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0]
 
-    def test_an_rc1_store_is_read_refused_for_writing_and_stepped_once_by_the_upgrade(self):
+    def test_a_schema_10_store_is_refused_by_every_opener_naming_the_move(self):
+        from baton_v12 import command_line, exits
         from baton_v12.authority import Authority, Refusal
-        with Authority.open_readonly(self.places["authority_store"], expected_authority_uuid=self.authority_uuid) as authority:
-            self.assertEqual(authority.project_work(self.work)["phase"], "parked")
-            self.assertEqual(authority.work_objective_history(self.work), [])
-        with self.assertRaisesRegex(Refusal, "schema '10'.*instance upgrade-runtime"):
-            Authority.open(self.places["authority_store"], expected_authority_uuid=self.authority_uuid)
+        for opening in (Authority.open, Authority.open_readonly):
+            with self.subTest(opening=opening.__name__), self.assertRaisesRegex(
+                    Refusal, "schema '10'.*does not migrate.*`instance export`, `instance convert` and `instance import`") as raised:
+                opening(self.places["authority_store"], expected_authority_uuid=self.authority_uuid)
+            # Review r2 #10: the move travels as the one set of structured exits.
+            self.assertEqual(exits.exits_of(raised.exception), command_line.move_exits())
+        self.assertFalse(hasattr(Authority, "upgrade_store_in_place"))
         self.assertEqual(self.version(), "10")
-        code, said_out = self.upgrade()
-        self.assertEqual(code, 0, said_out)
-        self.assertIn("migrated   authority store schema 10 -> 12 in place", said_out)  # 05N: 10 -> 12 in one step
-        self.assertEqual(self.version(), "12")
-        with Authority.open(self.places["authority_store"], expected_authority_uuid=self.authority_uuid) as authority:
-            self.assertEqual(authority.project_work(self.work)["phase"], "parked")
-        self.assertIsNone(Authority.upgrade_store_in_place(self.places["authority_store"],
-                                                           expected_authority_uuid=self.authority_uuid))
 
-    def test_an_interrupted_upgrade_keeps_the_step_and_the_rerun_finishes_without_repeating_it(self):
-        def failing(source, target):
-            raise OSError("interrupted before the swap")
-        with mock.patch.object(os, "rename", failing), self.assertRaises(OSError):
-            self.upgrade()
-        # Stepped under the intent, the old runtime still installed: an rc.1
-        # runtime now refuses this store, so the rerun is the way on.
-        self.assertEqual(self.version(), "12")
-        self.assertTrue((Path(self.destination) / runtime_upgrade.INTENT).exists())
-        self.assertEqual(instance.manifest(self.places["distro"])["digest"], self.old["digest"])
+    def test_a_runtime_upgrade_steps_nothing(self):
+        """Review r2 (EDGE): the runtime upgrade itself succeeds and leaves the store at its version; no exception
+        is swallowed (the Authority's own openers refuse it, above)."""
         code, said_out = self.upgrade()
-        self.assertEqual(code, 0, said_out)
-        self.assertIn("resuming", said_out)
+        self.assertEqual(code, 0)
+        self.assertIn("stores, Jobs, Runs and configuration unchanged", said_out)
         self.assertNotIn("migrated", said_out)
-        self.assertEqual(instance.manifest(self.places["distro"])["digest"], self.new["digest"])
-
-    def test_a_refused_upgrade_leaves_the_rc1_store_at_ten(self):
-        self.assertIn("not settled", self.refused(reader=lambda _s: document(stage("implementation", "running", runtime="running"))))
         self.assertEqual(self.version(), "10")
+
+    def test_deploy_compatibility_calls_any_earlier_schema_a_move(self):
+        from tools import release
+        self.assertEqual(release.compatibility({"authority_store": 12}, {"authority_store": 11})[0], "too-old")
+        self.assertEqual(release.compatibility({"authority_store": 11}, {"authority_store": 12}),
+                         ("converts", "authority_store 11 -> 12"))
+        self.assertEqual(release.compatibility({"authority_store": 10}, {"authority_store": 12})[0], "converts")
+        # Near miss: the same schema is deployable.
+        self.assertEqual(release.compatibility({"authority_store": 12}, {"authority_store": 12}), ("ok", ""))
 
     def test_a_store_from_a_newer_runtime_is_refused_as_too_old_naming_the_fix(self):
         import sqlite3
@@ -1918,7 +1783,7 @@ class TheAuthorityStepsFromTenToElevenInPlace(Fixture):
         from baton_v12.authority import Authority, Refusal, schema
         with closing(sqlite3.connect(self.places["authority_store"], isolation_level=None)) as connection:
             connection.execute("UPDATE meta SET value=? WHERE key='schema_version'", (str(schema.SCHEMA_VERSION + 1),))
-        for opening in (Authority.open, Authority.open_readonly, Authority.upgrade_store_in_place):
+        for opening in (Authority.open, Authority.open_readonly):
             with self.subTest(opening=opening.__name__), self.assertRaisesRegex(Refusal, "too old for this store.*from its unpacked release: `'<that release>/distro/baton-v12-stack' instance upgrade-runtime --instance '<instance.json>' --distro '<that release>/distro'` \\(from a Baton source checkout: `just --justfile <baton-checkout>/v12/justfile deploy <project> <version>`\\)"):
                 opening(self.places["authority_store"], expected_authority_uuid=self.authority_uuid)
         # 07Z (07R/07Z review): a release is never handed the checkout's `just` line.

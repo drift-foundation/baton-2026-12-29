@@ -444,12 +444,60 @@ class WorkerHomePreparation(unittest.TestCase):
             homes.initialize_credential(str(self.home), str(self.root), "state/credential", self.prepare)
         self.assertEqual((self.home / "state/credential").read_bytes(), b"simulated-seed-only")
 
+    def test_an_earlier_receipt_form_is_refused_never_read(self):
+        """Job 0DY S5, review r2 #8: only the converter reads an earlier form, and a move never carries a
+        credential receipt (Q1), so the retired `/1` ready receipt needs recovery like any unsupported one."""
+        homes.initialize_credential(str(self.home), str(self.root), "state/credential", self.prepare)
+        receipt = self.root / "credential.json"
+        current = json.loads(receipt.read_text())
+        self.assertEqual(current["schema"], "baton.home-credential/2")  # the near miss: the current form is read
+        self.assertIsNone(homes.initialize_credential(str(self.home), str(self.root), "state/credential",
+                                                      mock.Mock(side_effect=AssertionError("must not reseed"))))
+        receipt.write_text(json.dumps({"schema": "baton.home-credential/1", "path": "state/credential", "state": "ready"}))
+        initialize, refreshed = mock.Mock(side_effect=AssertionError("must not reseed")), mock.Mock()
+        with self.assertRaisesRegex(homes.HomeRefusal, "credential recovery required: receipt is incomplete or unsupported"):
+            homes.initialize_credential(str(self.home), str(self.root), "state/credential", initialize, refresh=refreshed)
+        initialize.assert_not_called()
+        refreshed.assert_not_called()
+
     def test_external_missing_receipt_does_not_adopt_unattributed_copy(self):
         homes.initialize_credential(str(self.home), str(self.root), "state/credential", self.prepare)
         (self.root / "credential.json").unlink()
         with self.assertRaisesRegex(homes.HomeRefusal, "credential recovery required"):
             homes.initialize_credential(str(self.home), str(self.root), "state/credential", self.prepare)
 
+
+    def test_a_moved_home_with_no_credential_is_initialized_afresh(self):
+        """Job 0EI slice 4 (A24; DB-9 item 2): the receipt is stamped with the import id it was written under (an
+        earlier build's, and a never-imported instance's, with none). After an import the credential leaf and its
+        lifecycle record never arrive (Q1, `instance_export._credential_leaves`), so the home reads `empty`: the
+        receipt from before the move describes nothing here and the credential is initialized afresh -- the worker
+        then waits only for its account. On the SAME instance the same loss still needs recovery (near miss)."""
+        from baton_v12.provider_policy.home import CREDENTIAL_STATE
+        homes.initialize_credential(str(self.home), str(self.root), "state/credential", self.prepare)
+        self.assertNotIn("import_id", json.loads((self.root / "credential.json").read_text()))
+        (self.home / "state/credential").unlink()
+        (self.home / CREDENTIAL_STATE).unlink()
+        initialize = mock.Mock(side_effect=lambda: self.prepare())
+        with self.assertRaisesRegex(homes.HomeRefusal, "credential recovery required"):
+            homes.initialize_credential(str(self.home), str(self.root), "state/credential", initialize)
+        initialize.assert_not_called()
+        imported = "0123456789abcdef" * 2
+        homes.initialize_credential(str(self.home), str(self.root), "state/credential", initialize, import_id=imported)
+        initialize.assert_called_once()
+        receipt = json.loads((self.root / "credential.json").read_text())
+        self.assertEqual((receipt["state"], receipt["import_id"]), ("ready", imported))
+        self.assertEqual((self.home / "state/credential").read_bytes(), b"simulated-seed-only")
+        self.assertIsNone(homes.initialize_credential(str(self.home), str(self.root), "state/credential", initialize, import_id=imported))
+        initialize.assert_called_once()
+
+    def test_a_moved_receipt_with_a_credential_present_is_not_reset(self):
+        """The near miss: a receipt from another import id whose home does NOT read `empty` keeps today's rules --
+        here a ready credential is simply used, never reseeded."""
+        homes.initialize_credential(str(self.home), str(self.root), "state/credential", self.prepare)
+        initialize = mock.Mock(side_effect=AssertionError("must not reseed"))
+        self.assertIsNone(homes.initialize_credential(str(self.home), str(self.root), "state/credential", initialize, import_id="f" * 32))
+        initialize.assert_not_called()
 
 
 class WorkerInstructionDelivery(unittest.TestCase):
@@ -762,6 +810,17 @@ class FailedInitializationRecovery(unittest.TestCase):
 
     def recover(self, **kw):
         return homes.recover_failed_initialization(self.mount, self.control, **dict(self.args, **kw))
+
+    def test_a_receipt_from_before_an_import_is_no_recovery_evidence(self):
+        """Job 0EI slice 4 (review r1 concern): status reads a home's receipt as recovery evidence only when it was
+        written under this instance's import id; one from the installation the instance was imported from says
+        nothing about this host's home. Its near miss, the same receipt read under its own id, is evidence."""
+        bound = {key: self.kw[key] for key in ("authority_uuid", "job_id", "worker_id")}
+        here = homes.recovery_evidence_of(str(self.root / "homes"), bound, "codex/auth.json")
+        self.assertEqual((here["availability"], here["state"], here["receipt_id"]), ("available", "initializing", self.original["receipt_id"]))
+        moved = homes.recovery_evidence_of(str(self.root / "homes"), bound, "codex/auth.json", import_id="f" * 32)
+        self.assertEqual(moved, {"availability": "unavailable", "reason": "credential receipt belongs to the installation the "
+                                 "instance was imported from; it says nothing about this host's home"})
 
     def test_no_fence_no_withdrawal_and_no_automatic_retry(self):
         with self.assertRaises(homes.HomeRefusal): self.recover()

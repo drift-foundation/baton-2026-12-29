@@ -687,6 +687,6 @@ class InstalledWriterPreflight(TestCase):
         from baton_v12.worker_manager import writer_trust
         configuration = dict(managed_roots={'selected-instance': ['/managed']})
         stream = io.StringIO()
-        with mock.patch.object(writer_trust, 'load', return_value=configuration), mock.patch.object(writer_trust, 'governed'), mock.patch.object(writer_trust.LinuxMetadata, 'path'), mock.patch.object(writer_trust, 'prospective_regions', return_value=[]), mock.patch.object(writer_trust, 'root_pins', return_value=[]), mock.patch.object(writer_trust.LinuxMetadata, 'service', side_effect=PermissionError), mock.patch('sys.stdout', stream):
+        with mock.patch.object(writer_trust, 'load', return_value=configuration), mock.patch.object(writer_trust, 'governed'), mock.patch.object(writer_trust.LinuxMetadata, 'path'), mock.patch.object(writer_trust, 'prospective_regions', return_value=[]), mock.patch.object(writer_trust.LinuxMetadata, 'service', side_effect=PermissionError), mock.patch('sys.stdout', stream):
             self.assertEqual(stack_command.main(['admin', 'writer-preflight', '--configuration', '/selected-manifest']), 1)
         self.assertEqual(json.loads(stream.getvalue())['outcome'], 'unknown')

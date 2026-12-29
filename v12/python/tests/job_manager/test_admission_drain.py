@@ -1,4 +1,8 @@
 """Deterministic drain acceptance through the real store and scheduling owners."""
+import contextlib
+import os
+import shutil
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -25,7 +29,8 @@ class _DrainCase(unittest.TestCase):
         self.control = ControlStore.open(str(self.root / "control.sqlite3"), incarnation="drain-test", clock=lambda: NOW)
         self.addCleanup(self.control.close)
         self.owner = _Owner(UUID, "fixture.owner", "principal:owner", 0, (str(self.root),))
-        self.instance_id = str(self.root)
+        # Rule B (DB-9 item 6): every record names the instance by its Authority UUID; the root is its live path.
+        self.instance_id = UUID
 
     def drain(self, operation="drain"):
         return controls.drain_admissions(self.jobs, self.owner, instance_id=self.instance_id, operation_id=operation, reason="maintenance")
@@ -118,11 +123,11 @@ class DocumentAcceptance(_DrainCase):
         self.port = object.__new__(ProjectAdmission)
         self.port.authority = self.authority
         self.port.owner = self.owner
-        self.port.instance_id = self.instance_id
+        self.port.root, self.port.instance_id = str(self.root), UUID   # rule B (DB-9 item 6)
         self.port.project_uuid = self.project
         self.port.source = str(self.source)
         self.port.authorization = SimpleNamespace(_route="impl", _producers=[])
-        self.ownership = SimpleNamespace(instance=lambda: dict(root=self.instance_id),
+        self.ownership = SimpleNamespace(instance=lambda: dict(root=str(self.root)),
                                          held=nullcontext, invocation=lambda identity: nullcontext())
         self.request_id = str(uuid4())
         from tests.job_manager import fixtures
@@ -417,18 +422,23 @@ class WorkerClosure(_DrainCase):
         from tests.job_manager import test_scheduling as pools
         document = self.configured()
         attempt = self.attempt("bound")
-        scheduler.reserve(self.jobs, attempt)
+        held = scheduler.reserve(self.jobs, attempt)
         controls.close_worker(self.jobs, self.owner, operation_id="close", worker_id="impl-a", reason="maintenance")
-        for change in ("omit", "profile", "identity"):
+        for change in ("omit", "identity"):
             proposed = copy.deepcopy(document)
             if change == "omit":
                 proposed["workers"] = [w for w in proposed["workers"] if w["worker_id"] != "impl-a"]
-            elif change == "profile":
-                proposed["workers"][0]["profile_digest"] = "sha256:" + "7" * 64
             else:
                 proposed["workers"][0]["participant"] = "another-participant"
             with self.assertRaisesRegex(ContractRefusal, "bound/implementation"):
                 scheduler.activate_pool(self.jobs, proposed, pools.principals(proposed))
+        # 0F3 (DB-9 rule B): a new runtime profile for the bound worker strands nothing; its live attempt keeps its
+        # reservation.
+        proposed = copy.deepcopy(document)
+        self.assertEqual(proposed["workers"][0]["worker_id"], "impl-a")
+        proposed["workers"][0]["profile_digest"] = "sha256:" + "7" * 64
+        scheduler.activate_pool(self.jobs, proposed, pools.principals(proposed))
+        self.assertEqual(scheduler.reserve(self.jobs, attempt), held)
         scheduler.release(self.jobs, attempt["attempt_id"], "completed")
         scheduler.reassign(self.jobs, operation_id="move", job_id="bound", role="implementation", worker_id="impl-b",
             expected_worker_id="impl-a", actor=dict(participant=self.owner.participant, principal=self.owner.principal, uid=0, authority_uuid=UUID))
@@ -1015,48 +1025,6 @@ class RestartRetention(DocumentAcceptance):
         self.jobs = JobStore.open(str(self.root / "jobs.sqlite3"), authority_uuid=UUID, incarnation="reopened", clock=lambda: NOW)
         self.addCleanup(self.jobs.close)
 
-    def test_authority_conversion_preserves_historical_work_and_receipts(self):
-        import contextlib
-        import sqlite3
-        from tools import admission_conversion, authority_conversion
-        source = self.root / "old-authority.sqlite3"
-        destination = self.root / "converted-authority.sqlite3"
-        with Authority.create(str(source), authority_uuid=UUID) as authority:
-            receipt = authority.create_work("0000000a-W99", "impl", operation_id="original")
-        with contextlib.closing(sqlite3.connect(source)) as connection, connection:
-            connection.execute("DROP TABLE admission_permits")
-            connection.execute("DROP TABLE work_run_state")
-            connection.execute("DROP TABLE work_run_history")
-            connection.execute("DROP TABLE work_objective_revision")  # Job 015: schema 11 only
-            connection.execute("DROP TABLE work_progress")  # Job 05N: schema 12 only
-            connection.execute("UPDATE meta SET value='7' WHERE key='schema_version'")
-        before = source.read_bytes()
-        result = admission_conversion.convert(source, destination, kind="authority")
-        self.assertEqual(result["to_version"], 9)
-        # Explicit 7 -> 9 -> 10 chain: history conversion requires the retained
-        # schema-18 Run store, even when this historical Work has no Run.
-        runs = self.root / "historical-runs.sqlite3"
-        with JobStore.open(str(runs), authority_uuid=UUID, incarnation="conversion", clock=lambda: NOW):
-            pass
-        with contextlib.closing(sqlite3.connect(runs)) as connection, connection:
-            connection.execute("DROP TABLE run_lineage")
-            connection.execute("UPDATE meta SET value='18' WHERE key='schema_version'")
-        current = self.root / "current-authority.sqlite3"
-        intermediate = destination.read_bytes()
-        # Job 084L (schema 20, owner 2026-12-21): the schema-18 Run store step is no longer this build's converter --
-        # the upgrade is `job export` / `job load` (DEP-3a) -- so the conversion refuses before writing anything.
-        from tools.job_store_conversion import ConversionRefusal
-        with self.assertRaisesRegex(ConversionRefusal, "wrong converter for this build") as raised:
-            authority_conversion.convert_copy(destination, current, job_store=str(runs))
-        # 084L2: it names the supported move as exits: export, fresh install, load (no instance here: no export argv).
-        from baton_v12 import exits
-        self.assertEqual([one["label"] for one in exits.exits_of(raised.exception)], ["export", "install", "load"])
-        self.assertFalse(current.exists())
-        self.assertEqual(destination.read_bytes(), intermediate)
-        self.assertEqual(source.read_bytes(), before)
-        with self.assertRaisesRegex(ValueError, "Run stores require"):
-            admission_conversion.convert(source, self.root / "wrong", kind="jobs")
-
     def test_pending_recovery(self):
         from unittest.mock import patch
         from baton_v12.job_manager import request_acceptance, submission
@@ -1169,7 +1137,7 @@ class RequestAcceptance(ManualAcceptance):
             self.assertEqual([row["job_id"] for row in fixture.rows()], [first["job_id"]])
             self.assertFalse(controls.job_underway(fixture.jobs, first["job_id"]))
             with Authority.open(fixture.project_admission.path) as authority:
-                self.assertEqual(len(authority.admission_permits(fixture.root)), 1)
+                self.assertEqual(len(authority.admission_permits(authority.authority_uuid)), 1)   # rule B (DB-9 item 6)
         finally:
             fixture.doCleanups()
 
@@ -1316,10 +1284,10 @@ class RequestAcceptance(ManualAcceptance):
         fixture.approved()
         identity = fixture.ported()["authorization"].instance()
         owner = _Owner(fixture.jobs.authority_uuid, "fixture.owner", "principal:owner", 0, ())
-        controls.drain_admissions(fixture.jobs, owner, instance_id=identity["root"], operation_id="drain", reason="maintenance")
+        controls.drain_admissions(fixture.jobs, owner, instance_id=fixture.jobs.authority_uuid, operation_id="drain", reason="maintenance")
         answer = fixture.admit()
         self.assertEqual(fixture.admit(), answer)
-        [permit] = fixture.authority.admission_permits(identity["root"])
+        [permit] = fixture.authority.admission_permits(fixture.jobs.authority_uuid)
         self.assertEqual(permit["schema"], "baton.v12.continuation-permit/1")
         self.assertEqual(permit["continuation"]["root"]["job_id"], fixture.job_id)
 
@@ -1332,12 +1300,12 @@ class RequestAcceptance(ManualAcceptance):
         item = fixture.read(held["key"])
         identity = recovery.CURRENT["identity"]
         owner = _Owner(fixture.AUTHORITY, "fixture.owner", "principal:owner", 0, (identity["root"],))
-        controls.drain_admissions(fixture.jobs, owner, instance_id=identity["root"], operation_id="drain", reason="maintenance")
+        controls.drain_admissions(fixture.jobs, owner, instance_id=fixture.jobs.authority_uuid, operation_id="drain", reason="maintenance")
         code, admitted = fixture.decide(held["key"], item)
         self.assertEqual(code, 0, admitted)
         self.assertTrue(admitted["admitted"])
         self.assertEqual(fixture.decide(held["key"], item)[1], admitted)
-        self.assertEqual(len(fixture.authority.admission_permits(identity["root"])), 1)
+        self.assertEqual(len(fixture.authority.admission_permits(fixture.jobs.authority_uuid)), 1)
         self.assertFalse(controls.job_underway(fixture.jobs, admitted["successor"]["job_id"]))
 
     def test_review_only_continuation_uses_existing_root_during_drain(self):
@@ -1349,11 +1317,11 @@ class RequestAcceptance(ManualAcceptance):
         fixture.expired()
         identity = recovery.CURRENT["identity"]
         owner = _Owner(fixture.AUTHORITY, "fixture.owner", "principal:owner", 0, (identity["root"],))
-        controls.drain_admissions(fixture.jobs, owner, instance_id=identity["root"], operation_id="drain", reason="maintenance")
+        controls.drain_admissions(fixture.jobs, owner, instance_id=fixture.jobs.authority_uuid, operation_id="drain", reason="maintenance")
         (code, answer), _ = fixture.review_only()
         self.assertEqual(code, 0, answer)
         self.assertTrue(answer["admitted"])
-        permits = fixture.authority.admission_permits(identity["root"])
+        permits = fixture.authority.admission_permits(fixture.jobs.authority_uuid)
         self.assertEqual([row["schema"] for row in permits], ["baton.v12.job-admission-permit/1", "baton.v12.continuation-permit/1"])
 
     def test_nominated_same_job_recovery_uses_no_new_permit(self):
@@ -1667,3 +1635,78 @@ def _installed_admission_command(selector, answer, words):
     out = io.StringIO()
     code = admission_control.main([*words, "--instance", selector], stream=out)
     answer.put((code, out.getvalue()))
+
+
+class MovedInstance(unittest.TestCase):
+    """Job 0EI slice 6a (DB-9 items 6-7, rule B): an instance with an open stop epoch, an open admission drain and a
+    pending execution-resume request. The real stores and owners at `D/db/`. Recorded as this build records each
+    control (naming the instance by its Authority UUID), the instance moves (a copy of the whole directory to another
+    path, the stores reopened there); recorded as an earlier build did (by its destination) and marked by the
+    release's converter step (`control_21.earlier_marker`, every record byte for byte), it stays at that destination
+    (moving it is Job 0HC). Either way the requests then replay as the same acts (answered as recorded) and both epochs
+    resume; no record is rewritten."""
+
+    def stores(self, root):
+        jobs = JobStore.open(os.path.join(root, "db", "jobs.sqlite3"), authority_uuid=UUID, incarnation="moved",
+                             clock=lambda: NOW)
+        self.addCleanup(jobs.close)
+        return jobs
+
+    @staticmethod
+    def journal(place):
+        with contextlib.closing(sqlite3.connect(place)) as connection:
+            return connection.execute("SELECT * FROM operations ORDER BY rowid").fetchall()
+
+    def test_the_epochs_and_the_pending_request_resume_after_the_move_and_replay_as_the_same_acts(self):
+        from tools.convert_steps import control_21
+        for earlier in (False, True):
+            with self.subTest(earlier=earlier), tempfile.TemporaryDirectory(prefix="moved-drain-") as temporary:
+                old, new = os.path.join(temporary, "one", "instance"), os.path.join(temporary, "two", "elsewhere")
+                os.makedirs(os.path.join(old, "db"))
+                owner = _Owner(UUID, "fixture.owner", "principal:owner", 0, ())
+                jobs = self.stores(old)
+                named = old if earlier else UUID
+                stop = controls.prepare_stop(jobs, owner, operation_id="stop", instance_id=named, reason="move")
+                drain = controls.drain_admissions(jobs, owner, operation_id="drain", instance_id=named, reason="move")
+                pending = controls.request_resume_execution(jobs, owner, operation_id="resume", instance_id=named,
+                                                            epoch=stop["epoch"])
+                self.assertEqual(stop["instance_id"], named)
+                jobs.close()
+                if earlier:
+                    place = os.path.join(old, "db", "jobs.sqlite3")
+                    before = self.journal(place)
+                    with contextlib.closing(sqlite3.connect(place, isolation_level=None)) as connection:
+                        control_21.earlier_marker(connection, None, {"destination": old, "authority_uuid": UUID})
+                    # Every record byte for byte: the marker is the store's `meta`, beside the journal.
+                    self.assertEqual(self.journal(place), before)
+                    new = old
+                else:
+                    shutil.copytree(os.path.dirname(old), os.path.dirname(new))
+                    shutil.rmtree(os.path.dirname(old))
+                    os.rename(os.path.join(os.path.dirname(new), "instance"), new)
+                jobs = self.stores(new)
+                # Read as recorded: an earlier build's record still names its destination.
+                self.assertEqual(controls.execution_state(jobs)["open"], stop)
+                self.assertEqual(controls.drain_state(jobs)["open"], drain)
+                self.assertEqual(controls.pending_execution_resumes(jobs), [pending])
+                # The same request ids, as this build's commands name the instance: the same acts, an earlier build's
+                # read against the directory serving it, answered as recorded.
+                self.assertEqual(controls.prepare_stop(jobs, owner, operation_id="stop", instance_id=UUID, reason="move"), stop)
+                self.assertEqual(controls.drain_admissions(jobs, owner, operation_id="drain", instance_id=UUID, reason="move"), drain)
+                self.assertEqual(controls.request_resume_execution(jobs, owner, operation_id="resume", instance_id=UUID,
+                                                                   epoch=stop["epoch"]), pending)
+                # A changed request under a used id is still refused (exactness).
+                with self.assertRaises(ContractRefusal):
+                    controls.drain_admissions(jobs, owner, operation_id="drain", instance_id=UUID, reason="other")
+                # Both resume: the pending request is answered by the serving owner's act, the drain by its owner.
+                resumed = controls.resume_execution(jobs, owner, operation_id="resume", instance_id=UUID, epoch=stop["epoch"])
+                self.assertEqual(resumed["action"], "resume-execution")
+                controls.resume_admissions(jobs, owner, operation_id="undrain", instance_id=UUID, epoch=drain["epoch"])
+                self.assertIsNone(controls.execution_state(jobs)["open"])
+                self.assertIsNone(controls.drain_state(jobs)["open"])
+                self.assertEqual(controls.pending_execution_resumes(jobs), [])
+                self.assertEqual(controls.request_resume_execution(jobs, owner, operation_id="resume", instance_id=UUID,
+                                                                   epoch=stop["epoch"]), pending)
+                self.assertEqual(controls.resume_execution(jobs, owner, operation_id="resume", instance_id=UUID,
+                                                           epoch=stop["epoch"]), resumed)
+                jobs.close()

@@ -825,6 +825,36 @@ def evaluate(connection, job_id, now, *, stages=None,
     return held
 
 
+def next_deadline(store, now):
+    """0HI: THE NEXT INSTANT A SWEEP CAN FENCE A JOB ON TIME: the earliest deadline later than `now` -- each
+    controlled, not yet fenced Job's own and its stages' (`evaluate`, the deadlines `manager._expire` fences on) and
+    each open MANUAL Job's wall budget (`manual.snapshot_in`) -- as written, or None. The serving gate sweeps at the
+    tick that reaches it (`reached`). A Job whose evaluation refuses is left to the gate's backstop."""
+    clock = _instant(now)
+    if clock is None:
+        return None
+    fenced, found = expiries_of(store), []
+    for job_id in sorted(controls_of(store)):
+        if job_id in fenced:
+            continue
+        try:
+            evaluation = evaluate(store._connection, job_id, now)
+        except ContractRefusal:
+            continue
+        found += [evaluation["job"]["deadline_at"]] + [view["deadline_at"] for view in evaluation["stages"]]
+    from . import manual
+    found += [job["budget"].get("deadline_at") for job in manual.snapshot_in(store._connection, now)
+              if job["lifecycle"] == "open" and isinstance(job.get("budget"), dict)]
+    later = [one for one in found if one is not None and _instant(one) is not None and _instant(one) > clock]
+    return min(later, key=_instant) if later else None
+
+
+def reached(deadline_at, now):
+    """0HI: whether the instant `now` is at or past `deadline_at` (both as this store writes instants)."""
+    one, two = _instant(deadline_at), _instant(now)
+    return one is not None and two is not None and two >= one
+
+
 def closing(evaluation, *, stage_id=None, any_stage=False, finished=()):
     """The first reached deadline that closes ONE question, or None.
 

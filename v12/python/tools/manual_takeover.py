@@ -65,12 +65,13 @@ def answer_requests(jobs, control, *, clock):
     """Called by the sole serving manager between sweeps, borrowing its guard."""
     from baton_v12.contracts import ContractRefusal
     for request in owner.queued(jobs):
+        selector = instance.queued_selector(jobs, request)
         try:
-            selected = instance.read(request['instance'])
+            selected = instance.read(selector)
             if (Path(selected['job_store']).resolve() != Path(jobs.database).resolve()
                     or Path(selected['control_store']).resolve() != Path(control.database).resolve()):
                 owner.refuse('Takeover request names another serving instance')
-            result = _start(request['instance'], **request['operands'], clock=clock)
+            result = _start(selector, **request['operands'], clock=clock)
         except ContractRefusal as error:
             answer = {'refusal': dict(category=error.category, code=error.code, message=str(error))}
         except Exception as error:

@@ -173,7 +173,8 @@ class InstalledPoolCase(connected.ConnectedCreationCase):
                         "--workspace-group", GROUP, "--verification", "sh tests/verify.sh", *extra, **named)
 
     def inputs(self):
-        return json.loads(Path(self.state, "install-inputs.json").read_text())
+        from baton_v12 import instance_paths       # Rule B (Job 0EI slice 6): read joined with the instance's `D`
+        return instance_paths.load(os.path.join(self.state, "install-inputs.json"))
 
     def fixes(self, said):
         return printed_commands(said)
@@ -397,7 +398,7 @@ class AddWorker(InstalledPoolCase):
 
         self.registered()
         with mock.patch.object(stack, "admission", admission), \
-                mock.patch.object(pool_apply.Instance, "stopped", lambda one, verb: (events.append("stopped"), real_stopped(one, verb))), \
+                mock.patch.object(pool_apply.Instance, "stopped", lambda one, verb, **named: (events.append("stopped"), real_stopped(one, verb, **named))), \
                 mock.patch.object(bootstrap, "record_workspace_group", lambda *a, **k: (events.append("record"), real_record(*a, **k))[1]):
             code, said = self.first()
         self.assertEqual(code, 0, said)
@@ -446,7 +447,7 @@ class AddWorker(InstalledPoolCase):
                 events.append("unlock")
 
         with mock.patch.object(stack, "admission", admission), \
-                mock.patch.object(pool_apply.Instance, "stopped", lambda one, verb: (events.append("stopped"), real_stopped(one, verb))), \
+                mock.patch.object(pool_apply.Instance, "stopped", lambda one, verb, **named: (events.append("stopped"), real_stopped(one, verb, **named))), \
                 mock.patch.object(bootstrap, "record_workspace_group", lambda *a, **k: (events.append("record"), real_record(*a, **k))[1]):
             code, said = self.pool("remove-worker", "review-1", "--instance", self.selector, "--request-id", "rm-review-1")
         self.assertEqual(code, 0, said)
@@ -660,14 +661,20 @@ class AddWorkerRefusals(InstalledPoolCase):
                             " account add claude-team --instance " + self.selector)
 
     def test_a_serving_instance_names_instance_stop(self):
+        """0G8: a change is asked of the manager only while it is live (`ThroughTheServingManager`); a manager whose
+        ownership is unknown, or a publisher running with no manager, still refuses naming `instance stop`.
+        SIMULATED: each process's stack record (`stack.read_record` / `stack.ownership`)."""
         self.registered()
-        with mock.patch.object(stack, "ownership", lambda record: stack.LIVE):
-            # 07Z (07R review r5): the instance's own lifecycle commands, by its channel (this one is dev).
-            held = instance.read(self.selector)
-            for verb in ("stop", "start"):
-                self.assert_refused(self.first(), "is live", instance.lifecycle(
-                    instance.layout(held["destination"]), verb, instance.channel(held), held.get("identity"),
-                    self.selector))
+        held = instance.read(self.selector)
+        for states, said in (({stack.MANAGER: stack.UNKNOWN, stack.PUBLISHER: stack.LIVE}, "the manager of this instance is unknown"),
+                             ({stack.MANAGER: stack.ABSENT, stack.PUBLISHER: stack.LIVE}, "the publisher of this instance is live")):
+            with self.subTest(states=states), mock.patch.object(stack, "read_record", lambda root, name: name), \
+                    mock.patch.object(stack, "ownership", lambda record: states[record]):
+                # 07Z (07R review r5): the instance's own lifecycle commands, by its channel (this one is dev).
+                for verb in ("stop", "start"):
+                    self.assert_refused(self.first(), said,
+                                        instance.lifecycle(instance.layout(held["destination"]), verb,
+                                                           instance.channel(held), held.get("identity"), self.selector))
 
     def test_the_first_worker_names_verification_network_and_images(self):
         self.registered()
@@ -1244,9 +1251,9 @@ class APoolBuiltOnlyWithAddWorkerRunsAJob(InstalledPoolCase, connected_startup.C
         return (contextlib.nullcontext() if supplementary else mock.patch.object(pool_apply, "_group", int)), \
             str((supplementary or [os.getgid()])[0])
 
-    def test_one_job_on_the_release_template_reaches_a_reviewed_candidate(self):
-        from baton_v12.job_manager import review_driver
-        from baton_v12.worker_manager import review_cycles
+    def two_worker_run(self, task):
+        """impl-1 and review-1 added ONLY with `pool add-worker --template implementation-review/4`, then a Job on that
+        template created and served (`served`): (held, job_id)."""
         self.registered()
         held_group, group = self.grouped()
         with held_group:
@@ -1255,21 +1262,38 @@ class APoolBuiltOnlyWithAddWorkerRunsAJob(InstalledPoolCase, connected_startup.C
             self.assertEqual(code, 0, said)
             code, said = self.add("review-1", role="review", template="implementation-review/4")
             self.assertEqual(code, 0, said)
-        held, job_id = self.served("implementation-review/4", "add-worker-run")
-        control = held["control"]
+        return self.served("implementation-review/4", task)
+
+    def implemented(self, held, job_id):
+        """The Job's implementation driven to its provider turn, the turn taken and its attribution accepted: the
+        implementation stage as projected when its turn began."""
         stage = self.driven(held, job_id)
         self.assertEqual(self.turn(held, "implementation", stage["attempt_id"], job_id), 0)
-        self.assertEqual(len(self.produced), 1)
         self.owner_accepts_unconfirmed_attribution(held, stage["attempt_id"])
+        return stage
+
+    def judged(self, held, job_id, verdict="accepted"):
+        """The Job's review driven to its provider turn and judged VERDICT about its own checkpoint, its attribution
+        accepted: (review stage as projected, attachment, checkpoint)."""
+        from baton_v12.worker_manager import review_cycles
         review = self.driven(held, job_id, kind="review")
         worker = self.worker_of(held["composed"], "review")
         attachment = review_cycles.review_for_attempt(
-            control, attempt_id=review["attempt_id"], generation=worker.stage.deployment.generation_of(review["attempt_id"]))
-        checkpoint = review_cycles.checkpoint_of(control, attachment["checkpoint_id"])
-        self._judging = self.reviewing_agent(checkpoint["evidence"])
+            held["control"], attempt_id=review["attempt_id"], generation=worker.stage.deployment.generation_of(review["attempt_id"]))
+        checkpoint = review_cycles.checkpoint_of(held["control"], attachment["checkpoint_id"])
+        self._judging = self.reviewing_agent(checkpoint["evidence"], verdict)
         self.assertEqual(self.turn(held, "review", review["attempt_id"], job_id), 0)
         self._judging = None
         self.owner_accepts_unconfirmed_attribution(held, review["attempt_id"])
+        return review, attachment, checkpoint
+
+    def test_one_job_on_the_release_template_reaches_a_reviewed_candidate(self):
+        from baton_v12.job_manager import review_driver
+        held, job_id = self.two_worker_run("add-worker-run")
+        control = held["control"]
+        stage = self.implemented(held, job_id)
+        self.assertEqual(len(self.produced), 1)
+        review, attachment, checkpoint = self.judged(held, job_id)
         self.ticked(held)
         verdict = review_driver.review_verdict_from_result(control, attachment_id=attachment["attachment_id"])
         self.assertEqual(verdict["verdict"], "accepted")
@@ -1283,6 +1307,130 @@ class APoolBuiltOnlyWithAddWorkerRunsAJob(InstalledPoolCase, connected_startup.C
         self.assertEqual((participants[stage["attempt_id"]], participants[review["attempt_id"]]),
                          ("worker.impl-1", "worker.review-1"))
 
+    def test_0H6_a_completed_stage_of_an_open_run_drops_its_emptied_upgrade_and_a_live_one_refuses(self):
+        """0H6 (review r2 items 3, 10): the implementation stage completed (scripted provider, SIMULATED as this class
+        says) while the Run stays open, its review not yet taken. A legacy remap of each stage names only impl-2, an
+        unbound worker: removing impl-2 refuses naming only the live review stage and its Run, with its printed exits;
+        without that remap the removal applies and drops the completed stage's emptied remap."""
+        from baton_v12.job_manager.documents import stage_id
+        held, job_id = self.two_worker_run("completed-stage")
+        self.implemented(held, job_id)
+        self.ticked(held)
+        states = self.states(held, job_id)
+        self.assertEqual(states["implementation"], "completed", states)
+        self.assertNotIn(states["review"], ("completed", "changes-requested", "exceptional", "cancelled"), states)
+        code, said = self.add("impl-2", template="implementation-review/4")
+        self.assertEqual(code, 0, said)
+        digest = self.inputs()["workers"][0]["deployment"]["profile_digest"]
+        done, live = stage_id(job_id, "implementation"), stage_id(job_id, "review")
+        legacy = {key: {"kind": kind, "original_name": "reference", "original_digest": digest, "worker_ids": ["impl-2"]}
+                  for key, kind in ((done, "implementation"), (live, "review"))}
+        instance.publish(str(Path(self.state, "install-inputs.json")), dict(self.inputs(), stage_image_upgrades=legacy))
+        before = self.snapshot()
+        code, said = self.pool("remove-worker", "impl-2", "--instance", self.selector, "--request-id", "rm-1")
+        self.assertEqual(code, 2, said)
+        self.assertIn("worker 'impl-2' cannot be removed: it is the only worker the stage image upgrade of stage " + live
+                      + " (Run " + job_id + ") names, and that stage has not ended", said)
+        self.assertNotIn(done, said)
+        fixes = self.fixes(said)
+        close = next(one for one in fixes if one[1:3] == ["pool", "close-worker"])
+        self.assertEqual(close[3:7], ["impl-2", "--instance", self.selector, "--request-id"])
+        self.assertEqual(close[8:], ["--reason", "<reason>"])
+        cancel = next(one for one in fixes if one[1:3] == ["job", "cancel"])
+        self.assertEqual(cancel[4:], ["--run", job_id, "--instance", self.selector, "--reason", "<reason>"])
+        self.assertEqual(self.snapshot(), before)
+        instance.publish(str(Path(self.state, "install-inputs.json")), dict(self.inputs(), stage_image_upgrades={done: legacy[done]}))
+        code, said = self.pool("remove-worker", "impl-2", "--instance", self.selector, "--request-id", "rm-2")
+        self.assertEqual(code, 0, said)
+        for document in (self.inputs(), self.configuration()):
+            self.assertEqual(document["stage_image_upgrades"], {})
+
+    def upgrade_image(self, worker_id):
+        """`pool upgrade-image` of WORKER_ID onto another claude image, run end to end through the real command.
+        SIMULATED (`test_provider_selection.upgrade_image_engine`): the engine the command qualifies the image with is
+        scripted; nothing reaches a real engine."""
+        from tests.tools import test_provider_selection as providers
+        from tools import worker_image_upgrade
+        worker = worker_image_upgrade.worker_in(self.inputs(), worker_id)
+        argv, scripted, target, _build = providers.upgrade_image_engine(self, self.selector, worker)
+        with mock.patch.object(worker_image_upgrade.installed_worker, "_docker", side_effect=scripted):
+            code, said = self.pool(*argv)
+        self.assertEqual(code, 0, said)
+        return target
+
+    def owner_starts(self, job_id, phase, request_id):
+        """The owner's Start of PHASE through the real `manager start-phase` command. SIMULATED: the command composes
+        the deployment with this class's seams (engine, checkpoint profile, credentials)."""
+        from tests.job_manager import fixtures
+        from tests.tools.test_command_refusals import installed
+        from tools import job_manager
+        composing = stage_execution.operations_from
+
+        def seamed(*given, **named):
+            named.update(engine_run=self.engine, checkpoint_profile=self.profile_seam, clock=lambda: fixtures.NOW,
+                         credential_provider=lambda provider, reference: "a-secret")
+            return composing(*given, **named)
+        said = io.StringIO()
+        with mock.patch.object(job_manager, "_utc_clock", return_value=lambda: fixtures.NOW), \
+                mock.patch.object(stage_execution, "operations_from", side_effect=seamed), \
+                mock.patch.object(stage_execution, "_profile_of", lambda given, chosen: chosen or self.profile_seam), \
+                contextlib.redirect_stdout(said):
+            self.assertEqual(stack_command.main(installed(["manager", "start-phase", "--instance", self.selector,
+                                                           "--job", job_id, "--phase", phase, "--request-id", request_id,
+                                                           "--body", "Resubmit."])), 0, said.getvalue())
+
+    def test_set_resources_and_upgrade_image_mid_run_keep_eligibility_and_the_live_stage(self):
+        """0FD (DB-9 rule B, 0EI slice 1b-2): mid-Run, with the review rejected and held for its owner (its stage live,
+        nothing executing: a recomposition refuses while any attempt runs), both workers are recomposed through the
+        real commands: review-1 -- the held review's own worker -- by `pool set-resources` (new caps), impl-1 -- the
+        Run's producer -- by `pool set-resources` and `pool upgrade-image` (new image). None records a remap
+        (`stage_image_upgrades`) in the configuration or the pool generation. At the restart the live review keeps
+        its attempt and every reservation is unchanged; the owner's Start of the implementation is admitted on impl-1
+        under its NEW profile and runs, and the held review stage then continues on review-1 under review-1's NEW
+        profile to an accepted verdict: eligibility and the live stage kept.
+        SIMULATED (this class's seams, `upgrade_image`'s and `owner_starts`'): the engine, the provider and the image
+        qualification are scripted; the commands, admission owners, stores and pool generations are the real ones."""
+        from baton_v12.job_manager import episodes, scheduler
+        from tools import worker_image_upgrade
+        held, job_id = self.two_worker_run("recomposed-mid-run")
+        stage = self.implemented(held, job_id)
+        review, _attachment, _checkpoint = self.judged(held, job_id, "rejected")
+        self.ticked(held)
+        self.assertEqual(self.states(held, job_id), {"implementation": "completed", "review": "answering"})
+        self.assertEqual(scheduler.live_allocations(held["jobs"]), [])
+        reservations = scheduler.allocation_rows(held["jobs"])
+        before = {one: worker_image_upgrade.worker_in(self.inputs(), one)["deployment"] for one in ("impl-1", "review-1")}
+        held["composed"].close()
+        held["composed"] = None
+        for worker_id in ("review-1", "impl-1"):
+            code, said = self.pool("set-resources", worker_id, "--cpus", "3", "--instance", self.selector)
+            self.assertEqual(code, 0, said)
+        image = self.upgrade_image("impl-1")
+        current = {one: worker_image_upgrade.worker_in(self.configuration(), one)["deployment"] for one in before}
+        for worker_id in before:
+            self.assertNotEqual(current[worker_id]["profile_digest"], before[worker_id]["profile_digest"])
+        self.assertEqual(current["impl-1"]["image_digest"], image)
+        for document in (self.inputs(), self.configuration()):
+            self.assertNotIn("stage_image_upgrades", document)
+        self.adopted(held)
+        self.assertNotIn("stage_image_upgrades", scheduler.active_pool_document(held["jobs"]))
+        self.assertEqual(scheduler.allocation_rows(held["jobs"]), reservations)
+        self.assertEqual(episodes.live_of(held["jobs"], job_id + "/review")["attempt_id"], review["attempt_id"])
+        # The owner's Start of the implementation: admitted on impl-1 under its new profile, and it runs.
+        self.owner_starts(job_id, "implementation", "continue-1")
+        correction = self.implemented(held, job_id)
+        self.assertNotEqual(correction["attempt_id"], stage["attempt_id"])
+        admitted = scheduler.allocation_of(held["jobs"], correction["attempt_id"])
+        self.assertEqual((admitted["worker_id"], admitted["worker_profile_digest"]),
+                         ("impl-1", current["impl-1"]["profile_digest"]))
+        # The held review stage continues on its own recomposed worker, under its new profile, to a verdict.
+        again, _attachment, _checkpoint = self.judged(held, job_id)
+        self.assertNotEqual(again["attempt_id"], review["attempt_id"])
+        judged = scheduler.allocation_of(held["jobs"], again["attempt_id"])
+        self.assertEqual((judged["worker_id"], judged["worker_profile_digest"]),
+                         ("review-1", current["review-1"]["profile_digest"]))
+        self.ticked(held)
+        self.assertEqual(self.states(held, job_id), {"implementation": "completed", "review": "completed"})
 
     def test_a_pre_07u_pool_rebuilt_by_the_guide_runs_a_4_job_to_its_first_provider_turn(self):
         """Review r2 G2: a PRE-07U pool -- receipts naming no template, no native handoff routing, its workers bound
@@ -1404,6 +1552,118 @@ class RemoveAndCheck(InstalledPoolCase):
         self.assertEqual(code, 0, said)
         self.assertIn("is not configured in this instance; nothing changed", said)
 
+    def test_0H6_remove_worker_leaves_every_legacy_stage_image_upgrade(self):
+        """0H6 (PushCoin 2026-12-27, 12.14.12): an earlier `pool upgrade-image` left `stage_image_upgrades` entries
+        whose `worker_ids` list every worker of that time; removing one of them was refused ('stage image upgrade does
+        not name a worker for this role'). The removal applies and drops the worker from every remap's worker set
+        (`worker_ids`, each eligible profile's): a remap still naming a worker is kept, one left naming none whose
+        stage this instance has no live Run of is dropped (`bootstrap.upgrades_without`); a malformed one, or one with
+        no selector that never named the worker, is kept as it is. Install document and deployment agree. A live stage left with no worker: test_creation_while_serving."""
+        from baton_v12.job_manager.documents import stage_id
+        self.pair()
+        digest = self.inputs()["workers"][0]["deployment"]["profile_digest"]
+        remap = {"original_name": "reference", "original_digest": digest}
+        shared = {stage_id(f"job-{n}", kind): dict(remap, kind=kind, worker_ids=["impl-1", "review-1"])
+                  for n in (1, 2) for kind in ("implementation", "review")}
+        profiles = [{"profile_name": "a", "profile_digest": digest, "worker_ids": ["impl-1", "review-1"]},
+                    {"profile_name": "b", "profile_digest": digest, "worker_ids": ["review-1"]}]
+        legacy = dict(shared, **{stage_id("job-3", "review"): dict(remap, kind="review", worker_id="review-1"),
+                                 stage_id("job-4", "review"): dict(remap, kind="review", worker_ids=["review-1"]),
+                                 stage_id("job-5", "review"): dict(remap, kind="review", worker_ids=["impl-1", "review-1"],
+                                                                   eligible_profiles=profiles),
+                                 "job-6/review": "not a remap",
+                                 stage_id("job-7", "review"): dict(remap, kind="review")})
+        instance.publish(str(Path(self.state, "install-inputs.json")), dict(self.inputs(), stage_image_upgrades=legacy))
+        code, said = self.pool("remove-worker", "review-1", "--instance", self.selector, "--request-id", "rm-1")
+        self.assertEqual(code, 0, said)
+        self.assertNotIn("does not name a worker", said)
+        self.assertIn("removed   review-1", said)
+        wanted = dict({key: dict(value, worker_ids=["impl-1"]) for key, value in shared.items()},
+                      **{stage_id("job-5", "review"): dict(remap, kind="review", worker_ids=["impl-1"], eligible_profiles=[
+                          dict(profiles[0], worker_ids=["impl-1"])]), "job-6/review": "not a remap",
+                         stage_id("job-7", "review"): legacy[stage_id("job-7", "review")]})
+        for document in (self.inputs(), self.configuration()):
+            self.assertEqual([one["worker_id"] for one in document["workers"]], ["impl-1"])
+            self.assertEqual(document["stage_image_upgrades"], wanted)
+        code, said = self.pool("remove-worker", "impl-1", "--instance", self.selector, "--request-id", "rm-2")
+        self.assertEqual(code, 0, said)
+        for document in (self.inputs(), self.configuration()):
+            self.assertEqual(document["stage_image_upgrades"], {"job-6/review": "not a remap",
+                                                                stage_id("job-7", "review"): legacy[stage_id("job-7", "review")]})
+
+    def legacy_run(self, job_id, *, pinned):
+        """SIMULATED earlier build (12.14.12, `creation_ports`): Run JOB_ID in this instance's Job store as that build
+        froze it -- its review stage held to two profiles with no worker ids -- and never activated by this build, so no
+        eligibility is recorded for it. With PINNED its creation request named the review kind (an explicit pin:
+        `creation_requests.retained_request` answers as that build's retained row would); without, it named none."""
+        from baton_v12.job_manager import JobStore, creation_requests
+        from tests.job_manager import fixtures
+        from tests.manager import disk_roots
+        from tools import job_manager
+        self.enterContext(mock.patch.object(fixtures, "ADMISSION_ROOM", disk_roots.disk_backed_under(self)))
+        review = dict(fixtures.stage("review", depends_on=[{"job_id": job_id, "kind": "implementation"}]), eligible_profiles=[
+            {"profile_name": name, "profile_digest": "sha256:" + "4" * 64} for name in ("reference", "other")])
+        with JobStore.open(self.owned["job_store"], authority_uuid=self.owned["authority_uuid"], incarnation="earlier-build",
+                           clock=job_manager._utc_clock()) as jobs:
+            fixtures.admitted_submit(jobs, fixtures.submission("sub-" + job_id, jobs=[fixtures.job(job_id, stages=[fixtures.stage(), review])]))
+        request = {"request": {"eligible_profiles": {"review": ["reference", "other"]}}} if pinned else None
+        self.enterContext(mock.patch.object(creation_requests, "retained_request",
+                                            lambda store, origin: request if origin == job_id else None))
+
+    def pushcoin_remaps(self, job_id):
+        """PushCoin's shape: an earlier `pool upgrade-image` remapped each stage of JOB_ID onto every worker of the time."""
+        from baton_v12.job_manager.documents import stage_id
+        remaps = {stage_id(job_id, kind): {"kind": kind, "original_name": "reference", "original_digest": "sha256:" + "4" * 64,
+                                           "worker_ids": ["impl-1", "review-1"]} for kind in ("implementation", "review")}
+        instance.publish(str(Path(self.state, "install-inputs.json")), dict(self.inputs(), stage_image_upgrades=remaps))
+        return remaps
+
+    def test_0H6_an_unpinned_multi_profile_legacy_stage_before_activation_is_pruned(self):
+        """0H6 (owner 2026-12-28; review r3 item 9): an open Run an earlier build froze with a review stage held to two
+        profiles and no explicit pin, never activated by this build, and PushCoin's remaps: the stage is held to its
+        requirements, no remap is evidence, so the removal applies and prunes the worker from every remap."""
+        self.pair()
+        self.legacy_run("job-u", pinned=False)
+        remaps = self.pushcoin_remaps("job-u")
+        code, said = self.pool("remove-worker", "review-1", "--instance", self.selector, "--request-id", "rm-1")
+        self.assertEqual(code, 0, said)
+        for document in (self.inputs(), self.configuration()):
+            self.assertEqual(document["stage_image_upgrades"], {key: dict(value, worker_ids=["impl-1"]) for key, value in remaps.items()})
+
+    def test_0H6_pruning_the_only_evidence_of_an_unrecorded_pin_refuses_naming_its_run(self):
+        """0H6 (owner 2026-12-28): the same Run with its review pinned (its creation request named it), never
+        activated by this build, and PushCoin's remaps, which only the configuration carries: they are the only
+        evidence of what that pin means (`profile_choices._legacy`, step 2), so pruning would change it. The removal
+        refuses, changing nothing, naming the stage and Run, with the working exits: start the instance once (its
+        activation records the eligibility) and stop it, or cancel the Run, then remove. SIMULATED activation:
+        `profile_choices.record_legacy`, what every start's pool activation performs, then the removal applies."""
+        from baton_v12.job_manager import JobStore, profile_choices
+        from baton_v12.job_manager.documents import stage_id
+        from tools import job_manager
+        self.pair()
+        self.legacy_run("job-p", pinned=True)
+        remaps = self.pushcoin_remaps("job-p")
+        before = self.snapshot()
+        code, said = self.pool("remove-worker", "review-1", "--instance", self.selector, "--request-id", "rm-1")
+        self.assertEqual(code, 2, said)
+        self.assertIn("worker 'review-1' cannot be removed yet: the stage image upgrade it is named in is the only "
+                      "evidence of the eligibility an earlier build pinned stage " + stage_id("job-p", "review")
+                      + " (Run job-p) to", said)
+        fixes = self.fixes(said)
+        self.assertEqual([one[1:3] for one in fixes if one[1] == "pool"], [["pool", "remove-worker"]])
+        self.assertTrue(any(one[1:3] == ["job", "cancel"] and one[4:6] == ["--run", "job-p"] for one in fixes), said)
+        held = pool_apply.Instance(self.selector)
+        self.assertIn(held.lifecycle_argv("start"), fixes)
+        self.assertIn(held.lifecycle_argv("stop"), fixes)
+        self.assertEqual(self.snapshot(), before)
+        with JobStore.open(self.owned["job_store"], authority_uuid=self.owned["authority_uuid"], incarnation="activation",
+                           clock=job_manager._utc_clock()) as jobs:
+            profile_choices.record_legacy(jobs, **stage_execution.legacy_evidence(self.configuration()))
+        code, said = self.pool("remove-worker", "review-1", "--instance", self.selector, "--request-id", "rm-2")
+        self.assertEqual(code, 0, said)
+        for document in (self.inputs(), self.configuration()):
+            self.assertEqual(document["stage_image_upgrades"], {key: dict(value, worker_ids=["impl-1"]) for key, value in remaps.items()})
+
     def test_check_names_an_account_that_needs_login(self):
         self.pair()
         from tools import broker_accounts
@@ -1451,6 +1711,16 @@ class RemoveAndCheck(InstalledPoolCase):
         intent["content_digest"] = worker_image_upgrade.file_identity(intent)
         (destination / worker_image_upgrade.INTENT).write_text(json.dumps(intent))
         code, said = self.pool("check", "--instance", self.selector)
+        # 0DY S2 (DESIGN DEP-3a): `instance export` classifies every entry of this installed instance and carries the
+        # switch plans as a tree. Job 0FE (DEP-3a first rule): the pending selection is a record and travels as a
+        # document; no export precondition names it (its owner finishes it in the importing instance).
+        from tools import instance_export
+        entries = instance_export.classify(str(destination))
+        self.assertEqual([name for name, row in entries if row is None], [])
+        self.assertEqual(dict(entries)["config/image-switches"].rule, instance_export.TREE)
+        self.assertEqual(dict(entries)[worker_image_upgrade.INTENT].rule, instance_export.DOCUMENT)
+        self.assertEqual([one for one in instance_export.preconditions(instance_export.context_of(self.selector), entries)
+                          if worker_image_upgrade.INTENT in one[0] or "image switch" in one[0]], [])
         found = [line for line in said.splitlines() if line.startswith("NOT READY")]
         self.assertEqual(len(found), 2, said)
         self.assertTrue(found[0].startswith("NOT READY an image switch of worker impl-1 to " + new + " is pending"), said)
@@ -1468,6 +1738,12 @@ class RemoveAndCheck(InstalledPoolCase):
         worker_image_upgrade.mark_plans(destination, dict(pending, from_image=new, image=current["impl-1"]))
         self.assertEqual(sorted(path.name for path in plans.glob("*.done")),
                          ["claude-1.plan.impl-1.done", "claude-1.plan.review-1.done", "claude-2.plan.impl-1.done"])
+        # 0DY S2: the plans' in-band layout stamp (INSTALL.md's block writes it with the plan) is the version an
+        # instance export carries.
+        from tools import instance_export
+        (plans / worker_image_upgrade.SWITCHES_MARKER).write_text(json.dumps({"schema": worker_image_upgrade.SWITCHES_SCHEMA}))
+        row = instance_export.row_of("config/image-switches")
+        self.assertEqual(instance_export._version(row.rule, str(plans), row, "fallback"), worker_image_upgrade.SWITCHES_SCHEMA)
         code, said = self.pool("check", "--instance", self.selector)
         self.assertEqual(code, 0, said)
         # Review r2 item 1: a third tag switches it A -> B again with the same build. Completion is the plan's own,
@@ -1642,6 +1918,9 @@ class SetVerification(InstalledPoolCase):
         # A NEW DOCUMENT UNDER ITS CONTENT'S NAME; the first one is kept, never edited.
         self.assertEqual(place.parent, first.parent)
         self.assertTrue(place.name.startswith("task-"))
+        # 0DY S2 (DESIGN DEP-3a): `instance export` carries it as a document by its name pattern, not its one name.
+        from tools import instance_export
+        self.assertEqual(instance_export.row_of(os.path.relpath(place, self.state)).rule, instance_export.DOCUMENT)
         self.assertEqual(json.loads(first.read_text())["verification"], ["sh", "tests/verify.sh"])
         from baton_v12.contracts import digest_of_bytes
         for document in (self.inputs(), self.configuration()):
@@ -1838,6 +2117,13 @@ class SetVerification(InstalledPoolCase):
             said = self.assert_refused(self.set("true"), "before publishing configuration")
             fix, = self.fixes(said)
             self.assertEqual(fix[fix.index("pool") + 1:], wanted)
+            # Job 0FE (DEP-3a first rule): `instance export` carries the same pending intent as a document and refuses
+            # nothing for it.
+            from tools import instance_export
+            entries = instance_export.classify(str(destination))
+            self.assertEqual(dict(entries)[name].rule, instance_export.DOCUMENT)
+            self.assertEqual([one for one in instance_export.preconditions(instance_export.context_of(self.selector), entries)
+                              if name in one[0]], [])
             pending.unlink()
         self.assertEqual((self.snapshot(), sorted(Path(self.state, "config").iterdir())), before)
 
@@ -3046,34 +3332,25 @@ class WorkerCaps(InstalledPoolCase):
                                              held.get("identity"), self.selector), said)
         self.assertEqual(self.snapshot(), before)
 
-    def test_a_live_stage_on_the_old_profile_is_remapped_onto_the_new_one(self):
-        """The worker's runtime profile changes, so a live stage its old profile serves is recorded in
-        `stage_image_upgrades` (the remap `pool upgrade-image` records, `worker_image_upgrade.remap_stages`) and the
-        change strands no pin; the stage's Job keeps the caps it was admitted with (`test_worker_resource_caps`)."""
-        from baton_v12.job_manager import stage_roles
+    def test_new_caps_record_no_remap_and_keep_a_legacy_one_as_it_was(self):
+        """0FD (DB-9 rule B): the worker's runtime profile changes and no `stage_image_upgrades` remap is recorded (a
+        live stage keeps its reservation; `test_set_resources_and_upgrade_image_mid_run_keep_eligibility_and_the_live_stage`).
+        A remap an earlier build recorded is carried as it was, never extended (read only by the legacy eligibility
+        rule, `profile_choices.legacy_remaps`)."""
         from tools import worker_image_upgrade
         self.pair()
         _caps, digest = self.bounds(self.inputs(), "impl-1")
-        old = next(one for one in self.inputs()["workers"] if one["worker_id"] == "impl-1")["deployment"]
-        stage = {"stage_id": "job-1/implementation", "kind": "implementation", "profile_name": old["profile_name"],
-                 "profile_digest": digest, "approval_gated": False,
-                 "frozen": dict(stage_roles.key_stage("implementation"))}
-        # THE REAL PREFLIGHT AND REPEAT (review r1): only the Jobs' stages are fed.
-        with mock.patch.object(worker_image_upgrade, "upgrade_stages", lambda selector, status: [stage]):
-            code, said = self.pool("set-resources", "impl-1", "--cpus", "4", "--instance", self.selector)
+        code, said = self.pool("set-resources", "impl-1", "--cpus", "4", "--instance", self.selector)
         self.assertEqual(code, 0, said)
         for amended in (self.inputs(), self.configuration()):
-            new = next(one for one in amended["workers"] if one["worker_id"] == "impl-1")["deployment"]
-            self.assertNotEqual(new["profile_digest"], digest)
-            # Both workers' old profile serves the stage (one image and model), so its recorded membership is kept.
-            self.assertEqual(amended["stage_image_upgrades"], {"job-1/implementation": {
-                "worker_ids": ["impl-1", "review-1"], "kind": "implementation", "original_name": old["profile_name"],
-                "original_digest": digest}})
-
-    def test_a_host_only_run_pins_nothing_and_is_not_read(self):
-        """Review r1: a Run with no submitted stage (a host-only Run) has no submission to read stages from."""
-        from tools import worker_image_upgrade
-        self.assertEqual(worker_image_upgrade.upgrade_stages({}, {"jobs": [{"job_id": "host-run", "stages": []}]}), [])
+            self.assertNotEqual(worker_image_upgrade.worker_in(amended, "impl-1")["deployment"]["profile_digest"], digest)
+            self.assertNotIn("stage_image_upgrades", amended)
+        legacy = {"job-1/implementation": {"worker_id": "impl-1", "kind": "implementation", "original_name": "reference",
+                                           "original_digest": digest}}
+        instance.publish(str(Path(self.state, "install-inputs.json")), dict(self.inputs(), stage_image_upgrades=legacy))
+        code, said = self.pool("set-resources", "impl-1", "--cpus", "3", "--instance", self.selector)
+        self.assertEqual(code, 0, said)
+        self.assertEqual(self.inputs()["stage_image_upgrades"], legacy)
 
     def test_a_pending_image_upgrade_refuses_naming_its_retry(self):
         """Review r1: a resize is a publication; during an interrupted `pool upgrade-image` it refuses, naming that
@@ -3099,3 +3376,227 @@ class WorkerCaps(InstalledPoolCase):
         [line] = [one for one in said.splitlines() if one.startswith("worker    impl-1 ")]
         profile = next(one for one in self.inputs()["workers"] if one["worker_id"] == "impl-1")["deployment"]["profile_name"]
         self.assertTrue(line.endswith(" worker.impl-1  profile " + profile + "  caps 3 CPUs, 6 GiB"), line)
+
+
+class ThroughTheServingManager(InstalledPoolCase):
+    """0G8 (Drift 0G7, 2026-12-27: `pool add-worker` refused while the manager ran, naming `instance stop`, so a team
+    with long live attempts could not add capacity without risking them): with the manager serving, `pool add-worker`
+    and `pool remove-worker` are asked OF it. The command journals the request in the instance's Job store and waits;
+    this thread plays the serving manager's pass (`pool_apply.answer_requests`, what `job_manager._serve` runs between
+    sweeps: the same change, the same receipt, the same generation). SIMULATED, AND SAID SO: the stack's process
+    records (`stack.ownership`: live), and no recomposition follows the answer here (the real serving loop's
+    recomposition and activation: `test_creation_while_serving`), so the command reports the generation pending."""
+
+    def setUp(self):
+        super().setUp()
+        patched = mock.patch.object(pool_apply, "ACTIVATION_SECONDS", 0)
+        patched.start()
+        self.addCleanup(patched.stop)
+
+    def jobs(self):
+        from baton_v12.job_manager import JobStore
+        from tools import job_manager
+        held = instance.read(self.selector)
+        store = JobStore.open(held["job_store"], authority_uuid=held["authority_uuid"], incarnation="serving-manager",
+                              clock=job_manager._utc_clock())
+        self.addCleanup(store.close)
+        return store
+
+    def asked(self, command, *, answering=True):
+        """COMMAND (a callable answering `(code, said)`, the owner's command) run beside this thread, which answers each
+        queued pool change as the serving manager does until the command returns (ANSWERING False: never)."""
+        import threading
+        result, jobs = {}, self.jobs()
+        beside = threading.Thread(target=lambda: result.update(answer=command()))
+        with mock.patch.object(stack, "ownership", lambda record: stack.LIVE):
+            beside.start()
+            while beside.is_alive():
+                if answering:
+                    pool_apply.answer_requests(jobs, runner=self.git(self.issued))
+                beside.join(0.05)
+        return result["answer"]
+
+    def requests(self):
+        rows = self.jobs()._connection.execute("SELECT operation_id FROM operations WHERE kind = ? ORDER BY rowid",
+                                              (pool_apply.KIND + ".request",))
+        return [row[0] for row in rows]
+
+    def test_a_worker_is_added_then_removed_while_the_manager_serves_with_exact_generations_and_receipts(self):
+        self.pair()
+        code, said = self.asked(lambda: self.add("impl-2"))
+        self.assertEqual(code, 0, said)
+        self.assertIn("added     impl-2 (implementation, participant worker.impl-2)", said)
+        # THE GENERATION THE REPEAT MINTS (from the store's active pool; this instance has served none), the one a
+        # stopped add mints, named once in the document and by the command.
+        generation = self.inputs()["pool_generation"]
+        self.assertEqual(self.configuration()["pool_generation"], generation)
+        self.assertIn("generation " + str(generation) + "; check the pool with", said)
+        self.assertIn("pending   the serving manager has not activated generation " + str(generation) + " yet; its log "
+                      + str(stack.log_path(instance.read(self.selector)["state"], stack.MANAGER)) + " says why", said)
+        self.assertNotIn("Start the instance", said)
+        self.assertIn("The instance is running", said)
+        self.assertEqual([one["worker_id"] for one in self.configuration()["workers"]], ["impl-1", "review-1", "impl-2"])
+        self.assertEqual(len(self.requests()), 1)
+        # THE RECEIPT IS THE MANAGER'S, and the same command again replays it without asking the manager again.
+        before = self.snapshot()
+        code, again = self.asked(lambda: self.add("impl-2"), answering=False)
+        self.assertEqual(code, 0, again)
+        self.assertIn("replayed request add-impl-2; nothing was changed", again)
+        self.assertIn("added     impl-2", again)
+        self.assertEqual((self.snapshot(), len(self.requests())), (before, 1))
+        # AN IDLE WORKER IS REMOVED THE SAME WAY.
+        code, said = self.asked(lambda: self.pool("remove-worker", "impl-2", "--instance", self.selector, "--request-id", "rm-impl-2"))
+        self.assertEqual(code, 0, said)
+        self.assertIn("removed   impl-2; its source repository and retained history are kept", said)
+        self.assertIn("generation " + str(self.inputs()["pool_generation"]) + "; check the pool with", said)
+        self.assertEqual([one["worker_id"] for one in self.configuration()["workers"]], ["impl-1", "review-1"])
+        self.assertEqual([one["worker_id"] for one in self.inputs()["workers"]], ["impl-1", "review-1"])
+        self.assertEqual(pool_apply.queued(self.jobs()), [])
+
+    def test_a_refused_change_carries_its_fix_and_the_same_command_after_it_is_performed(self):
+        self.pair()
+        before = self.snapshot()
+        code, said = self.asked(lambda: self.add("impl-2", account="claude-other"))
+        self.assertEqual(code, 2, said)
+        self.assertIn("refused: ", said)
+        self.assertIn("claude-other is not registered with this instance", said)
+        self.assertIn(" account add claude-other --instance " + self.selector, fresh_ids(said))
+        self.assertEqual(self.snapshot(), before)
+        self.registered("claude-other")
+        code, said = self.asked(lambda: self.add("impl-2", account="claude-other"))
+        self.assertEqual(code, 0, said)
+        self.assertIn("added     impl-2", said)
+        self.assertEqual([one["worker_id"] for one in self.inputs()["workers"]], ["impl-1", "review-1", "impl-2"])
+        self.assertEqual([one.rsplit(":", 2)[-2:] for one in self.requests()][1], ["retry", "1"])
+
+    def test_an_unanswered_change_names_this_same_command_which_reads_the_answer(self):
+        self.pair()
+        before = self.snapshot()
+        with mock.patch.object(pool_apply, "ANSWER_SECONDS", 0.3):
+            code, said = self.asked(lambda: self.add("impl-2"), answering=False)
+        self.assertEqual(code, 2, said)
+        self.assertIn("the serving manager has not answered pool request 'add-impl-2' yet", said)
+        typed = self.fixes(said)
+        self.assertEqual(typed[0][1:], ["pool", "add-worker", "impl-2", "--instance", self.selector, "--request-id",
+                                        "add-impl-2", "--role", "implementation", "--account", "claude-impl-2",
+                                        "--template", "implementation-review/1"])
+        held = instance.read(self.selector)
+        self.assertEqual(typed[1], instance.lifecycle_argv(instance.layout(held["destination"]), "status",
+                                                           instance.channel(held), held.get("identity"), self.selector))
+        self.assertEqual(self.snapshot(), before)
+        # Run as printed, it reads the one queued request's answer: the change is made once.
+        code, said = self.asked(lambda: self.run_printed(typed[0]))
+        self.assertEqual(code, 0, said)
+        self.assertIn("added     impl-2", said)
+        self.assertEqual(([one["worker_id"] for one in self.inputs()["workers"]], len(self.requests())),
+                         (["impl-1", "review-1", "impl-2"], 1))
+
+    def test_a_fault_in_the_managers_change_is_answered_with_this_same_command_which_asks_again(self):
+        """The manager outlives a fault in the change it performs (here its repeat raises, SIMULATED): the answer names
+        the fault and this same command, which, run as printed, asks it once more and is performed."""
+        self.pair()
+        before = self.snapshot()
+        with mock.patch.object(pool_apply, "_applied", mock.Mock(side_effect=RuntimeError("the repeat broke"))):
+            code, said = self.asked(lambda: self.add("impl-2"))
+        self.assertEqual(code, 2, said)
+        self.assertIn("unexpected fault (RuntimeError: the repeat broke)", said)
+        typed, = self.fixes(said)
+        self.assertEqual(typed[1:4], ["pool", "add-worker", "impl-2"])
+        self.assertEqual(self.snapshot(), before)
+        code, said = self.asked(lambda: self.run_printed(typed))
+        self.assertEqual(code, 0, said)
+        self.assertIn("added     impl-2", said)
+        self.assertEqual(len(self.requests()), 2)
+
+    def test_a_shared_login_refusal_keeps_its_commands_through_the_journal(self):
+        """Review r1 C-b: the refusal's `swap` (a tuple) is journalled as plain data, so the answer prints the
+        `account add` and this same command naming the new login under a fresh request id, which is performed."""
+        self.registered()
+        self.assertEqual(self.first()[0], 0)
+        code, said = self.asked(lambda: self.add("review-1", role="review", account="claude-team"))
+        self.assertEqual(code, 2, said)
+        self.assertIn("refused: account claude-team is already delivered by worker impl-1; one login per worker", said)
+        add, retry = self.fixes(said)
+        self.assertEqual(add[1:5], ["account", "add", "claude-team-2", "--instance"])
+        self.assertEqual(retry[retry.index("--account") + 1], "claude-team-2")
+        self.assertNotIn("add-review-1", retry)
+        OneLoginPerWorker.account_add(self, add)
+        code, said = self.asked(lambda: self.run_printed(retry))
+        self.assertEqual(code, 0, said)
+        self.assertIn("added     review-1", said)
+
+    def test_a_missing_template_names_the_command_under_a_fresh_request_id(self):
+        """Review r1 C-d: the filled command differs from the refused request, so it is printed under a fresh id and,
+        run as printed, is performed rather than colliding with the refused request."""
+        self.pair()
+        code, said = self.asked(lambda: self.add("impl-2", template=None))
+        self.assertEqual(code, 2, said)
+        complete, = self.fixes(said)
+        self.assertNotIn("add-impl-2", complete)
+        filled = [("implementation-review/1" if word == "<template>" else word) for word in complete]
+        code, said = self.asked(lambda: self.run_printed(filled))
+        self.assertEqual(code, 0, said)
+        self.assertIn("added     impl-2", said)
+
+    def test_an_unrecorded_acknowledgement_is_answered_by_the_fallback_and_this_same_command(self):
+        """Review r1 C-c: the manager's acknowledgement fallback (`owner_phase_start.acknowledge`: a refusal only, no
+        lines or code) is read as a refusal naming this same command, never a fault of the command. SIMULATED: the
+        first journalled answer refuses."""
+        from baton_v12.job_manager import served_requests
+        self.pair()
+        real, failed = served_requests.answer, []
+
+        def answering(store, kind, request, said):
+            if not failed:
+                failed.append(said)
+                raise RuntimeError("the journal refused this answer")
+            return real(store, kind, request, said)
+        with mock.patch.object(served_requests, "answer", answering):
+            code, said = self.asked(lambda: self.add("impl-2"))
+        self.assertEqual(code, 2, said)
+        self.assertIn("could not record its acknowledgment", said)
+        again, = self.fixes(said)
+        self.assertEqual(again[1:4], ["pool", "add-worker", "impl-2"])
+        self.assertIn("add-impl-2", again)
+        code, said = self.asked(lambda: self.run_printed(again))
+        self.assertEqual(code, 0, said)
+        self.assertIn("replayed request add-impl-2", said)
+
+    def test_a_request_id_asked_of_the_manager_refuses_other_operands_after_a_stop(self):
+        """Review r1 9: a request the manager never answered keeps its id: a stopped command with other operands under
+        it is refused, naming itself under a fresh id; with the same operands it is performed, and the manager, when
+        it serves again, replays its receipt."""
+        self.pair()
+        with mock.patch.object(pool_apply, "ANSWER_SECONDS", 0.2):
+            self.assertEqual(self.asked(lambda: self.add("impl-2"), answering=False)[0], 2)
+        before = self.snapshot()
+        code, said = self.add("impl-2", "--cpus", "1")
+        self.assertEqual(code, 2, said)
+        self.assertIn("already asked the serving manager for another pool change", said)
+        fresh, = self.fixes(said)
+        self.assertNotIn("add-impl-2", fresh)
+        self.assertEqual(fresh[fresh.index("--cpus") + 1], "1")
+        self.assertEqual(self.snapshot(), before)
+        code, said = self.add("impl-2")
+        self.assertEqual(code, 0, said)
+        self.assertTrue(pool_apply.answer_requests(self.jobs(), runner=self.git(self.issued)) is False)
+        self.assertEqual(pool_apply.queued(self.jobs()), [])
+
+    def test_the_same_words_typed_elsewhere_are_another_request(self):
+        """Review r2 9: a request id is compared by its RESOLVED operands: `--worker doc.json` asked of the manager
+        from one directory and repeated, stopped, from another names another document, and is refused under that id
+        (nothing read or changed), naming itself under a fresh one."""
+        self.pair()
+        here, there = Path(self.root, "here"), Path(self.root, "there")
+        here.mkdir()
+        there.mkdir()
+        before = self.snapshot()
+        with contextlib.chdir(here), mock.patch.object(pool_apply, "ANSWER_SECONDS", 0.2):
+            self.assertEqual(self.asked(lambda: self.add("impl-2", "--worker", "doc.json"), answering=False)[0], 2)
+        with contextlib.chdir(there):
+            code, said = self.add("impl-2", "--worker", "doc.json")
+        self.assertEqual(code, 2, said)
+        self.assertIn("already asked the serving manager for another pool change", said)
+        fresh, = self.fixes(said)
+        self.assertNotIn("add-impl-2", fresh)
+        self.assertEqual(self.snapshot(), before)

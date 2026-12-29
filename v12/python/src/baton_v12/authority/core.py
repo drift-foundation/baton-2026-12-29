@@ -62,7 +62,7 @@ from .identity import (
     check_opaque_id, check_text, check_timestamp, check_work_id,
     claim_signature, gate_token,
     is_v12_contract, normalize_assignment, own, parse_gate, same_assignment,
-    signature_of,
+    signature_of, timestamp_text,
 )
 
 __all__ = ["Core", "CAPABILITIES", "CLOSED_PHASES", "UNCLAIMED_PHASES",
@@ -122,8 +122,7 @@ def _utc_now():
     a `datetime` crossing a boundary is an object with behaviour, and this
     authority does not take those.
     """
-    moment = datetime.now(timezone.utc)
-    return f"{moment.strftime('%Y-%m-%dT%H:%M:%S')}.{moment.microsecond // 1000:03d}Z"
+    return timestamp_text(datetime.now(timezone.utc))
 
 
 # WHAT AN AUTHORITY SAYS WHEN NOBODY HAS TOLD IT YET, named so that a caller

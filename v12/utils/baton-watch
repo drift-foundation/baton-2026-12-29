@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""baton-watch: wake a copilot when its Baton instance needs it, then exit so its loop re-arms it.
+
+A UTILITY shipped beside the release, not part of Baton: it runs only the public command
+`baton-v12-stack status --instance I --json` and reads only that document (its `watch` member: each Job's
+status word, phase, route and mail, the instance's mail attention lines; and a --job's published record). It
+imports nothing of Baton.
+
+It polls every --interval seconds and wakes (prints ONE reason line, exit 0) when, at any read:
+
+- a Job holds mail for us -- new incoming mail (a closing reply among it) or a reply we owe. This is PRESENCE,
+  checked on the first read and every read, so mail that landed between a wake and the re-arm is never in a
+  baseline. To defer one on purpose, pass the `--ack J=N` the reason line names (N is the Job's mail total): it
+  stays deferred until another message lands on that Job; finishing the Job clears it;
+- a mail attention line appears (this team AWAY, a team we wait on AWAY, a message of ours not received);
+- a non-parked Job appears or disappears (is parked or unparked);
+- a Job's status word becomes one not on the routine list (--routine; every word of a compound one, in its own
+  spelling, must be on it). BLOCKED and UNKNOWN wake only when the next read still says so, as does an
+  unreadable status;
+- with --job J (repeatable): any change of that Job -- its status word (BLOCKED and UNKNOWN on the second
+  read), phase, route, mail or anything else in its published record (labels, objective revision, ...).
+
+Changes are measured against the previous read: with --state FILE, the last read of the previous run, so
+nothing that happens between a wake and the re-arm is lost. Exits: 0 woke, 3 --timeout passed (re-arm),
+2 status could not be read twice (run plain `status --instance I`; re-arm), 64 the command line or the state
+file is wrong (the line says how to fix it).
+"""
+import argparse
+import json
+import os
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+
+WOKE, CANNOT_READ, TIMEOUT, USAGE = 0, 2, 3, 64
+ROUTINE = ("QUEUED", "ADMITTED", "NOMINATED", "ACTIVE", "IN PROGRESS", "RUNNING", "HANDOFF", "HOST", "PARKED", "DEPS")
+PERSISTENT = ("BLOCKED", "UNKNOWN")
+STATE_SCHEMA = "baton-watch/1"
+READ_TIMEOUT = 120
+
+
+class Usage(Exception):
+    """A command line or state file this watch cannot use; its text says how to fix it."""
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        print(self.prog + ": " + message, file=sys.stderr)
+        sys.exit(USAGE)
+
+
+def parts(word):
+    """Every part of one (possibly compound, `PARKED · IN PROGRESS`) status word, as the model spells it (`Approved`
+    stays `Approved`), ARCHIVED aside."""
+    return tuple(one.replace(" ARCHIVED", "").strip() for one in str(word).split(" · "))
+
+
+def routine(word, words):
+    return all(one in words for one in parts(word))
+
+
+def persistent(word):
+    return any(one in PERSISTENT for one in parts(word))
+
+
+def ack(text):
+    job, sep, total = text.rpartition("=")
+    if not (sep and job and total.isdigit()):
+        raise argparse.ArgumentTypeError("J=N, the Job and its mail total as a wake line names it, such as 0AA=3")
+    return job, int(total)
+
+
+def watched(document):
+    """(the `watch` member, None) of one `status --json` document, each named row's published record in its
+    `records` ({work id: record}), or (None, why it cannot be used)."""
+    watch = document.get("watch") if isinstance(document, dict) else None
+    if not isinstance(watch, dict):
+        return None, "this Baton's `status --json` has no watch member; install the release this utility came with"
+    if watch.get("unreadable"):
+        return None, str(watch["unreadable"])
+    records = {one.get("work_id"): one for one in document.get("works") or () if isinstance(one, dict)}
+    return dict(watch, records=records), None
+
+
+def read_status(stack, instance):
+    """`watched` of one `status --json` read, or (None, why it could not be run or parsed)."""
+    argv = [stack, "status", "--instance", instance, "--json"]
+    try:
+        done = subprocess.run(argv, capture_output=True, text=True, timeout=READ_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, "`" + " ".join(argv) + "` did not run: " + str(exc)
+    if done.returncode != 0:
+        said = (done.stderr.strip() or done.stdout.strip()).splitlines()
+        return None, "`" + " ".join(argv) + "` exited " + str(done.returncode) + (": " + said[-1] if said else "")
+    try:
+        document = json.loads(done.stdout)
+    except ValueError:
+        return None, "`" + " ".join(argv) + "` printed no JSON document"
+    return watched(document)
+
+
+def load(path):
+    if path is None or not os.path.exists(path):
+        return None
+    try:
+        with open(path) as held:
+            state = json.load(held)
+    except (OSError, ValueError) as exc:
+        raise Usage("the state file " + path + " cannot be read (" + str(exc) + "); if it is this watch's damaged "
+                    "state, remove it to start from a fresh baseline (rm -- " + shlex.quote(path) + "), else choose "
+                    "another --state path")
+    if not isinstance(state, dict) or state.get("schema") != STATE_SCHEMA:
+        raise Usage("the file " + path + " is not a " + STATE_SCHEMA + " state, so it is left alone; choose another "
+                    "--state path")
+    return state
+
+
+def save(path, state):
+    if path is None:
+        return
+    fd, partial = tempfile.mkstemp(prefix=".baton-watch-", dir=os.path.dirname(os.path.abspath(path)))
+    with os.fdopen(fd, "w") as out:
+        json.dump(state, out, sort_keys=True)
+    os.replace(partial, path)
+
+
+def _named(row, jobs):
+    return row["id"] in jobs or row["name"] in jobs
+
+
+def _parked(row):
+    return row.get("phase") == "parked"
+
+
+def _confirmed(identity, word, words, pending):
+    """(was, now) once Job `identity`'s status word changed, None otherwise: BLOCKED or UNKNOWN (`persistent`) is
+    confirmed only by the next read saying it too (`pending` holds the first); `words` the confirmed words."""
+    seen = words.get(identity)
+    if seen is not None and parts(seen) == parts(word):
+        pending.pop(identity, None)
+        return None
+    if persistent(word) and pending.get(identity) != word:
+        pending[identity] = word        # said once: confirmed only if the next read says it too
+        return None
+    pending.pop(identity, None)
+    words[identity] = word
+    return None if seen is None else (seen, word)
+
+
+def step(state, watch, why, *, routine_words, jobs, acks):
+    """(reasons, the next state) of one read: `watch` the read's `watch` member, or None and `why` it was not read.
+    `state` is the previous one (None: this read is the baseline)."""
+    state = dict(state or {}, schema=STATE_SCHEMA)
+    if watch is None:
+        # An unreadable read wakes only when the next one is unreadable too, and once per episode.
+        held = state.get("unreadable")
+        # A failed read evaluates no --ack: it is kept (in --state too) for the next read that succeeds.
+        state = dict(state, acks=dict(state.get("acks") or {}, **acks))
+        if held is None:
+            return [], dict(state, unreadable=dict(why=why, reported=False))
+        if held.get("reported"):
+            return [], state
+        return ["status could not be read twice: " + why], dict(state, unreadable=dict(why=why, reported=True))
+    first = "rows" not in state
+    before = state.get("rows") or {}
+    records = watch.get("records") or {}
+    # A named Job's row carries its whole published record, so any change of it is seen.
+    rows = {row["id"]: dict(row, **({"record": records.get(row["id"])} if _named(row, jobs) else {}))
+            for row in watch.get("rows") or ()}
+    reasons = []
+    old_alerts = state.get("alerts") or []
+    alerts = list(watch.get("alerts") or ())
+    if first and watch.get("receiving_stopped"):
+        reasons += ["mail: " + one for one in alerts]      # nothing is received: never wait silently on it
+    elif not first:
+        reasons += ["mail: " + one for one in alerts if one not in old_alerts]
+    # Mail for us is PRESENCE: every read, unless the copilot deferred that Job at its current total.
+    kept = {}
+    for job, total in dict(state.get("acks") or {}, **acks).items():
+        row = next((one for one in rows.values() if job in (one["id"], one["name"])), None)
+        if row is not None and row["mail_new"] and row["mail_total"] == total:
+            kept[job] = total
+    for row in rows.values():
+        if row["mail_new"] and not ({row["id"], row["name"]} & set(kept)):
+            owed = row.get("owed") or 0
+            said = "%d new for us" % row["mail_new"] + (", %d repl%s owed" % (owed, "y" if owed == 1 else "ies") if owed else "")
+            reasons.append("%s: %s (to defer: --ack %s=%d)" % (row["name"], said, row["name"], row["mail_total"]))
+    words, pending = dict(state.get("words") or {}), dict(state.get("pending") or {})
+    for identity, row in rows.items():
+        was, word = before.get(identity), row["status"]
+        if first:
+            words[identity] = word
+            continue
+        moved = _confirmed(identity, word, words, pending)
+        if _named(row, jobs):
+            # Every published fact of its row -- phase, route, mail, its current Run's progress and stages, any
+            # later one -- but its status word (confirmed above) and its record (below).
+            changed = ["appeared (" + word + ")"] if was is None else ([moved[0] + " -> " + moved[1]] if moved else []) + [
+                what + " " + str(was.get(what)) + " -> " + str(row.get(what))
+                for what in sorted({*was, *row} - {"id", "name", "status", "record"}) if was.get(what) != row.get(what)]
+            if was is not None and "record" in was:
+                held, now = was["record"] or {}, row.get("record") or {}
+                # Its phase, route and mail are said above, in the row's words.
+                keys = sorted(key for key in {*held, *now} - {"phase", "route", "mail"} if held.get(key) != now.get(key))
+                if keys:
+                    changed.append("record " + ", ".join(keys) + " changed")
+            if changed:
+                reasons.append(row["name"] + ": " + ", ".join(changed))
+            continue
+        if was is None and not _parked(row):
+            reasons.append(row["name"] + ": appeared (" + word + ")")
+        elif was is not None and _parked(was) != _parked(row):
+            reasons.append(row["name"] + (": parked (was " + str(was["status"]) + ")" if _parked(row) else ": unparked (" + word + ")"))
+        if moved and not routine(word, routine_words):
+            reasons.append(row["name"] + ": " + moved[0] + " -> " + word)
+    for identity, was in before.items():
+        if identity not in rows and (not _parked(was) or _named(was, jobs)):
+            reasons.append(was["name"] + ": no longer listed (was " + str(was["status"]) + ")")
+    words = {one: word for one, word in words.items() if one in rows}
+    pending = {one: word for one, word in pending.items() if one in rows}
+    return reasons, dict(state, rows=rows, words=words, pending=pending, alerts=alerts, acks=kept, unreadable=None)
+
+
+def main(argv=None, *, read=read_status, clock=time.monotonic, sleep=time.sleep, stream=sys.stdout):
+    parser = Parser(prog="baton-watch", description=__doc__.split("\n\n")[0],
+                    epilog="Exits: 0 woke (one reason line), 3 timed out, 2 status unreadable twice, 64 usage.")
+    parser.add_argument("--instance", required=True, help="the instance, as `baton-v12-stack status --instance` takes it")
+    parser.add_argument("--stack", default="baton-v12-stack", help="the baton-v12-stack executable (default: from PATH)")
+    parser.add_argument("--interval", type=float, default=30.0, help="seconds between reads (default 30)")
+    parser.add_argument("--timeout", type=float, help="exit 3 after this many seconds without a wake")
+    parser.add_argument("--state", help="keep the last read here, so a re-armed watch continues from it")
+    parser.add_argument("--job", action="append", default=[], help="wake on any change of this Job (repeatable)")
+    parser.add_argument("--ack", action="append", default=[], type=ack, help="J=N: defer Job J's mail at total N")
+    parser.add_argument("--routine", help="comma-separated status words that never wake (default: %s)" % ",".join(ROUTINE))
+    taken = parser.parse_args(argv)
+    if not taken.interval > 0 or (taken.timeout is not None and not taken.timeout > 0):
+        parser.error("--interval and --timeout are seconds above 0")
+    words = tuple(one.strip() for one in taken.routine.split(",") if one.strip()) if taken.routine is not None else ROUTINE
+    try:
+        state = load(taken.state)
+    except Usage as exc:
+        print("baton-watch: " + str(exc), file=sys.stderr)
+        return USAGE
+    deadline = None if taken.timeout is None else clock() + taken.timeout
+    acks = dict(taken.ack)
+    while True:
+        watch, why = read(taken.stack, taken.instance)
+        reasons, state = step(state, watch, why, routine_words=words, jobs=set(taken.job), acks=acks)
+        acks = {}       # in the state now: evaluated by this read, or kept by it for the next
+        try:
+            save(taken.state, state)
+        except OSError as exc:
+            if reasons:
+                print("; ".join(reasons), file=stream)
+            print("baton-watch: the state file " + taken.state + " cannot be written (" + str(exc) + "); choose a "
+                  "writable --state path", file=sys.stderr)
+            return USAGE
+        if reasons:
+            print("; ".join(reasons), file=stream)
+            return CANNOT_READ if watch is None else WOKE
+        left = None if deadline is None else deadline - clock()
+        if left is not None and left <= 0:
+            unread = state.get("unreadable")
+            print("no wake in %g s" % taken.timeout + ("; the status is still unreadable: " + unread["why"] if unread else ""),
+                  file=stream)
+            return TIMEOUT
+        sleep(taken.interval if left is None else min(taken.interval, left))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

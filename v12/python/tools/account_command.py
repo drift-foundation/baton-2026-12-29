@@ -34,6 +34,7 @@ result, the same id with other arguments refuses. They never open the broker
 root, the registry's lock or any credential, and are safe while the stack
 serves.
 """
+from baton_v12 import instance_paths
 import argparse
 import contextlib
 import fcntl
@@ -93,23 +94,24 @@ class Selected:
     damaged registry cannot stop a resume or a replay; only a FRESH pause loads
     the registry (through `Context`)."""
 
-    def __init__(self, selector_path):
+    def __init__(self, selector_path, *, staged=None):
         from tools import instance
 
         self.selector = os.path.realpath(selector_path)                # 06I: a typed path, by its real path
-        held = instance.read(self.selector)
+        self.staged = staged        # Job 0DY S4b: the unpublished selector file, read as if it were at `selector_path`
+        held = instance.read(staged or self.selector, published=self.selector if staged else None)
         self.destination = Path(held["destination"])
         self.deployment = held["deployment"]
 
 
 class Context(Selected):
-    def __init__(self, selector_path, broker_root=None, request=None):
+    def __init__(self, selector_path, broker_root=None, request=None, *, staged=None):
         from tools import broker_custody
 
-        super().__init__(selector_path)
+        super().__init__(selector_path, staged=staged)
         self.request = request          # the parsed request, so a refusal's retry is the verb that was run
         try:
-            named = broker_custody.instance_registries(self.selector)
+            named = broker_custody.instance_registries(self.staged or self.selector, published=self.selector)
         except broker_custody.NotFollowed as unread:        # 06G r1: a registry behind a retired name is not read
             raise AccountRefusal(str(unread) + ". Nothing was changed.") from None
         if len(named) > 1:
@@ -240,7 +242,7 @@ class Context(Selected):
 
     def workers_mapping(self, name):
         try:
-            document = json.loads(Path(self.deployment).read_bytes())
+            document = instance_paths.load(self.deployment)
         except (OSError, ValueError):
             return []
         from tools import credential_broker
@@ -318,6 +320,10 @@ def _amended(context, document):
 # -- receipts (035) -----------------------------------------------------------
 
 
+def _without_instance(selection):
+    return {key: one for key, one in selection.items() if key != "instance"} if type(selection) is dict else selection
+
+
 class Receipts:
     def __init__(self, context, request_id, selection, *, directory=RECEIPTS, noun="account"):
         if type(request_id) is not str or not request_id.strip() or len(request_id) > 256:
@@ -325,7 +331,9 @@ class Receipts:
         self.noun = noun
         self.place = context.destination / "config" / directory / (hashlib.sha256(request_id.encode()).hexdigest() + ".json")
         self.request_id = request_id
-        self.selection = selection
+        # Rule B (DB-9, Job 0EI slice 6): a receipt is kept in its instance's own directory, so the instance is
+        # implied and never recorded or compared (a receipt an earlier build kept names it by path; that is ignored).
+        self.selection = _without_instance(selection)
 
     def held(self):
         """The kept receipt document of this id, {} when unreadable, None when there is none."""
@@ -337,7 +345,7 @@ class Receipts:
             return {}
         return found if type(found) is dict else {}
 
-    def replayed(self, stream):
+    def replayed(self, stream, note=None):
         if not os.path.lexists(self.place):
             return None
         try:
@@ -345,14 +353,14 @@ class Receipts:
         except (OSError, ValueError):
             raise AccountRefusal("the receipt of request " + repr(self.request_id) + " at " + str(self.place)
                                  + " is unreadable; use a fresh --request-id. Nothing was changed.")
-        if held.get("selection") != self.selection:
+        if _without_instance(held.get("selection")) != self.selection:
             raise AccountRefusal("request " + repr(self.request_id) + " already names `" + self.noun + " "
                                  + held.get("selection", {}).get("verb", "?") + "` with other arguments ("
                                  + json.dumps(held.get("selection"), sort_keys=True) + "); use a fresh --request-id. "
                                  "Nothing was changed.")
         for line in held["lines"]:
             print(line, file=stream)
-        print("replayed request " + self.request_id + "; nothing was changed", file=stream)
+        print("replayed request " + self.request_id + "; nothing was changed", file=note or stream)
         return held["code"]
 
     def keep(self, code, lines):
@@ -363,6 +371,24 @@ class Receipts:
             _publish_new(self.place, document)
         except FileExistsError:
             pass  # a concurrent identical request kept it first
+
+
+def requested(destination, request_id, selection, perform, stream, *, directory, noun, note=None):
+    """THE ONE "replay a kept receipt, or perform and keep one when the request succeeded" (035; pool requests and
+    0EW `job candidate`): the receipt of REQUEST_ID under the instance DESTINATION's `config/DIRECTORY` is read BEFORE
+    anything is performed, so the same id with the same SELECTION prints the original lines (the replay note on NOTE,
+    default the same stream) and the same id with other arguments refuses; PERFORM(stream) prints through a tee whose
+    lines are kept when it answers 0."""
+    from types import SimpleNamespace
+    receipts = Receipts(SimpleNamespace(destination=Path(destination)), request_id, selection, directory=directory, noun=noun)
+    replayed = receipts.replayed(stream, note)
+    if replayed is not None:
+        return replayed
+    tee = _Tee(stream)
+    code = perform(tee)
+    if code == 0:
+        receipts.keep(code, tee.lines())
+    return code
 
 
 def _publish_new(place, document):
@@ -675,7 +701,7 @@ def _fresh_pause(context, args, store):
     account_pause.record_identities(store, mapping, source="account pause")
 
 
-def _refrozen(context):
+def _refrozen(context, stream=None):
     """Round 4 (U4'): A REGISTRY CHANGE RE-FREEZES the canonical accounts this
     instance's workers deliver, in its Job store journal.
 
@@ -686,7 +712,11 @@ def _refrozen(context):
     serving, written only when a mapping actually differs. Best effort: the
     registry change is already made and receipted, an instance without a Job
     store schedules nothing, and a serving deployment freezes again whenever
-    it composes."""
+    it composes.
+
+    Job 0ET (review r1): a refresh that fails is SAID on `stream`, never
+    swallowed: the registry change stands, and running the same command again
+    (its receipt replays, and a replayed success refreshes again) refreshes it."""
     from baton_v12.job_manager import account_pause
     from tools import account_identities
 
@@ -695,11 +725,14 @@ def _refrozen(context):
         if store is None:
             return
         try:
-            account_pause.record_identities(store, account_identities.of_instance(context.selector), source="account registry change")
+            account_pause.record_identities(store, account_identities.of_instance(context.selector, resolvers=account_identities.composed(store)),
+                                            source="account registry change")
         finally:
             store.close()
-    except Exception:                                        # noqa: BLE001
-        return
+    except Exception as failure:                             # noqa: BLE001
+        if stream is not None:
+            print("note: the workers' availability was not refreshed (" + type(failure).__name__ + ": " + str(failure)
+                  + "); run this same command again to refresh it, or the next stack start does", file=stream)
 
 
 def cmd_pause(context, args, stream, now, clock=None):
@@ -870,19 +903,24 @@ def main(argv=None, *, stream=None, refresher=None, opener=None, clock=None):
     verbs = {"list": cmd_list, "check": cmd_check, "add": cmd_add, "remove": cmd_remove, "login": cmd_login,
              "refresh": lambda *a: cmd_refresh(*a, refresher=refresher, opener=opener, clock=clock)}
     if not hasattr(args, "request_id"):
-        return verbs[args.verb](context, args, stream, now)
+        code = verbs[args.verb](context, args, stream, now)
+        if code == 0 and args.verb == "login":
+            _refrozen(context, stream)  # Job 0ET: a worker that lacked this login takes work now, with no restart
+        return code
     selection = {"verb": args.verb, "instance": context.selector,
                  "accounts": [args.account] if hasattr(args, "account") else sorted(args.accounts),
                  "broker_root": getattr(args, "broker_root", None)}
     receipts = Receipts(context, args.request_id, selection)
     replayed = receipts.replayed(stream)
     if replayed is not None:
+        if replayed == 0 and args.verb in ("add", "remove"):
+            _refrozen(context, stream)  # Job 0ET (review r1): a replay refreshes what a failed refresh left behind
         return replayed
     _unjournalled(context, args)
     tee = _Tee(stream)
     code = verbs[args.verb](context, args, tee, now)
     if code == 0 and args.verb in ("add", "remove"):
-        _refrozen(context)
+        _refrozen(context, stream)  # (not the receipt: a replay refreshes and says so itself)
     if code == 0:
         receipts.keep(code, tee.lines())
     return code

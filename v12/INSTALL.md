@@ -16,19 +16,36 @@ broker, you create it; with one, you reuse it and never recreate or copy it.
 
 All of it is in this archive, beside this guide:
 
-- [Effective Baton](docs/EFFECTIVE-BATON.md): the copilot and owner guide. Start
-  here once the instance runs: how owners and copilots work with Baton, with a
-  section to paste into your project's `AGENTS.md`.
+- [Copilot guide](docs/COPILOT.md): the one page to hand your team's copilot.
+  Install, the daily loop, mail with Baton's maintainers, moving to a new
+  release, changing the pool, refusals and boundaries.
+- [Effective Baton](docs/EFFECTIVE-BATON.md): the copilot and owner guide. Read
+  it once the instance runs: how owners and copilots work with Baton, with a
+  section to paste into your project's agent instructions.
 - [Using Baton effectively](docs/effective_baton/README.md): step-by-step pages
   for common operator tasks.
 - [Operator README](README.md): the installation steps at a glance, and a
   second instance on the same machine.
 - [Broker accounts](docs/BROKER-ACCOUNTS.md): provider accounts, the broker root,
   its contract and the custody guard.
+- [Cross-team mail](docs/MAIL.md): sending, receiving and reading mail between
+  teams, FYI and reply-required messages.
 - [Worker instructions](../docs/V12-WORKER-INSTRUCTIONS.md): the instructions every
   worker receives with its Run, exactly as delivered.
 
 Every command also answers `--help` with its exact operands.
+
+Optional **utilities** ship beside the runtime in `utils/`: small separate
+tools a team may use or ignore. They run only supported commands and their
+JSON, so they never change what Baton does; each prints its use with `--help`
+(run with `python3`).
+
+- `utils/content_refusal_fallback.py`: for each attempt held because its
+  provider refused the content, settles it and starts the same phase on the
+  provider you name (`--provider claude`); any other held attempt prints the
+  provider's last error and is left for you. A Start Baton refuses (for
+  example one that would break a Run's required provider diversity) stays
+  held and says why. `--dry-run` prints the commands instead.
 
 ## Prerequisites
 
@@ -87,7 +104,9 @@ files:
 | Instance | `$HOME/baton-instances/<project>/instance` | `instance.json`, its copy of the runtime, stores (`db/`), configuration (`config/`, including the credential-source registry), logs, the cloned project repositories and the workspaces |
 | Broker root | `~/.config/baton/broker` (the default) | one directory per provider account (`claude-<name>`, `codex-<name>`); shared by every instance on this machine |
 
-An instance is named by the project it serves. A project name is lowercase
+An instance is named by the project it serves: name it after your team or
+project, never after a Baton version, because it keeps that folder across
+releases. A project name is lowercase
 letters, digits, `.`, `_` and `-`, starts with a letter or a digit, is at most
 63 characters, and is not `current`. It is installed straight into
 `~/baton-instances/<project>/instance`, a real directory with no date in its
@@ -97,35 +116,35 @@ you give `instance bootstrap` is the folder (`--destination`, by default
 `BATON_INSTANCES_ROOT`, else `~/baton-instances`) and the project's name places
 the installation in it (`--project`): the instance is always
 `<destination>/<project>/instance`, and the destination is never the instance
-directory itself (owner ruling 2026-12-17). This guide gives
-no command that upgrades it in place (owner ruling 2026-12-17). A team moves to
-a later release by exporting its Jobs and loading them into a fresh
-installation of that release (`job export`, then `job load`; see "Move to a
-later release" below). An installation made earlier under a
+directory itself (owner ruling 2026-12-17). A later release that serves the
+same store schemas upgrades it in place with that release's own `instance
+deploy`; see "Upgrade in place to a later release" below. Across a schema
+change a team moves its whole instance to the other release by `instance
+export`, `instance convert` and `instance import`; see "Move to a later
+release" below. An installation made earlier under a
 timestamp directory name keeps that path too. Give it its project name with a link
 beside it: `ln -s -- <timestamp directory name> ~/baton-instances/<project>`.
 
 ### The team name: one stable name for the live instance
 
-Because each release is a new project directory, give your team one stable
+An in-place move keeps the instance's directory, but a fresh installation
+(a new project directory, see "Move to a later release") does not, so give your team one stable
 name with `instance bootstrap --team <team>` (same rule as a project name, and
 not the name of any instance directory). It is a link in the instances folder,
 `~/baton-instances/<team>`, naming the directory of the team's live instance, so
 `~/baton-instances/<team>/instance/instance.json` is always the instance your
 scripts, `status` and `tui` mean. It is per team; there is no machine-wide
 pointer (`current` is retired). The first install with `--team` makes the link.
-A later release, installed under a new project name with the same `--team`,
-leaves the link on the old instance until `job load` on the new instance moves
-it, in one step; the load refuses, loading nothing, while the old instance
-still runs, and prints that instance's stop command. Rerunning the same load
-moves a name a failed move left behind.
+A move to another release recreates the instance at the same place, and
+`instance import` makes the link name it again; an import whose link could not
+be made prints the command that makes it.
 
 Every command takes `--instance` through the team name, reads and changes
 alike: the command resolves it once to the real path, and that real path is
 what it records. A link you made by hand in the instances folder to an
 instance's directory (`ln -s -- <instance directory name> ~/baton-instances/<name>`) is read the
 same way, so it is fine for reads and for every other command; only
-`--team` links are moved by `job load`. Name the executable through the team name too, never a
+`--team` links are made by `instance import`. Name the executable through the team name too, never a
 release's or an old instance's own path: each instance runs only its own
 installed command, so a script that keeps an old instance's command and the
 team's selector is refused after a move. One pair serves every release:
@@ -290,6 +309,17 @@ install from that):
 python3 -c 'import json,sys; m=json.load(open(sys.argv[1]))["runtime"]["digest"]; i=json.load(open(sys.argv[2]))["runtime"]["digest"]; print("runtime matches") if m == i else sys.exit("runtime DIFFERS: manifest " + m + ", installed " + i)' \
   MANIFEST.json "$instance_dir/instance.json"
 ```
+
+**First, introduce yourself.** Establishing communication comes first, as
+soon as the instance exists, with no worker (workers come later, for managed
+Runs): register the team and project
+([Register the project](#register-the-project-and-create-the-first-run): with
+no worker the project registers on the instance's integration target), run
+`mail setup` ([Mail between teams](#mail-between-teams)) and send a first
+message to Baton's maintainers or the team you work with, saying who you are:
+team, project, owner and what you plan to run. Their reply confirms mail both
+ways. Then keep the mail watch running ([Waiting for changes](#waiting-for-changes-copilots)).
+The [copilot guide](docs/COPILOT.md) lists this first hour.
 
 ## Provider accounts and the broker
 
@@ -690,6 +720,7 @@ plan="$instance_dir/config/image-switches/$provider-$team_tag.plan"   # the swit
     "$instance_dir/deployment.json" "$provider")   # every worker of this provider in the pool
   [ -n "$workers" ] || { echo "the pool has no $provider worker; set provider= to one it has" >&2; exit 1; }
   mkdir -p "$(dirname "$plan")"
+  printf '{"schema": "baton.v12.image-switches/1"}\n' > "$(dirname "$plan")/.baton-image-switches"   # the plans' layout stamp
   if [ -s "$plan" ]; then                        # a joining worker takes the plan's recorded operands
     read -r _ _ next_image plan_build plan_source < "$plan"
     cp -f -- "$plan" "$plan.new"
@@ -840,10 +871,14 @@ a pool with no tier map still runs the worker's recorded one.
 ## Register the project and create the first Run
 
 Select fresh UUIDv4 values for `team_id` and `project_id`, and keep them: the
-catalog knows your team and project by them. `source_dir` is the implementation
-worker's `nominated_source` in the instance's deployment,
-`$instance_dir/deployment.json` (normally `<instance>/repo/source-<worker_id>`),
-not the original project path. Register with stable request IDs so a retry is
+catalog knows your team and project by them. `source_dir` is an installed
+source named in the instance's deployment, `$instance_dir/deployment.json`, not
+the original project path: its `integration_target` (the instance's own
+repository, which an instance with no worker also has) or a worker's
+`nominated_source` (normally `<instance>/repo/source-<worker_id>`); any other
+`--source` is refused naming the allowed ones. The example uses the
+integration target, so it works with or without workers (the deployment names
+it relative to the instance directory, rule B). Register with stable request IDs so a retry is
 the same request. A request ID is this instance's own: `first-team` and
 `first-project` here never collide with another instance's, on this machine or
 any other.
@@ -852,8 +887,8 @@ any other.
 team_id=$(uuidgen -r)
 project_id=$(uuidgen -r)
 echo "team_id=$team_id project_id=$project_id" >> "$team_dir/ids.txt"
-source_dir=$(python3 -c 'import json,sys; print(next(w["deployment"]["nominated_source"] for w in json.load(open(sys.argv[1]))["workers"] if w["worker_id"] == sys.argv[2]))' \
-  "$instance_dir/deployment.json" claude-team-impl)
+source_dir=$(python3 -c 'import json,os,sys; print(os.path.join(os.path.dirname(sys.argv[1]), json.load(open(sys.argv[1]))["integration_target"]))' \
+  "$instance_dir/deployment.json")
 "$baton" catalog register-team --instance "$selector" \
   --team "$team_id" --name 'My team' --request-id first-team
 "$baton" catalog register-project --instance "$selector" \
@@ -896,7 +931,8 @@ template it resolved.
   set-verification` last set (the first worker's `--verification` until then). Retain the creation
 reply's Job and Run IDs: its `work_id` is the Job ID (`<8 hex>-W<n>`, the `J`
 that `job` commands take; status also shows it as a short display ID such as
-`0AB`), and its `job_id` is the UUID of the Job's first Run (`job_id` is the
+`0AB`, and an instance's first Job is `000`: take it from the output, never
+guess it), and its `job_id` is the UUID of the Job's first Run (`job_id` is the
 store's older name for a Run). `job status J --instance "$selector"` reads that
 Job and names its Runs.
 A creation the instance's serving manager has not answered yet replies
@@ -939,7 +975,8 @@ Teams whose instances run on this machine can send each other messages. Each
 message is a file in the receiving team's mailbox and a post on the Job it is
 about, so both teams keep the whole exchange on their own Jobs.
 
-**Set up once per instance**, then on every other team's instance:
+**Set up once per instance**, then on every other team's instance. It needs a
+registered project (above), and a project needs one configured worker:
 
 ```sh
 "$baton" mail setup --instance "$selector" --project "$project_id"
@@ -1117,6 +1154,17 @@ only the publisher's file.
 
 Read the details with `status`, `job status J` or the TUI, then wait again.
 
+`status --json` carries the same facts as its `watch` member: `rows`, one per
+listed Job in list order (`id`, `name`, the model's `status` word, `phase`,
+`route`, `mail_new`, `mail_total`, `owed`, the current Run's `progress` cell
+its `stages` as `[kind, state]` and its `host_phases` as `[phase, state]`),
+the instance's `for_us`, its mail
+attention lines (`alerts`) and `receiving_stopped`; or `{"unreadable": why}`
+when the Jobs were not read. The utility shipped beside the release,
+`utils/baton-watch`, is built on it alone: unlike this wait it also wakes
+while mail for us is merely present, so nothing that landed between a wake
+and the re-arm is missed ([Stay in the loop](docs/effective_baton/stay-in-the-loop.md)).
+
 A waiting Job's gate can move to a successor. If a's work moves to a new Job
 a2 while b still waits on a, add b's edge on a2 first, then remove its edge on
 a; b then waits on a2 alone:
@@ -1132,90 +1180,129 @@ holds it, so add before you remove. A scheduled Job whose prerequisites are all
 met could start at any moment, and the addition is refused; add edges before
 scheduling. A cycle is always refused.
 
+## Upgrade in place to a later release
+
+A later release upgrades the instance in place with its own command, from the
+release files alone: nothing else is needed. In the directory holding the
+release files (the archive, `MANIFEST.json`, `evidence.json`, `SHA256SUMS`),
+with the variables of
+[Unpack and install the worker images](#unpack-and-install-the-worker-images)
+set for the new version (`release_dir` names a new directory). Take a
+snapshot of the instance first, with its own command, so there is a copy to
+recover from:
+
+```sh
+sha256sum -c SHA256SUMS \
+  && mkdir -p "$release_dir" \
+  && tar -xzf "baton-<version>-linux-x86_64.tar.gz" -C "$release_dir" \
+  && "$instance_dir/distro/baton-v12-stack" snapshot --instance "$instance_dir/instance.json" \
+  && "$release_dir/distro/baton-v12-stack" instance deploy --instance "$instance_dir/instance.json" --release "$PWD" \
+  || { echo "STOPPED: a step failed (its message is above) and nothing after it ran; run the command it names (after a failed start, only the instance's own instance start)" >&2; false; }
+```
+
+The snapshot goes to the instance's own `snapshots` folder, beside the
+instance directory, and its path is printed. `instance deploy` verifies the release files itself (every `SHA256SUMS` line,
+`MANIFEST.json` and the archive's digest) and unpacks its own copy of the
+runtime. Before it stops anything it refuses, printing the command that
+clears each cause: release files whose `SHA256SUMS` does not cover the
+manifest and the archive, work the upgrade could lose or duplicate (an attempt that
+holds only records is carried, and the new runtime settles it at its first
+start), a release older than the instance's stores, and a release that serves
+other store schemas (then move the instance, below). When a worker's adapter
+or worker code changes, it first builds the release's worker images, kept in
+the `worker-images` folder beside the instance directory, and moves every
+worker on one of Baton's images to them; a worker on a team image keeps it
+([A team's own worker image](#a-teams-own-worker-image-toolchain)). Then it
+stops the instance with its installed command, installs the new runtime,
+starts it, and checks that the instance reports the runtime, release and
+commit `MANIFEST.json` names. A refusal before the stop changes nothing; once
+its cause is cleared, run the same `instance deploy` again, which also finishes
+an interrupted upgrade. If only the final start fails, the new runtime is
+installed: start the instance with its own `instance start`. Going back to an earlier release that serves the same
+schemas is that release's own `instance deploy`.
+
 ## Move to a later release
 
-There is no in-place upgrade (owner rulings 2026-12-17 and 2026-12-19). A team
-moves its Jobs instead: the NEW release exports them from the old instance,
-then you install the new release fresh and load them there. `job export` is the
-one command that reads an instance an earlier release installed (owner ruling
-2026-12-20); it only reads, so the old instance is not started, migrated or
-changed, and the old release needs no export command of its own. Stop the old
-instance first, with its own command, so no Job changes after the export.
-Nothing else of the old instance (Runs, evidence, accounts, workers) is carried,
-and its directory stays as it was. `job export --help` names the store
-formats it reads.
+A release that serves other store schemas than the instance is never
+deployed in place (owner rulings 2026-12-17 and 2026-12-26). An
+instance moves to another release whole -- every Job, Run, thread, evidence
+record, workspace and setting -- in three steps: export, convert (only when a
+schema changed) and import. Moving forward, all three are commands of the
+later release you move to; going back, see below. The format and every check
+are described in
+[docs/INSTANCE-DUMP.md](docs/INSTANCE-DUMP.md).
+
+Stop the old instance first, with its own command, so nothing changes after
+the export. The export reads the instance and writes nothing there, whatever
+release installed it and whatever its records say:
 
 ```sh
-old_instance_dir="$instances_dir/<old project>/instance"
+old_instance_dir="$instances_dir/<project>/instance"
 "$old_instance_dir/distro/baton-v12-stack" instance stop --instance "$old_instance_dir/instance.json"
 # The NEW release's command, from its unpacked archive (not the old instance's runtime):
-"$release_dir/distro/baton-v12-stack" job export --instance "$old_instance_dir/instance.json" \
-  --output "$HOME/jobs-export.json"
+new="$release_dir/distro/baton-v12-stack"
+mkdir -p "$HOME/move"   # the dump's parent must exist; the dump itself must not
+"$new" instance export --instance "$old_instance_dir/instance.json" --output "$HOME/move/dump"
+"$new" instance check-dump "$HOME/move/dump"
 ```
 
-Install the new release as a new project name with this guide (unpack, worker
-images, bootstrap with the same `--team`, accounts, workers, project). The old name is still taken:
-the old instance stays at `<old project>/instance` (its records hold absolute
-paths, so it is never moved, and the export left it as it was), and
-`instance bootstrap` installs only into `<destination>/<project>/instance`,
-refusing one that already holds a runtime or an instance selector ("there is
-already a runtime at ...; nothing here upgrades a deployment in place"). Baton
-has no command that retires an instance, so keep the old one; it still holds
-the Runs and evidence the export does not carry. Then, with `baton` and
-`selector` naming the NEW instance (the load also moves the team name to it,
-see "The team name" above; it refuses while the old instance runs):
+`instance check-dump` prints each part with its schema version. When a part
+is at a version this release does not read, convert the dump; otherwise import
+it as it is:
 
 ```sh
-"$baton" job load --instance "$selector" --input "$HOME/jobs-export.json" --request-id "$(uuidgen)" \
-  --template implementation-review/4
-"$baton" status --instance "$selector"
+"$new" instance convert --input "$HOME/move/dump" --output "$HOME/move/converted"
 ```
 
-There is no default template. A Job that never had a Run is exported with none;
-a closed one needs none (it never runs again), but an open one does: `--template`
-names the template every such open Job runs next (one `template list --instance
-"$selector"` names; install a team template with `template add` first). The
-export's printed next step shows `--template` when the file has such a Job; without
-it the load is refused, naming those Jobs and `--template`. A Job whose entry names
-a template keeps its own.
-
-If your old instance's release left integrated Jobs open -- its `status` still
-shows a Job open after `job record-integration` recorded its commit -- the export
-writes such a Job open and the load parks it. After the load, run `"$baton" job
-finish J --commit <sha>` on the new instance for each of them (`<sha>` is the
-commit its integration recorded). On this release `job record-integration`
-closes and archives the Job itself, so nothing extra is needed.
-
-If the team uses mail (see "Mail between teams"), run `mail setup` on the new
-instance after the load, with the same team and project. If the old
-instance's setup named `--mailbox` or `--registry`, name the same ones again:
-a default setup would use another mailbox, and messages waiting in the old one
-would not be read. The mailbox and registry stay where they were, and the
-registry entry now names the new instance. The old instance no longer reads the team's mail. Conversation Jobs
-move like every other Job, with their mail threads, so nothing is lost or
-recorded twice:
-- a message the old instance already recorded only moves to `done/`;
-- a message still waiting is recorded once by the new instance;
-- replies from the loaded Jobs continue the same threads.
+The import recreates the instance at its own place, which must be free, so
+move the old instance aside first (it is stopped and exported; it is never
+served again). The import checks the dump as `instance check-dump` does,
+writes it, exports the new instance again and compares the two before it
+publishes anything. A refusal before it publishes leaves nothing behind; one
+after it (only the team name's move, see below) says so and names its fix:
 
 ```sh
-"$baton" mail setup --instance "$selector" --project "$project_id"
-"$baton" mail receive --instance "$selector"
+mv -- "$old_instance_dir" "$old_instance_dir.before-import"
+"$new" instance import --input "$HOME/move/converted"   # or the dump itself, when nothing was converted
 ```
 
-Every Job keeps its Job ID (`0AB`) and full ID, title, objective, tier, kind,
-labels, tags, prerequisites and threads with their authors and times. A closed
-Job loads closed with its outcome; an open Job loads parked, and you start it
-with `job schedule J`. Loading the same file again changes nothing. A load
-refuses, and records nothing, when the new instance already holds one of the
-Jobs with other content; it names the Job and the fix. `--project` names the
-project the Jobs belong to when the instance has several.
+The import prints the start command. Nothing is started, and no credential is
+carried: add each worker's account again (`account add`, `account login`)
+before its first Run. The team name (see "The team name" above) and the team's
+mail setup move with the instance. If moving the team name fails after the
+instance is published, the import says so and prints the one command that
+makes the name. The first start settles every attempt the old release left
+holding only records, and prints each one.
 
-`job load` reads files of its own export version only. A file of another
-version (from an older or newer release) is refused, naming both versions:
-convert it first with an importer written against the published schema
-([docs/job-export.schema.json](docs/job-export.schema.json), described in
-[docs/JOB-EXPORT.md](docs/JOB-EXPORT.md)), then load the converted file.
+Going back to an earlier release: stop the instance, export it with the
+release it runs now, move it aside as above, and import with the earlier
+release. The earlier release imports any dump whose schema versions are its
+own, whichever release exported it; when a schema changed since then, its
+import refuses, naming each part's version:
+
+```sh
+# The release the instance runs now, and the earlier release you go back to:
+current="$current_release_dir/distro/baton-v12-stack"
+earlier="$earlier_release_dir/distro/baton-v12-stack"
+"$current" instance export --instance "$old_instance_dir/instance.json" --output "$HOME/move/back"
+# move the instance aside with the command the import prints, then:
+"$earlier" instance import --input "$HOME/move/back"
+```
+
+When an earlier move's `.before-import` directory is still there, the import
+names a free name to move the instance aside to (`.before-import-2`), never a
+move into that directory, which would put the instance inside the older backup.
+
+Every refusal on this path names its fix, and also the team's two ways out:
+start the old instance again with its old release (the export changed
+nothing), or retry the move with a later release, mailing the maintainers the
+refusal. If the import refused after you moved the old instance aside, move it
+back from the name you moved it to before you start it, since its selector
+names its own place:
+
+```sh
+mv -- "$old_instance_dir.before-import" "$old_instance_dir"
+```
 
 ## Known limits of this release
 

@@ -302,9 +302,12 @@ def _content_mark(directory, name, held):
     return _marked(held) if len(payload) > CONTENT_BYTES else ["content", digest_of_bytes(payload)]
 
 
-def _marked(held):
-    """One `stat` result as the mark `file_mark` and `tree_mark` compare."""
-    return [held.st_dev, held.st_ino, held.st_size, held.st_mtime_ns, held.st_ctime_ns]
+def _marked(held, *, access=False):
+    """One `stat` result as the mark `file_mark` and `tree_mark` compare. 0J1 r3: with `access`, also its mode and
+    owner, for a reader that refuses on them (`provider_home.status_identity`); a chmod or chown moves `ctime` too,
+    but a mark naming them says so."""
+    found = [held.st_dev, held.st_ino, held.st_size, held.st_mtime_ns, held.st_ctime_ns]
+    return found + [held.st_mode, held.st_uid] if access else found
 
 
 def file_mark(place):

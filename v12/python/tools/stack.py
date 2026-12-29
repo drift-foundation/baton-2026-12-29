@@ -47,6 +47,7 @@ again. One exclusive lock over the WHOLE transition, taken by `start` and by
 `stop`, is what makes "repeatable without duplicates" true under concurrency
 rather than only in sequence.
 """
+from baton_v12 import instance_paths
 from tools import command_errors
 import argparse
 import contextlib
@@ -338,6 +339,18 @@ def ownership(record):
         # A record we cannot interpret is not the same as no record: something
         # claimed this role and we cannot say what happened to it.
         return UNKNOWN
+    # 0FB (DEP-3a first rule): THE RECORDED INCARNATION IS BOOT ID AND KERNEL START TIME. A record naming another boot
+    # (copied from another host or written before a reboot) is positively not this boot's process, so it is GONE and
+    # nothing signals the pid it names. A record from an earlier release carries no boot id and is judged by pid and
+    # start time alone, as before (copilot ruling 2026-12-27). A recorded boot id this boot cannot compare (its own
+    # unreadable) proves nothing either way: UNKNOWN, never a signal by pid alone.
+    recorded = record.get("boot_id")
+    if recorded is not None:
+        current = boot_id()
+        if type(recorded) is not str or not recorded or current is None:
+            return UNKNOWN
+        if recorded != current:
+            return GONE
     state, observed = _proc(pid)
     if state == "absent":
         return GONE
@@ -347,6 +360,19 @@ def ownership(record):
         # The pid exists and is somebody else's. Positively not ours.
         return GONE
     return GONE if state == "Z" else LIVE
+
+
+BOOT_ID = "/proc/sys/kernel/random/boot_id"
+
+
+def boot_id():
+    """0FB: this boot's id (the kernel's `random/boot_id`), or None when it cannot be read."""
+    try:
+        with open(BOOT_ID, "rb") as handle:
+            found = handle.read().decode("ascii").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return found or None
 
 
 def alive(record):
@@ -366,6 +392,12 @@ def publisher_may_run(root):
     not proof of absence, so a viewer then reads the file (and shows it
     STALE if nobody is writing it) rather than reading the stores itself."""
     return ownership(read_record(root, "publisher")) not in (ABSENT, GONE)
+
+
+def manager_stopped(root):
+    """0G9: is this root's manager positively NOT running (its record ABSENT or GONE)? An unverifiable record
+    (`UNKNOWN`) is no proof either way and answers False, like `publisher_may_run`."""
+    return ownership(read_record(root, MANAGER)) in (ABSENT, GONE)
 
 
 def read_record(root, name):
@@ -581,6 +613,8 @@ def _spawn(root, name, argv, environ, extra=None):
                 + _log_tail(root, name))
         record = {"schema": SCHEMA, "name": name, "pid": child.pid,
                   "started_at": start, "argv": argv,
+                  # 0FB: and the boot it started in (`ownership`): pid and start time name a process of ONE boot.
+                  "boot_id": boot_id(),
                   # WHERE THIS PROCESS'S OUTPUT BEGINS. [C3]: a serving
                   # acknowledgement is only this start's if it was written
                   # after this start opened the log.
@@ -825,6 +859,39 @@ def _take_back(root, record, stream):
     clear_record(root, name)
 
 
+def credential_report(document, settings, *, stream=sys.stdout):
+    """Job 0ET: print each configured worker that has no usable credential as unavailable, with its exits: what
+    `account_identities` judges of THAT worker's own registry and selected sources (absent, unresolved or failing
+    custody), the same judgment the serving deployment freezes at composition, so those workers take no work until
+    fixed. Never refuses; answers the unavailable worker ids."""
+    from types import SimpleNamespace
+    from baton_v12.job_manager import worker_lock
+    from tools import account_identities, bootstrap
+
+    selector = worker_lock.selector_of(SimpleNamespace(database=settings.get("BATON_V12_JOB_STORE")))
+    try:
+        mapping = account_identities.of_workers(bootstrap.workers_of(document), selector=selector)
+    except Exception as failure:                             # noqa: BLE001
+        print("workers   credentials not checked (" + type(failure).__name__ + ": " + str(failure) + "); the "
+              "instance starts, and a worker whose credential is missing waits for it", file=stream)
+        return []
+    unavailable = [worker["worker_id"] for worker in bootstrap.workers_of(document)
+                   if (mapping.get(worker["worker_id"]) or {}).get("missing")]
+    for worker_id in unavailable:
+        for line in unavailable_lines(worker_id, mapping[worker_id]["missing"]):
+            print(line, file=stream)
+    return unavailable
+
+
+def unavailable_lines(worker_id, missing):
+    """Job 0ET, 0G3: THE printed lines of one worker that starts unavailable -- why (each `missing` entry: a credential
+    it lacks, or its image), then each exit (`exits.lines`) -- for `instance start` and the manager's first start."""
+    from baton_v12 import exits
+    return (["worker    " + worker_id + " unavailable: " + "; ".join(one["why"] for one in missing)
+             + "; the instance starts without it and the Jobs that need it wait"]
+            + ["          " + line for line in exits.lines([one for entry in missing for one in exits.shaped(entry.get("exits"))])])
+
+
 def start(root, environ=None, *, stream=sys.stdout, ready_seconds=None,
           sleep=time.sleep, monotonic=time.monotonic, selector=None):
     """`selector`: the instance as the operator typed it, printed as given (07Z)."""
@@ -833,11 +900,13 @@ def start(root, environ=None, *, stream=sys.stdout, ready_seconds=None,
     ready_seconds = READY_SECONDS if ready_seconds is None else ready_seconds
     environ = dict(os.environ if environ is None else environ)
     settings = configured(environ)
-    from tools import bootstrap
     try:
-        bootstrap.credential_preflight(json.loads(Path(settings[CONFIG_ENV]).read_bytes()))
-    except (bootstrap.BootstrapRefusal, OSError, ValueError) as refusal:
+        document = instance_paths.load(settings[CONFIG_ENV])
+    except (OSError, ValueError) as refusal:
         raise StackRefusal(str(refusal)) from None
+    # Job 0ET (owner ruling 2026-12-27): workers are optional capacity. A worker without a usable credential is
+    # reported unavailable with its exits and the instance starts without it; it is never a start refusal.
+    credential_report(document, settings, stream=stream)
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     after = []
@@ -966,15 +1035,15 @@ def _start_admitted(root, settings, environ, *, stream, ready_seconds, sleep,
 
 
 def _first_start_settled(root, settings, started, *, stream, ready_seconds, sleep, monotonic):
-    """0E5 DEPLOY RULE (review r6): when a replacement carried attempts (`runtime_upgrade.CARRIED_JOURNAL` beside the
-    deployment), wait -- the lifecycle lock released -- for the manager this start ran to end its first-start
+    """0E5 DEPLOY RULE (review r6): when a replacement or an import carried attempts (`runtime_upgrade.carried_journals`
+    beside the deployment), wait -- the lifecycle lock released -- for the manager this start ran to end its first-start
     settlement (`FIRST_START_SETTLED`), then print each line of that pass (`first_start`): one per attempt settled,
     or not settled with its exits. Past READY_SECONDS it says the pass continues, with the status that shows each
     attempt still held and its exits."""
     from tools import runtime_upgrade
-    journal = Path(settings[CONFIG_ENV]).parent / runtime_upgrade.CARRIED_JOURNAL
+    journals = runtime_upgrade.carried_journals(Path(settings[CONFIG_ENV]).parent)
     managers = [record for record in started if record["name"] == MANAGER]
-    if not managers or not journal.is_file() or not journal.stat().st_size:
+    if not managers or not any(one.is_file() and one.stat().st_size for one in journals):
         return
     deadline = monotonic() + ready_seconds
     while FIRST_START_SETTLED.encode() not in (_written(managers[0]) or b""):
@@ -1496,6 +1565,10 @@ def _print_mail(member, stream):
     if member.get("unavailable"):
         words.append(member["unavailable"])
     print("mail       " + "; ".join(words), file=stream)
+    # 0G9: this team AWAY (with the exits that end it), AWAY teams our messages wait on, and our reply-required
+    # messages another team has not received (`work_views.away_lines`, as the TUI shows them).
+    for line in work_views.away_lines(member):
+        print("           " + line, file=stream)
 
 
 def fresh_publication(root, *, timeout=FRESH_READ_SECONDS, clock=time.monotonic, sleep=time.sleep, poll=0.1):
@@ -1581,7 +1654,10 @@ def status(root, *, stream=sys.stdout, environ=None, now=None, reader=None, as_j
     if as_json:
         if snapshot_read["state"] in ("absent", "unreadable"):
             raise StackRefusal("no status document is available for export")
-        print(json.dumps(snapshot_read["document"], sort_keys=True), file=stream)
+        # 0EY: with the watch facts (`status_wait.published`), what a watcher utility needs and the document only implies.
+        from tools import status_wait
+        document = dict(snapshot_read["document"], watch=status_wait.published(snapshot_read["document"], archive))
+        print(json.dumps(document, sort_keys=True), file=stream)
         return 0
     if retired:
         print(retired, file=stream)             # 08D: a retired or awaiting instance says so first
@@ -1659,9 +1735,6 @@ def _until_change(root, taken, environ, stream):
 # than this. The full read also refreshes what only files can move (a log
 # finalized after quiescence, retained custody, provider-home evidence).
 FULL_READ_SECONDS = 300.0
-# The execution-runtime axis values no live process can advance: anything else
-# is a runtime whose exchange and log files move without a store write.
-QUIET_RUNTIMES = ("not-started", "quiescent", "destroyed")
 
 
 def _utc_now():
@@ -1688,7 +1761,7 @@ class PublisherGate:
 
     0GW (owner 2026-12-27, supersedes 0G2's engine answer): A LIVE ATTEMPT IS
     ONE MORE MARK, NEVER A READ. While an attempt's runtime axis is not quiet
-    (`QUIET_RUNTIMES`), what it can change without a store write is its files:
+    (`attempts.QUIET_RUNTIMES`), what it can change without a store write is its files:
     their mark (`attempts.live_files_mark`: its exchange, its log room's shape)
     is one more `("files", None, mark)`; and its liveness heartbeat (activity
     bytes and their instant, a control-store row the facts mark ignores) is
@@ -1773,19 +1846,17 @@ class PublisherGate:
         return (self._generation, found + ((("mail", None, mail),) if mail is not None else ()))
 
     def _live(self, control, marks):
-        """The attempts whose runtime is live (not in `QUIET_RUNTIMES`), asked once per control-store mark (0E3: the
+        """The attempts whose runtime is live (`attempts._live_attempt_ids`), asked once per control-store mark (0E3: the
         runtime axis moves only by a control-store commit, so an unchanged store is not scanned again every cycle);
         None when the store cannot say."""
         import sqlite3
+        from baton_v12.worker_manager import attempts
         version = next((one for name, _path, one in marks[1] if name == "control"), None)
         key = (marks[0], version)
         if version is not None and self._runtimes is not None and self._runtimes[0] == key:
             return self._runtimes[1]
-        quiet = ", ".join("?" for _ in QUIET_RUNTIMES)
         try:
-            live = tuple(row[0] for row in self._connection(control).execute(
-                "SELECT runtime_attempt_id FROM attempts WHERE execution_runtime NOT IN (%s) ORDER BY runtime_attempt_id"
-                % quiet, QUIET_RUNTIMES).fetchall())
+            live = attempts._live_attempt_ids(self._connection(control))
         except (OSError, sqlite3.Error):
             return None
         self._runtimes = (key, live)
@@ -1800,16 +1871,9 @@ class PublisherGate:
         live = self._live(settings["BATON_V12_CONTROL_STORE"], marks)
         if live == ():
             return marks
-        from baton_v12.contracts import ContractRefusal
         from baton_v12.worker_manager import attempts
-        found = None
-        if live is not None:
-            control = self._control_store(settings)
-            try:
-                found = [[one, attempts.live_files_mark(control, one)] for one in live]
-            except ContractRefusal:
-                found = None
-        if found is None or any(mark is None for _one, mark in found):
+        found = None if live is None else attempts._live_attempts_mark(self._control_store(settings), live)
+        if found is None:
             found = ["unmarked", time.monotonic_ns()]
         return (marks[0], marks[1] + (("files", None, _mark_number(found)),))
 
@@ -1871,32 +1935,25 @@ class PublisherGate:
         if current is not None:
             live[READ_STARTED] = max(current, read_started(live) or current)
         held["observed_at"] = now
-        projection.at_instant(live, self._job_store(settings), previous, now)
-        self._reactivate(live, settings)
+        # 0H9 r2: the document's mappings walked ONCE for every step below (a team's holds about a million values).
+        mappings = list(projection.each_mapping(live))
+        projection.at_instant(live, self._job_store(settings), previous, now, mappings)
+        self._reactivate(live, settings, mappings)
+        rows = live.get("job_rows")
         job_status.temp_space_now(live, settings)   # 0G2: free disk read now, never kept from the read
-        projection.resummarized(live)
+        if live.get("job_rows") is not rows:        # derived again (`job_status.temp_space_now`): its mappings too
+            mappings.extend(projection.each_mapping(live.get("job_rows")))
+        projection.resummarized(live, mappings)
         self.renders += 1
         return live
 
-    def _reactivate(self, live, settings):
-        """0GW: each live attempt's liveness heartbeat (`attempts.attempt_activity_of`: bytes observed and their
-        instant) read now, wherever the document carries that attempt's `activity` -- and the same two facts in its
-        diagnostic's `execution` (`failure_cause._activity_members`), one row for both; nothing else of it."""
-        from baton_v12.job_manager.projection import each_mapping
-        from baton_v12.worker_manager import attempts, failure_cause
+    def _reactivate(self, live, settings, mappings=None):
+        """0GW: each live attempt's liveness heartbeat read now (`projection.reactivate`), wherever the document
+        carries it."""
+        from baton_v12.job_manager import projection
         if not self._runtimes or not self._runtimes[1]:
             return
-        control = self._control_store(settings)
-        with control.snapshot():
-            found = {one: attempts.attempt_activity_of(control, one) for one in self._runtimes[1]}
-        for value in each_mapping(live):
-            held = value.get("activity")
-            if isinstance(held, dict) and found.get(held.get("attempt_id")) is not None:
-                value["activity"] = dict(found[held["attempt_id"]])
-            execution, named = value.get("execution"), value.get("attempt_id")
-            now = found.get(named) if isinstance(named, str) else None
-            if isinstance(execution, dict) and "activity_bytes" in execution and now is not None:
-                execution.update(failure_cause._activity_members(now["bytes_observed"], now["observed_at"]))
+        projection.reactivate(live, self._control_store(settings), self._runtimes[1], mappings)
 
 
 def publish_once(root, settings, *, runner=subprocess.run, environ=None, gate=None):
@@ -1937,7 +1994,7 @@ def _status_command(settings):
     config_path = settings.get(CONFIG_ENV)
     if config_path:
         try:
-            authority_path = json.loads(Path(config_path).read_text()).get("authority_store")
+            authority_path = instance_paths.load(config_path).get("authority_store")
             if authority_path is not None:
                 catalog_args = ["--authority-store", authority_path]
             # 092 M4: the publisher's read is direct status's (`job_status.read`), its instance's mailbox included.
@@ -2576,7 +2633,7 @@ def repository(document, *, stream=sys.stdout):
 
     places = instances.layout(document["destination"])
     try:
-        configured = json.loads(Path(document["deployment"]).read_bytes())
+        configured = instance_paths.load(document["deployment"])
     except (OSError, ValueError) as failure:
         command_errors.diagnostic("refused: this instance's deployment document at "
               + document["deployment"] + " could not be read ("
@@ -2768,8 +2825,15 @@ def main(argv=None, *, stream=sys.stdout, environ=None, prog="stack", dispatched
                         help="an external state root instead of an instance; a source run "
                              "without either reads " + ROOT_ENV + " (start and stop: else the XDG state directory)")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("start", "stop", "publish"):
-        commands.add_parser(name)
+    made = {name: commands.add_parser(name) for name in ("start", "stop", "publish")}
+    stopping = made["stop"]
+    # 0FB (DEP-3a first rule, owner-approved spelling): the forced stop, which always succeeds while Docker answers.
+    stopping.add_argument("--force", action="store_true",
+                          help="fence every dispatch, stop this boot's manager and publisher, save each container's logs "
+                               "into its attempt log, remove every container of this instance and record its running "
+                               "attempts interrupted; needs --reason and --request-id, and replays by its request id")
+    stopping.add_argument("--reason", default=None, help="why the instance is force-stopped (recorded; with --force)")
+    command_errors.request_id(stopping)
     reading = commands.add_parser("status")
     reading.add_argument("--json", action="store_true", help="export the same durable Job read as JSON")
     reading.add_argument("--snapshot", action="store_true", help="explicitly read the publisher file for diagnostics/replay")
@@ -2961,6 +3025,9 @@ def main(argv=None, *, stream=sys.stdout, environ=None, prog="stack", dispatched
             return start(root, environ, stream=stream,
                          selector=stack_command.typed(taken.instance) if taken.instance else None)
         if taken.command == "stop":
+            if taken.force or taken.reason is not None or taken.request_id is not None:
+                from tools import force_stop
+                return force_stop.main(taken, stream=stream)
             return stop(root, stream=stream)
         if taken.command == "status":
             from tools import job_status

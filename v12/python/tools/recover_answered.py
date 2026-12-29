@@ -51,7 +51,7 @@ def recover(args, *, clock):
         if settled is None:
             stage, allocation = stopped_settlement._stage(jobs, {"job_id": args.job, "stage_id": stage_id, "episode": args.episode,
                                                        "request": {"attempt_id": args.attempt}})
-            stage = scheduler.effective_stage(stage, scheduler.active_pool_document(jobs), allocation)
+            stage = scheduler.effective_stage(stage, allocation)
             operations = stopped_settlement._composed(configuration, jobs, control)
             opened.callback(operations.close)
             with answered_recovery.nominated(control, receipt):

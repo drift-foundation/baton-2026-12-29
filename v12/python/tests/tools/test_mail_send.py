@@ -53,6 +53,15 @@ class MailCase(test_connected_creation.ConnectedCreationCase):
         self.installed(jobs=[], line_declared_base="a" * 40, canonical_target_id="target-1")
         self.selector = instance.layout(self.state)["instance"]
         self.config_root = os.path.join(self.home, "xdg", "baton")
+        # 0G9: the fixture world has every team's manager serving (receiving); no stack runs here, so the one read of it
+        # (`mail_command.manager_stopped`) answers "running" until a case sets `managers_serve` False, which reads the
+        # real process records (`stack.manager_stopped`).
+        self.managers_serve = True
+        real = mail_command.manager_stopped
+        serving = mock.patch.object(mail_command, "manager_stopped",
+                                    side_effect=lambda destination: False if self.managers_serve else real(destination))
+        serving.start()
+        self.addCleanup(serving.stop)
 
     def run_mail(self, *argv, at="2026-12-23T10:00:00.000Z"):
         return run_mail(self.selector, *argv, at=at)
@@ -65,12 +74,14 @@ class MailCase(test_connected_creation.ConnectedCreationCase):
     def set_up(self, team="ours"):
         return self.run_mail("setup", "--team", team, "--project", self.creation_project)
 
-    def other_team(self, team="other"):
-        """A registered receiving team: its private mailbox and its registry entry, as its own `mail setup` writes."""
+    def other_team(self, team="other", last_read=None):
+        """A registered receiving team: its private mailbox and its registry entry, as its own `mail setup` writes (0F8:
+        and its reads, `last_read`)."""
         box = mail.make_mailbox(os.path.join(self.config_root, "mail", "mailboxes", team))
         mail.make_private(os.path.join(self.config_root, "mail", "registry"))
         mail.write_document(os.path.join(self.config_root, "mail", "registry", team + ".json"),
                             mail.registry_entry(team=team, mailbox=box, instance="/elsewhere/" + team + "/instance.json",
+                                                last_read=last_read,
                                                 seen_at="2026-12-23T09:00:00.000Z", team_name=mail_command._team_name))
         return box
 
@@ -275,7 +286,8 @@ class Send(MailCase):
         self.send("--body", "Recorded first", "--job", work, request=request, at="2026-12-23T13:00:00.000Z")
         self.assertEqual(self.file(self.box, "new", message_id + ".json"), kept)
         self.assertEqual(len(self.discussion(work)[0]["posts"]), 2)
-        self.assertIn(message_id + "  sent  to other", self.run_mail("list"))
+        # 0G9: "sent" is published; the other team has not received it yet (its new/ still holds it).
+        self.assertIn(message_id + "  sent, not received yet  to other", self.run_mail("list"))
 
     def test_a_retry_is_the_complete_original_request(self):
         """Review r1 #9: an interrupted answer retried without its --reply-to is refused by the request rule; it never
@@ -468,7 +480,7 @@ class ServingRegistration(MailCase):
         @contextlib.contextmanager
         def held(*args, **kwargs):
             yield object()
-        taken = types.SimpleNamespace(control="control", incarnation="i-1", operations="x:y", once=True)
+        taken = types.SimpleNamespace(control="control", incarnation="i-1", operations="x:y", once=True, interval=1)  # 0G3: the image recheck reads the interval before the loop
         with mock.patch.object(job_manager, "_stack_sampler"), mock.patch.object(job_manager, "_job_store", held), \
                 mock.patch.object(job_manager.ControlStore, "open", held), \
                 mock.patch.object(job_manager, "_operations_from", lambda *a: types.SimpleNamespace(configuration={})), \
@@ -479,6 +491,220 @@ class ServingRegistration(MailCase):
                 contextlib.redirect_stderr(io.StringIO()):
             job_manager._serve(taken, lambda: "2026-12-23T10:00:00.000Z", io.StringIO())
         self.assertEqual(calls, ["registered", "reconcile"])
+
+
+class ReceiptAndAway(MailCase):
+    """0G9 (owner 2026-12-27): the sender tells "sent" from "received by the recipient", its status names a
+    reply-required message not received after `mail.UNRECEIVED_SECONDS` (at once while the team is AWAY), and a team
+    whose manager is not running, or that declared itself away, shows AWAY at `mail send` and in `mail list`."""
+
+    def setUp(self):
+        MailCase.setUp(self)
+        self.set_up()
+        self.box = self.other_team()
+
+    def member(self, now=None):
+        import time
+        return mail_command.mailbox_state(instance.read(self.selector)["destination"], now=now or time.time())
+
+    def printed(self, member):
+        from tools import stack
+        out = io.StringIO()
+        stack._print_mail(member, out)
+        return out.getvalue()
+
+    def test_a_reply_required_message_is_sent_then_received_and_named_while_it_is_not(self):
+        import time
+        request, said = self.send("--body", "Which version?", "--reply-required")
+        message_id = derived(request, "mail")
+        self.send("--body", "A tip")                                      # an FYI is never named
+        self.assertNotIn("AWAY", said)
+        self.assertIn("  " + message_id + "  sent, not received yet  to other", self.run_mail("list"))
+        self.assertEqual(json.loads(self.run_mail("show", message_id))["receipt"], "not received yet")
+        # Just published: not named yet. Past the bound, the reply-required one alone is.
+        self.assertNotIn("unreceived", self.member())
+        late = self.member(time.time() + mail.UNRECEIVED_SECONDS + 1)["unreceived"]
+        self.assertEqual(late, [dict(message_id=message_id, team="other", subject="Export format",
+                                     sent_at="2026-12-23T10:00:00.000Z")])
+        self.assertIn("           not received by other after 10 minutes: Export format (REPLY NEEDED, message " + message_id
+                      + ", sent 2026-12-23T10:00:00.000Z)\n", self.printed(dict(team="ours", unreceived=late)))
+        # Received (the other team's intake moved it to done/): received everywhere, named nowhere.
+        mail.settle(self.box, message_id, mail.DONE)
+        self.assertIn("  " + message_id + "  sent, received  to other", self.run_mail("list"))
+        self.assertEqual(json.loads(self.run_mail("show", message_id))["receipt"], "received")
+        self.assertNotIn("unreceived", self.member(time.time() + mail.UNRECEIVED_SECONDS + 1))
+        # Set aside as bad by the receiver: said so.
+        again, said = self.send("--body", "Another", "--reply-required")
+        other = derived(again, "mail")
+        mail.settle(self.box, other, mail.BAD, "not readable")
+        self.assertEqual(json.loads(self.run_mail("show", other))["receipt"], "refused by the receiver as bad")
+
+    def test_a_team_whose_manager_is_not_running_is_away_at_send_in_list_and_beside_its_message(self):
+        self.managers_serve = False       # the real process records: no stack runs here, so every manager is stopped
+        request, said = self.send("--body", "Which version?", "--reply-required")
+        message_id = derived(request, "mail")
+        self.assertIn("team other is AWAY: " + mail_command.MANAGER_STOPPED + "; the message waits in its mailbox until "
+                      "it is received", said)
+        self.assertIn("\n  other  AWAY: " + mail_command.MANAGER_STOPPED + "  last read never  mailbox " + self.box, self.run_mail("list"))
+        self.assertEqual(json.loads(self.run_mail("show", message_id))["receipt"],
+                         "not received yet (team other is AWAY: " + mail_command.MANAGER_STOPPED + ")")
+        # At once, not after the bound: the team cannot receive.
+        member = self.member()
+        self.assertEqual(member["unreceived"], [dict(message_id=message_id, team="other", subject="Export format",
+                                                     sent_at="2026-12-23T10:00:00.000Z", away=mail_command.MANAGER_STOPPED)])
+        self.assertIn("not received by other (AWAY: " + mail_command.MANAGER_STOPPED + "): Export format (REPLY NEEDED",
+                      self.printed(member))
+        self.assertEqual(member["teams_away"], {"other": mail_command.MANAGER_STOPPED})
+        # Review r1 #4: received but not answered, it still waits on an AWAY team, and the sender's status says so.
+        from tools import job_status
+        mail.settle(self.box, message_id, mail.DONE)
+        read = job_status.read(instance.settings(instance.read(self.selector)))["mail"]
+        self.assertNotIn("unreceived", read)
+        self.assertEqual(read["waiting_away"], [dict(team="other", away=mail_command.MANAGER_STOPPED, waiting=1)])
+        self.assertIn("           waiting for team other, which is AWAY: " + mail_command.MANAGER_STOPPED
+                      + " (1 reply-required message of ours unanswered)\n", self.printed(read))
+        # Review r1 #2: a send's recovery publishing it again beside the receiver's done/ copy is still received.
+        self.assertTrue(mail.publish(self.box, message_id, self.file(self.box, "done", message_id + ".json")))
+        self.assertEqual(json.loads(self.run_mail("show", message_id))["receipt"], "received")
+        self.assertNotIn("unreceived", self.member())
+        # Review r2 EDGEs: the same send again names its receipt, never "waits"; declaring away with the manager
+        # stopped never says mail is still received.
+        _, again = self.send("--body", "Which version?", "--reply-required", request=request)
+        self.assertIn("team other is AWAY: " + mail_command.MANAGER_STOPPED + "; this message: received", again)
+        self.assertNotIn("waits in its mailbox", again)
+        declared = self.run_mail("away", "--message", "moving")
+        self.assertIn("its manager is not running either, so nothing is received until it starts", declared)
+        self.assertNotIn("mail is still received", declared)
+        self.run_mail("away", "--clear")
+        # A manager that runs (this process's own record) is no AWAY.
+        from tools import stack
+        place = instance.layout("/elsewhere/other")["state"]
+        with mock.patch.object(stack, "read_record", side_effect=lambda root, name: {
+                "schema": stack.SCHEMA, "pid": os.getpid(), "started_at": stack.started_at(os.getpid())}
+                if (str(root), name) == (place, stack.MANAGER) else None):
+            config = mail_command.configured(self.state)
+            self.assertIsNone(mail_command.away(config, mail_command.registered(config, "other")))
+            self.assertNotIn("AWAY", self.run_mail("list").split("\n  other")[1].split("\n")[0])
+
+    def test_an_away_notice_is_shown_to_every_sender_verbatim_until_it_is_cleared(self):
+        """0F8 (owner 2026-12-27): `mail away --message TEXT [--until WHEN]` writes one `baton.mail-away/1` document
+        in the root of the team's mailbox; every sender sees it verbatim, with absolute times and their ages at
+        display, at `mail send` (which still delivers) and in `mail list`; `mail away --clear` ends it."""
+        text = "Moving to a new box.\nAsk team third meanwhile; docs: https://example.invalid/ours"
+        said = self.run_mail("away", "--message", text, "--until", "2026-12-24T09:00+01:00", at="2026-12-23T09:00:00.000Z")
+        self.assertIn("team ours is AWAY: every sender sees this notice", said)
+        self.assertIn("End it with: `baton-v12-stack mail away --instance " + self.selector + " --clear`", said)
+        place = os.path.join(self.mine(), "away.json")
+        self.assertEqual(json.loads(Path(place).read_bytes()),
+                         {"schema": "baton.mail-away/1", "message": text, "set_at": "2026-12-23T09:00:00.000Z",
+                          "set_by": "ours", "until": "2026-12-24T08:00:00.000Z"})
+        self.assertEqual(stat.S_IMODE(os.stat(place).st_mode), 0o600)
+        self.assertFalse(os.path.lexists(os.path.join(self.state, "config", "mail-away.json")), "never in the instance")
+        # Its own status: absolute times only (the member stays stable between reads), the exit that ends it.
+        member = self.member()
+        notice = "away since 2026-12-23T09:00:00.000Z, until 2026-12-24T08:00:00.000Z: " + text
+        self.assertEqual((member["away"]["states"], member["away"]["why"]),
+                         ([mail.AWAY_DECLARED], notice + "; other teams see this team AWAY"))
+        (clear,) = member["away"]["exits"]
+        self.assertEqual(clear["command"][-4:], ["away", "--clear", "--instance", self.selector])
+        # `mail list` at 10:00: the notice verbatim with its ages.
+        self.assertIn("\n  ours  AWAY: away since 2026-12-23T09:00:00.000Z (1h00m ago), until 2026-12-24T08:00:00.000Z "
+                      "(in 22h00m): " + text + "  last read never  mailbox", self.run_mail("list"))
+        # Another team's notice, as its `mail away` writes it: the sender sees it at send, and the message is delivered.
+        other = self.other_team("other2")
+        mail.write_document(mail.away_path(other), mail.away_document(
+            message="migrating; ask the human", set_at="2026-12-23T08:00:00.000Z", set_by="other2",
+            team_name=mail_command._team_name))
+        said = self.run_mail("send", "--to", "other2", "--subject", "s", "--body", "b", "--request-id", str(uuid4()))
+        self.assertIn("team other2 is AWAY: away since 2026-12-23T08:00:00.000Z (2h00m ago): migrating; ask the human; the "
+                      "message waits in its mailbox until it is received\n", said)
+        self.assertIn("sent message ", said)
+        self.assertEqual(len(mail.entries(other, mail.NEW)), 1)
+        self.assertIn("  other2  AWAY: away since 2026-12-23T08:00:00.000Z (2h00m ago): migrating; ask the human  last read",
+                      self.run_mail("list"))
+        # An unknown version, or a time that names no real moment, is refused by every reader and said, never read as
+        # no notice.
+        for held, why in (({"schema": "baton.mail-away/2", "message": "m"}, "this build reads baton.mail-away/1, not "
+                           "'baton.mail-away/2'"),
+                          ({"schema": "baton.mail-away/1", "message": "m", "set_at": "2026-02-30T00:00:00.000Z",
+                            "set_by": "other2"}, "an AWAY notice's set_at has the shape of an instant and is not one; '2026-02-30T00:00:00.000Z' names no "
+                            "moment on any calendar")):
+            mail.write_document(mail.away_path(other), held)
+            sent = self.run_mail("send", "--to", "other2", "--subject", "s", "--body", "b", "--request-id", str(uuid4()))
+            self.assertIn("team other2 is AWAY: its AWAY notice is unreadable (" + mail.away_path(other) + ": " + why, sent)
+        # Cleared: senders no longer see it; rerunning is the same answer.
+        os.unlink(mail.away_path(other))
+        self.assertNotIn("AWAY", self.run_mail("send", "--to", "other2", "--subject", "s", "--body", "b", "--request-id", str(uuid4())))
+        self.assertIn("is back", self.run_mail("away", "--clear"))
+        self.assertIn("is back", self.run_mail("away", "--clear"), "rerunning is the same answer")
+        self.assertFalse(os.path.lexists(place))
+        self.assertNotIn("away", self.member())
+        self.assertNotIn("AWAY", self.run_mail("list"))
+
+    def test_an_away_notice_is_free_text_and_its_until_an_absolute_time(self):
+        """0F8: the message is any nonblank text (several lines included); `--until` is an absolute time with its zone,
+        a time without one (the near miss) refused like a duration, each refusal naming the command to rerun."""
+        for argv, said, fill in (
+                (("--message", " \n "), "an AWAY message is nonblank UTF-8 text of at most 4096 bytes", ["<text>"]),
+                (("--message", "x" * 4097), "an AWAY message is nonblank UTF-8 text", ["<text>"]),
+                (("--message", "back soon", "--until", "tomorrow"), "--until is 'tomorrow'; it is an absolute time with its zone",
+                 ["<text>", "<when>"]),
+                (("--message", "back soon", "--until", "2026-12-24T08:00"), "--until is '2026-12-24T08:00'; it is an absolute",
+                 ["<text>", "<when>"])):
+            with self.subTest(argv=argv):
+                refusal = self.refused("away", *argv)
+                self.assertIn(said, str(refusal))
+                self.assertEqual(refusal.exits[0]["fill"], fill)
+        refusal = self.refused("away", "--clear", "--until", "2026-12-24T08:00Z")
+        self.assertIn("--until goes with --message", str(refusal))
+        self.assertEqual(refusal.exits[0]["command"][-1], "--clear")
+        self.assertFalse(os.path.lexists(mail.away_path(self.mine())))
+
+    def test_an_unconfirmed_away_notice_names_a_retry_that_parses(self):
+        """0F8 (review r1 #10): a write that is not confirmed names the same command again, each value by the one option
+        rule (`--message=--clear` stays a message and parses), a message of several lines as a fill."""
+        with mock.patch.object(mail, "write_document", side_effect=OSError("SIMULATED: the sync failed")):
+            one = self.refused("away", "--message=--clear", "--until", "2026-12-24T08:00Z")
+            several = self.refused("away", "--message", "a\nb")
+            tabbed = self.refused("away", "--message", "a\tb")
+        self.assertIn("is not confirmed (SIMULATED: the sync failed); rerun it", str(one))
+        command = one.exits[0]["command"]
+        self.assertEqual(command[command.index("away"):], ["away", "--instance", self.selector, "--message=--clear",
+                                                           "--until", "2026-12-24T08:00Z"])
+        self.assertIn("team ours is AWAY", self.run_mail(*command[command.index("away"):]))
+        self.assertEqual(json.loads(Path(mail.away_path(self.mine())).read_bytes())["message"], "--clear")
+        for refusal in (several, tabbed):
+            self.assertEqual((refusal.exits[0]["command"][-2:], refusal.exits[0]["fill"]), (["--message", "<text>"], ["<text>"]))
+
+    def test_a_sender_sees_when_the_team_last_read_its_mail(self):
+        """0F8: `mail send` (and each broadcast copy) and `mail list` say when the receiving team last read its mail
+        (its registry entry's `last_read`), an absolute time with its age at display, or `never` for a team that never
+        read it."""
+        self.other_team("other2")
+        said = self.run_mail("send", "--to", "other2", "--subject", "s", "--body", "b", "--request-id", str(uuid4()))
+        self.assertIn("team other2 last read never\n", said)
+        self.assertIn("  other2  last read never  mailbox", self.run_mail("list"))
+        self.other_team("other2", last_read="2026-12-23T09:30:00.000Z")
+        sent = self.run_mail("send", "--to", "other2", "--subject", "s", "--body", "b", "--request-id", str(uuid4()))
+        self.assertIn("team other2 last read 2026-12-23T09:30:00.000Z (30m00s ago)\n", sent)
+        self.assertIn("  other2  last read 2026-12-23T09:30:00.000Z (30m00s ago)  mailbox", self.run_mail("list"))
+        broadcast = self.run_mail("send", "--to-all", "--subject", "s", "--body", "b", "--request-id", str(uuid4()))
+        self.assertIn(" (team other2 last read 2026-12-23T09:30:00.000Z (30m00s ago))\n", broadcast)
+        self.assertIn(" (team other last read never)\n", broadcast)
+        # An entry whose last read is no time is refused by every reader, never read as `never`.
+        place = os.path.join(self.config_root, "mail", "registry", "other2.json")
+        Path(place).write_text(json.dumps(dict(json.loads(Path(place).read_text()), last_read="5m")))
+        refusal = self.refused("send", "--to", "other2", "--subject", "s", "--body", "b", "--request-id", str(uuid4()))
+        self.assertIn("the registered last_read is a durable instant in the frozen 0000-00-00T00:00:00.000Z grammar; "
+                      "this is '5m'", str(refusal))
+        # Registration and its refresh keep the last read (review r1 #2).
+        self.assertIsNone(mail_command.registered(mail_command.configured(self.state), "ours").get("last_read"))
+        mail_command.record_read(instance.read(self.selector), lambda: "2026-12-23T09:40:00.000Z")
+        for again in (lambda: self.set_up(), lambda: mail_command.serving_registration(
+                instance.layout(self.state)["deployment"], clock=lambda: "2026-12-23T09:50:00.000Z")):
+            again()
+            entry = mail_command.registered(mail_command.configured(self.state), "ours")
+            self.assertEqual(entry["last_read"], "2026-12-23T09:40:00.000Z")
 
 
 if __name__ == "__main__":

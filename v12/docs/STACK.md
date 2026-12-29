@@ -13,7 +13,7 @@ An **attempt** is one admitted phase execution inside a Run. "Instance" means
 this deployment. Lists show each Job once; its Runs and attempts appear in
 detail. The CLI realignment (01L slice S6) is landing in steps. Its first step
 (S6a) moved the service, instance, store, attempt and admin verbs to their
-final nouns: `scheduler serve`, `instance prepare-stop|lossless-stop|resume-execution|credential-sweep`,
+final nouns: `scheduler serve`, `instance prepare-stop|lossless-stop|resume-execution|credential-sweep` (and, 0H4, `instance release-unstarted`),
 `pool close-worker|reopen-worker|retire-worker` (and, 02Y, `pool lock|unlock`), `admin run-store|authority-store|writer-preflight|upgrade-display-ids|recovery-manifest|recovery-check`
 and `attempt logs|diagnostics`. The second step (S6b) put every Job verb on
 `job VERB J`, where J is the Job's display ID (or full `<8 hex>-W<n>` ID) as
@@ -289,11 +289,12 @@ baton-v12-stack job candidate <J> --diff /tmp/candidate.diff
 
 The owner's usual command once a fix is committed on main is `job finish`,
 which takes only the Job ID (owner ruling 2026-12-16). It records the outcome
-main proves and archives the Job: an accepted Baton candidate found on the
+main proves and closes the Job: an accepted Baton candidate found on the
 Job's source branch (also inside a batch commit) is recorded integrated; a host
 fix closes satisfied-elsewhere with the commit its host phase recorded, or the
 newest commit whose subject ends with a list naming the Job, e.g. `(057, 058)`;
-an already closed Job whose Runs are all terminal just archives. Main is looked for in the repository
+an already closed Job whose Runs are all terminal is only answered. Finish only
+closes: it never archives, so a closed Job stays visible until `job archive <J>`. Main is looked for in the repository
 this instance recorded, else the Job's source mirror and each local-path
 `origin` behind it, all read only; `--repository <path>` names it instead and,
 once a finish succeeds, is remembered for the instance. Anything main cannot
@@ -303,7 +304,7 @@ Run's own exit). When main names the Job
 but holds other bytes than the reviewed candidate (a host fix or an edited
 batch), the refusal names `job complete-run <J> --run <R> --message <text>`
 and then `job finish <J> --commit <C> --repository <R>`, which closes the Job
-`satisfied-elsewhere` with that commit and archives it; finish never ends or
+`satisfied-elsewhere` with that commit; finish never ends or
 declines a Run itself. The commands:
 
 ```sh
@@ -1999,6 +2000,34 @@ that is set but not exported reaches neither step, and both use the default.
    still carries other worker code than the installed runtime's
    (`stale worker image`) with its exact `pool upgrade-image`.
 
+**Force stop (Job 0FB; DESIGN DEP-3a, first rule).** When something keeps running
+and a clean stop is not wanted, `instance stop --force --reason <text>
+--request-id <id>` stops the instance, in this order.
+(1) It journals the force stop and opens the execution stop epoch (or adopts the
+open one), which refuses every dispatch, the next phase of an underway Run
+included. (2) It stops this boot's manager and publisher: a process record from
+another boot signals nothing, and a record from an earlier release (no boot id) is
+judged by pid and start time as before. (3) It lists the instance's containers by
+their Authority label and, for each whose inspection names exactly it and this
+instance, appends its `docker logs` in full to the attempt's log room as
+`engine.log` (a container no attempt names: under `logs/force-stop/`), then
+removes it; a container it cannot identify, read or save is never removed. (4) It
+asks Docker again until none is left. (5) It records each attempt shown running
+(or whose start is journalled) as interrupted (cause, reason, actor, evidence
+relative to the instance, every saved log place included). Running it again with
+the same request id continues from the first step not yet done and records nothing
+twice; once it is done, a replay only prints its outcome and repeats nothing, and
+an unfinished one replayed after `resume-execution` is refused (it would remove new
+work; a new force stop takes a new request id). Its refusals name their exits: Docker not answering (`sudo systemctl start
+docker`, then the same command again), a container left unidentified or unsaved,
+or a stack process it could not stop (the same command again once dealt with).
+Any first start then records each attempt that its records
+show running but Docker has no container for (a stop by an earlier release, or a
+container removed by hand) as interrupted too. Status and `job decisions` offer an
+interrupted attempt three exits: resume its session (`run start-phase`), replace
+the Run (`job replace-run`) or cancel it. Execution stays stopped until `instance
+resume-execution --epoch <stop epoch>`.
+
 The layout is `baton-instances/<project>/{instance/, snapshots/<date>-pre-<version>/}`.
 Version, commit, runtime manifest and file checksums live in each snapshot's
 `snapshot.json`. These commands replace ad hoc `recovery/release-*/rollout.sh` procedures.
@@ -2075,10 +2104,9 @@ in place crosses a store conversion, and this guide gives no command for one
 (owner ruling 2026-12-17). The packaged `upgrade` verb this section used to
 prescribe is not a supported path: it could not reach its own snapshot.
 
-A team crosses such a release by exporting its Jobs from the old instance and
-loading them into a fresh instance of the new version: `job export`, then
-`job load` (Job 06C). Export on the old instance, install the new version
-fresh and load there ([INSTALL.md](../INSTALL.md#move-to-a-later-release)).
+A team crosses such a release by moving the instance whole: `instance export`,
+`instance convert` and `instance import` (DEP-3a, Job 0DY), each with the new
+version's command ([INSTALL.md](../INSTALL.md#move-to-a-later-release)).
 Otherwise the instance stays on a version that `just releases` marks
 `deployable`, and `just deploy <project> <version>` of such a version upgrades
 it in place as above.
@@ -2088,6 +2116,16 @@ it in place as above.
 W02W. A subscription is one provider credential serving one or more workers.
 Adding or removing one changes `install-inputs.json` and is applied by the
 one-operand `bootstrap` repeat; the manager reads it at its next start.
+While the manager is serving (Job 0G8), `pool add-worker` and `pool
+remove-worker` need no stop: the command asks the serving manager, which
+performs the same change between two sweeps (live attempts keep running),
+keeps the request's receipt, composes its operations again and activates the
+next pool generation; the command prints the manager's lines, then `serving
+generation N` once it is active. A removal a live Run still pins is refused as
+when stopped. Not answered within two minutes, the command names itself:
+run it again with the same `--request-id` to read the answer. A manager whose
+state is unknown, or a publisher running without a manager, still refuses,
+naming `instance stop`.
 
 `pool check`, bootstrap preflight (including installation), and stack start
 prove the credential registry and **every source file it names** with the same
@@ -2101,8 +2139,8 @@ change cannot silently pass the earlier preflight.
 
 **Add.** Register the account with
 `"$INSTANCE/distro/baton-v12-stack" account add <account> --instance "$INSTANCE/instance.json" --request-id <new-uuid>`
-(Job 04S; it logs in only when the broker needs it), then, with the instance
-stopped, add the worker in one command (04S S4):
+(Job 04S; it logs in only when the broker needs it), then add the worker in
+one command (04S S4; stopped or serving, 0G8):
 
 ```sh
 "$INSTANCE/distro/baton-v12-stack" pool add-worker claude-implementer-2 --instance "$INSTANCE/instance.json" \
@@ -2238,8 +2276,8 @@ workers can run every stage, naming the stage and the fix; a parked `job
 create` needs no worker (owner ruling, 015 cutover). `pool check --instance`
 still reports a missing `implementation` or `review` role as NOT READY; that
 check is not yet role-free. A
-serving instance refuses, naming `instance stop`; the same
-`--request-id` replays. `--worker DOC` adds a document composed by hand with
+serving instance's manager performs it without a stop (Job 0G8, above); the
+same `--request-id` replays. `--worker DOC` adds a document composed by hand with
 `pool compose-worker` (name `--credential-sources
 "$INSTANCE/config/credential-sources.json"` there, the registry `account add`
 writes):

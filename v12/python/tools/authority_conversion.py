@@ -13,6 +13,10 @@ from tools import instance, job_store_conversion as preservation, source_identit
 ConversionRefusal = preservation.ConversionRefusal
 
 
+# The conversion's record (`<store>.to-10.json`).
+RECORD_SCHEMA = "baton.v12.authority-conversion/1"
+
+
 def names(source):
     return dict(store=source, partial=source + ".to-10.partial", converted=source + ".to-10",
                 record=source + ".to-10.json", retired=source + ".schema-9")
@@ -87,7 +91,7 @@ def _binding(document, paths):
 
 def _record(document, paths):
     record = preservation._load(paths["record"])
-    _require(record is not None and record.get("schema") == "baton.v12.authority-conversion/1",
+    _require(record is not None and record.get("schema") == RECORD_SCHEMA,
              "run admin authority-store convert first")
     _require(record["instance"] == _binding(document, paths), "conversion instance binding changed")
     preservation._recorded_status(record)
@@ -159,7 +163,7 @@ def convert(place, settled_status, *, stream, retry=None):
         else:
             _require(not any(os.path.lexists(paths[key]) for key in ("partial", "converted", "retired")),
                      "unrecorded conversion files exist; preserve and investigate")
-            record = dict(schema="baton.v12.authority-conversion/1", state="preparing",
+            record = dict(schema=RECORD_SCHEMA, state="preparing",
                           instance=_binding(document, paths), source_files=_files(paths["store"]),
                           access=preservation._access(paths["store"]), settled_status=accepted_status,
                           run_store=dict(path=document['job_store'], files=_files(document['job_store'])))

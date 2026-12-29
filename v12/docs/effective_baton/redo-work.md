@@ -4,7 +4,7 @@ Suppose Job J's Run was cancelled or failed, and the next attempt needs new acce
 
 ```sh
 baton-v12-stack job create --instance I --request-id K --title 'Search filter, second try' \
-  --objective 'Next and previous match visit only visible rows (supersedes J). Brief: docs/briefs/search-filter.md.'
+  --objective 'Next and previous match visit only visible rows (supersedes J). Brief: docs/briefs/search-filter.txt.'
 baton-v12-stack job finish J --instance I --message 'Superseded by J2'
 ```
 

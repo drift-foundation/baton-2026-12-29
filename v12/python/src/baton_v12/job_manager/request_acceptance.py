@@ -46,6 +46,13 @@ def accept(store, *, request_id, instance_id, project_uuid, source, source_commi
     return store.transact(ACCEPT + ":" + request_id, ACCEPT, job_signature(ACCEPT, operands), perform)
 
 
+def _recorded_source(store, source):
+    """The project source an acceptance signs and keeps: relative to the instance (rule B, DB-9; Job 0EI slice 6,
+    `instance_paths.written_member`), never the expanded path a port answered."""
+    from .. import instance_paths
+    return instance_paths.written_member(instance_paths.instance_of(store), "project_source", source)["source"]
+
+
 def observation(store, request_id, state, *, reason=None, admission=None):
     if state not in ("accepted", "held-eligibility", "admitting", "admitted", "withdrawn", "refused"):
         _refuse("unknown request state")
@@ -102,10 +109,10 @@ def submit_document(store, document, *, request_id, project_uuid, source_commit,
     if source["project_uuid"] != project_uuid:
         _refuse("source pin belongs to a different selected project")
     identity = ownership.instance()
-    if project_admission.instance_id != identity["root"] or project_admission.authority.authority_uuid != store.authority_uuid:
+    if project_admission.root != identity["root"] or project_admission.instance_id != store.authority_uuid or project_admission.authority.authority_uuid != store.authority_uuid:
         _refuse("document admission owners belong to different instances")
-    receipt = accept(store, request_id=request_id, instance_id=identity["root"], project_uuid=project_uuid,
-                     source=source["source"], source_commit=source_commit, workflow=owned["schema"],
+    receipt = accept(store, request_id=request_id, instance_id=store.authority_uuid, project_uuid=project_uuid,
+                     source=_recorded_source(store, source), source_commit=source_commit, workflow=owned["schema"],
                      scope=dict(tests=[job["test_scope"] for job in owned["jobs"]], route=project_admission.authorization._route), intent=owned)
     with ownership.held(), ownership.invocation(request_id):
         current = status(store, request_id)
@@ -141,7 +148,7 @@ def submit_document(store, document, *, request_id, project_uuid, source_commit,
             # stopped (owner ruling for 00W); drain holds only first dispatch.
             binding = project_admission.bind(dict(job_id=request_id, project_uuid=project_uuid,
                 work_id=creation.generated_work_id(store.authority_uuid, request_id), request_digest=signature))
-            permits = project_admission.authority.admission_permits(identity["root"])
+            permits = project_admission.authority.admission_permits(store.authority_uuid)
             permit = next((item for item in permits if item["job_id"] == request_id), None)
             if permit is None or permit["request_digest"] != signature:
                 _refuse("document admission permit is missing or inconsistent")
@@ -202,10 +209,10 @@ def create_manual(store, job_id, document, *, request_id, project_uuid, source_c
     project_admission.validate(project_uuid)
     source = project_admission.nomination_source(source_commit)
     identity = ownership.instance()
-    if source["project_uuid"] != project_uuid or project_admission.instance_id != identity["root"] or project_admission.authority.authority_uuid != store.authority_uuid:
+    if source["project_uuid"] != project_uuid or project_admission.root != identity["root"] or project_admission.instance_id != store.authority_uuid or project_admission.authority.authority_uuid != store.authority_uuid:
         _refuse("MANUAL admission association differs from the selected project or instance")
-    receipt = accept(store, request_id=request_id, instance_id=identity["root"], project_uuid=project_uuid,
-                     source=source["source"], source_commit=source_commit, workflow=MANUAL_WORKFLOW,
+    receipt = accept(store, request_id=request_id, instance_id=store.authority_uuid, project_uuid=project_uuid,
+                     source=_recorded_source(store, source), source_commit=source_commit, workflow=MANUAL_WORKFLOW,
                      scope=dict(work=doc["scope"], route=project_admission.authorization._route), intent=dict(job_id=job_id, **doc))
     with ownership.held(), ownership.invocation(request_id):
         current = status(store, request_id)
@@ -232,7 +239,7 @@ def create_manual(store, job_id, document, *, request_id, project_uuid, source_c
         if bound is None:
             binding = project_admission.bind(dict(job_id=request_id, project_uuid=project_uuid,
                 work_id=creation.generated_work_id(store.authority_uuid, request_id), request_digest=signature))
-            permit = next((item for item in project_admission.authority.admission_permits(identity["root"]) if item["job_id"] == request_id), None)
+            permit = next((item for item in project_admission.authority.admission_permits(store.authority_uuid) if item["job_id"] == request_id), None)
             if permit is None or permit["request_digest"] != signature:
                 _refuse("MANUAL admission permit is missing or inconsistent")
             bound = dict(operands, acceptance=receipt, binding=binding, permit=permit)

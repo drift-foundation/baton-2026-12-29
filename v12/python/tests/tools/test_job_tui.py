@@ -3794,6 +3794,272 @@ class CommandMode(Case):
         session.key("back")
 
 
+class LineEditing(Case):
+    """0IO: ONE line editor (`job_tui.edit_line`) for every typed line -- the : command line, the list's / search and
+    L labels, a Details pane's / search -- with its cursor drawn where it edits."""
+
+    def test_each_editing_key_on_text_and_cursor(self):
+        edit = job_tui.edit_line
+        for draft, cursor, name, expected in (
+                ("abc", 3, "text:X", ("abcX", 4)), ("abc", 1, "text:X", ("aXbc", 2)), ("abc", 0, "text:XY", ("XYabc", 2)),
+                ("abc", 2, "left", ("abc", 1)), ("abc", 0, "left", ("abc", 0)),
+                ("abc", 1, "right", ("abc", 2)), ("abc", 3, "right", ("abc", 3)),
+                ("abc", 2, "line-start", ("abc", 0)), ("abc", 1, "line-end", ("abc", 3)),
+                ("abc", 2, "erase", ("ac", 1)), ("abc", 0, "erase", ("abc", 0)), ("abc", 3, "erase", ("ab", 2)),
+                ("abc", 1, "delete", ("ac", 1)), ("abc", 3, "delete", ("abc", 3)),
+                ("one two  three", 14, "kill-word", ("one two  ", 9)), ("one two  ", 9, "kill-word", ("one ", 4)),
+                ("one two", 5, "kill-word", ("one wo", 4)), ("one", 0, "kill-word", ("one", 0)),
+                ("one two", 4, "kill-start", ("two", 0)), ("one two", 3, "kill-end", ("one", 3)),
+                ("abc", 9, "text:X", ("abcX", 4)), ("abc", -2, "erase", ("abc", 0))):    # an out-of-range cursor is clamped
+            with self.subTest(draft=draft, cursor=cursor, name=name):
+                self.assertEqual(edit(draft, cursor, name), expected)
+        # Not an editing key (a near miss of one too): the caller keeps its own meaning.
+        for name in ("open", "back", "complete", "up", "home", "end", "erased", "text"):
+            self.assertIsNone(edit("abc", 1, name), name)
+
+    def test_each_terminal_key_while_a_line_is_typed(self):
+        import curses
+        for code, name in ((curses.KEY_LEFT, "left"), (curses.KEY_RIGHT, "right"), (curses.KEY_HOME, "line-start"), (1, "line-start"),
+                           (curses.KEY_END, "line-end"), (5, "line-end"), (curses.KEY_BACKSPACE, "erase"), (127, "erase"), (8, "erase"),
+                           (curses.KEY_DC, "delete"), (23, "kill-word"), (21, "kill-start"), (11, "kill-end"),
+                           # Enter, Esc, Tab and Ctrl-C keep their meanings; vertical moves do nothing on a line.
+                           (10, None), (13, None), (curses.KEY_ENTER, None), (27, None), (9, None), (3, None), (curses.KEY_UP, None), (ord("a"), None)):
+            self.assertEqual(job_tui.line_key(code, curses), name, code)
+
+    def opened(self, screen):
+        session = self.session(workers_snapshot() if screen != "find" else document(held_job("job-a")))
+        read(session)
+        if screen == "find":
+            session.key("open")
+            self.assertEqual(session.state.screen, job_tui.DETAIL)
+        session.key({"command": "command", "find": "search", "search": "search", "labels": "labels"}[screen])
+        self.assertEqual(session.state.editing, screen)
+        return session
+
+    def test_every_line_kind_edits_at_its_cursor_and_draws_it_there(self):
+        for kind in ("command", "find", "search", "labels"):
+            with self.subTest(kind=kind):
+                session = self.opened(kind)
+                for name in ["text:" + one for one in "one two"] + ["left", "left", "left", "text:X", "line-start", "text:<",
+                                                                    "line-end", "text:>", "erase", "left", "delete", "right"]:
+                    session.key(name)
+                self.assertEqual((session.state.draft, session.state.cursor), ("<one Xtw", 8))
+                painted = self.painted(session, 24, 120)
+                prefix = job_tui.TYPED[kind]
+                row, cell = painted.cursor
+                self.assertEqual((painted.lines[row], cell), (prefix + "<one Xtw", len(prefix) + 8))
+                self.assertEqual(row, 23 if kind in ("command", "find") else row)
+                for name, draft, cursor in (("left", "<one Xtw", 7), ("kill-word", "<one w", 5), ("kill-end", "<one ", 5),
+                                            ("line-start", "<one ", 0), ("kill-end", "", 0)):
+                    session.key(name)
+                    self.assertEqual((session.state.draft, session.state.cursor), (draft, cursor), name)
+                    self.assertEqual(self.painted(session, 24, 120).cursor[1], len(prefix) + cursor)
+                for one in "ab c":
+                    session.key("text:" + one)
+                session.key("left")
+                session.key("kill-start")
+                self.assertEqual((session.state.draft, session.state.cursor), ("c", 0))
+                # Esc cancels, as before: nothing committed, the cursor hidden.
+                session.key("back")
+                self.assertEqual((session.state.editing, session.state.draft), ("", ""))
+                self.assertIsNone(self.painted(session, 24, 120).cursor)
+
+    def test_enter_commits_the_edited_line_of_each_kind(self):
+        def edited(kind, text):
+            session = self.opened(kind)
+            for one in text:
+                session.key("text:" + one)
+            session.key("line-start")
+            session.key("delete")
+            return session
+        session = edited("command", "xworkers")
+        session.key("open")
+        self.assertEqual((session.state.screen, session.state.editing), (job_tui.WORKERS, ""))
+        session = edited("search", "Xjob")
+        session.key("open")
+        self.assertEqual(session.state.query, "job")
+        session = edited("labels", "X+focus")
+        session.key("open")
+        self.assertEqual(session.state.labels, "+focus")
+        session = edited("find", "Xheld")
+        session.key("open")
+        self.assertEqual(session.state.pane_query, "held")
+        # A line reopens with its cursor at the end of what it starts with (/ starts with the committed search).
+        session = self.opened("search")
+        for one in "ab":
+            session.key("text:" + one)
+        session.key("open")
+        session.key("search")
+        self.assertEqual((session.state.draft, session.state.cursor), ("ab", 2))
+
+    def test_tab_completes_the_whole_command_with_the_cursor_anywhere(self):
+        session = self.opened("command")
+        for one in "wor":
+            session.key("text:" + one)
+        session.key("line-start")
+        session.key("complete")
+        self.assertEqual((session.state.draft, session.state.cursor), ("workers", 7))
+        # Tab on the search line is not a completion, wherever the cursor is.
+        session = self.opened("search")
+        session.key("text:j")
+        session.key("left")
+        held = session.state
+        self.assertEqual(session.key("complete"), held)
+
+    def test_a_long_line_keeps_its_cursor_shown(self):
+        def shown(draft, cursor, columns=20):
+            return job_tui.typed_line(job_tui.State(editing="command", draft=draft, cursor=cursor), columns)
+        self.assertEqual(shown("abc", 3), (":abc", 4))
+        self.assertEqual(shown("a" * 18, 18), (":" + "a" * 18, 19))           # 19 cells and the cursor's own: whole
+        # Review r1 (9): a line exactly the width keeps a cell for a cursor at its end; moving left moves the cursor.
+        self.assertEqual([shown("a" * 19, cursor) for cursor in (19, 18, 5)], [("…" + "a" * 18, 19), ("…" + "a" * 18, 18), ("…" + "a" * 18, 5)])
+        self.assertEqual(shown("a" * 19, 0), (":" + "a" * 18 + "…", 1))
+        alphabet = "abcdefghijklmnopqrstuvwxyz"
+        self.assertEqual(shown(alphabet, 0), (":abcdefghijklmnopqr…", 1))                  # the head, more to its right
+        self.assertEqual(shown(alphabet, 26), ("…ijklmnopqrstuvwxyz", 19))                 # the end, more to its left
+        self.assertEqual(shown(alphabet, 22), ("…ijklmnopqrstuvwxyz", 15))
+        self.assertEqual(shown("日本語の文字列はとても長いです", 15), ("…列はとても長いです", 19))           # by display cells
+        # Review r1 concern: a stretch in the middle says on each side that the line goes on.
+        long = alphabet + "0123456789" + alphabet[:24]
+        line, cell = shown(long, 30)
+        self.assertTrue(line.startswith("…") and line.endswith("…") and job_tui.cells(line) == 20, line)
+        self.assertEqual(line[cell], long[30])
+        # Every cursor of an ASCII line is drawn on the character it edits before; from the end, Left moves it one cell.
+        for draft in (long, alphabet, "a" * 19):
+            for columns in (20, 33):
+                ends = []
+                for cursor in range(len(draft) + 1):
+                    line, cell = shown(draft, cursor, columns)
+                    self.assertLessEqual(job_tui.cells(line), columns)
+                    self.assertLess(cell, columns)
+                    self.assertEqual(line[cell] if cursor < len(draft) else line[cell:], draft[cursor] if cursor < len(draft) else "", (draft, cursor, columns, line))
+                    ends.append(cell)
+                if len(draft) + 1 >= columns:
+                    self.assertEqual(ends[-10:], list(range(columns - 10, columns)), (draft, columns))
+        for draft, cursor in (("x" * 40, 40), ("日本" * 20, 33), ("日本" * 20, 3), ("", 0)):
+            for columns in (1, 2, 5, 20):
+                line, cell = shown(draft, cursor, columns)
+                self.assertLessEqual(job_tui.cells(line), columns)
+                self.assertLess(cell, columns)
+
+    def test_a_cursor_moves_visibly_on_a_line_exactly_the_width(self):
+        """Review r1 (9): at 60 columns `L` then a draft that fills the line: Left moves the drawn cursor."""
+        session = self.opened("labels")
+        draft = "+bug -" + "x" * (60 - len(job_tui.TYPED["labels"]) - 6)
+        for one in draft:
+            session.key("text:" + one)
+        cells = []
+        for _ in range(3):
+            painted = self.painted(session, 24, 60)
+            row, cell = painted.cursor
+            self.assertLessEqual(job_tui.cells(painted.lines[row]), 60)
+            cells.append(cell)
+            session.key("left")
+        self.assertEqual(len(set(cells)), 3, cells)
+        self.assertTrue(all(cell < 60 for cell in cells), cells)
+
+    def test_a_notice_folded_onto_the_typed_line_keeps_its_cursor(self):
+        """Review r1 (10): at 60x8 with a temp-space notice and no label filter, the search line being typed carries
+        the notice's marker and still shows its cursor, on the character it edits."""
+        marker = " · temp space NOT settled: 1 (:workers)"
+        doc = document(queued_job("job-queued"))
+        doc["temp_space_unstarted"] = [refused_recovery(1)]
+        session = self.session(doc)
+        read(session)
+        session.key("search")
+        for draft in ("abc", "a long search text that cannot fit"):
+            with self.subTest(draft=draft):
+                session.state = dataclasses.replace(session.state, draft=draft, cursor=2)
+                with mock.patch.object(job_tui, "_temp_space_area", lambda document, columns, room: ([], marker)):
+                    painted = self.painted(session, 8, 60)
+                row, cell = painted.cursor
+                self.assertTrue(painted.lines[row].startswith("Search: a") and painted.lines[row].endswith(marker), painted.lines)
+                self.assertEqual((cell, painted.lines[row][cell]), (len("Search: ") + 2, draft[2]))
+        # Review r2 concern: a marker leaving the typed line too little room goes to the project filter line instead.
+        session.state = dataclasses.replace(session.state, draft="abc", cursor=3)
+        wide = " · temp space NOT settled: 1 (:workers) · mail: 1 needs a reply (:mail)"
+        with mock.patch.object(job_tui, "_temp_space_area", lambda document, columns, room: ([], wide)):
+            painted = self.painted(session, 8, 60)
+        row, cell = painted.cursor
+        self.assertEqual((painted.lines[row], cell), ("Search: abc", len("Search: abc")))
+        self.assertTrue(any(wide.strip(" ·")[:20] in line for line in painted.lines), painted.lines)
+        # Natural layout too (no patch): the cursor is on the typed line whatever the head holds.
+        session.state = dataclasses.replace(session.state, draft="abc", cursor=3)
+        for rows in (8, 12, 24):
+            painted = self.painted(session, rows, 60)
+            row, cell = painted.cursor
+            self.assertTrue(painted.lines[row].startswith("Search: abc"), (rows, painted.lines))
+            self.assertEqual(cell, len("Search: abc"))
+
+    def test_the_help_page_and_the_key_legend_name_the_keys(self):
+        session = self.opened("search")
+        # Review r2 (K): the legend is whole at the supported 60 columns, every editing key named.
+        for columns in (60, 120):
+            self.assertEqual(self.painted(session, 24, columns).lines[-1], job_tui.LINE_KEYS, columns)
+        self.assertLessEqual(job_tui.cells(job_tui.LINE_KEYS), 60)
+        for key in ("←→", "Home", "End", "^A^E", "Bksp", "Del", "^W^U^K", "Enter", "Esc"):
+            self.assertIn(key, job_tui.LINE_KEYS.split())
+        session.key("back")
+        session.key("help")
+        page = "\n".join(self.painted(session, 200, 160).lines)
+        self.assertIn("Keys on a typed line (: command, / search, L labels)", page)
+        for key, said in job_tui.LINE_EDITING:
+            self.assertIn("  " + key, page)
+            self.assertIn(said, page)
+        named = {token for key, _ in job_tui.LINE_EDITING for token in key.split()}
+        self.assertLessEqual({"←", "→", "Home", "End", "Ctrl-A", "Ctrl-E", "Backspace", "Delete", "Ctrl-W", "Ctrl-U", "Ctrl-K"}, named)
+
+    def test_the_curses_loop_edits_and_shows_the_cursor_only_while_typing(self):
+        import curses
+        from contextlib import ExitStack
+        session = self.session(workers_snapshot())
+        read(session)
+
+        def keys():
+            yield ":"
+            yield from "jbs"
+            yield curses.KEY_LEFT
+            yield curses.KEY_LEFT
+            yield "o"
+            self.assertEqual((session.state.draft, session.state.cursor), ("jobs", 2))
+            yield "\x05"              # Ctrl-E, as get_wch returns a control character
+            yield "\x17"              # Ctrl-W
+            self.assertEqual((session.state.draft, session.state.editing), ("", "command"))
+            yield from "wrkers"
+            yield "\x01"              # Ctrl-A
+            yield curses.KEY_RIGHT
+            yield "o"
+            yield curses.KEY_END
+            yield curses.KEY_BACKSPACE
+            yield curses.KEY_DC        # at the end: nothing
+            yield "s"
+            yield "\x15"              # Ctrl-U: on a typed line, never the list's half-page up
+            self.assertEqual((session.state.draft, session.state.editing), ("", "command"))
+            yield from "workers"
+            yield "\x01"
+            yield "\x0b"              # Ctrl-K
+            self.assertEqual(session.state.draft, "")
+            yield from "workers"
+            yield "\n"
+            self.assertEqual((session.state.screen, session.state.editing), (job_tui.WORKERS, ""))
+            yield "q"
+
+        screen = mock.Mock()
+        screen.getmaxyx.return_value = (24, 100)
+        screen.get_wch.side_effect = keys()
+        with ExitStack() as patches:
+            patches.enter_context(mock.patch.object(job_tui, "Session", return_value=session))
+            patches.enter_context(mock.patch.object(session, "due", return_value=False))
+            patches.enter_context(mock.patch.object(curses, "initscr", return_value=screen))
+            for name in ("noecho", "cbreak", "curs_set", "nocbreak", "echo", "endwin"):
+                patches.enter_context(mock.patch.object(curses, name))
+            self.assertEqual(job_tui.run("unused"), 0)
+            shown = [one.args[0] for one in curses.curs_set.call_args_list]
+        self.assertTrue(session.state.quit)
+        self.assertEqual(shown, [0, 1, 0], "hidden at start, shown while typing, hidden once committed")
+        self.assertIn(mock.call(23, 3), screen.move.call_args_list, "the cursor drawn after ':jb' once o is typed")
+
+
 class CommandHelp(Case):
     """067 (owner 2026-12-17): `:help` lists every command, `:help <cmd>`
     explains one, and one registry drives dispatch, help and completion."""
@@ -4289,6 +4555,9 @@ class CommandHelp(Case):
         # A command line of wide characters is cut by cells, and says it is.
         session.key("command")
         session.key("text:" + wide * 40)
+        # 0IO: the cursor at the end is shown, so the line's end is; at its start, its head, as before.
+        self.assertEqual(self.body(session, 8, 60)[-1], "…" + wide * 29)
+        session.key("line-start")
         self.assertEqual(self.body(session, 8, 60)[-1], ":" + wide * 29 + "…")
 
     def test_the_key_tables_say_what_each_key_does_on_each_screen(self):
@@ -6447,6 +6716,49 @@ class MailColumn(Case):
         self.fed.next = self.composed(plain)
         read(session)
         self.assertFalse(any("MAIL" in line for line in self.painted(session, columns=160).lines))
+
+    def test_mail_attention_takes_one_bounded_line_and_its_exits_scroll_whole_on_the_workers_page(self):
+        """0G9 (review r2 #1): this team AWAY with one message waiting and six questions another stopped team has not
+        received, beside a backlog of Jobs. At 80x24 and 60x8 the Jobs list gives the mail attention at most one line
+        (or a marker), so the Jobs stay; `:workers` prints every attention line and both exits whole, by scrolling."""
+        from baton_v12 import exits, mail
+        from baton_v12.job_manager import work_views
+        start = exits.exit("start", ["/opt/baton/bin/baton-v12-stack", "instance", "start", "--instance", "/srv/ours/instance.json"], "start it")
+        receive = exits.exit("receive", ["/opt/baton/bin/baton-v12-stack", "mail", "receive", "--instance", "/srv/ours/instance.json"], "receive by hand")
+        late = [dict(message_id="00000000-0000-4000-8000-00000000000%d" % number, team="net-tls", subject="Question %d" % number,
+                     sent_at="2026-12-27T19:54:00.000Z", away="its manager is not running") for number in range(6)]
+        mailbox = dict(team="ours", waiting_intake=1, bad=0, unconfirmed=0, unreceived=late,
+                       away=dict(states=[mail.AWAY_STOPPED], why="its manager is not running; other teams see this team AWAY",
+                                 exits=[start, receive]))
+        backlog = [dict(progress_work("work-%02d" % number, name="Backlog %02d" % number), display_id="0%02d" % number) for number in range(30)]
+        doc = self.composed(with_works(document(), *backlog), mailbox)
+        alerts = work_views.mail_alerts(doc["mail"])
+        self.assertEqual(len(alerts), 7)
+        for rows, columns in ((24, 80), (8, 60)):
+            with self.subTest(size=(columns, rows)):
+                session = self.session(doc)
+                read(session)
+                lines = self.painted(session, rows, columns).lines
+                self.assertEqual(len(lines), rows)
+                self.assertTrue(any("Backlog 00" in line for line in lines), lines)
+                said = [line for line in lines if "mail alert" in line]
+                self.assertEqual(len(said), 1, lines)
+                self.assertIn("7 mail alerts", said[0])
+                self.assertIn(job_tui.MAIL_PAGE, said[0])
+                self.assertFalse(any("mail receive" in line for line in lines), "no exit is cut into the list's head")
+                # THE PAGE: every line and both exits whole, reached by scrolling.
+                session.key("workers")
+                seen = []
+                for _ in range(80):
+                    seen.extend(self.painted(session, rows, columns).lines)
+                    session.key("down")
+                text = "\n".join(seen)
+                self.assertIn("Mail attention", text)
+                for one in (start, receive):
+                    joined = " ".join(" ".join(line.strip().rstrip("\\").split()) for line in seen)
+                    self.assertIn(" ".join(one["command"][1:]), joined)
+                for one in late:
+                    self.assertIn(one["subject"], text)
 
     def test_the_header_reads_the_one_member_and_its_unavailable_form_shows_no_count(self):
         """Review r3 C-b: the header reads the snapshot's one instance `mail` member as the shared read composed it,

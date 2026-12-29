@@ -5,6 +5,7 @@ Snapshots contain rows, never a database connection or an executable query.
 Only the materializer executes SQL; selecting a field from retained rows is a
 Python lookup. Writes cannot use this surface.
 """
+import contextlib
 import fnmatch
 import json
 
@@ -43,9 +44,16 @@ class Records:
     # 0GW: the same version by the store's facts mark alone (`FACTS_KEY`), unmoved by a liveness heartbeat; None when
     # it cannot be read. Only a memo asking for it (`watermark_memo(quiet=True)`) is keyed on it.
     warm_quiet = None
+    # 0H9 r2: the version a warm reader keys a memo on that it drops when a row the memo selected changes
+    # (`reading.WarmReads._versions`, `WarmScope.forget`); only a memo asking for it (`watermark_memo(owner=...)`) is.
+    warm_rows = None
+    # 0H9 r4: while a warm reader derives (`reading.WarmReads.deriving`), the selections each Run's own part of the
+    # derivation made, by Run (`attributed`); None: not attributed.
+    runs = None
 
     def __init__(self, tables, *, errors=None):
-        self.tables = tables
+        self.reading = []       # 0H9 r2: the selections each derivation in progress makes (`_tracked`), innermost last
+        self.tables = _Tables(tables, self.reading)
         self.errors = errors or {}
         self.indexes = {}
 
@@ -55,7 +63,9 @@ class Records:
     def candidates(self, table, equal):
         if table in self.errors:
             raise self.errors[table]
-        rows = self.tables[table]
+        if self.reading:
+            self.reading[-1].add(_selection(table, equal))
+        rows = dict.__getitem__(self.tables, table)
         if not equal:
             return rows
         keys = tuple(key for key, value in equal)
@@ -66,6 +76,26 @@ class Records:
                 index.setdefault(tuple(_value(row, key) for key in keys), []).append(row)
             self.indexes[identity] = index
         return self.indexes[identity].get(tuple(value for key, value in equal), ())
+
+
+class _Tables(dict):
+    """0H9 r3: a snapshot's tables by name. A derivation in progress (`_tracked`, `selecting`) that takes a whole table
+    directly rather than through `Records.candidates` (capacity, temp space, the status allocations) selected every
+    row of it."""
+
+    def __init__(self, tables, reading):
+        super().__init__(tables)
+        self.reading = reading
+
+    def __getitem__(self, table):
+        if self.reading:
+            self.reading[-1].add((table, ()))
+        return super().__getitem__(table)
+
+    def get(self, table, default=None):
+        if self.reading:
+            self.reading[-1].add((table, ()))
+        return super().get(table, default)
 
 
 def _value(row, key):
@@ -209,6 +239,40 @@ def connection_watermark(connection):
     return (row[0], connection.total_changes)
 
 
+def fold_wal(connection, *, wait_ms=1000):
+    """02L D-ai: THE ONE WAL FOLD a writable connection makes before it leaves (Job and Authority stores):
+    checkpoint and truncate its WAL; never raises. 0EE: ONLY WHEN THE WAL HOLDS FRAMES. A TRUNCATE checkpoint
+    of an empty WAL still resets it, which moves every other connection's `PRAGMA data_version` and the
+    `-wal` mtime although nothing was written, so each writable open that changed nothing (a `mail receive`,
+    the manager's mail intake) made the publisher read the whole instance again. A PASSIVE checkpoint
+    answering no frames moves nothing."""
+    import sqlite3
+    try:
+        if connection.in_transaction:
+            return None
+        connection.execute(f"PRAGMA busy_timeout = {int(wait_ms)}")
+        passive = tuple(connection.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone())
+        if passive[1] <= 0:          # (busy, frames in the WAL, frames checkpointed): -1 not WAL, 0 empty
+            return passive
+        return tuple(connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone())
+    except sqlite3.Error:
+        return None
+
+
+def facts_mark(store):
+    """0E3 (0HI: shared by the Job store's `change_mark` and the serving loop's control-store mark): the facts mark
+    (`facts_in`) of the store open on `store._connection`, read again only once the connection's `(data_version,
+    total_changes)` moved -- the mark cannot move otherwise -- so an unchanged store costs the pragma alone; None
+    when unreadable (a store keeping no `meta` table included)."""
+    moved = connection_watermark(getattr(store, "_connection", None))
+    if moved is None:
+        return None
+    held = store.__dict__.get("_facts_seen")
+    if held is None or held[0] != moved:
+        held = store._facts_seen = (moved, facts_in(store._connection))
+    return held[1]
+
+
 def store_watermark(store):
     """One store's change watermark: a Job store's facts mark
     (`JobStore.change_mark`, unmoved by the trusted-clock advance), any other
@@ -219,7 +283,7 @@ def store_watermark(store):
     return connection_watermark(getattr(store, "_connection", None))
 
 
-def watermark_memo(store, key, compute, *, copy=True, also=None, quiet=False):
+def watermark_memo(store, key, compute, *, copy=True, also=None, quiet=False, owner=None):
     """047/047b: one derivation per store CHANGE, not per call.
 
     Keyed on the live connection's `(data_version, total_changes)` -- a Job
@@ -241,7 +305,14 @@ def watermark_memo(store, key, compute, *, copy=True, also=None, quiet=False):
 
     0GW: `quiet=True` keys a WARM reader's entry on the store's facts mark (`Records.warm_quiet`) instead of its
     whole version, so a liveness heartbeat (`attempts.observe_activity`, the only write the facts mark ignores) does
-    not discard it -- ONLY for a derivation whose `also` carries every activity value it reads.
+    not discard it -- ONLY for a derivation whose `also` carries every activity value it reads. 0HI r3: and a LIVE
+    store's (`facts_mark`, its watermark when unreadable): the serving scheduler's control store, whose every
+    heartbeat re-derived each ended attempt at its next sweep (most of a backstop sweep's cost on PushCoin's store).
+
+    0H9: `owner` (an attempt id, with `quiet`) keys a WARM reader's entry on its own rows instead (r2: on
+    `Records.warm_rows`, which moves only for a read the reader did not compare with its predecessor): the reader
+    drops it when a row its derivation selected changed (`WarmScope.forget`), so a change of a row it never read --
+    another Run's, the instance's -- does not discard it.
     """
     import copy as copying
     connection = getattr(store, "_connection", None)
@@ -250,16 +321,21 @@ def watermark_memo(store, key, compute, *, copy=True, also=None, quiet=False):
             # 04B: rows PROVEN to be one committed store version are keyed on
             # that version (and the caller's file identities) across reads.
             mark = connection.warm_quiet if quiet and connection.warm_quiet is not None else connection.warm_mark
+            if quiet and owner is not None and connection.warm_rows is not None:
+                mark = connection.warm_rows
             return connection.warm.memo(key, (mark, also), compute, store, copy=copy)
         if also is not None:
             return compute(store)
         held = connection.indexes.get(("journal", key))
         if held is None:
-            held = connection.indexes[("journal", key)] = compute(store)
-        return copying.deepcopy(held) if copy else held
+            held = connection.indexes[("journal", key)] = _tracked(connection, compute, store)
+        else:
+            _noted(connection, held[1])
+        return copying.deepcopy(held[0]) if copy else held[0]
     if connection is None or getattr(connection, "in_transaction", False) or not hasattr(store, "__dict__"):
         return compute(store)
-    changed = store_watermark(store)
+    quieted = facts_mark(store) if quiet else None
+    changed = store_watermark(store) if quieted is None else ("facts", quieted)
     if changed is None:
         return compute(store)
     mark = (changed, also)
@@ -285,18 +361,49 @@ class WarmScope:
         self.entries = {}
         self.used = set()
         self.derived = 0
+        self._deriving = []     # 0J1 r3: the keys each derivation in progress used (`memo`)
+        self.rows_mark = None   # J15G: the store's current `Records.warm_rows` version (`reading.WarmReads._versions`)
 
     def memo(self, key, mark, compute, store, *, copy=True):
+        """0H9 r2: each entry also keeps the selections its derivation made (`_tracked`), for `forget`. 0J1 r3: and
+        the keys its derivation used (a memo inside a memo: `ending._pending_endings` inside `pending_endings`'s), and
+        using it uses them, so `sweep` never drops what a later miss of it would ask for."""
         import copy as copying
         self.used.add(key)
+        if self._deriving:
+            self._deriving[-1].add(key)
         held = self.entries.get(key)
         if held is None or held[0] != mark:
             self.derived += 1
-            held = self.entries[key] = (mark, compute(store))
+            self._deriving.append(set())
+            try:
+                value, read = _tracked(store._connection, compute, store)
+            finally:
+                inner = frozenset(self._deriving.pop())
+            held = self.entries[key] = (mark, value, read, inner)
+            if self._deriving:
+                self._deriving[-1].update(inner)
+        else:
+            _noted(store._connection, held[2])
+            self.used.update(held[3])
+            if self._deriving:
+                self._deriving[-1].update(held[3])
         return copying.deepcopy(held[1]) if copy else held[1]
 
+    def forget(self, changed):
+        """0H9 r2: drop every entry whose derivation selected a row of `changed` (`{table: [row, ...]}`, each row
+        added, removed or changed since the version its entries were derived on, `reading.WarmReads`), so an entry
+        keyed on a Run's version (`watermark_memo(owner=...)`) is derived again exactly when a row it read changed."""
+        self.entries = {key: held for key, held in self.entries.items()
+                        if not any(selected(index, table, row) for index in [selection_index(held[2])] for table, rows in changed.items() for row in rows)}
+
     def sweep(self):
-        self.entries = {key: held for key, held in self.entries.items() if key in self.used}
+        """Drop every entry the read did not use -- J15G (0J1 r3 beside 0H9): but one keyed on the store's current
+        rows version (`rows_mark`, `watermark_memo(owner=...)`): a read that reused every Run asks none of a Run's
+        own derivations (`ending._pending_endings`), yet each stays exact until a row it read changes (`forget`)
+        or the version moves (a read not compared with its predecessor); bounded by the store's rows."""
+        self.entries = {key: held for key, held in self.entries.items()
+                        if key in self.used or (self.rows_mark is not None and held[0][0] == self.rows_mark)}
         self.used = set()
 
 
@@ -315,6 +422,109 @@ def snapshot_memo(store, key, compute):
         return compute(store)
     held = connection.indexes.get(("memo", key))
     if held is None:
-        held = compute(store)
-        connection.indexes[("memo", key)] = held
-    return copy.deepcopy(held)
+        held = connection.indexes[("memo", key)] = _tracked(connection, compute, store)
+    else:
+        _noted(connection, held[1])
+    return copy.deepcopy(held[0])
+
+
+def _tracked(connection, compute, store):
+    """0H9 r2: `(compute(store), the selections it made)` over the detached snapshot `connection`: each `(table,
+    equal)` it selected rows by (`Records.candidates`, before any other condition: a superset) and each a memo it
+    used made, kept with that memo (`_noted`), so an enclosing derivation knows every row it depends on, whether its
+    parts were derived or kept."""
+    connection.reading.append(set())
+    try:
+        value = compute(store)
+    finally:
+        read = frozenset(connection.reading.pop())
+        _noted(connection, read)
+    return value, read
+
+
+def tracked(store, compute):
+    """0H9 r4: `(compute(store), the selections it made)` for a value one status derivation computes once and hands
+    every Run's part (`used`), so each Run that uses it depends on the rows it was computed from
+    (`attributed`); over a live store, `(compute(store), ())`."""
+    connection = getattr(store, "_connection", None)
+    return _tracked(connection, compute, store) if isinstance(connection, Records) else (compute(store), ())
+
+
+def used(store, held):
+    """0H9 r4: the value of `tracked`'s `held`, its selections counted for the derivation in progress."""
+    connection = getattr(store, "_connection", None)
+    if isinstance(connection, Records):
+        _noted(connection, held[1])
+    return held[0]
+
+
+def _noted(connection, read):
+    """0H9 r2: the selections a kept memo's derivation made, counted for the derivation in progress (`_tracked`)."""
+    if connection.reading:
+        connection.reading[-1].update(read)
+
+
+@contextlib.contextmanager
+def selecting(records):
+    """0H9 r3: every selection (`(table, equal)`, as `_tracked`'s) the derivations over the detached snapshot `records`
+    make while this is held, kept memos' included, into the set it yields -- for a warm reader, which rows a status
+    read of some Runs depended on (`reading.WarmReads`)."""
+    held = set()
+    records.reading.append(held)
+    try:
+        yield held
+    finally:
+        _drop(records.reading, held)
+
+
+def attributed(store, items, key):
+    """0H9 r4: `items` (of a status derivation over the snapshot `store`), the selections made while each is the
+    current one counted for `key(item)` alone (`Records.runs`), not for the derivation that holds it (`selecting`), so
+    a warm reader keys each Run on the rows its own part selected. Unattributed (`runs` None): `items` as they are."""
+    records = getattr(store, "_connection", None)
+    if not isinstance(records, Records) or records.runs is None:
+        yield from items
+        return
+    for item in items:
+        with selecting(records) as held:
+            try:
+                yield item
+            finally:
+                records.runs.setdefault(key(item), set()).update(held)
+
+
+def _drop(reading, held):
+    """0H9 r4: a derivation's selections `held` leave the stack `reading`, with any left above it (one an
+    interrupted inner derivation never removed: innermost last)."""
+    position = next((index for index, one in enumerate(reading) if one is held), None)
+    if position is not None:
+        del reading[position:]
+
+
+def selection_index(selections):
+    """0H9 r3: `{table: {keys: {values}}}` of selections (`selecting`), for `selected`."""
+    index = {}
+    for table, equal in selections:
+        index.setdefault(table, {}).setdefault(tuple(key for key, _value in equal), set()).add(tuple(value for _key, value in equal))
+    return index
+
+
+def selected(index, table, row):
+    """0H9 r3: whether any selection of `index` (`selection_index`) selects `row` of `table`; when that cannot be told,
+    it does."""
+    for keys, values in index.get(table, {}).items():
+        try:
+            if tuple(_value(row, key) for key in keys) in values:
+                return True
+        except (KeyError, TypeError, ValueError):
+            return True
+    return False
+
+
+def _selection(table, equal):
+    """0H9 r2: `(table, equal)`, hashable; a selection whose values are not is the whole table's."""
+    try:
+        hash(equal)
+    except TypeError:
+        return table, ()
+    return table, tuple(equal)

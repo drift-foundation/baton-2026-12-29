@@ -516,11 +516,12 @@ class ConversionInUpgrade(unittest.TestCase):
 
     def refused_before_any_effect(self, exporter, *texts):
         """09I: RETIRED WITH SCHEMA 19, as 09E retired `test_job_store_conversion`'s cases. Job 084L (DESIGN SCH-1c,
-        owner 2026-12-21) moved this build's Job store to schema 20 with no converter from 19; the upgrade is
-        `job export` / `job load` (DEP-3a). The cases that converted a schema-18 store in the upgrade, folded its WAL,
-        refused on its lock table or on an unexpected source table pinned the in-place 18 -> 19 behaviour and are
-        removed. The upgrade refuses first, before it journals (a superseded journal included), drains, stops or
-        snapshots anything, naming the move as exits (export, install, load) and no retry of the upgrade."""
+        owner 2026-12-21) moved this build's Job store to schema 20 with no converter from 19; an instance moves by
+        export, convert and import (DEP-3a, Job 0DY S5). The cases that converted a schema-18 store in the upgrade,
+        folded its WAL, refused on its lock table or on an unexpected source table pinned the in-place 18 -> 19
+        behaviour and are removed. The upgrade refuses first, before it journals (a superseded journal included),
+        drains, stops or snapshots anything, naming the move as exits (`command_line.move_exits`) and no retry of the
+        upgrade."""
         from baton_v12 import exits
         from tests.tools import test_job_store_conversion
         from tools import command_errors, job_observation
@@ -533,13 +534,15 @@ class ConversionInUpgrade(unittest.TestCase):
         with self.assertRaises(maintenance.MoveRefusal) as raised:
             self.release()
         said = str(raised.exception)
-        for text in (*texts, "by export, fresh install and load", "Nothing was changed"):
+        for text in (*texts, "by export, convert and import", "Nothing was changed"):
             self.assertIn(text, said)
         # Review r2 3: the remedy is the carried move, never a retry of the upgrade.
         self.assertNotIn("fix forward", said)
         carried = exits.exits_of(raised.exception)
-        self.assertEqual([one["label"] for one in carried], ["export", "install", "load"])
-        self.assertEqual(carried[0]["command"][:3], [str(exporter), "job", "export"])
+        self.assertEqual([one["label"] for one in carried], ["1. Export", "2. Convert", "3. Import"])
+        self.assertEqual(carried[0]["command"][:3], [str(exporter), "instance", "export"])
+        self.assertEqual(carried[0]["command"][carried[0]["command"].index("--instance") + 1], self.places['instance'])
+        self.assertEqual([one["command"][1:3] for one in carried[1:]], [["instance", "convert"], ["instance", "import"]])
         # Through the CLI: one refusal line, then each carried command rendered on its own line, and no retry.
         stream = io.StringIO()
         with mock.patch('tools.job_status.read', test_job_store_conversion.reader), mock.patch('tools.bootstrap._identity_of', test_runtime_upgrade.said):
@@ -554,18 +557,29 @@ class ConversionInUpgrade(unittest.TestCase):
         self.assertEqual((destination / 'upgrade.json').read_bytes(), journal)
         self.assertFalse(Path(self.places['job_store'] + '.schema-18').exists())
         instance.verify(instance.read(self.places['instance']))
+        return said
 
     def test_a_schema_18_instance_is_refused_at_the_format_check_naming_the_move(self):
-        # The release that installed a schema-18 store exports it (`job_store_conversion._shapes`).
-        self.refused_before_any_effect(self.places['command'], "wrong converter for this build")
+        # The converter's own format check (`job_store_conversion._shapes`) names the move with this build's command.
+        from baton_v12 import command_line
+        self.refused_before_any_effect(command_line.executable(), "wrong converter for this build")
 
-    def test_a_schema_19_instance_is_refused_naming_its_export(self):
-        """09I (review r1 3): the previous release's format, which this release exports read-only, is never sent to
-        an intermediate release."""
-        from baton_v12.job_manager.store import EXPORT_READABLE
+    def test_a_schema_19_instance_is_refused_naming_the_move(self):
+        """09I (review r1 3), Job 0DY S5: an earlier format is moved, never sent to an intermediate release; the move's
+        commands are the NEW release's (its exporter reads any version; its converter crosses them)."""
+        from baton_v12.job_manager import schema
         with closing(sqlite3.connect(self.places['job_store'])) as connection:
-            connection.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'", (str(EXPORT_READABLE[0]),))
+            connection.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'", (str(schema.SCHEMA_VERSION - 1),))
             connection.commit()
-        # This release's export reads it (INSTALL.md, "Move to a later release").
         self.refused_before_any_effect(self.source / 'baton-v12-stack',
-                                       "job_store schema %d is the previous release's format" % EXPORT_READABLE[0])
+                                       "job_store schema %d is an earlier format" % (schema.SCHEMA_VERSION - 1))
+
+    def test_a_later_schema_is_called_later_never_earlier(self):
+        """Review r1 EDGE (Job 0DY S5): a Job store written by a later release is said to be later, not earlier."""
+        from baton_v12.job_manager import schema
+        with closing(sqlite3.connect(self.places['job_store'])) as connection:
+            connection.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'", (str(schema.SCHEMA_VERSION + 1),))
+            connection.commit()
+        said = self.refused_before_any_effect(self.source / 'baton-v12-stack', "job_store schema %d is a later format than "
+                                              "this build's %d" % (schema.SCHEMA_VERSION + 1, schema.SCHEMA_VERSION))
+        self.assertNotIn("earlier format", said)

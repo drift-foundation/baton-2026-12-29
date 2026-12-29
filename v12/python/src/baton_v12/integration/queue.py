@@ -415,7 +415,12 @@ RESULT_CUSTODY_KINDS = ("result.prepare", "result.prepared", "result.observed",
                         # positioned here and deliberately not re-owned, for
                         # the reason the six above are not: two owners for one
                         # rule is the defect, not the safety.
-                        "result.managed")
+                        "result.managed",
+                        # Job 0EF (DB-9 item 2): a result's storage measured
+                        # afresh under an import id; commits under
+                        # `<kind>:hint-<digest>` and is proved by
+                        # `reconciliation._storage_hint` (J15C).
+                        "result.storage-hint")
 
 TARGET_ROW = tuple(schema.TARGET_COLUMNS)
 ENTRY_ROW = tuple(schema.ENTRY_COLUMNS) + ("eligibility",)

@@ -3343,7 +3343,7 @@ def _derived_in_view(proposal, candidate, task, *, seal_root, objects, runner):
     sealed, _pinned = read_seal(os.path.dirname(seal_root)) \
         if seal_root else ({}, {})
     context = task["verification_context"]
-    root = tempfile.mkdtemp(prefix="dogfood-view-", dir=VERIFICATION_TEMP_ROOT)
+    root = tempfile.mkdtemp(prefix="dogfood-view-", dir=verification_temp_root())
     if _within(root, proposal) or _within(root, candidate):
         discard_view(root)
         raise _Lost(
@@ -3910,12 +3910,19 @@ def _derived(custody_locator, task, source, *, seal_root=None, objects=None,
 # fill a supervising terminal.
 MAX_DIAGNOSTIC = 4000
 
-# An explicit operator-owned volatile root, rather than `tempfile`'s ambient
-# selection. The latter can be redirected beneath a retained proposal by
-# `TMPDIR` or `tempfile.tempdir`, which would make the verifier's supposedly
-# ephemeral output part of custody. This deployment already requires `/tmp`
-# for bounded operator scratch; every created child is checked again below.
-VERIFICATION_TEMP_ROOT = "/tmp"
+# The volatile root the verification's ephemera are made in. `TMPDIR` or
+# `tempfile.tempdir` could point beneath a retained proposal, which would make
+# the verifier's supposedly ephemeral output part of custody, so every created
+# child is checked to be outside proposal and candidate below. 0HR (host rule,
+# owner 2026-12-28): None is this process's temp root (its instance's,
+# `tools.instance.entered_temp_root`; a test run's ttl bucket), never the top of
+# `/tmp`.
+VERIFICATION_TEMP_ROOT = None
+
+
+def verification_temp_root():
+    import tempfile
+    return VERIFICATION_TEMP_ROOT or tempfile.gettempdir()
 
 
 def _verified(task, candidate, proposal, *, overrides=None, runner=None):
@@ -3949,19 +3956,20 @@ def _verified(task, candidate, proposal, *, overrides=None, runner=None):
     # configuration happens to point today. Review 2026-09-04T14:44:23Z found
     # that `tempfile.tempdir` beneath the retained proposal put every one of
     # these files inside custody while this comment claimed the opposite.
+    held_root = verification_temp_root()
     try:
-        temporary_root = os.lstat(VERIFICATION_TEMP_ROOT)
+        temporary_root = os.lstat(held_root)
     except OSError as failed:
         raise _Lost(
             f"the independent verification temporary root "
-            f"{VERIFICATION_TEMP_ROOT} is unavailable "
+            f"{held_root} is unavailable "
             f"({type(failed).__name__})") from failed
     if not stat.S_ISDIR(temporary_root.st_mode):
         raise _Lost(
             f"the independent verification temporary root "
-            f"{VERIFICATION_TEMP_ROOT} is not an ordinary directory")
+            f"{held_root} is not an ordinary directory")
     ephemera = tempfile.mkdtemp(prefix="dogfood-verify-",
-                                dir=VERIFICATION_TEMP_ROOT)
+                                dir=held_root)
     if (_within(ephemera, proposal) or _within(ephemera, candidate)):
         os.rmdir(ephemera)
         raise _Lost(

@@ -1371,16 +1371,24 @@ class TheProducerComposesFromRealOwners(ProducerCase):
         self.assertEqual(caught.category, "refused")
         self.assertFalse(os.path.exists(self.destination))
 
-    def test_the_line_directory_must_be_the_recorded_one(self):
+    def test_the_line_is_named_by_its_id_and_read_by_its_content(self):
+        """Job 0EI slice 5 (rule B, DB-9): the manager's row records no device or
+        inode, so a line copied to new inodes is still this line, and the bundle is
+        composed from Baton's line repository by the accepted checkpoint's evidence
+        (content). A swap DURING the extraction is still refused by this act's own two
+        nominations (`TheProducerLooksAgainAfterItHasRead`); a missing line refuses."""
         import shutil
 
         line = self.line["line_path"]
-        moved = line + "-moved"
-        shutil.move(line, moved)
-        os.mkdir(line)
-        caught = self.refused()
-        self.assertEqual((caught.category, caught.code),
-                         ("runtime-observation", "identity-mismatch"))
+        first = contract.read_bundle(self.compose()["root"])["envelope"]
+        copied = line + "-copied"
+        shutil.copytree(line, copied, symlinks=True)
+        shutil.rmtree(line)
+        os.rename(copied, line)
+        again = self.compose(destination=self.destination + "-after-copy")
+        self.assertEqual(contract.read_bundle(again["root"])["envelope"], first)
+        shutil.rmtree(line)
+        self.refused(destination=self.destination + "-missing")
 
 
 class TheProducerLooksAgainAfterItHasRead(ProducerCase):

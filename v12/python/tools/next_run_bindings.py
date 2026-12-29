@@ -325,15 +325,12 @@ def deployment_bounds(*, identities, provider_network, image_reference,
     record binding, which the caller names.
     """
     from baton_v12.contracts import digest
-    from baton_v12.job_manager import templates
     from baton_v12.worker_manager import provider_context as context
     from baton_v12.worker_manager import source_boundary
     from tools import single_worker
 
-    from baton_v12.job_manager import research
-    held = research.template() if template_version == research.TEMPLATE else templates.template_of(template_version)
-    declared = [one for one in held["roles"] if one["kind"] == role]
-    if len(declared) != 1:
+    instructions = role_instructions_digest(template_version, role)
+    if instructions is None:
         _refuse(f"template {template_version!r} declares no role {role!r}")
     profile = identities["runtime_profile"]
     return {
@@ -359,11 +356,22 @@ def deployment_bounds(*, identities, provider_network, image_reference,
              "source_destination": single_worker.SOURCE_DESTINATION,
              "consumption": source_boundary.source_consumption("git-line")}),
         "toolchain_digest": toolchain_digest(image_reference, image_digest, cli_build),
-        "role_instructions_digest": digest(
-            {"schema": "baton.worker-role-instructions/1",
-             "template": template_version,
-             "role": _plain(declared[0])}),
+        "role_instructions_digest": instructions,
     }
+
+
+def role_instructions_digest(template_version, role):
+    """0GZ: THE ONE role-instructions identity a composed manifest binds (`role_instructions_digest`): the digest of
+    ROLE's one declaration in TEMPLATE_VERSION (a job template or the research template), or None when it declares
+    no such role. `pool._template_of` reads a worker's template back by it."""
+    from baton_v12.contracts import digest
+    from baton_v12.job_manager import research, templates
+    held = research.template() if template_version == research.TEMPLATE else templates.template_of(template_version)
+    declared = [one for one in held["roles"] if one["kind"] == role]
+    if len(declared) != 1:
+        return None
+    return digest({"schema": "baton.worker-role-instructions/1", "template": template_version,
+                   "role": _plain(declared[0])})
 
 
 def _plain(value):

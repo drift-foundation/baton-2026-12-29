@@ -6,7 +6,6 @@ other runtime ownership needs a qualified normalization profile before launch.
 """
 
 import contextlib
-import json
 import os
 import stat
 from dataclasses import dataclass
@@ -14,10 +13,15 @@ from dataclasses import dataclass
 from ..contracts import canonical_text, digest, digest_of_bytes
 from . import intake, workspaces
 from . import provider_context as context
-from .store import manager_signature
+from .store import manager_signature, replayed_as_signed
 
 STORAGE_KIND = "provider-context.storage"
 STORAGE_ID = "provider-context-storage"
+# Rule B (DB-9 item 2, Job 0EI slice 4): a custody object's device and inode are a SAME-HOST HINT, kept beside the
+# records that name it (one record per object and import id), never inside their signatures or digests.
+HINT_KIND = "provider-context.hint"
+# DB-9 item 7: an earlier build's signed record's LOGICAL reference, recorded once beside it (`_beside`).
+LOGICAL_KIND = "provider-context.logical"
 CREDENTIAL_PATH = ".claude/.credentials.json"
 CREDENTIAL_TARGET = "/run/baton/credentials/claude"
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -49,6 +53,64 @@ def _open_absolute(path):
     except OSError:
         os.close(fd)
         context._refuse("directory ancestry is inaccessible or replaced")
+
+
+def _hinted(control, subject, measured, legacy, refusal, *, record=True):
+    """DB-9 item 2's import-id rule for the custody object SUBJECT, measured now as MEASURED.
+
+    The hint recorded under THIS instance's import id (`workspaces.import_id`) is current: a mismatch is a
+    replacement on this instance and refuses with REFUSAL, even for identical bytes. LEGACY is the pins an earlier
+    build signed into its own record (DB-9 item 7: read, never rewritten); they are current only on an instance
+    never imported, and are then recorded once as that instance's hint. Anything else arrived by an import: the
+    caller has checked the object's content, so it is measured afresh. RECORD (an acting path; a view records
+    nothing) records the hint. The record is signed by its LOGICAL operands, subject and import id; the measured
+    pins are its result, outside every signature (DB-9 item 2)."""
+    current = workspaces.import_id(control)
+    signed = {"subject": subject, "import_id": current}
+    operation = context._id("context-hint", [subject, current])
+    signature = manager_signature(HINT_KIND, signed)
+    found, held = control.replay(operation, signature, kind=HINT_KIND)
+    if found:
+        held = context._document(held, ("subject", "import_id", "pins"))
+        if held["subject"] != subject or held["import_id"] != current:
+            context._refuse("custody hint journal disagrees")
+        if held["pins"] != measured:
+            context._refuse(refusal)
+        return
+    if current is None and legacy is not None and legacy != measured:
+        context._refuse(refusal)
+    if record:
+        value = dict(signed, pins=measured)
+        control.transact(operation, HINT_KIND, signature, lambda connection: value)
+
+
+def _beside(control, original, legacy, derive, *, record=True):
+    """DB-9 item 7: the LOGICAL reference of the record ORIGINAL (an operation id) an earlier build signed with
+    physical facts. LEGACY says whether it is such a record; one this build wrote is already logical and is returned
+    by DERIVE as it is. An earlier build's is derived by DERIVE once and recorded beside it, in a record naming the
+    original by its id, and read from there ever after (a view, RECORD False, derives without recording)."""
+    if not legacy:
+        return derive()
+    operation = context._id("context-logical", original)
+    held = replayed_as_signed(control, operation, LOGICAL_KIND, what="a context record's logical reference")
+    if held is not None:
+        held = context._document(held, ("original", "logical"))
+        if held["original"] != original:
+            context._refuse("logical reference journal disagrees")
+        return held["logical"]
+    value = {"original": original, "logical": derive()}
+    if record:
+        control.transact(operation, LOGICAL_KIND, manager_signature(LOGICAL_KIND, value), lambda connection: value)
+    return value["logical"]
+
+
+def _logical_storage(control, held, *, record=True):
+    """The storage record's LOGICAL facts (`_beside`): its places named `D`-relative (`workspaces._instance_named`) and
+    its runtime UID. An earlier build's record carries `pins` and absolute places."""
+    return _beside(control, STORAGE_ID, "pins" in held, lambda: {
+        "path": workspaces._instance_named(control, held["path"]),
+        "excluded": [{"path": workspaces._instance_named(control, one["path"])} for one in held["excluded"]],
+        "runtime_uid": held["runtime_uid"]}, record=record)
 
 
 def _private(fd, *, writable=False):
@@ -87,36 +149,53 @@ def configure_context_storage(control, path, *, excluded_roots, runtime_uid):
         for root in dict.fromkeys(fixed_roots):
             other, other_pins = _open_absolute(root)
             os.close(other)
+            # Measured on the spot and compared with what this process measured moments before (DB-9 item 4).
             if pins[:len(other_pins)] == other_pins or other_pins[:len(pins)] == pins:
                 context._refuse("context storage overlaps an excluded root")
-            excluded.append({"path": root, "pins": other_pins})
-        held = {"path": path, "pins": pins, "excluded": excluded, "runtime_uid": runtime_uid}
-        control.transact(STORAGE_ID, STORAGE_KIND, manager_signature(STORAGE_KIND, held), lambda connection: held)
+            excluded.append({"path": workspaces._instance_named(control, root)})
+        # Rule B (DB-9, Job 0EI slice 4): the record names its places `D`-relative and holds no device or inode; the
+        # pins are the storage's same-host hint. An earlier build's record is kept verbatim: configuring the same
+        # logical storage again is the same act (DB-9 item 7).
+        held = {"path": workspaces._instance_named(control, path), "excluded": excluded, "runtime_uid": runtime_uid}
+        recorded = _storage_record(control)
+        if recorded is None or _logical_storage(control, recorded) != held:
+            control.transact(STORAGE_ID, STORAGE_KIND, manager_signature(STORAGE_KIND, held), lambda connection: held)
+        _hinted(control, "storage", pins, None if recorded is None else recorded.get("pins"), "protected storage object changed")
     finally:
         os.close(fd)
     return ContextStorage(path, tuple(tuple(one) for one in pins))
 
 
+def _storage_record(control):
+    """The committed storage record as signed (an earlier build's carries `pins`), or None when none is."""
+    held = replayed_as_signed(control, STORAGE_ID, STORAGE_KIND, what="the context storage record")
+    return None if held is None else context._document(held, ("path", "excluded", "runtime_uid"), ("pins",))
+
+
 def configured_context_storage(control):
-    row = control.operation_record(STORAGE_ID)
-    if row is None or row["kind"] != STORAGE_KIND or row["state"] != "committed":
+    return _configured_context_storage(control, record=True)
+
+
+def _configured_context_storage(control, *, record):
+    """`configured_context_storage`; RECORD False for a view, which records no hint (`_hinted`)."""
+    held = _storage_record(control)
+    if held is None:
         context._refuse("protected context storage is not configured")
-    held = context._document(json.loads(row["result"]), ("path", "pins", "excluded", "runtime_uid"))
-    if row["signature"] != manager_signature(STORAGE_KIND, held):
-        context._refuse("storage journal disagrees")
-    fd, pins = _open_absolute(held["path"])
+    path = workspaces._instance_place(control, _logical_storage(control, held, record=record)["path"])
+    fd, pins = _open_absolute(path)
     try:
         _private(fd, writable=True)
-        if pins != held["pins"] or held["runtime_uid"] != os.getuid():
+        if held["runtime_uid"] != os.getuid():
             context._refuse("protected storage object changed")
+        _hinted(control, "storage", pins, held.get("pins"), "protected storage object changed", record=record)
     finally:
         os.close(fd)
-    return ContextStorage(held["path"], tuple(tuple(one) for one in pins))
+    return ContextStorage(path, tuple(tuple(one) for one in pins))
 
 
 @contextlib.contextmanager
-def _storage(control, storage):
-    fixed = configured_context_storage(control)
+def _storage(control, storage, *, record=True):
+    fixed = _configured_context_storage(control, record=record)
     if type(storage) is not ContextStorage or storage != fixed:
         context._refuse("storage capability disagrees with its owner")
     fd, pins = _open_absolute(fixed.path)
@@ -307,8 +386,11 @@ def _copy(parent, entries, *, immutable=False, recover=False):
     os.fsync(parent)
 
 
-def _delivery(control, storage, admitted, pins):
-    value = {"context_id": admitted["context_id"], "use_id": admitted["use_id"], "attempt_id": admitted["payload"]["attempt_id"], "pins": pins, "admission_digest": digest(admitted)}
+def _delivery(control, storage, admitted, pins=None):
+    # PINS: only an earlier build's delivery digested them (DB-9 item 7: its digest is reproduced, never rewritten).
+    value = {"context_id": admitted["context_id"], "use_id": admitted["use_id"], "attempt_id": admitted["payload"]["attempt_id"], "admission_digest": digest(admitted)}
+    if pins is not None:
+        value["pins"] = pins
     root = os.path.join(storage.path, admitted["context_id"], "uses", admitted["use_id"])
     return ContextDelivery(value["context_id"], value["use_id"], value["attempt_id"], os.path.join(root, "home"), os.path.join(root, "invocation"), digest(value))
 
@@ -338,8 +420,9 @@ def materialize_context_use(control, storage, *, attempt_id):
         context._refuse("context use cannot be materialized")
     profile = _state_profile(control, admitted)
     storage_pins = [list(one) for one in configured_context_storage(control).pins]
-    for key in ("repo_pin", "source_pin"):
-        other = admitted["payload"][key]
+    # Both ancestries measured on the spot and compared with each other (rule B, DB-9 item 4).
+    line = context._writer_line(control, admitted["payload"]["writer_id"])
+    for other in context._line_ancestry(line):
         if storage_pins[:len(other)] == other or other[:len(storage_pins)] == storage_pins:
             context._refuse("context storage overlaps its admitted source or line")
     with _storage(control, storage) as root:
@@ -347,31 +430,46 @@ def materialize_context_use(control, storage, *, attempt_id):
             entries = []
             if admitted["payload"]["generation"]:
                 previous = next(one for one in reversed(chain) if one["action"] == "finalize")
-                entries = _generation(owner, str(admitted["payload"]["generation"]), profile, previous["payload"], use_id=previous["use_id"])
+                entries = _generation(control, admitted["context_id"], owner, str(admitted["payload"]["generation"]), profile, previous["payload"], use_id=previous["use_id"])
             with _directories(owner, ["uses", admitted["use_id"]], create=True) as use:
                 _write(use, "identity", canonical_text({"admission_digest": digest(admitted)}).encode())
                 with _directories(use, ["home"], create=True) as home:
                     _copy(home, entries)
-                    pins = {"use": _pin(use), "home": _pin(home), "owner": _pin(owner)}
+                    # Rule B (DB-9 item 2): the use roots' hint, recorded beside the delivery, never in it.
+                    _hinted(control, "use:" + admitted["use_id"], _use_pins(owner, use, home), None, "original use roots were replaced")
                 # The invocation witness is per-use. It is never copied from state.
-                delivery = _delivery(control, storage, admitted, pins)
-    context._transition(control, action="deliver", context_id=admitted["context_id"], use_id=admitted["use_id"], expected_revision=admitted["revision"], payload={"delivery_digest": delivery.digest, "pins": pins})
+                delivery = _delivery(control, storage, admitted)
+    context._transition(control, action="deliver", context_id=admitted["context_id"], use_id=admitted["use_id"], expected_revision=admitted["revision"], payload={"delivery_digest": delivery.digest})
     return delivery
+
+
+def _use_pins(owner, use, home):
+    return {"use": _pin(use), "home": _pin(home), "owner": _pin(owner)}
+
+
+@contextlib.contextmanager
+def _delivered_use(control, storage, admitted, delivered, refusal, *, record=True):
+    """The delivered use's roots, opened and proved its own: their CONTENT (the identity naming this admission) first,
+    then their same-host hint by DB-9 item 2 (an earlier build's delivery signed its pins: `delivered`'s `pins`).
+    Yields (owner, use, home)."""
+    if delivered is None:
+        context._refuse("context use has no committed delivery")
+    with _storage(control, storage, record=record) as root:
+        with _directories(root, [admitted["context_id"]]) as owner:
+            with _directories(owner, ["uses", admitted["use_id"]]) as use:
+                with _directories(use, ["home"]) as home:
+                    if _read(use, "identity", 1024) != canonical_text({"admission_digest": digest(admitted)}).encode():
+                        context._refuse(refusal)
+                    _hinted(control, "use:" + admitted["use_id"], _use_pins(owner, use, home), delivered["payload"].get("pins"), refusal, record=record)
+                    yield owner, use, home
 
 
 def adopt_context_use(control, storage, *, attempt_id):
     chain, admitted = context._use(control, attempt_id)
     delivered = next((one for one in chain if one["use_id"] == admitted["use_id"] and one["action"] == "deliver"), None)
-    if delivered is None:
-        context._refuse("context delivery has no committed pins")
-    pins = delivered["payload"]["pins"]
-    with _storage(control, storage) as root:
-        with _directories(root, [admitted["context_id"]]) as owner:
-            with _directories(owner, ["uses", admitted["use_id"]]) as use:
-                with _directories(use, ["home"]) as home:
-                    if {"use": _pin(use), "home": _pin(home), "owner": _pin(owner)} != pins or _read(use, "identity", 1024) != canonical_text({"admission_digest": digest(admitted)}).encode():
-                        context._refuse("original use roots were replaced")
-    delivery = _delivery(control, storage, admitted, pins)
+    with _delivered_use(control, storage, admitted, delivered, "original use roots were replaced"):
+        pass
+    delivery = _delivery(control, storage, admitted, delivered["payload"].get("pins"))
     if delivery.digest != delivered["payload"]["delivery_digest"]:
         context._refuse("delivery digest disagrees")
     return delivery
@@ -396,19 +494,13 @@ def deliver_feedback(control, storage, *, attempt_id, payload):
     if admitted["payload"]["mode"] != "restore":
         context._refuse("feedback is delivered to a restore use only")
     delivered = next((one for one in chain if one["use_id"] == admitted["use_id"] and one["action"] == "deliver"), None)
-    if delivered is None:
-        context._refuse("context delivery has no committed pins")
-    pins = delivered["payload"]["pins"]
-    with _storage(control, storage) as root:
-        with _directories(root, [admitted["context_id"]]) as owner:
-            with _directories(owner, ["uses", admitted["use_id"]]) as use:
-                with _directories(use, ["home"]) as home:
-                    if {"use": _pin(use), "home": _pin(home), "owner": _pin(owner)} != pins or _read(use, "identity", 1024) != canonical_text({"admission_digest": digest(admitted)}).encode():
-                        context._refuse("original use roots were replaced")
-                _write(use, "feedback", payload)
+    with _delivered_use(control, storage, admitted, delivered, "original use roots were replaced") as (owner, use, home):
+        _write(use, "feedback", payload)
 
 
-def _generation(owner, number, profile, expected, *, use_id, finish_publication=False):
+def _generation(control, context_id, owner, number, profile, expected, *, use_id, finish_publication=False, legacy=None, record=True):
+    """Validate a published generation. Its objects' same-host hint is the one its staging recorded (DB-9 item 2;
+    LEGACY: an earlier build's `generation_pins`, signed into its finalization or staging record)."""
     with _directories(owner, ["generations", number]) as generation:
         if set(os.listdir(generation)) != {"identity", "manifest", "state"}:
             context._refuse("generation contains an unlisted entry")
@@ -417,31 +509,45 @@ def _generation(owner, number, profile, expected, *, use_id, finish_publication=
             context._refuse("generation identity disagrees with its original use and exclusion")
         body = _read(generation, "manifest", 1024 * 1024, immutable=True)
         with _directories(generation, ["state"]) as state:
-            pins = {"owner": _pin(owner), "generation": _pin(generation), "state": _pin(state)}
-            if expected["generation_pins"] != pins:
-                context._refuse("committed generation objects were replaced")
+            pins = _generation_pins(owner, generation, state)
             entries = _state(state, profile, snapshot=True, immutable=True)
         manifest = _manifest(entries)
         if body != canonical_text(manifest).encode() or digest(manifest) != expected["manifest_digest"]:
             context._refuse("committed generation is damaged")
+        if not finish_publication and stat.S_IMODE(os.fstat(generation).st_mode) != 0o500:
+            context._refuse("published generation directory is writable")
+        # The hint only after the content and the published mode are proved, so a damaged or writable generation
+        # never establishes one (DB-9 item 2).
+        _hinted(control, _generation_subject(context_id, number), pins, expected.get("generation_pins", legacy), "committed generation objects were replaced", record=record)
         if finish_publication:
             os.fchmod(generation, 0o500)
             os.fsync(generation)
-        elif stat.S_IMODE(os.fstat(generation).st_mode) != 0o500:
-            context._refuse("published generation directory is writable")
         return entries
 
 
+def _generation_pins(owner, generation, state):
+    return {"owner": _pin(owner), "generation": _pin(generation), "state": _pin(state)}
+
+
+def _generation_subject(context_id, number):
+    return "generation:" + context_id + ":" + str(number)
+
+
 def validate_generation(control, storage, context_id, expected):
+    _validate_generation(control, storage, context_id, expected, record=True)
+
+
+def _validate_generation(control, storage, context_id, expected, *, record):
+    """`validate_generation`; RECORD False for a view, which records no hint (`_hinted`)."""
     chain = context._history(control, context_id)
     finalized = next((one for one in chain if one["action"] == "finalize" and one["payload"] == expected), None)
     if finalized is None:
         context._refuse("generation has no matching committed finalization")
     admitted = next(one for one in chain if one["action"] == "admit" and one["use_id"] == finalized["use_id"])
     profile = _state_profile(control, admitted)
-    with _storage(control, storage) as root:
+    with _storage(control, storage, record=record) as root:
         with _directories(root, [context_id]) as owner:
-            _generation(owner, str(expected["generation"]), profile, expected, use_id=admitted["use_id"])
+            _generation(control, context_id, owner, str(expected["generation"]), profile, expected, use_id=admitted["use_id"], record=record)
 
 
 def seal_generation(control, storage, *, attempt_id, exclusion):
@@ -457,34 +563,30 @@ def seal_generation(control, storage, *, attempt_id, exclusion):
     with _storage(control, storage) as root:
         with _directories(root, [admitted["context_id"]]) as owner:
             delivered = next(one for one in chain if one["action"] == "deliver" and one["use_id"] == admitted["use_id"])
-            pins = delivered["payload"]["pins"]
-            with _directories(owner, ["uses", admitted["use_id"]]) as use:
-                with _directories(use, ["home"]) as home:
-                    if {"owner": _pin(owner), "use": _pin(use), "home": _pin(home)} != pins:
-                        context._refuse("use root changed before state measurement")
-                    entries = _state(home, profile)
+            with _delivered_use(control, storage, admitted, delivered, "use root changed before state measurement") as (unused, use, home):
+                entries = _state(home, profile)
             manifest = _manifest(entries)
             expected = {"generation": number, "manifest_digest": digest(manifest), "exclusion_digest": digest(actual)}
             identity = {"use_id": admitted["use_id"], "exclusion_digest": digest(actual)}
             staging_kind = "provider-context.staging"
             staging_id = operation + "-staging"
-            operands = dict(identity, generation=number, manifest_digest=digest(manifest), delivery_digest=delivery.digest, source_pins=pins)
-            recorded = control.operation_record(staging_id)
-            held = None
-            if recorded is not None:
-                if recorded["kind"] != staging_kind or recorded["state"] != "committed":
-                    context._refuse("staging has no committed owner")
-                held = context._document(json.loads(recorded["result"]), (*operands, "generation_pins"))
-                if recorded["signature"] != manager_signature(staging_kind, held) or any(held[key] != value for key, value in operands.items()):
+            # Rule B (DB-9, Job 0EI slice 4): the staging names the use, the generation and the content it stages; the
+            # objects' device and inode are their same-host hint (`_hinted`), never an operand. An earlier build's
+            # record also signed `source_pins` and `generation_pins` (kept verbatim, read as legacy hints).
+            operands = dict(identity, generation=number, manifest_digest=digest(manifest), delivery_digest=delivery.digest)
+            held = replayed_as_signed(control, staging_id, staging_kind, what="the context staging record")
+            if held is not None:
+                held = context._document(held, tuple(operands), ("source_pins", "generation_pins"))
+                if any(held[key] != value for key, value in operands.items()):
                     context._refuse("staging owner facts changed")
+            legacy = None if held is None else held.get("generation_pins")
             with _directories(owner, ["generations"], create=True) as generations:
                 if str(number) in os.listdir(generations):
                     if held is None:
-                        context._refuse("published generation has no original staging pins")
-                    expected["generation_pins"] = held["generation_pins"]
-                    _generation(owner, str(number), profile, expected, use_id=admitted["use_id"], finish_publication=True)
+                        context._refuse("published generation has no original staging record")
+                    _generation(control, admitted["context_id"], owner, str(number), profile, expected, use_id=admitted["use_id"], finish_publication=True, legacy=legacy)
                     return expected
-                # Commit staging object pins and immutable source/exclusion facts
+                # Commit the staging objects' hint and the immutable source/exclusion facts
                 # before the first file write. Only that operation can resume
                 # mutable prefix files. An unowned nonempty directory refuses.
                 with _directories(owner, ["staging"], create=True) as staging:
@@ -494,12 +596,10 @@ def seal_generation(control, storage, *, attempt_id, exclusion):
                         with _directories(staged, ["state"], create=True) as state:
                             if held is None and os.listdir(state):
                                 context._refuse("unowned staging state is not empty")
-                            generation_pins = {"owner": _pin(owner), "generation": _pin(staged), "state": _pin(state)}
-                            proposed = dict(operands, generation_pins=generation_pins)
-                            if held is not None and held != proposed:
-                                context._refuse("original staging objects were replaced")
-                            control.transact(staging_id, staging_kind, manager_signature(staging_kind, proposed), lambda connection: proposed)
-                            expected["generation_pins"] = generation_pins
+                            # The staged directory IS the generation once renamed, so its hint is the generation's.
+                            _hinted(control, _generation_subject(admitted["context_id"], number), _generation_pins(owner, staged, state), legacy, "original staging objects were replaced")
+                            if held is None:
+                                control.transact(staging_id, staging_kind, manager_signature(staging_kind, operands), lambda connection: operands)
                             _write(staged, "identity", canonical_text(identity).encode(), immutable=True, recover=True)
                             _copy(state, entries, immutable=True, recover=True)
                             if _manifest(_state(state, profile, snapshot=True)) != manifest:
@@ -555,14 +655,14 @@ def discard_context_use(control, storage, *, attempt_id):
     operation = context._id("context-discard", admitted["use_id"])
     signature = manager_signature(kind, operands)
     control.transact(operation + "-intent", kind + ".intent", manager_signature(kind + ".intent", operands), lambda connection: operands)
+    if control.operation_record(operation) is None:
+        # Proved once OUTSIDE the transaction, which records any hint the import-id rule asks for; inside it the
+        # same proof records nothing.
+        with _delivered_use(control, storage, admitted, delivered, "discarded use root was replaced"):
+            pass
     def discard(connection):
-        with _storage(control, storage) as root:
-            with _directories(root, [admitted["context_id"]]) as owner:
-                with _directories(owner, ["uses", admitted["use_id"]]) as use:
-                    with _directories(use, ["home"]) as home:
-                        if {"owner": _pin(owner), "use": _pin(use), "home": _pin(home)} != delivered["payload"]["pins"]:
-                            context._refuse("discarded use root was replaced")
-                        _clear_owned(home, profile["max_entries"], "")
+        with _delivered_use(control, storage, admitted, delivered, "discarded use root was replaced", record=False) as (owner, use, home):
+            _clear_owned(home, profile["max_entries"], "")
         return dict(operands, discarded=True)
     return control.transact(operation, kind, signature, discard)
 
@@ -638,14 +738,10 @@ def read_context_receipt(control, *, attempt_id, artifact_id):
     if len(entries) != 1 or entries[0]["path"] != "receipt.json" or entries[0]["bytes"] > 16384:
         context._refuse("retained receipt is not one bounded file")
     artifacts = [one for one in collected["artifacts"] if one["artifact_id"] == artifact_id]
-    from . import review_cycles
     chain, admitted = context._use(control, attempt_id)
-    writer = review_cycles.writer_of(control, admitted["payload"]["writer_id"])
-    line = review_cycles.line_of(control, writer["line_id"])
-    line_fd, line_pins = _open_absolute(line["line_path"])
-    os.close(line_fd)
-    if line_pins != admitted["payload"]["repo_pin"]:
-        context._refuse("retained receipt original line object disagrees")
+    line = context._writer_line(control, admitted["payload"]["writer_id"])
+    # Rule B (DB-9, Job 0EI slices 4 and 5): the line is named by its id, never by a recorded device or inode; the
+    # receipt's own bytes are proved below by their sealed digest.
     root_path = os.path.join(os.path.dirname(line["line_path"]), "custody", attempt_id, "provider-context-receipt")
     if len(artifacts) != 1 or artifacts[0]["custody_locator"] != "file://" + root_path:
         context._refuse("retained receipt locator disagrees with owned custody")

@@ -31,7 +31,7 @@ class FrozenConversion(source.Fixture):
     def test_frozen_convert_refuses_at_the_format_check_and_changes_nothing(self):
         """09I: RETIRED WITH SCHEMA 19, as 09E retired `test_job_store_conversion`'s cases. Job 084L (DESIGN SCH-1c,
         owner 2026-12-21) moved this build's Job store to schema 20 with no converter from 19; the upgrade is
-        `job export` / `job load` (DEP-3a). The frozen convert -> verify -> cutover -> show of a schema-18 store pinned
+        export, convert and import (DEP-3a, Job 0DY S5). The frozen convert -> verify -> cutover -> show of a schema-18 store pinned
         the in-place 18 -> 19 behaviour; the frozen command now refuses convert at the format check, every time,
         naming the move, with nothing copied or recorded and the source intact."""
         stamp = build_stamp.read(self.distro / "_internal" / build_stamp.FILENAME)
@@ -41,8 +41,8 @@ class FrozenConversion(source.Fixture):
         for _ in range(2):
             done = self.ran("convert")
             self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
-            for text in ("wrong converter for this build", "by export, fresh install and load", "Nothing was changed",
-                         "job export", "job load"):
+            for text in ("wrong converter for this build", "by export, convert and import", "Nothing was changed",
+                         "instance export", "instance import"):
                 self.assertIn(text, done.stdout + done.stderr)
             self.assertSourceIntact()
             for key in ("partial", "converted", "record"):

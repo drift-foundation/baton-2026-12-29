@@ -20,13 +20,17 @@ promote *ARGS:
 	cd {{quote(justfile_directory())}}/python
 	exec python3 -m tools.instance_name promote
 
-# Retired (04S, owner 2026-12-15): provider accounts are the installed `account` noun.
+# 0H8 (owner 2026-12-27) restores this recipe from its 04S retirement; an installed instance also has
+# `baton-v12-stack account check --instance <instance.json>`. See docs/PROVIDER-CHECKS.md.
+# Check provider accounts: config ~/.config/baton/provider-checks.json, live checks of interactive homes as configured; each account names who it is and what allowance is left (read-only).
 [positional-arguments]
 provider-checks *ARGS:
 	#!/usr/bin/env bash
-	echo "retired: use \`baton-v12-stack account check --instance <instance.json>\` (from source: python3 -m tools.stack_command account check ...);" >&2
-	echo "  live checks of interactive homes stay source-only: python3 python/tools/provider_checks.py --live" >&2
-	exit 2
+	set -euo pipefail
+	. {{quote(justfile_directory())}}/python/tools/typed-paths.bash {{quote(invocation_directory())}}
+	# Run where the command was typed, so a relative --config means the file the operator named (06I).
+	cd {{quote(invocation_directory())}}
+	exec python3 {{quote(justfile_directory())}}/python/tools/provider_checks.py "$@"
 
 # Retired (04S, owner 2026-12-15): provider accounts are the installed `account` noun.
 [positional-arguments]
@@ -383,6 +387,7 @@ test-bootstrap ROOT="":
 	#!/usr/bin/env bash
 	set -euo pipefail
 	. {{quote(justfile_directory())}}/python/tools/typed-paths.bash {{quote(invocation_directory())}}
+	baton_test_tmpdir
 	ROOT="$1"
 	if [[ -n "$ROOT" ]]; then ROOT="$(baton_full "$ROOT")"; fi
 	cd {{quote(justfile_directory())}}/python
@@ -405,6 +410,7 @@ test-packaging:
 	#!/usr/bin/env bash
 	set -euo pipefail
 	. {{quote(justfile_directory())}}/python/tools/typed-paths.bash {{quote(invocation_directory())}}
+	baton_test_tmpdir
 	just --justfile "{{justfile()}}" build
 	cd "$(dirname "{{justfile()}}")/python"
 	PREPARED="$(python3 -m tools.environment interpreter)"

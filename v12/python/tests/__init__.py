@@ -36,6 +36,22 @@ import os
 ALLOW = "BATON_V12_ALLOW_LIVE_ENGINE"
 
 
+def another_account(module):
+    """THE scoped "another OS account runs this" mock: MODULE's own `os.getuid` answers another user's uid while every
+    other reader of the real `os` -- 0HR's temp-root ownership check (`tools.instance.entered_temp_root`) included --
+    keeps the real one. A patch of `module.os.getuid` would replace the shared `os` module's function for everyone."""
+    import types
+    from unittest import mock
+
+    class _Os(types.ModuleType):
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+    proxy = _Os("os")
+    proxy.getuid = lambda: os.getuid() + 1
+    return mock.patch.object(module, "os", proxy)
+
+
 class UnintendedLiveEngine(RuntimeError):
     """A deterministic test reached the real container runner."""
 
@@ -106,6 +122,10 @@ def _install_worker_temp_space():
 
             def exec_module(module):
                 loaded(module)
+                # 0HR: and the container's private /tmp is this test run's TMPDIR (its ttl bucket), never the
+                # host's /tmp. A case about the private root patches its own.
+                import tempfile
+                module.PRIVATE_ROOT = tempfile.gettempdir()
                 from tests.manager import worker_temp
                 worker_temp.process_default()
 

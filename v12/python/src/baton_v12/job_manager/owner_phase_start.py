@@ -5,12 +5,13 @@ custody. The Job journal reserves the selection before any cross-owner effect;
 that reservation closes ordinary scheduling until admission completes.
 """
 
+from .. import instance_paths
 from ..records import read_rows
+from ..command_line import given_start_words  # 0FB, 0H7 (review r3): the one spelling lives with the pure command words (status reads it)
 from ..contracts import ContractRefusal, digest
 from ..worker_manager import boundaries
 from . import episodes, job_control, main_thread, submission
 from .store import job_signature
-from ..command_line import given_start_words  # 0H7 (review r3): the one spelling, shared with the status model
 
 KIND = 'owner.start-phase'
 INTENT = KIND + '.intent'
@@ -408,6 +409,7 @@ def enqueue(store, instance, operands):
     """A request to the existing manager, not an admission or a new scheduler."""
     identity = request_identity(operands)
     request = dict(request_id=identity, instance=str(instance), operands=operands)
+    request = instance_paths.journalled_request(store, request)
     from . import start_withdrawal
     def active_request(value):
         withdrawal = start_withdrawal.withdrawal_of(store, start_withdrawal.target_operation(operands['job_id'], operands['operation_id']))

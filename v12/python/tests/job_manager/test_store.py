@@ -163,18 +163,16 @@ class Ownership(JobManagerCase):
                     said = str(raised.exception)
                     self.assertIn(f"is schema '{version}', an older format", said)
                     self.assertIn(f"serves schema {SCHEMA_VERSION} only", said)
-                    # 084L2: the export, fresh install and load travel as exits (commands as data), not prose.
+                    # Job 0DY S5 (DEP-3a): the move -- export, convert, import -- travels as exits (commands as data).
                     from baton_v12 import exits
                     carried = exits.exits_of(raised.exception)
-                    self.assertEqual([one["label"] for one in carried], ["export", "install", "load"])
-                    self.assertEqual(carried[0]["command"][1:4], ["job", "export", "--instance"])
-                    self.assertEqual(carried[0]["command"][-2:], ["--output", "<jobs.json>"])
-                    self.assertIsNone(carried[1]["command"])
-                    # The load runs on the NEW instance with its own command, which `job export` prints (review r1 #3).
-                    self.assertIsNone(carried[2]["command"])
-                    self.assertIn("`job load` line `job export` prints", carried[2]["text"])
+                    self.assertEqual([one["label"] for one in carried], ["1. Export", "2. Convert", "3. Import"])
+                    self.assertEqual(carried[0]["command"][1:4], ["instance", "export", "--instance"])
+                    self.assertEqual(carried[0]["command"][-2:], ["--output", "<dump>"])
+                    self.assertEqual(carried[1]["command"][1:], ["instance", "convert", "--input", "<dump>", "--output", "<converted>"])
+                    self.assertEqual(carried[2]["command"][1:], ["instance", "import", "--input", "<converted>"])
                     self.assertNotIn("run-store", said + repr(carried))
-                    self.assertEqual("convert it to schema 19 with the release that installed it" in said, version != "19")
+                    self.assertNotIn("job export", said + repr(carried))
                     self.assertIn("Nothing was changed", said)
                     with open(self.job_path, "rb") as handle:
                         self.assertEqual(handle.read(), older)
@@ -662,11 +660,9 @@ class AStoreFromBeforeEpisodesIsNotMigratedOnOpen(JobManagerCase):
                     opener(self.job_path, authority_uuid=UUID, incarnation="jobs-1", clock=self.clock)
                 self.assertEqual((raised.exception.category, raised.exception.code), ("refused", "precondition"))
                 self.assertIn("is schema '1', an older format", str(raised.exception))
-                # 084L: no converter to schema 20; an older store is converted to 19 by its release, then exported.
-                self.assertIn("convert it to schema 19 with the release that installed it", str(raised.exception))
-                # 084L2: the export travels as an exit (commands as data), not prose.
+                # Job 0DY S5: the move travels as exits (commands as data), the export first.
                 from baton_v12 import exits
-                self.assertEqual(exits.exits_of(raised.exception)[0]["command"][1:4], ["job", "export", "--instance"])
+                self.assertEqual(exits.exits_of(raised.exception)[0]["command"][1:4], ["instance", "export", "--instance"])
                 with open(self.job_path, "rb") as handle:
                     self.assertEqual(handle.read(), before)
 

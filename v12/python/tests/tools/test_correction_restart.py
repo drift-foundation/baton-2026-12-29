@@ -238,16 +238,20 @@ class UsefulCorrectionInvalidEvidence(unittest.TestCase):
                       [one["code"] for one in proof.validate(mutated)])
 
     def test_a_STALE_token_generation_on_the_restored_use_is_rejected(self):
-        """A restored reservation reusing the opening generation is not a new token."""
-        mutated = copy.deepcopy(self.observed)
-        opening = [one for one in mutated["tokens"]["reservations"]
-                   if one["execution"] == self.opening_attempt()][0]
-        restored = [one for one in mutated["tokens"]["reservations"]
-                    if one["execution"] == self.restored_attempt()][0]
-        restored["generation"] = opening["generation"]
-        restored["operation"] = opening["operation"]
-        self.assertIn("C1-token-distinct",
-                      [one["code"] for one in proof.validate(mutated)])
+        """A restored reservation reusing the opening's token is not a new token. 0EO (0EI slice 3): each attempt
+        names its own domain, so a generation alone may repeat across the two; the stale token is the opening's
+        domain and generation (refused `C1-token-domain`) or its reserving operation (`C1-token-distinct`), each
+        refused on its own."""
+        for reused, code in ((("domain", "generation"), "C1-token-domain"), (("operation",), "C1-token-distinct")):
+            with self.subTest(reused=reused):
+                mutated = copy.deepcopy(self.observed)
+                opening = [one for one in mutated["tokens"]["reservations"]
+                           if one["execution"] == self.opening_attempt()][0]
+                restored = [one for one in mutated["tokens"]["reservations"]
+                            if one["execution"] == self.restored_attempt()][0]
+                for member in reused:
+                    restored[member] = opening[member]
+                self.assertIn(code, [one["code"] for one in proof.validate(mutated)])
 
     def test_a_WRONG_token_CONTAINER_is_rejected(self):
         """Review R2 of 20-49-45Z: the exported container was ignored, so any value passed.

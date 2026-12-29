@@ -12,6 +12,7 @@ import os
 from baton_v12.contracts import canonical_bytes, digest, digest_of_bytes
 from baton_v12.worker_manager import private_verifier as contract, source_boundary
 from baton_v12.worker_manager.store import manager_signature, replayed_as_signed
+from baton_v12.worker_manager.workspaces import _storage_named, _storage_place
 from baton_v12.worker_manager.workspaces import copied_manifest, directory_manifest
 from tools.private_verifier_resources import instant
 
@@ -31,6 +32,20 @@ class Storage:
     def _write(self, request, phase, value):
         kind = "private-verifier-storage/1"
         return self.control.transact(self._id(request, phase), kind, manager_signature(kind, value), lambda connection: value)
+
+    def _named(self, place):
+        """Rule B (DB-9, Job 0EI slice 6, C10): a place this record keeps, relative to the serving instance `D` when
+        it lies inside it (`workspaces._storage_named`); outside, or with no instance, as it is."""
+        return _storage_named(self.control, place)
+
+    def prepared(self, request):
+        """The retained `prepared` record with its roots joined with the serving instance; a record an earlier build
+        kept names them absolutely and is used as recorded (`workspaces._storage_place`). None when there
+        is none."""
+        held = self._read(request, "prepared")
+        if held is None:
+            return held
+        return dict(held, roots={key: _storage_place(self.control, one) for key, one in held["roots"].items()})
 
     def _evidence_root(self, request):
         root = os.path.join(self.root, digest(request).split(":")[-1])
@@ -76,7 +91,7 @@ class Storage:
         enforced = self.provisioner.quota_bytes(request, roots)
         if type(enforced) is not int or enforced <= 0 or enforced > request["limits"]["storage_bytes"]:
             contract.refuse("verifier storage has no matching enforced quota")
-        previous = self._read(request, "prepared")
+        previous = self.prepared(request)
         if previous is not None:
             if previous["roots"] != roots or directory_manifest(roots["input"])["tree_digest"] != previous["input_digest"] or self.source._executables(os.path.join(roots["input"], "view")) != source["executable_paths"]:
                 contract.refuse("verifier runtime input changed on replay", "digest")
@@ -100,7 +115,7 @@ class Storage:
                     contract.refuse("verifier source contains a symlink", "path")
                 relative = os.path.relpath(path, os.path.join(roots["input"], "view"))
                 os.chmod(path, 0o755 if relative in source["executable_paths"] else 0o644)
-        self._write(request, "prepared", {"roots": roots, "quota_bytes": enforced, "view_digest": source["view_digest"], "input_digest": directory_manifest(roots["input"])["tree_digest"]})
+        self._write(request, "prepared", {"roots": {key: self._named(one) for key, one in roots.items()}, "quota_bytes": enforced, "view_digest": source["view_digest"], "input_digest": directory_manifest(roots["input"])["tree_digest"]})
         return roots
 
     @contextmanager
@@ -130,7 +145,7 @@ class Storage:
                 opened.close()
             # Only credential-free verifier streams cross the observation boundary.
             # These host-owned files outlive the container; worker/provider logs do not.
-            self._write(request, phase + "-stream-locators", {stream: {"locator": os.path.join(root, phase + "-" + stream), "digest": "sha256:" + hashes[number].hexdigest(), "bytes": min(counts[number], limit)} for number, stream in ((1, "stdout"), (2, "stderr"))})
+            self._write(request, phase + "-stream-locators", {stream: {"locator": self._named(os.path.join(root, phase + "-" + stream)), "digest": "sha256:" + hashes[number].hexdigest(), "bytes": min(counts[number], limit)} for number, stream in ((1, "stdout"), (2, "stderr"))})
             self._write(request, phase + "-streams", {"stdout_bytes": counts[1], "stderr_bytes": counts[2], "truncated": any(v > limit for v in counts.values())})
 
     def read_streams(self, request, result):
@@ -168,7 +183,7 @@ class Storage:
     def result(self, request, runtime, *, prepared, command, container):
         # Copy accounting only after positive cessation. It is child evidence,
         # not an engine observation, and remains bound to the retained result.
-        roots = self._read(request, "prepared")["roots"]
+        roots = self.prepared(request)["roots"]
         path = os.path.join(roots["evidence"], "accounting.json")
         accounting = None
         if os.path.isfile(path) and not os.path.islink(path):

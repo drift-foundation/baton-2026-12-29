@@ -217,6 +217,12 @@ class EveryExportedOperationRefusesUnstorableText(unittest.TestCase):
             "request_cancellation": ((store, port, _NoAgent(), _NoAdapter()),
                                      dict(attempt_id="attempt-1"),
                                      ["attempt_id"]),
+            # 0FE: the cancellation's fence alone, for a runtime that ceased
+            # before the cancel; its optional reason is journalled text too.
+            "fence_cancellation": ((store, port),
+                                   dict(attempt_id="attempt-1",
+                                        reason="the runtime already ceased"),
+                                   ["attempt_id", "reason"]),
             # W61984: the already-quiescent finalization. It takes NO agent and
             # NO adapter -- that is the operation, not an omission here -- and
             # both of its operands are durable text: the attempt it ends and

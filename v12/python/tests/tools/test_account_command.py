@@ -534,6 +534,59 @@ class TheAccountNoun(AccountCase):
         return {worker: {key: value for key, value in one.items() if key != "logins"}
                 for worker, one in account_identities.of_instance(str(self.selector)).items()}
 
+    def test_a_worker_without_its_login_is_frozen_unavailable_and_the_printed_add_or_login_frees_it_without_restart(self):
+        """Job 0ET (owner ruling 2026-12-27, DESIGN DEP-0). A worker whose login is missing is frozen in the Job store
+        journal as unavailable, its exits structured argv; running the printed `account add` (no registry entry yet)
+        or `account login` (the login file gone, the account's directory still there) re-freezes, so the worker is
+        available again with no restart. The login is the fixture's fake CLI."""
+        from baton_v12.job_manager import JobStore, account_pause
+        from tools import account_identities
+        self.write_workers([self.pool_worker("impl-1", "claude-team")])
+        Path(instance.layout(self.destination)["job_store"]).parent.mkdir(parents=True, exist_ok=True)
+        jobs = JobStore.open(instance.layout(self.destination)["job_store"], authority_uuid="0" * 32, incarnation="0et",
+                             clock=lambda: "2026-12-27T10:00:00.000Z")
+        self.addCleanup(jobs.close)
+        freeze = lambda: account_pause.record_identities(jobs, account_identities.of_instance(str(self.selector)), source="deployment")
+        exits_of = lambda: {step["label"]: step["command"] for entry in account_pause.identities(jobs)["impl-1"].get("missing", ())
+                            for step in entry["exits"]}
+        freeze()  # as the serving deployment does when it composes
+        add = exits_of()
+        self.assertEqual(sorted(add), ["account add"])  # no account directory yet, so no `account login`
+        self.assertEqual(add["account add"][1:6], ["account", "add", "claude-team", "--instance", str(self.selector)])
+        code, out, err = self.account(*add["account add"][2:])
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(exits_of(), {})  # `account add` re-froze: available, no restart
+        (self.root / "claude-team" / ".credentials.json").unlink()  # the login is gone again
+        freeze()
+        login = exits_of()
+        self.assertEqual(sorted(login), ["account add", "account login"])
+        self.assertEqual(login["account login"][1:], ["account", "login", "claude-team", "--instance", str(self.selector)])
+        code, out, err = self.account(*login["account login"][2:])
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(exits_of(), {})  # `account login` re-froze too
+        self.assertEqual(len(self.cli_calls()), 2)
+
+    def test_a_failed_availability_refresh_is_said_and_running_the_same_add_again_refreshes_it(self):
+        """Job 0ET review r1 (EDGE): the registry change stands when the re-freeze fails, the command says so, and the
+        same command run again (its receipt replays) re-freezes, so the worker becomes available."""
+        from baton_v12.job_manager import JobStore, account_pause
+        self.write_workers([self.pool_worker("impl-1", "claude-team")])
+        Path(instance.layout(self.destination)["job_store"]).parent.mkdir(parents=True, exist_ok=True)
+        jobs = JobStore.open(instance.layout(self.destination)["job_store"], authority_uuid="0" * 32, incarnation="0et",
+                             clock=lambda: "2026-12-27T10:00:00.000Z")
+        self.addCleanup(jobs.close)
+        argv = ("add", "claude-team", "--instance", str(self.selector), "--request-id", "0et-refresh")
+        with mock.patch.object(account_pause, "record_identities", side_effect=OSError("store busy")):
+            code, out, err = self.account(*argv)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("the workers' availability was not refreshed (OSError: store busy); run this same command again", out)
+        self.assertEqual(account_pause.identities(jobs), {})
+        code, out, err = self.account(*argv)
+        self.assertEqual(code, 0, out + err)
+        self.assertNotIn("not refreshed", out)
+        self.assertEqual(account_pause.identities(jobs)["impl-1"]["accounts"], ["claude-team"])
+        self.assertNotIn("missing", account_pause.identities(jobs)["impl-1"])
+
     def test_the_remedy_an_unresolved_mapping_names_is_proven_by_running_it(self):
         """A worker selects `operator-file:claude-ghost`, which the one
         registry its instance's pool workers name does not hold. The remedy

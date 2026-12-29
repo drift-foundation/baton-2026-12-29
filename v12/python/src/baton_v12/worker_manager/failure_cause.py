@@ -399,8 +399,6 @@ def token_bound_runtime(store, attempt):
     Answers `(runtime_id, domain, generation, token)`, every member `None`
     when this attempt has no governed workspace generation at all.
     """
-    if attempt["workspace_device"] is None or attempt["workspace_inode"] is None:
-        return None, None, None, None
     domain = tokens.domain_of("workspace", tokens.workspace_identity(attempt))
     generation = tokens.generation_of(
         store, domain, execution=attempt["runtime_attempt_id"],
@@ -1605,8 +1603,9 @@ def _custody_identity(store, attempt_id):
                 found.append(binding[0])
         return tuple(found)
     try:
-        # 0GW: rows only, no attempt's activity: a liveness heartbeat keeps it (`watermark_memo(quiet=True)`).
-        held = watermark_memo(store, ("failure_cause.custody_places", attempt_id), places, copy=False, quiet=True)
+        # 0GW: rows only, no attempt's activity: a liveness heartbeat keeps it (`watermark_memo(quiet=True)`); 0H9: and
+        # only this attempt's records (its frozen output, retentions and manifests): another Run's change keeps it too.
+        held = watermark_memo(store, ("failure_cause.custody_places", attempt_id), places, copy=False, quiet=True, owner=attempt_id)
     except (ContractRefusal, ValueError, TypeError, KeyError):
         return None
     stamps = []

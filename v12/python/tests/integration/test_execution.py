@@ -24,6 +24,7 @@ system: the target is a directory and the transformation is one file write.
 import copy
 import json
 import os
+import shutil
 import stat
 import sys
 import unittest
@@ -39,7 +40,7 @@ from baton_v12.integration.queue import grant_lease
 from baton_v12.integration.queue import (abandon_lease, block_target,
                                          enqueue)
 from baton_v12.source_profiles import GIT_PROFILE
-from baton_v12.worker_manager import attempts
+from baton_v12.worker_manager import attempts, workspaces
 from .fixtures import (PATHS, PROFILE_KIND, TARGET, TEST_SCOPE, UUID_A,
                        CoordinatorCase, submitted_stages, target)
 
@@ -1236,7 +1237,26 @@ class UnreadableOrForeignMaterialHoldsTheTarget(ExecutionCase):
         self.assertIs(execution._settlement, queue._settlement)
 
 
-class TheAuthorizedResultIsImportedAndSettled(ResultCase):
+class ImportsAuthorizedResults:
+    """The configured post-import verifier and the import tick, shared by
+    every case that takes an authorized result onto its target."""
+
+    def setUp(self):
+        super().setUp()
+        self.verifier = PostImportVerifier(self)
+
+    def tick(self, held, *, verifier=None, **over):
+        operands = {"result_id": held["result_id"],
+                    "attempt_id": "attempt-import"}
+        operands.update(over)
+        return driver.admit_authorized_result(
+            self.store, self.profile, runner, self.manager, self.jobs,
+            self.authority, self.session, verifier or self.verifier,
+            **operands)
+
+
+class TheAuthorizedResultIsImportedAndSettled(ImportsAuthorizedResults,
+                                              ResultCase):
     """W133120, the transition W131409 has been missing.
 
     THE WHOLE POINT OF THE CAMPAIGN, end to end on real things. Job A
@@ -1253,19 +1273,6 @@ class TheAuthorizedResultIsImportedAndSettled(ResultCase):
     real producer line, a real Authority with real sessions and receipts, and a
     real `IntegrationStore`.
     """
-
-    def setUp(self):
-        super().setUp()
-        self.verifier = PostImportVerifier(self)
-
-    def tick(self, held, *, verifier=None, **over):
-        operands = {"result_id": held["result_id"],
-                    "attempt_id": "attempt-import"}
-        operands.update(over)
-        return driver.admit_authorized_result(
-            self.store, self.profile, runner, self.manager, self.jobs,
-            self.authority, self.session, verifier or self.verifier,
-            **operands)
 
     def test_both_jobs_changes_land_on_the_target_and_it_settles(self):
         held = self.through_authorization()
@@ -1592,6 +1599,76 @@ class TheAuthorizedResultIsImportedAndSettled(ResultCase):
         self.assertIsNone(account)
         self.assertEqual(refused.category, "integrity")
         self.assertIn("imported by its own owner", refused.message)
+
+
+class AMovedInstanceImportsItsResult(ImportsAuthorizedResults, ResultCase):
+    """Owner ruling 2026-12-27 (Job 0EF, option d): a result prepared before
+    its instance moved is imported after it.
+
+    THE INSTALLED LAYOUT, from `tools.instance.layout` itself: the coordinator
+    store under `db/`, the integration repositories under `repo/`, and the
+    instance root -- their common parent -- as the store's home. The move is
+    what `instance export` / `instance import` do to storage: the whole
+    instance is copied to a new root (new inodes) with a fresh import id
+    (`D/import-id`, DB-9 item 2; J15C) and opened there, while the original
+    stays in place, so an import that still reached the old storage would
+    advance the old target and this case would see it.
+    """
+
+    def moved_copy(self, *, imported=True):
+        """The instance copied to a new root, as an import creates it (`imported`)
+        or as a bare copy that writes no import id."""
+        self.store._connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        moved = os.path.join(self.root + "-moved", "instance")
+        self.addCleanup(shutil.rmtree, os.path.dirname(moved), True)
+        shutil.copytree(self.root, moved, symlinks=True)
+        if imported:
+            with open(os.path.join(moved, workspaces.IMPORT_ID), "wb") as handle:
+                handle.write(workspaces.new_import_id())
+        return moved
+
+    def setUp(self):
+        from tools import instance
+        planned = instance.layout("/instance")
+        self.STORE = os.path.relpath(planned["integration_store"], "/instance")
+        self.REPOSITORIES = os.path.relpath(planned["repository"], "/instance")
+        super().setUp()
+
+    def test_a_result_prepared_before_the_move_lands_on_the_moved_target(self):
+        held = self.through_authorization()
+        self.assertEqual(json.loads(self.row(held["result_id"], "workspace"))
+                         ["name"], os.path.join(self.REPOSITORIES, "workspace"))
+        moved = self.moved_copy()
+        original = self.target
+        self.target = os.path.join(moved, self.REPOSITORIES, "target")
+        self.assertNotEqual(os.stat(self.target).st_ino,
+                            os.stat(original).st_ino)
+        self.store = self.open_store(moved, "coordinator-2")
+
+        # An exact retry of the preparation at the new root is the same result.
+        self.workspace = os.path.join(moved, self.REPOSITORIES, "workspace")
+        self.assertEqual(self.prepare()["result_id"], held["result_id"])
+
+        answer = self.tick(held)
+        self.assertEqual(answer["outcome"], "integrated")
+        self.assertEqual(self.git(self.target, "rev-parse", REFERENCE),
+                         held["prepared"]["head"])
+        self.assertEqual(self.git(original, "rev-parse", REFERENCE),
+                         self.advanced)
+        self.assertEqual(answer["result"]["state"], "imported")
+
+    def test_a_copy_that_was_not_imported_keeps_its_host_check(self):
+        """J15C (DB-9 item 2, near miss of the move): a copy with no import id is
+        an instance never imported, where every hint is current, so its new
+        inodes refuse as replaced storage."""
+        self.through_authorization()
+        moved = self.moved_copy(imported=False)
+        self.store = self.open_store(moved, "coordinator-2")
+        self.target = os.path.join(moved, self.REPOSITORIES, "target")
+        self.workspace = os.path.join(moved, self.REPOSITORIES, "workspace")
+        with self.assertRaises(ContractRefusal) as caught:
+            self.prepare()
+        self.assertIn("replaced or misidentified storage", caught.exception.message)
 
 
 class TheDirectFinalizationRefusesBeforeItWritesAnything(ExecutionCase):

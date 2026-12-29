@@ -471,23 +471,18 @@ def _verify_legacy_roots(connection):
 
 
 def _shapes(document=None):
-    """Both formats' normalized shapes, derived from this build's SCHEMA. 084L2 (DEP-3a): under a later format the
-    refusal carries the supported move as exits (`store.move_exits`): the release that installed the instance
-    (DOCUMENT's, when known) exports its Jobs, this release is installed fresh and loads them."""
+    """Both formats' normalized shapes, derived from this build's SCHEMA. DEP-3a (Job 0DY S5): under a later format the
+    refusal carries the move as exits (`command_line.move_exits`: export, convert, import) on the instance DOCUMENT names,
+    when known."""
     if schema.SCHEMA_VERSION != TARGET_VERSION:
         from baton_v12 import exits
-        from baton_v12.job_manager.store import move_exits
-        from tools import job_export
-        export = (instance.own_argv(instance.layout(document["destination"]), ["job", "export", "--output", "<jobs.json>"])
-                  if document else None)
+        from baton_v12.command_line import move_exits
         raise exits.attach(ConversionRefusal(
             "this converter carries schema 18 to 19 and this build's Job store "
             "format is " + str(schema.SCHEMA_VERSION) + "; it is the wrong "
             "converter for this build, which converts no store in place. Move the "
-            "instance's Jobs by export, fresh install and load. Nothing was changed."),
-            move_exits(export, "export the instance's Jobs with the release that installed it (its own command)"
-                       + ("" if document else "; no command can be printed without the instance"),
-                       job_export.load_argv("<jobs.json>"), job_export.LOAD_FILL))
+            "instance by export, convert and import. Nothing was changed."),
+            move_exits(selector=instance.layout(document["destination"])["instance"] if document else None))
     beside = sqlite3.connect(":memory:")
     try:
         beside.row_factory = sqlite3.Row
@@ -509,17 +504,12 @@ def _shapes(document=None):
     source = {name: shape for name, shape in whole.items() if name != ADMISSION_TABLE}
     shapes = {SOURCE_VERSION: source, TARGET_VERSION: whole}
     for version, shape in shapes.items():
-        if _shape_digest(shape) != SHAPE_DIGESTS[version]:
+        if JobStore._shape_digest(shape) != SHAPE_DIGESTS[version]:
             raise ConversionRefusal(
                 "this build's schema-" + str(version) + " shape digests as "
-                + _shape_digest(shape) + ", not the converter's pinned "
+                + JobStore._shape_digest(shape) + ", not the converter's pinned "
                 + SHAPE_DIGESTS[version] + "; nothing was changed.")
     return shapes
-
-
-def _shape_digest(shape):
-    return hashlib.sha256(json.dumps(sorted(shape.items()), sort_keys=True)
-                          .encode("utf-8")).hexdigest()
 
 
 def _cell(value):

@@ -715,35 +715,51 @@ def _cancelled_holds(store, held, unfrozen=frozenset()):
 
 
 def _pending_endings(store):
+    """0J1 r3: each stage's pending endings (`_pending_of`) are one derivation of its Run's own records, kept by a warm
+    whole read until a record of that Run changes (`records.watermark_memo(owner=("run", ...))`, keyed also by the
+    stage's superseded holds) -- a deferral of one Run no longer revisits every stage and episode of the store."""
+    from ..records import watermark_memo
     rows = {one["stage_id"]: one for one in submission.stage_rows(store)}
     superseded = superseded_holds(store)
+    held = {}
+    for key, operation in superseded.items():
+        held.setdefault(key[0], []).append((key, operation))
     pending = []
-    for stage_id in rows:
-        for episode in episodes.episodes_of(store, stage_id):
-            # ONE READ OF BOTH HALVES, so what this pass skips is an
-            # obligation whose OWN settlement it has proved -- not merely a
-            # record standing at the settlement's identity. Review
-            # 2026-09-08T15-46-16Z [P1]: a stranger's document there was
-            # enough to skip a stage forever.
-            held = _ending_of(store, stage_id, episode["episode"], rows)
-            if held is None or held["settlement"] is not None:
-                continue
-            if (stage_id, episode["episode"]) in superseded:
-                continue
-            if episode["ended_state"] in documents.RESUME_ENDINGS:
-                # Job 05K (design K): THE COMMITTED RESUME DISCARD IS THE END
-                # OF THIS OBLIGATION. An attempt whose resume failed is ended
-                # as an abandoned correction: nothing of it is frozen,
-                # collected or published, so there is no result for a
-                # settlement to name. Its episode is ended `resume-discarded`
-                # only after the abandonment, the gate discharge and the
-                # line's restore are all committed
-                # (`episodes.discard_resumed`), and that committed act is the
-                # record that nothing is owed any more. Nothing is written or
-                # relabelled here; the intent stays as history, exactly as for
-                # the superseded holds above.
-                continue
-            pending.append(held["intent"])
+    for stage_id, row in rows.items():
+        also = tuple(sorted(held.get(stage_id, ())))
+        pending.extend(watermark_memo(store, ("ending.pending_of", stage_id), lambda one, stage_id=stage_id: _pending_of(one, stage_id, rows, superseded),
+                                      also=("pending", also), quiet=True, owner=("run", row["job_id"])))
+    return pending
+
+
+def _pending_of(store, stage_id, rows, superseded):
+    """One stage's registered endings with no settlement, oldest episode first (`_pending_endings`)."""
+    pending = []
+    for episode in episodes.episodes_of(store, stage_id):
+        # ONE READ OF BOTH HALVES, so what this pass skips is an
+        # obligation whose OWN settlement it has proved -- not merely a
+        # record standing at the settlement's identity. Review
+        # 2026-09-08T15-46-16Z [P1]: a stranger's document there was
+        # enough to skip a stage forever.
+        held = _ending_of(store, stage_id, episode["episode"], rows)
+        if held is None or held["settlement"] is not None:
+            continue
+        if (stage_id, episode["episode"]) in superseded:
+            continue
+        if episode["ended_state"] in documents.RESUME_ENDINGS:
+            # Job 05K (design K): THE COMMITTED RESUME DISCARD IS THE END
+            # OF THIS OBLIGATION. An attempt whose resume failed is ended
+            # as an abandoned correction: nothing of it is frozen,
+            # collected or published, so there is no result for a
+            # settlement to name. Its episode is ended `resume-discarded`
+            # only after the abandonment, the gate discharge and the
+            # line's restore are all committed
+            # (`episodes.discard_resumed`), and that committed act is the
+            # record that nothing is owed any more. Nothing is written or
+            # relabelled here; the intent stays as history, exactly as for
+            # the superseded holds above.
+            continue
+        pending.append(held["intent"])
     return pending
 
 
@@ -758,6 +774,5 @@ def attempt_of(store, intent):
     taken = _selectors(intent, "a registered composed ending")
     stage, episode = _bound(store, taken)
     from . import scheduler
-    profile = scheduler.effective_stage(stage, scheduler.active_pool_document(store),
-                                        scheduler.allocation_of(store, episode["attempt_id"]))
+    profile = scheduler.effective_stage(stage, scheduler.allocation_of(store, episode["attempt_id"]))
     return episodes.attempting(profile, episode)

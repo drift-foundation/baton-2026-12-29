@@ -325,7 +325,12 @@ EXCLUSION_ENDINGS = ("abandoned-after-exclusion",)
 RESUME_ENDINGS = ("resume-discarded",)
 
 # Which of those endings make the stage's episode REPLACEABLE, as a closed set.
-REPLACEABLE_ENDINGS = ("abandoned-after-restart", "abandoned-after-exclusion", "resume-discarded")
+#
+# 0H4 (copilot ruling for 14.15, review r3 9): `settlement-expired` joins it. The offer was accepted and nothing ever
+# claimed it; the Authority retired that claim identity, so nothing ran and nothing can: the phase is queued again on
+# the same Run (projected queued, not exceptional), as a stop's release of an unclaimed offer promises
+# (`owner_settlement.HOLD_SAID`). `expired` and `declined` stay absent (above).
+REPLACEABLE_ENDINGS = ("abandoned-after-restart", "abandoned-after-exclusion", "resume-discarded", "settlement-expired")
 
 # Stated rather than assumed, and restated by W128698. A replaceable ending is
 # an ending in ONE of the two vocabularies: the offer endings this control
@@ -911,7 +916,10 @@ CONTRACTS = {
                       # phase from being queued again (`projection._with_review_hold`).
                       "review_hold",
                       # 0H7 (review r2): the owner's never-started settlement receipt of this attempt, its operation id.
-                      "unstarted_settlement")),
+                      "unstarted_settlement",
+                      # 0EZ: the scheduler's required provider diversity exclusion of this phase
+                      # (`scheduler.diversity_exclusion`: filter, direction, workers, providers), when it excludes any.
+                      "provider_exclusion")),
     # Job 007 added the OPTIONAL `claim` member: `{"episode", "attempt_id",
     # "offer_id"}` of the live episode, present only when the canonical
     # observation found the Worker Manager's claim held by that episode's own
@@ -971,7 +979,7 @@ CONTRACTS = {
                     "policy_digest", "test_scope", "terminal_policy",
                     "execution_limits", "stages"), ("cancellation",
                                                     "control", "created_at", "mode", "lifecycle", "budget", "closed_at",
-                                                    "integration", "integration_declined", "display_name", "project_binding", "archived", "archive_receipt", "control_mode", "manual_takeover", "owner_closure", "successful_done", "work_dependencies", "verification_profile", "superseded", "host", "review_rounds", "correction_hold", "review_uncertainty", "superseded_attempts", "cost_tier", "fit",
+                                                    "integration", "integration_declined", "display_name", "project_binding", "archived", "archive_receipt", "control_mode", "manual_takeover", "owner_closure", "successful_done", "work_dependencies", "verification_profile", "superseded", "host", "review_rounds", "correction_hold", "review_uncertainty", "superseded_attempts", "cost_tier", "relaxed_pins", "fit",
                                                     # 081: the argv the Job's own task carries (`creation.job_verification_of`).
                                                     "verification")),
     # W385263 / M386422 added the OPTIONAL `integration` member: the owner's

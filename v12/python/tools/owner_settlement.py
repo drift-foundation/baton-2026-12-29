@@ -8,6 +8,7 @@ import sys
 import time
 
 from baton_v12.contracts import ContractRefusal
+from baton_v12.exits import attach
 from baton_v12.job_manager import JobStore, owner_phase_start, owner_settlement as owner
 from baton_v12.worker_manager import ControlStore, workspaces
 from tools import instance, stack, stopped_settlement
@@ -57,9 +58,15 @@ def _perform(selector_path, operands, *, clock, expected_actor=None):
             operations = stopped_settlement._composed(configuration, jobs, control)
             opened.callback(operations.close)
             result = owner.settle(jobs, control, operations, operands, actor, binding, installed=_installed(selector_path))
+            if type(result) is not dict:
+                # 0JJ (Drift 01D): a settlement never ends silently: no receipt is a refusal with its repeat.
+                raise owner.repeat_this_request(ContractRefusal('refused', 'precondition', f"the settlement of attempt "
+                                                f"{operands['attempt_id']} answered no receipt and recorded none for this request"))
             owner.answer_request(jobs, request, {'receipt': result})
             return result
         except ContractRefusal as error:
+            if getattr(error, 'repeat_request', False):
+                attach(error, [_retry_exit(operands, selector_path)])   # 0JJ: the one exact-request repeat
             owner.answer_request(jobs, request, _refusal_answer(error))
             raise
 
@@ -98,6 +105,33 @@ def settle(selector_path, *, job_id, phase, attempt_id, operation_id, clock, acc
                 return dict(state='pending', request_id=request['request_id'], job_id=job_id,
                             message='Retry identical operands for the serving manager settlement receipt.')
             time.sleep(0.2)
+
+
+def release_unstarted(selector_path, found, *, operation_id, clock):
+    """0H4 (Drift 2026-12-27): `instance release-unstarted` under an open stop epoch: each attempt of FOUND (its
+    journalled selection, `admission_drain.release_selection`) is settled by its own never-started settlement
+    (`settle`, the act `run settle-attempt` runs: fenced at the Authority, so it can no longer start, its custody and
+    allocation released; its phase is queued again, `owner.requeue_unstarted`), under a request id derived from
+    OPERATION_ID and the attempt, so the same command replays. One attempt's refusal or fault (an Authority refusal,
+    I/O) never stops the rest. Answers {released, pending, refused}: `pending` a settlement the serving manager has
+    not answered yet (the same command again returns it), `refused` each with its exits (a fault: the exit repeating
+    that settlement, `_retry_exit`)."""
+    from baton_v12.authority import Refusal
+    from baton_v12.exits import exits_of
+    from baton_v12.job_manager import worker_lock
+    answer = dict(released=[], pending=[], refused=[])
+    for one in found:
+        request = worker_lock.request_id('instance', 'release-unstarted', operation_id, one['attempt_id'])
+        operands = dict(job_id=one['job_id'], phase=one['phase'], attempt_id=one['attempt_id'], operation_id=request)
+        try:
+            result = settle(selector_path, clock=clock, **operands)
+        except (ContractRefusal, Refusal, OSError, ValueError) as problem:
+            exits = exits_of(problem) if isinstance(problem, ContractRefusal) else []
+            said = str(problem) if isinstance(problem, ContractRefusal) else type(problem).__name__ + ': ' + str(problem)
+            answer['refused'].append(dict(one, message=said[:400], exits=exits or [_retry_exit(operands, selector_path)]))
+            continue
+        answer['pending' if result.get('state') == 'pending' else 'released'].append(dict(one, request_id=request))
+    return answer
 
 
 def settle_words(run, phase, attempt, request, spelled='--operation-id'):
@@ -139,19 +173,20 @@ def _retry_exit(operands, selector):
 
 def answer_requests(jobs, control, *, clock):
     for request in owner.queued(jobs):
+        selector = instance.queued_selector(jobs, request)
         try:
-            selected = instance.read(request['instance'])
+            selected = instance.read(selector)
             if (Path(selected['job_store']).resolve() != Path(jobs.database).resolve()
                     or Path(selected['control_store']).resolve() != Path(control.database).resolve()):
                 owner.refuse('settlement request names another serving instance')
-            result = _perform(request['instance'], request['operands'], clock=clock, expected_actor=request['actor'])
+            result = _perform(selector, request['operands'], clock=clock, expected_actor=request['actor'])
         except ContractRefusal as error:
             answer = _refusal_answer(error)
         except Exception as error:
             answer = {'refusal': dict(category='ambiguous', code='operation',
                 message=f'Settlement interrupted on {type(error).__name__}: {error}; nothing more is known about it. '
                         'Repeat it under the same request id',
-                exits=[_retry_exit(request['operands'], request['instance'])])}
+                exits=[_retry_exit(request['operands'], selector)])}
         else:
             answer = {'receipt': result}
         owner_phase_start.acknowledge(jobs, request, answer, owner.answer_request, what='settlement')

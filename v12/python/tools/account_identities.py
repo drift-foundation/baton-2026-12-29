@@ -70,27 +70,19 @@ from baton_v12 import exits as exit_data
 
 
 def _registry(place, cache):
-    """({(provider, reference): entry}, problem or None) of one registry file."""
-    if place in cache:
-        return cache[place]
+    """(this registry's examination, {(provider, reference): entry}) of one registry file, examined once per `cache`.
+
+    Job 06F round 5 (class A): read by the one examination (`user_credentials.examine`); each pair is then looked up
+    by the one shared lookup (`user_credentials.selected`, Job 0ET). A registry that does not exist yet is an EMPTY one,
+    not a damaged one (round 3, U4): `account add` creates it, so the remedy of a missing reference can still be
+    proven. One that cannot be read is a `Hold` of every pair it would resolve."""
     from tools import user_credentials
 
-    found, problem = {}, None
-    if type(place) is not str or not place:
-        problem = "the worker names no credential registry"
-    else:
-        # Job 06F round 5 (class A): read by the one examination. A registry that does not exist yet is an EMPTY
-        # one, not a damaged one (round 3, U4): `account add` creates it, so the remedy of a missing reference can
-        # still be proven. One that cannot be read is a `Hold` of every pair it would resolve (`of_deployment`).
-        held = user_credentials.examine("registry", place, "the registry " + place)
-        if held == "absent":
-            cache[(place, "absent")] = True
-        elif isinstance(held, user_credentials.Hold):
-            problem = held.cause
-            cache[(place, "hold")] = held
-        else:
-            found = {(entry.get("provider"), entry.get("reference")): entry for entry in held}
-    cache[place] = (found, problem)
+    if place not in cache:
+        read = (user_credentials.examine("registry", place, "the registry " + place) if type(place) is str and place
+                else "absent")
+        cache[place] = (read, {} if read == "absent" or isinstance(read, user_credentials.Hold) else
+                        {(entry.get("provider"), entry.get("reference")): entry for entry in read})
     return cache[place]
 
 
@@ -125,6 +117,125 @@ def fresh_line(selector, words, *key, cache=None):
         if not held or not os.path.lexists(os.path.join(held, hashlib.sha256(request.encode()).hexdigest() + ".json")):
             return shlex.join([worker_lock.executable(), *words, "--instance", selector, "--request-id", request])
         turn += 1
+
+
+# -- a worker whose credential is missing (owner ruling 2026-12-27, Job 0ET) ----------------------------------------
+#
+# Workers are optional capacity: an instance starts and works with none, and a worker without its credential is
+# UNAVAILABLE, never a start refusal. Owner ruling 2026-12-27 (round 6): up-front availability covers PLAIN
+# credentials only; a `seeded-retained` worker (per-Run homes) is always available here and judged per attempt at
+# launch (`_JudgedAtLaunch`). For a plain one, ONE RULE (review r3): it is available exactly when the resolver its launch
+# uses would resolve its credential now -- the real one (`user_credentials.UserCredentialSources`, as
+# `single_worker.worker_preflight` selects it) asked through its own read-only predicate (`unusable`), or the provider a
+# composition was given instead (`delivery` records it: an injected provider is asked the same predicate when it has
+# one, and is the resolver by construction when it has none). No provider is special. Each refusal of the resolver has
+# its exit: `account add` (the proven fix of an unresolved pair, or the login-then-register of a broker login that is
+# absent), `account login` (only where the account's directory exists) or what to restore (`chmod 600` included).
+
+
+def _missing_exits(selector, reference, *, worker_id, add=None, login_into=None, advice=None):
+    """The exits of one missing credential: `add` (a complete `account add` line) and `account login` of the account
+    whose directory `login_into` exists, each as an argv; with neither, one exit naming no command (`advice`)."""
+    from baton_v12.job_manager import worker_lock
+
+    found = []
+    if add is not None:
+        found.append(exit_data.exit("account add", shlex.split(add), "register the login for " + reference
+                                    + " (it logs in first when the broker needs it); worker " + worker_id
+                                    + " takes work as soon as it is registered, with no restart"))
+    if login_into is not None and selector is not None:
+        found.append(exit_data.exit("account login", [worker_lock.executable(), "account", "login", login_into,
+                                                      "--instance", selector],
+                                    "log in account " + login_into + " again; worker " + worker_id
+                                    + " takes work as soon as the login exists, with no restart"))
+    return found or [exit_data.exit("restore", None, advice or ("restore the credential of reference " + reference))]
+
+
+def _takes_work(worker_id):
+    """What happens once the credential is restored by hand: the next freeze finds it."""
+    return ("worker " + worker_id + " takes work at the next freeze (`account login`, `account add` or `account remove`, "
+            "or the next start), with no restart")
+
+
+def _custody(reference, why, place, *, worker_id, beside=()):
+    """One `{reference, why, exits}` of a credential file that exists and fails the launch reader's custody proof:
+    what makes it private (`chmod 600 PATH` when the file's only custody fault is a group or other permission; an exit
+    carries Baton commands only, so this one names it in its text), then `beside` (a registry's own remedies: a
+    registry is read again after it, and any further fault it has is named then)."""
+    from tools import user_credentials
+
+    return dict(reference=str(reference), why=why, exits=[exit_data.exit(
+        "restore", None, ("make it private with " + command_errors.named(["chmod", "600", place]) + "; "
+                          if user_credentials.only_too_open(place) else
+                          "make " + place + " an ordinary file this user owns with mode 0600; ") + _takes_work(worker_id)),
+        *beside])
+
+
+def resolver_of(place):
+    """The real resolver a launch selects for a worker naming registry `place` (`single_worker.worker_preflight`), or
+    the `{kind, why}` of its construction refusal (a registry path it does not accept)."""
+    from baton_v12.worker_manager import credentials
+    from tools import user_credentials
+
+    try:
+        return user_credentials.UserCredentialSources(place, max_bearer=credentials.MAX_BEARER)
+    except user_credentials.SourceRefusal as refusal:
+        return dict(kind="registry", why=str(refusal), path=None, entry=None)
+
+
+class _JudgedAtLaunch:
+    """Owner ruling 2026-12-27 (Job 0ET round 6, DESIGN DEP-0): a SEEDED-RETAINED worker is never predicted up front.
+    Its credential lives in a per-Run home, so it is always available here and each attempt is judged at launch by the
+    existing launch preflight: a fresh Run whose source is missing fails that attempt with its recovery exits; an
+    initialized home whose credential is missing is the explicit recovery condition DESIGN names, never reseeding."""
+
+    def unusable(self, provider, reference):
+        return None
+
+
+def _judged_at_launch(deployment):
+    """`_JudgedAtLaunch` when this worker's provider credential is `seeded-retained`, else None (plain: the resolver
+    decides now)."""
+    contract = deployment.get("provider_contract") if type(deployment) is dict else None
+    rule = ((contract or {}).get("adapter") or {}).get("credential") if type(contract) is dict else None
+    return _JudgedAtLaunch() if type(rule) is dict and rule.get("mode") == "seeded-retained" else None
+
+
+def _missing(provider, reference, resolver, *, worker_id, selector, fix=None, advice=None, cache=None):
+    """One `{reference, why, exits}` when `resolver` would refuse the worker's selected `provider:reference` now, else
+    None (the one rule above). `fix` / `advice`: the proven `account add` of an unresolved pair, or what to do."""
+    from tools import credential_broker, user_credentials
+
+    ask = getattr(resolver, "unusable", None)
+    refused = resolver if type(resolver) is dict else ask(provider, reference) if callable(ask) else None
+    if refused is None:
+        return None
+    kind, why, path, entry = refused["kind"], refused["why"], refused.get("path"), refused.get("entry")
+    if kind == "custody":
+        return _custody(reference, why, path, worker_id=worker_id)
+    if kind in ("registry", "unresolved"):
+        remedies = _missing_exits(selector, str(reference), worker_id=worker_id, add=fix, advice=advice)
+        return (_custody(reference, why, path, worker_id=worker_id, beside=remedies)
+                if kind == "registry" and type(path) is str and user_credentials.only_too_open(path)
+                else dict(reference=str(reference), why=why, exits=remedies))
+    if (entry or {}).get("format") not in credential_broker.BROKER_FORMATS:
+        return dict(reference=str(reference), why=why, exits=_missing_exits(
+            selector, str(reference), worker_id=worker_id,
+            advice="restore the file " + str(path) + " this registry names; " + _takes_work(worker_id)))
+    account = os.path.basename(os.path.dirname(path))
+    # Review r2 (EDGE): `account add ACCOUNT` writes the `operator-file:ACCOUNT` pair, so it is offered only for that
+    # pair: a login registered under an alias (or another provider) is restored by `account login`, never by an add
+    # that could replace whatever entry already names ACCOUNT.
+    add = (fresh_line(selector, ["account", "add", account], "missing-login", worker_id, cache=cache)
+           if (provider, reference) == ("operator-file", account) else None)
+    return dict(reference=str(reference), why="broker account " + account + " has no saved login",
+                exits=_missing_exits(selector, account, worker_id=worker_id, add=add,
+                                     login_into=account if os.path.isdir(os.path.dirname(path)) else None,
+                                     advice=None if add else ("worker " + worker_id + " selects broker account " + account
+                                                              + " through " + str(provider) + ":" + str(reference) + ", so "
+                                                              "`account add " + account + "` would not restore it: create "
+                                                              "that account's login in " + os.path.dirname(path)
+                                                              + ", or recompose the worker on operator-file:" + account)))
 
 
 def _remedy(provider, reference, *, worker_id, selector, place, entries, problem, pooled, cache):
@@ -227,7 +338,7 @@ def _plain_target(path):
     return ("plain", os.path.realpath(path) if type(path) is str else str(path), held)
 
 
-def of_deployment(deployment, *, worker_id, selector=None, cache=None, pooled=True, pairs=None):
+def of_deployment(deployment, *, worker_id, selector=None, cache=None, pooled=True, pairs=None, resolver=None, at_launch=False):
     """{"accounts": [canonical broker accounts], "unresolved": [{reference, why, fix, advice}]} of one worker deployment.
 
     Each unresolved entry carries `fix` (a command proven to resolve it) or,
@@ -239,35 +350,36 @@ def of_deployment(deployment, *, worker_id, selector=None, cache=None, pooled=Tr
     `(provider, reference)` pair the worker selects: its exact `target`
     (`user_credentials.broker_target`, `("plain", realpath, "dev:inode")` or
     `("unresolved",)`) and, for an unresolved pair, its own `fix` and
-    `advice` and the broker `root` that `fix` would use (`_held_root`)."""
+    `advice` and the broker `root` that `fix` would use (`_held_root`).
+
+    Job 0ET: and `missing`, each pair `resolver` (default: the real one a launch selects for this registry,
+    `resolver_of`) would refuse now, with its exits (`_missing`). `at_launch` (round 7): asked by one attempt's launch,
+    so a seeded-retained worker is judged too (`launch_exits`); up front it never is (`_judged_at_launch`)."""
     from tools import credential_broker, user_credentials
 
     cache = {} if cache is None else cache
     profile = deployment.get("credential_profile") if type(deployment) is dict else None
     selections = sorted({(slot.get("provider"), slot.get("reference")) for slot in (profile or {}).values()
                          if type(slot) is dict and slot.get("reference")}, key=str)
-    accounts, unresolved, logins = set(), [], set()
+    accounts, unresolved, logins, missing = set(), [], set(), []
     if not selections:
         return dict(accounts=[], unresolved=[])
     place = deployment.get("credential_sources")
-    entries, problem = _registry(place, cache)
+    read, entries = _registry(place, cache)
+    resolver = (None if at_launch else _judged_at_launch(deployment)) or (resolver_of(place) if resolver is None else resolver)
     for provider, reference in selections:
-        entry = entries.get((provider, reference))
-        if cache.get((place, "hold")) is not None:
-            # Class A: the registry could not be read, so no pair of it can be examined: each holds with that cause.
-            why = problem
+        found = user_credentials.selected(place, provider, reference, read=read)
+        entry = found["entry"]
+        fix = advice = None
+        if found["kind"] != "resolved":
+            # Class A: a registry that cannot be read holds every pair with that cause; an unresolved pair names why.
+            problem = found["why"] if found["kind"] == "registry" or not (type(place) is str and place) else None
             fix, advice = _remedy(provider, reference, worker_id=worker_id, selector=selector, place=place, entries=entries,
                                   problem=problem, pooled=pooled, cache=cache)
-            unresolved.append(dict(reference=str(reference), why=why, fix=fix, advice=advice))
-            target = dict(target=cache[(place, "hold")].target())
-        elif problem is not None or entry is None:
-            why = problem or ("the registry " + str(place) + (" does not exist yet, so it" if cache.get((place, "absent")) else "")
-                              + " has no source " + str(provider) + ":" + str(reference))
-            fix, advice = _remedy(provider, reference, worker_id=worker_id, selector=selector, place=place, entries=entries,
-                                  problem=problem, pooled=pooled, cache=cache)
-            unresolved.append(dict(reference=str(reference), why=why, fix=fix, advice=advice))
-            target = dict(target=("unresolved",), fix=fix, advice=advice,
-                          root=_held_root(selector, cache) if fix is not None and pairs is not None else None)
+            unresolved.append(dict(reference=str(reference), why=found["why"], fix=fix, advice=advice))
+            target = (dict(target=found["hold"].target()) if found["kind"] == "registry" else
+                      dict(target=("unresolved",), fix=fix, advice=advice,
+                           root=_held_root(selector, cache) if fix is not None and pairs is not None else None))
         elif entry.get("format") in credential_broker.BROKER_FORMATS:
             accounts.add(os.path.basename(os.path.dirname(entry["path"])))
             target = dict(target=user_credentials.broker_target(entry["path"], entry.get("token_endpoint"), entry.get("client_id")),
@@ -278,10 +390,27 @@ def of_deployment(deployment, *, worker_id, selector=None, cache=None, pooled=Tr
         else:
             # A plain (unbrokered) source is no broker account: nothing to pause.
             target = dict(target=_plain_target(entry["path"])) if pairs is not None else None
+        missing.append(_missing(provider, reference, resolver, worker_id=worker_id, selector=selector, fix=fix,
+                                advice=advice, cache=cache))
         if pairs is not None:
             pairs[(provider, reference)] = target
     # Owner ruling 2026-12-24: each broker login's full source identity (its account name first), when there is one.
-    return dict(accounts=sorted(accounts), unresolved=unresolved, **({"logins": sorted(logins)} if logins else {}))
+    # Job 0ET: and each credential it lacks (`_missing`), which makes the worker unavailable (`account_pause`).
+    # (A registry that fails holds every pair with ONE cause: said once.)
+    missing = list({one["why"]: one for one in missing if one is not None}.values())
+    return dict(accounts=sorted(accounts), unresolved=unresolved, **({"logins": sorted(logins)} if logins else {}),
+                **({"missing": missing} if missing else {}))
+
+
+def launch_exits(jobs, deployment, *, worker_id, pooled, resolver=None):
+    """Job 0ET round 7: the structured exits (`account add` / `account login` / what to restore) of every credential one
+    attempt's launch found missing on worker `worker_id`, by the same rule and builder as availability (`_missing`),
+    seeded-retained included; [] when none can be named now (the refusal then says what it met)."""
+    from baton_v12.job_manager import worker_lock
+
+    held = of_deployment(deployment, worker_id=worker_id, selector=worker_lock.selector_of(jobs), pooled=pooled,
+                         resolver=resolver, at_launch=True)
+    return [one for missing in held.get("missing") or () for one in missing["exits"]]
 
 
 def in_use(pairs, *, ceiling, selector=None, key=(), holder=None):
@@ -308,13 +437,14 @@ def in_use(pairs, *, ceiling, selector=None, key=(), holder=None):
     return None
 
 
-def of_workers(workers, *, selector=None, pooled=True, cache=None):
-    """{worker_id: mapping} for deployment worker entries (`{"worker_id", "deployment"}`)."""
+def of_workers(workers, *, selector=None, pooled=True, cache=None, resolvers=None):
+    """{worker_id: mapping} for deployment worker entries (`{"worker_id", "deployment"}`). `resolvers`: {worker_id:
+    the provider a composition gave that worker} (`composed`); every other worker is judged by the real resolver."""
     cache, found = {} if cache is None else cache, {}
     for one in workers or ():
         if type(one) is dict and type(one.get("worker_id")) is str and type(one.get("deployment")) is dict:
             found[one["worker_id"]] = of_deployment(one["deployment"], worker_id=one["worker_id"], selector=selector,
-                                                    cache=cache, pooled=pooled)
+                                                    cache=cache, pooled=pooled, resolver=(resolvers or {}).get(one["worker_id"]))
     return found
 
 
@@ -330,30 +460,35 @@ def beside_the_pool(document):
     return found
 
 
-def of_configuration(document, *, selector=None):
+def of_configuration(document, *, selector=None, resolvers=None):
     """{worker_id: mapping} of EVERY execution a deployment configures: its pool
     workers and the analyst and judges beside the pool (round 3: a pause covers
     each of them, so each is resolved and frozen)."""
     cache = {}
-    found = of_workers(beside_the_pool(document), selector=selector, pooled=False, cache=cache)
-    found.update(of_workers(document.get("workers") if type(document) is dict else None, selector=selector, cache=cache))
+    found = of_workers(beside_the_pool(document), selector=selector, pooled=False, cache=cache, resolvers=resolvers)
+    found.update(of_workers(document.get("workers") if type(document) is dict else None, selector=selector, cache=cache,
+                            resolvers=resolvers))
     return found
 
 
-def of_instance(selector):
-    """{worker_id: mapping} of an installed instance's configured deployment, read through its selector."""
+def of_instance(selector, *, resolvers=None):
+    """{worker_id: mapping} of an installed instance's configured deployment, read through its selector (`resolvers`:
+    as `of_workers`)."""
     from tools import instance
 
     held = instance.read(selector)
     try:
         with open(held["deployment"], "rb") as stream:
             document = json.loads(stream.read())
+        if type(document) is dict:          # Rule B (Job 0EI slice 6): its places joined with the instance's `D`
+            from baton_v12 import instance_paths
+            document = instance_paths.loaded(document, os.path.dirname(os.path.abspath(held["deployment"])))
     except (OSError, ValueError) as failure:
         raise command_errors.CommandRefusal(
             "this instance's deployment " + str(held["deployment"]) + " could not be read (" + str(failure) + "), so "
             "the accounts its workers deliver are unknown; no `account` command repairs a deployment: restore it, "
             "then rerun")
-    return of_configuration(document, selector=os.path.abspath(selector))
+    return of_configuration(document, selector=os.path.abspath(selector), resolvers=resolvers)
 
 
 def _repair(deployment, held, *, worker_id, selector=None, pairs=None):
@@ -672,6 +807,12 @@ class Delivery:
     def __call__(self, provider, reference):
         return self._inner(provider, reference)
 
+    def recovery_exits(self):
+        """Round 7: the exits of what this worker's launch found missing (`launch_exits`), asked of its own resolver."""
+        given = self._given
+        return launch_exits(self._jobs, given["deployment"], worker_id=given["worker_id"], pooled=given["pooled"],
+                            resolver=self._inner)
+
     def __getattr__(self, name):
         if name.startswith("_"):
             raise AttributeError(name)
@@ -687,17 +828,45 @@ class Delivery:
                       ceiling=ceiling, **self._given)
 
 
+# Job 0ET (review r3): THE PROVIDER EACH WORKER WAS COMPOSED WITH, per Job store (its database file, so any freeze of
+# that store in this process -- the composition's own, or an `account` command's refresh, review r4 -- finds it), as
+# `delivery` was handed it: `single_worker.worker_preflight`'s choice (the real resolver, or the provider a
+# composition injected instead). Each worker is judged by its own resolver; nothing is decided by a provider's name.
+_COMPOSED = {}
+
+
+def _store_key(jobs):
+    """The Job store's database path AND its file identity (review r5: a store replaced at the same path is another
+    store, so a previous composition's providers never answer for it)."""
+    place = getattr(jobs, "database", None)
+    if not place:
+        return None
+    try:
+        found = os.stat(place)
+    except OSError:
+        return None
+    return os.path.realpath(os.fspath(place)), found.st_dev, found.st_ino
+
+
 def delivery(provider, jobs, deployment, *, worker_id, role, pooled):
     """`provider` proven per delivery, or unchanged when the worker delivers no credential (None)."""
+    if provider is not None and _store_key(jobs) is not None:
+        _COMPOSED.setdefault(_store_key(jobs), {})[worker_id] = provider
     return provider if provider is None else Delivery(provider, jobs, deployment, worker_id=worker_id, role=role, pooled=pooled)
 
 
+def composed(jobs):
+    """{worker_id: the provider its composition gave it} for this Job store (`delivery`), {} when none was composed."""
+    return dict(_COMPOSED.get(_store_key(jobs)) or {})
+
+
 def freeze(jobs, configuration, *, source):
-    """Freeze every configured execution's canonical accounts in the Job store journal (unchanged: no write)."""
+    """Freeze every configured execution's canonical accounts in the Job store journal (unchanged: no write). Job
+    0ET: each worker's availability is its composed resolver's (`composed`)."""
     from baton_v12.job_manager import account_pause, worker_lock
     from tools import pool
 
-    mapping = of_configuration(configuration, selector=worker_lock.selector_of(jobs))
+    mapping = of_configuration(configuration, selector=worker_lock.selector_of(jobs), resolvers=composed(jobs))
     # 0CO: and each pool worker on a broker login, the basis of its in-place rebuild (`pool.rebuild_basis`), so the
     # status document names the steps that give it a login of its own (`account_pause.login_splits`).
     for worker in (configuration.get("workers") or ()) if type(configuration) is dict else ():
@@ -705,3 +874,54 @@ def freeze(jobs, configuration, *, source):
             mapping[worker["worker_id"]] = dict(mapping[worker["worker_id"]],
                                                 rebuild=pool.rebuild_basis(worker, mapping[worker["worker_id"]]["logins"]))
     return account_pause.record_identities(jobs, mapping, source=source)
+
+
+# Job 0G3 (DESIGN DEP-3a, first rule): A WORKER WHOSE IMAGE THE HOST LACKS IS UNAVAILABLE, never an import or start
+# refusal, through 0ET's one mechanism: a `missing` entry (`{reference, why, exits}`, here with `image`) frozen in the
+# worker's identity record, so admission holds it out (`account_pause.unavailable`) and status, the Job's wait and the
+# TUI name its exits. Docker is the source of truth: the serving manager's first start asks the engine, through the
+# runner its composition runs containers with, about the image ID each pool worker's deployment names.
+NO_SUCH_IMAGE = ("Error: No such image: ", "Error response from daemon: No such image: ")
+
+
+def image_absent(run, engine, image):
+    """Whether the engine at `run` (an `oci.EnginePort` capability) lacks IMAGE (an image ID): True only for Docker's
+    exact `No such image` answer for that ID, False when it inspects as that ID, None for any other answer or failure
+    (no proof either way: what is frozen stands)."""
+    from baton_v12.worker_manager import oci
+
+    try:
+        answered = oci.EnginePort(run)([engine, "image", "inspect", "--format", "{{.Id}}", image], seconds=oci.OBSERVE_SECONDS)
+    except Exception:                                       # noqa: BLE001 -- an unreadable engine proves nothing
+        return None
+    if answered["status"] == 0:
+        return False if answered["stdout"].strip() == image else None
+    return True if answered["stderr"].strip() in [lead + image for lead in NO_SUCH_IMAGE] else None
+
+
+def judge_images(jobs, configuration, run, only=None):
+    """Freeze, for each pool worker of `configuration` (those in ONLY, when given) whose engine answered
+    (`image_absent`), whether it lacks its image (`account_pause.record_images`). Answers {worker_id: its image entry}
+    of each pool worker frozen lacking its image afterwards (one whose engine gave no proof keeps what was frozen);
+    nothing is asked or written without a runner."""
+    from baton_v12.job_manager import account_pause, worker_lock
+    from tools import worker_image_upgrade
+
+    workers = configuration.get("workers") if type(configuration) is dict else None
+    if run is None or type(workers) is not list:
+        return {}
+    selector, judged = worker_lock.selector_of(jobs), {}
+    for one in workers:
+        deployment = one.get("deployment") if type(one) is dict else None
+        worker_id = one.get("worker_id") if type(one) is dict else None
+        engine, image = (deployment.get("engine"), deployment.get("image_digest")) if type(deployment) is dict else (None, None)
+        if not (type(worker_id) is str and type(engine) is str and engine and type(image) is str and image) \
+                or (only is not None and worker_id not in only):
+            continue
+        absent = image_absent(run, engine, image)
+        if absent is not None:
+            judged[worker_id] = [dict(reference=image, image=image, why="image " + image + " is not on this host",
+                                      exits=worker_image_upgrade.missing_image_exits(selector, one))] if absent else []
+    account_pause.record_images(jobs, judged, source="worker images")
+    return {worker_id: entry for worker_id, entries in account_pause.unavailable(jobs).items() for entry in entries
+            if entry.get("image")}

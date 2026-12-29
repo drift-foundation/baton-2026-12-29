@@ -534,7 +534,7 @@ def _admitted(control, attempt):
     return count
 
 
-def _signal_ended_claude(test, returncode=143, oom=None, stream=b"", reported=None):
+def _signal_ended_claude(test, returncode=143, oom=None, stream=b"", reported=None, turned=True, installed=False):
     """Job 086 (D44): a fresh implementation whose fake Claude provider exits 143
     (SIGTERM) after a partial edit, on the owner-start fixture. Real owners; the
     provider and engine are this suite's simulations, never a live run. Job 0DG:
@@ -543,13 +543,18 @@ def _signal_ended_claude(test, returncode=143, oom=None, stream=b"", reported=No
     `State.OOMKilled` and a 4 GiB `HostConfig.Memory`. 0DF r2: `stream` is what the
     simulated CLI writes to its stdout before its terminal (`reported`, the fake
     terminal's contributors, or none), and it writes the captured real Claude
-    transcript into the HOME it was given, as the CLI does (`case.homes`)."""
+    transcript into the HOME it was given, as the CLI does (`case.homes`). Job 0FE:
+    with `turned` False the attempt is left RUNNING, its turn not yet taken (the
+    caller takes it). With `installed` the instance lies in an installed instance's layout from its first write
+    (`test_instance_export.INSTALLED_PLACES`), the container-side views and the admission fixture store outside it."""
     from tests.tools import test_owner_phase_start as owner_tests
+    from tests.tools import test_instance_export
     base = providers.SelectedBase
 
     class Fixture(owner_tests.OwnerPhaseStart, base):
         turn = base.turn
         worker = base.worker
+        PLACES = test_instance_export.INSTALLED_PLACES if installed else {}
 
         def provider(self, **operands):
             run = base.provider(self, **operands)
@@ -575,6 +580,10 @@ def _signal_ended_claude(test, returncode=143, oom=None, stream=b"", reported=No
     case = Fixture('test_standalone_implementation_settlement')
     test.addCleanup(case.doCleanups)
     case.homes = []
+    if installed:
+        from tests.manager import disk_roots
+        outside = case.outside_root = disk_roots.disk_backed_under(test)
+        test.enterContext(mock.patch.object(fixtures, "ADMISSION_ROOM", outside))
     case.setUp()
     case.reported = reported
     real_engine = type(case.engine).__call__
@@ -594,17 +603,20 @@ def _signal_ended_claude(test, returncode=143, oom=None, stream=b"", reported=No
     case.reconnect()
     case.drive(case.job, case.ops, 'implementation', 'waiting')
     attempt = case.only_attempt(case.ops, 'implementation')
-    case.turn(case.control, 'implementation', attempt, case.mounted(case.ops, 'implementation', attempt),
-              edits={'harness.py': "print('partial work')\n"})
+    if turned:
+        case.turn(case.control, 'implementation', attempt, case.mounted(case.ops, 'implementation', attempt),
+                  edits={'harness.py': "print('partial work')\n"})
     return case, attempt
 
 
-def _held_retry(test, *, prepared_failed):
+def _held_retry(test, *, prepared_failed, killed_after_preparation=False):
     """0E5 (Drift 2026-12-26, 01B): attempt 1's provider is killed (-9), the owner Starts a retry, and the retry never
     starts: with PREPARED_FAILED its preparation is refused on the -9 (SIMULATED as `test_a_run_failed_by_the_negative_
-    exit_recovers_with_the_offered_start` does), else its launch call dies before any preparation (SIMULATED: the
-    manager is killed inside `StageExecution.launch`). Answers (case, attempt 1, the retry), the stores closed."""
-    from baton_v12.worker_manager import session_continuity
+    exit_recovers_with_the_offered_start` does), with KILLED_AFTER_PREPARATION its preparation completes and the manager
+    is killed at the start's preparation gate (SIMULATED: inside `workspaces.require_prepared`), else its launch call
+    dies before any preparation (SIMULATED: the manager is killed inside `StageExecution.launch`). Answers (case,
+    attempt 1, the retry), the stores closed."""
+    from baton_v12.worker_manager import session_continuity, workspaces
     from tools import stage_execution
 
     class Raw:
@@ -623,7 +635,11 @@ def _held_retry(test, *, prepared_failed):
             sweep(case.job, case.ops, now=fixtures.NOW)
         retry = case.select("implementation", "after-sigkill", "Continue after the provider was killed.")["attempt_id"]
         case.reconnect()
-        if not prepared_failed:
+        if killed_after_preparation:
+            def gate(_control, attempt_id, _roots, _what):
+                raise KeyboardInterrupt("SIMULATED: the manager is killed after preparing " + attempt_id)
+            patched.enter_context(mock.patch.object(workspaces, "require_prepared", gate))
+        elif not prepared_failed:
             patched.enter_context(mock.patch.object(stage_execution.StageExecution, "launch", died))
         for _ in range(3):
             try:
@@ -632,6 +648,23 @@ def _held_retry(test, *, prepared_failed):
                 pass
     case.ops.close()
     return case, attempt, retry
+
+
+def _room(case, attempt_id):
+    """0F6: which prepared roots (`inputs`, `workspace`) of ATTEMPT_ID are on disk under CASE's workspace storage."""
+    from baton_v12.worker_manager import workspaces
+    home = os.path.join(workspaces.configured_workspace_storage(case.control).place, attempt_id)
+    return [name for name in workspaces.ROOT_NAMES if os.path.isdir(os.path.join(home, name))]
+
+
+def _cleanup_records(case, attempt_id):
+    """0F6: the committed never-started cleanup records of ATTEMPT_ID (`intake.UNSTARTED_CLEANUP_KIND`)."""
+    from baton_v12.records import read_rows
+    from baton_v12.worker_manager import intake
+    rows = read_rows(case.control._connection, "operations", columns=("kind", "result", "state"),
+                     equal=(("kind", intake.UNSTARTED_CLEANUP_KIND),), order=("rowid",))
+    return [dict(kind=kind, result=result) for kind, result, state in rows
+            if state == "committed" and json.loads(result)["attempt_id"] == attempt_id]
 
 
 def _installed(case, *words):
@@ -645,24 +678,34 @@ def _installed(case, *words):
     return code, out.getvalue()
 
 
-def _printed(case, out, *needles):
-    """0E5 (review r2 C-d): the one command OUT prints holding every NEEDLE, run as printed (`_as_printed`). 0H7: its
-    executable is the instance's installed command, or (a view run from source) the installed command's name."""
+def _printed(case, out, *needles, executable=None):
+    """0E5 (review r2 C-d): the one command OUT prints holding every NEEDLE, run as printed (`_as_printed`). 0F6:
+    EXECUTABLE, when given, is the exact executable the line must print instead of the instance's own (a refusal
+    raised below the CLI prints the installed command's, `command_line.executable`). 0H7: otherwise its executable is
+    the instance's installed command, or (a view run from source) the installed command's name."""
     import shlex
     from baton_v12 import command_line
     [line] = [line for line in out.splitlines() if all(needle in line for needle in needles)]
-    start = line.find(case.places["command"])
-    return _as_printed(case, shlex.split(line[start if start >= 0 else line.index(command_line.COMMAND + " "):]))
+    if executable is None:
+        start = line.find(case.places["command"])
+        start = start if start >= 0 else line.index(command_line.COMMAND + " ")
+    else:
+        start = line.index(executable)
+    return _as_printed(case, shlex.split(line[start:]), executable=executable)
 
 
-def _as_printed(case, argv):
-    """0E5 (review r2 C-c, C-d): one printed command ARGV run on CASE's instance: its own executable (`_printed`) and
-    instance checked, each <placeholder> replaced by a fresh id. (exit status, output)."""
+def _as_printed(case, argv, *, executable=None, fills=None):
+    """0E5 (review r2 C-c, C-d): one printed command ARGV run on CASE's instance: its own executable (`_printed`; 0F6:
+    or exactly EXECUTABLE) and instance checked, each <placeholder> replaced by a fresh id. Job 0FE: FILLS, the values
+    an owner gives a structured exit's named fills (its `<instance>`), are put in first. (exit status, output)."""
     import uuid
     from baton_v12 import command_line
-    words = list(argv)
+    words = [(fills or {}).get(word, word) for word in argv]
     test = unittest.TestCase()
-    test.assertIn(words[0], (case.places["command"], command_line.COMMAND))
+    if executable is None:
+        test.assertIn(words[0], (case.places["command"], command_line.COMMAND))
+    else:
+        test.assertEqual(words[0], executable)
     test.assertEqual(words[words.index("--instance") + 1], case.places["instance"])
     del words[words.index("--instance"):words.index("--instance") + 2]
     return _installed(case, *[str(uuid.uuid4()) if word.startswith("<") and word.endswith(">") else word for word in words[1:]])
@@ -991,7 +1034,7 @@ class ProviderSignalConclusion(unittest.TestCase):
         from tools import admission_control, instance as instances, project_catalog
         held = instances.read(selector)
         admission_drain.request_resume_execution(case.job, project_catalog._authenticate(held, selector),
-                                                 operation_id="served", instance_id=held["destination"], epoch=1)
+                                                 operation_id="served", instance_id=held["authority_uuid"], epoch=1)
         admission_control.answer_lossless_requests(case.job, case.control, resume=True)
         [served] = [one for one in admission_drain._records(case.job._connection, "instance.execution-resume-answer")
                     if one["operation_id"] == "served"]
@@ -1070,8 +1113,8 @@ class ProviderSignalConclusion(unittest.TestCase):
         self.assertTrue(owner_settlement.records_only(case.control, retry))
         self.assertTrue(owner_settlement.resuming(case.job, operands))
         # The next start, through `instance start` itself: it settles the attempt and lists it on its own output.
-        settled = ("settled    carried attempt " + retry + " of Run job-a, phase implementation (never prepared on "
-                   "the host), at this runtime's first start\n")
+        settled = ("settled    carried attempt " + retry + " of Run job-a, phase implementation (never started), at "
+                   "this runtime's first start\n")
         said = self.started(case, held, configuration)
         self.assertEqual(said.count(settled), 1, said)
         self.assertLess(said.index("ready:"), said.index(settled))
@@ -1086,20 +1129,24 @@ class ProviderSignalConclusion(unittest.TestCase):
         self.assertEqual(_installed(case, "instance", "resume-execution", "--request-id", "resume", "--epoch", "1")[0], 0)
         return found
 
-    def started(self, case, held, configuration):
+    def started(self, case, held, configuration, engine_run=None):
         """`instance start` (`stack.start`, the real lifecycle lock and readiness gate) of HELD, answering its output.
         SIMULATED: the manager process -- a sleeping process stands for it, and a thread does what `job_manager
-        serve` does after composing: acknowledge, then its first-start pass (`runtime_upgrade.first_start`) over its
-        own store handles, into its log; the publisher's snapshot. The lock, the settlement and `start` are real.
-        Its processes are then gone, so the next call is a restart."""
+        serve` does after composing: acknowledge, then its first-start passes over its own store handles, into its
+        log -- with ENGINE_RUN (the composition's engine runner) the interrupted attempts' (`force_stop.first_start`)
+        and each pool worker's image (`job_manager._ImageRecheck.first`), then the carried settlements
+        (`runtime_upgrade.first_start`); the publisher's snapshot. The lock, the settlement and `start` are real. Its processes are then gone, so the next call is a restart."""
         import datetime
         import io
         import threading
         import time
         from baton_v12.job_manager import JobStore
         from baton_v12.worker_manager import ControlStore
+        from baton_v12 import instance_paths
         from tools import instance, runtime_upgrade, stack
         state, children, threads = Path(held["state"]), [], []
+        # Rule B (Job 0EI slice 6): the manager reads its deployment joined with its own `D`, as `job_manager serve`.
+        configuration = instance_paths.loaded(configuration, os.path.dirname(os.path.abspath(held["deployment"])))
 
         def manager(log, named):
             with open(log, "a") as writing:
@@ -1108,6 +1155,15 @@ class ProviderSignalConclusion(unittest.TestCase):
                 with JobStore.open(held["job_store"], authority_uuid=held["authority_uuid"], incarnation="serving",
                                    clock=lambda: fixtures.NOW) as store, \
                         ControlStore.open(held["control_store"], incarnation="serving", clock=lambda: fixtures.NOW) as control:
+                    if engine_run is not None:
+                        from tools import force_stop
+                        force_stop.first_start(control, run=engine_run, stream=writing, places=instance.layout(
+                            str(state.parent)))
+                        # 0G3: then each pool worker's image, as `job_manager serve` asks after its force-stop pass.
+                        from types import SimpleNamespace
+                        from tools import job_manager
+                        job_manager._ImageRecheck(store, lambda: SimpleNamespace(configuration=configuration, deployment=(
+                            SimpleNamespace(_engine_run=engine_run)))).first(writing)
                     runtime_upgrade.first_start(configuration, store, control, clock=lambda: fixtures.NOW, stream=writing)
 
         def spawn(root, name, argv, environ, extra=None):
@@ -1169,17 +1225,219 @@ class ProviderSignalConclusion(unittest.TestCase):
         self.assertEqual(found["jobs"][0]["cancellation"]["cleanup"], {"state": "done"})
         self.assertEqual(admission_drain.pending_effects(case.job), [])
 
-    def test_a_prepared_workspace_is_host_state_and_never_carried(self):
-        """0E5 DEPLOY RULE, negative: an attempt whose host preparation completed (a workspace) is never records-only
-        (`owner_settlement.records_only`), even when it never started. SIMULATED: the preparation record is read as
-        present."""
-        from baton_v12.job_manager import owner_settlement
-        from baton_v12.worker_manager import workspaces
-        case, _attempt, retry = _held_retry(self, prepared_failed=True)
+    def test_0EI_a_prepared_never_started_round_is_carried_and_the_first_start_settles_it(self):
+        """Job 0EO (0EI slice 3, rule B): a prepared room moves with the store, so an attempt whose host preparation
+        completed but which never started holds only records: the deploy carries it and the new runtime's first
+        start settles it through the never-started settlement, its cleanup complete, its cancellation's cleanup done
+        and no dispatch effect left. The WHOLE instance MOVED first, for real (`moved_instance`: every store and the
+        workspace storage to new inodes in place, nothing patched), and the restarts replay. 0F6: the settlement removes
+        the moved prepared room from the disk before it records the cleanup complete."""
+        from baton_v12.job_manager import admission_drain, owner_settlement
+        from baton_v12.worker_manager import attempts, workspaces
+        from tests.manager.test_stopped_settlement import moved_instance
+        case, _attempt, retry = _held_retry(self, prepared_failed=False, killed_after_preparation=True)
+        self.assertIsNotNone(workspaces.preparation_completed(case.control, retry), "the retry did not prepare")
+        self.assertEqual(_room(case, retry), ["inputs", "workspace"])
+        self.assertIsNone(attempts.attempt_runtime_of(case.control, retry)["runtime_id"])
         self.assertTrue(owner_settlement.records_only(case.control, retry))
-        with mock.patch.object(workspaces, "preparation_completed", return_value={"workspace": "/w"}):
-            self.assertFalse(owner_settlement.records_only(case.control, retry))
-            self.assertTrue(owner_settlement.never_started(case.control, retry))
+        case.job.close()
+        case.control.close()
+        moved = moved_instance(self, case.root)
+        self.assertTrue({os.path.relpath(one, case.root) for one in (case.job_path, case.control_path, case.authority_path)} <= set(moved))
+        case.job, case.control = case.stores("moved-instance")
+        self.assertEqual(_installed(case, "instance", "prepare-stop", "--request-id", "stop", "--reason", "deploy")[0], 0)
+        work = self.guard(case)[0]["jobs"][0]["stages"][0]["work_id"]
+        self.assertEqual(_installed(case, "job", "cancel", work, "--run", "job-a", "--reason", "deploy")[0], 0)
+        found = self.deployed_from_legacy(case, retry)
+        self.assertEqual(attempts.attempt_runtime_of(case.control, retry)["cleanup"], "complete")
+        self.assertEqual(_room(case, retry), [])
+        self.assertEqual(found["jobs"][0]["cancellation"]["cleanup"], {"state": "done"})
+        self.assertEqual(admission_drain.pending_effects(case.job), [])
+
+    def test_0F6_settling_a_prepared_never_started_round_removes_its_room_then_records_its_cleanup(self):
+        """Job 0F6 (owner 2026-12-27): a cancelled Run's prepared never-started round is settled by the owner's
+        `run settle-attempt`: its prepared roots are off the disk, then its cleanup is recorded complete (the cleanup
+        record names what was removed). The same settle again replays and still says complete."""
+        from baton_v12.worker_manager import attempts, intake
+        case, retry = self.cancelled_prepared_round()
+        code, out = _installed(case, "run", "settle-attempt", "job-a", "--phase", "implementation", "--attempt", retry, "--request-id", "settle-1")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(_room(case, retry), [])
+        self.assertEqual(attempts.attempt_runtime_of(case.control, retry)["cleanup"], "complete")
+        [record] = _cleanup_records(case, retry)
+        self.assertEqual((record["kind"], json.loads(record["result"])["removed"]), (intake.UNSTARTED_CLEANUP_KIND, ["inputs", "workspace"]))
+        code, out = _installed(case, "run", "settle-attempt", "job-a", "--phase", "implementation", "--attempt", retry, "--request-id", "settle-2")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(attempts.attempt_runtime_of(case.control, retry)["cleanup"], "complete")
+        self.assertEqual(len(_cleanup_records(case, retry)), 1)
+
+    def test_0F6_a_room_that_cannot_be_removed_leaves_the_cleanup_owed_with_its_settle(self):
+        """Job 0F6: the room's removal fails (SIMULATED: the filesystem refuses an unlink inside the prepared
+        workspace), so cleanup is NOT recorded complete: it stays pending (owed), the room stays, and the refusal
+        carries the complete settle that repeats it (its Run, phase and attempt). The failed walk ended its own removal
+        ownership, so once the filesystem allows it that settle, run as printed, removes the room and records the
+        cleanup complete."""
+        import os as _os
+        from baton_v12 import command_line
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.worker_manager import attempts, workspaces
+        from tools import command_errors
+        case, retry = self.cancelled_prepared_round()
+        real_unlink = _os.unlink
+
+        def refused(name, *arguments, **keywords):
+            raise PermissionError(13, "Permission denied (SIMULATED)", name)
+        with mock.patch("os.unlink", refused), self.assertRaises(ContractRefusal) as raised:
+            _installed(case, "run", "settle-attempt", "job-a", "--phase", "implementation", "--attempt", retry, "--request-id", "settle-1")
+        self.assertIs(_os.unlink, real_unlink)
+        self.assertIn("its prepared room could not be removed (PermissionError", str(raised.exception))
+        self.assertIn("its cleanup stays owed, not complete", str(raised.exception))
+        self.assertEqual(attempts.attempt_runtime_of(case.control, retry)["cleanup"], "pending")
+        self.assertEqual(_cleanup_records(case, retry), [])
+        self.assertEqual(_room(case, retry), ["inputs", "workspace"])
+        self.assertEqual(workspaces.standing_removal(case.control, retry), [], "the failed walk's ownership stayed open")
+        printed = "\n".join(command_errors.exit_lines(raised.exception))
+        self.assertNotIn("<", printed)
+        code, out = _printed(case, printed, " run settle-attempt job-a --phase implementation --attempt " + retry,
+                             executable=command_line.executable())
+        self.assertEqual(code, 0, out)
+        self.assertEqual(_room(case, retry), [])
+        self.assertEqual(attempts.attempt_runtime_of(case.control, retry)["cleanup"], "complete")
+        self.assertEqual(len(_cleanup_records(case, retry)), 1)
+
+    def test_0F6_an_unreadable_storage_claim_leaves_the_cleanup_owed(self):
+        """Job 0F6: the workspace storage's authority marker cannot be read as this build's document (SIMULATED:
+        garbage written over it), so where the room is cannot be established: the settle refuses, cleanup stays
+        pending and the room stays -- never `complete` over a room it could not reach. With the marker restored the
+        same settle removes the room and records the cleanup."""
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.worker_manager import attempts, workspaces
+        case, retry = self.cancelled_prepared_round()
+        marker = Path(workspaces._authority_marker(workspaces.configured_workspace_storage(case.control).place))
+        kept = marker.read_bytes() if marker.exists() else None
+        marker.write_bytes(b"not a marker")
+        try:
+            with self.assertRaises(ContractRefusal) as raised:
+                _installed(case, "run", "settle-attempt", "job-a", "--phase", "implementation", "--attempt", retry, "--request-id", "settle-1")
+        finally:
+            marker.write_bytes(kept) if kept is not None else marker.unlink()
+        self.assertIn("workspace authority marker", str(raised.exception))
+        self.assertEqual(attempts.attempt_runtime_of(case.control, retry)["cleanup"], "pending")
+        self.assertEqual(_room(case, retry), ["inputs", "workspace"])
+        code, out = _installed(case, "run", "settle-attempt", "job-a", "--phase", "implementation", "--attempt", retry, "--request-id", "settle-2")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(_room(case, retry), [])
+        self.assertEqual(attempts.attempt_runtime_of(case.control, retry)["cleanup"], "complete")
+
+    def test_0F6_a_complete_record_an_earlier_build_left_beside_its_room_has_the_room_removed_on_replay(self):
+        """Job 0F6: an earlier build recorded the cleanup complete and left the room on disk (SIMULATED: the first
+        settle runs with no removal, as that build did). The record stands; the settle's replay removes the room."""
+        from baton_v12.worker_manager import attempts, intake
+        case, retry = self.cancelled_prepared_round()
+        with mock.patch.object(intake, "_removed_unstarted_room", return_value=()):
+            code, out = _installed(case, "run", "settle-attempt", "job-a", "--phase", "implementation", "--attempt", retry, "--request-id", "settle-1")
+        self.assertEqual(code, 0, out)
+        self.assertEqual((attempts.attempt_runtime_of(case.control, retry)["cleanup"], _room(case, retry)), ("complete", ["inputs", "workspace"]))
+        code, out = _installed(case, "run", "settle-attempt", "job-a", "--phase", "implementation", "--attempt", retry, "--request-id", "settle-2")
+        self.assertEqual(code, 0, out)
+        self.assertEqual((attempts.attempt_runtime_of(case.control, retry)["cleanup"], _room(case, retry)), ("complete", []))
+
+    def test_0F6_an_unreadable_room_stays_owed_and_its_printed_settle_succeeds_once_repaired(self):
+        """Job 0F6 (owner rule: removal is idempotent and always reconcilable): the prepared workspace cannot be read
+        (mode 000, for real: the remover's typed refusal, not a raw OSError), so cleanup stays pending (owed) with the
+        complete settle; nothing is left that refuses it. Permissions repaired, that settle run as printed removes the
+        room and records the cleanup; the same settle again is a replay that changes nothing."""
+        from baton_v12 import command_line
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.worker_manager import attempts, workspaces
+        from tools import command_errors
+        case, retry = self.cancelled_prepared_round()
+        root = os.path.join(workspaces.configured_workspace_storage(case.control).place, retry, "workspace")
+        os.chmod(root, 0o000)
+        try:
+            with self.assertRaises(ContractRefusal) as raised:
+                _installed(case, "run", "settle-attempt", "job-a", "--phase", "implementation", "--attempt", retry, "--request-id", "settle-1")
+        finally:
+            os.chmod(root, 0o700)
+        self.assertIn("its prepared room could not be removed (ContractRefusal", str(raised.exception))
+        self.assertEqual((attempts.attempt_runtime_of(case.control, retry)["cleanup"], _room(case, retry)), ("pending", ["inputs", "workspace"]))
+        self.assertEqual(workspaces.standing_removal(case.control, retry), [])
+        printed = "\n".join(command_errors.exit_lines(raised.exception))
+        code, out = _printed(case, printed, " run settle-attempt job-a --phase implementation --attempt " + retry,
+                             executable=command_line.executable())
+        self.assertEqual(code, 0, out)
+        self.assertEqual((attempts.attempt_runtime_of(case.control, retry)["cleanup"], _room(case, retry)), ("complete", []))
+        code, out = _printed(case, printed, " run settle-attempt job-a --phase implementation --attempt " + retry,
+                             executable=command_line.executable())
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(_cleanup_records(case, retry)), 1)
+
+    def test_0F6_a_crash_after_the_last_rmdir_before_its_completion_is_reconciled(self):
+        """Job 0F6: the manager dies after the room's last `rmdir` and before the removal's completion record
+        (SIMULATED: the completion raises KeyboardInterrupt once), leaving the removal ownership standing and cleanup
+        pending (owed). The next settle closes that interrupted ownership, finds the room absent, and records the
+        cleanup complete; a further settle is a replay that changes nothing."""
+        from baton_v12.worker_manager import attempts, workspaces
+        case, retry = self.cancelled_prepared_round()
+        real = workspaces._completed_removal
+        died = []
+
+        def crash(control, assignment_id, owned, value, what, failed=None):
+            if value and not died:
+                died.append(owned["ordinal"])
+                raise KeyboardInterrupt("SIMULATED: the manager dies after removing the room of " + assignment_id)
+            return real(control, assignment_id, owned, value, what, failed=failed)
+        with mock.patch.object(workspaces, "_completed_removal", crash), self.assertRaises(KeyboardInterrupt):
+            _installed(case, "run", "settle-attempt", "job-a", "--phase", "implementation", "--attempt", retry, "--request-id", "settle-1")
+        self.assertEqual((attempts.attempt_runtime_of(case.control, retry)["cleanup"], _room(case, retry)), ("pending", []))
+        self.assertEqual([ordinal for ordinal, _ in workspaces.standing_removal(case.control, retry)], died)
+        code, out = _installed(case, "run", "settle-attempt", "job-a", "--phase", "implementation", "--attempt", retry, "--request-id", "settle-2")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(attempts.attempt_runtime_of(case.control, retry)["cleanup"], "complete")
+        self.assertEqual(workspaces.standing_removal(case.control, retry), [])
+        self.assertEqual(json.loads(_cleanup_records(case, retry)[0]["result"])["removed"], [])
+        code, out = _installed(case, "run", "settle-attempt", "job-a", "--phase", "implementation", "--attempt", retry, "--request-id", "settle-3")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(_cleanup_records(case, retry)), 1)
+
+    def cancelled_prepared_round(self):
+        """(case, retry): `_held_retry` with its retry prepared and never started (its room on disk), its Run
+        cancelled by `job cancel --run`."""
+        case, _attempt, retry = _held_retry(self, prepared_failed=False, killed_after_preparation=True)
+        self.assertEqual(_room(case, retry), ["inputs", "workspace"])
+        work = self.guard(case)[0]["jobs"][0]["stages"][0]["work_id"]
+        self.assertEqual(_installed(case, "job", "cancel", work, "--run", "job-a", "--reason", "deploy")[0], 0)
+        return case, retry
+
+    def classified(self, case, retry):
+        """0EC (Drift 0E4: views never hide information): the held RETRY as the status read's drain safety publishes
+        it (`admission_control.safety.attempts`, the deploy's reading, with its `facts`) and as `job status J`
+        (`job_status.run_words`), the viewer's and the TUI's Details (`job_view` facts, `owner_facts`) print it,
+        whatever the Run's headline; its facts are `owner_settlement.held_facts`, read from the control store
+        (`records_only`: THE deploy classifier). Answers its published facts."""
+        from baton_v12.job_manager import owner_settlement
+        from baton_v12.worker_manager import ControlStore
+        from tests.tools import held_attempt_views
+        found = self.guard(case)[0]
+        facts = held_attempt_views.shown(self, found, found["jobs"][0]["job_id"], retry)
+        with ControlStore.open_readonly(case.control_path, incarnation="0EC-reader", clock=lambda: fixtures.NOW) as control:
+            self.assertEqual(facts, owner_settlement.held_facts(control, retry))
+        return facts
+
+    def test_0EC_every_held_retry_is_classified_open_or_cancelled(self):
+        """0EC: a retry failed in preparation on an OPEN Run (a runtime record), one whose launch died
+        before any preparation (no runtime record, a reserved allocation), and a prepared never-started one whose Run
+        was cancelled with no manager serving since (cleanup pending) are each classified on every view."""
+        case, _attempt, retry = _held_retry(self, prepared_failed=True)
+        held = self.classified(case, retry)
+        # A failed preparation started nothing: records only (0E5 DEPLOY RULE (a)), though it has a runtime record.
+        self.assertEqual((held["runtime_record"], held["preparation_recorded"], held["records_only"]), (True, False, True), held)
+        case, _attempt, retry = _held_retry(self, prepared_failed=False)
+        held = self.classified(case, retry)
+        self.assertEqual((held["runtime_record"], held["runtime_id"], held["preparation_recorded"]), (False, None, False), held)
+        case, retry = self.cancelled_prepared_round()
+        held = self.classified(case, retry)
+        self.assertEqual((held["preparation_recorded"], held["records_only"]), (True, True), held)
 
     def test_a_retry_failed_in_preparation_is_named_by_the_deploy_and_settled_under_an_open_stop(self):
         """Job 0E5 (a), (d): under an open prepare-stop the held retry that failed in preparation holds an offer, an

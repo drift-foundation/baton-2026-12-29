@@ -497,32 +497,27 @@ preparation failure. The stage is
 `exceptional` and is not asked again, with the host left exactly as the
 recovery left it for an operator to look at.
 
-### Authority 10 to 11 is in place (Job 015)
+### Authority 10 to 11 was in place (Job 015; retired, Job 0DY S5)
 
-Schema 11 adds one table, the append-only Job title/objective revisions. There
-is no separate conversion: the new runtime's
-`NEW/baton-v12-stack instance upgrade-runtime --instance I --distro NEW`, which
-`just deploy` runs, moves a schema-10 Authority to 11 in one write transaction
-after its stopped-and-settled checks and its durable intent, and before the
-runtime swap; a rerun finishes an interrupted upgrade. A store an earlier
-release converted from 9 to 10 took the same step. There is no way back: a runtime
-older than Job 015 refuses a schema-11 store, and `just deploy` refuses such a
-target as older than the instance's stores, naming a version that serves them.
+Until Job 0DY S5 (DEP-3a, owner Q7: every release moves by export, convert and
+import) the new runtime's `instance upgrade-runtime` stepped a schema-10 or 11
+Authority to 12 in place. That step is gone: an earlier Authority, control
+store (19) or integration coordinator (5) is refused by every opener, unchanged,
+naming the move below, and `just deploy` refuses a release that serves another
+schema of any store, carrying the move's three commands as exits.
 
 ### No in-place store conversion (Job 084L, DEP-3a)
 
-A build serves exactly one Authority and one Job store format and refuses an
-older store, unchanged, naming the supported move. This release's Job store is
-schema 20 and carries no converter from 19: its Jobs move by export, fresh
-install and load (INSTALL.md, "Move to a later release"). Stop the old
-instance with its own command, export with this release's command (`job
-export` reads the previous release's store read-only), install this release
-fresh under a new project name with the same `--team`, then load:
+A build serves exactly one format of each store and refuses any other, unchanged,
+naming the supported move. Only the converter of
+DEP-3a (`tools/convert_steps/`) knows an earlier version: an instance moves by
+export, convert and import (INSTALL.md, "Move to a later release"), each with
+the commands of the release it moves to:
 
 1. `baton-v12-stack instance stop --instance I` (the old instance's command).
-2. `NEW/baton-v12-stack job export --instance I --output jobs.json`.
-3. Install this release fresh (INSTALL.md), giving the new instance `NEW_I`.
-4. `baton-v12-stack job load --instance NEW_I --input jobs.json --request-id NEW_UUID` (the new instance's command).
+2. `NEW/baton-v12-stack instance export --instance I --output DUMP`.
+3. `NEW/baton-v12-stack instance convert --input DUMP --output CONVERTED`, only when a schema changed.
+4. Move the old instance aside (`mv -- D D.before-import`), then `NEW/baton-v12-stack instance import --input CONVERTED`.
 
 `upgrade` refuses such an instance in its preflight, before it drains, stops,
 snapshots or journals anything, and names these steps as exits; so do
@@ -531,6 +526,9 @@ of earlier releases (Authority 7-to-9 and 9-to-10; Job store 16-to-17, kept in
 `release-records/job-store-conversion-16-17.py`, 17-to-18 and 18-to-19) are
 historical, each run with its own release's documentation, and are not
 runtime fallbacks.
+
+DESIGN DEP-3a (owner rulings 2026-12-26, Job 0DY) replaced the Jobs-only `job export`
+/ `job load` move; both verbs now refuse, naming these steps.
 
 ## Per-Run execution and verification ceilings (W156162)
 
@@ -1729,42 +1727,11 @@ Both hold content-addressed artifacts — digests, declared logical locators and
 closed portable documents. A coordinator absolute path, an inode or a container
 id is exactly what must not travel in a result another machine will apply.
 
-**The upgrade is an act you choose, and opening the store is not it.** A
-writing `IntegrationStore.open` against a schema-5 coordinator refuses and
-names the upgrade; it does not migrate. That is deliberate — a process that
-migrated on open would upgrade a live deployment at whatever moment some
-command happened to run.
-
-To perform it:
-
-```python
-from baton_v12.integration.store import upgrade_store
-
-upgrade_store(path, incarnation="operator-1", clock=clock)
-```
-
-It answers `{"from_version": …, "to_version": …, "upgraded": …}`. Running it
-against an already-current store is an ordinary answer with `upgraded: False`,
-not an error — two operators doing the same sensible thing is a thing that
-happens.
-
-**What it checks before it changes anything.** The same ownership decision an
-ordinary adoption makes: the store's metadata, and its whole owned shape —
-missing, extra AND altered objects each refuse, leaving the database exactly as
-found. A store this build cannot describe entirely is not one it carries
-forward on the strength of a version stamp.
-
-**What it preserves, it preserves by not touching.** The step is CREATE-ONLY.
-No existing table is altered, no row is rewritten, no lease is ended. A live
-lease held across the upgrade is the same lease afterwards and an entry
-mid-import is where it was — which a migration that rebuilt `integration_results`
-or `leases` could not promise.
-
-**Read-only opens understand both shapes and upgrade neither.** A status
-process can read a schema-5 coordinator and a schema-6 one; ask it
-`store.schema_version` or `store.managed_results_available()`. A schema-5 store
-has no managed results and never had any, and asking for one is answered as
-that rather than raising `no such table` from inside a query.
+**No earlier coordinator schema is read or upgraded** (Job 0DY S5, DEP-3a,
+owner Q7). The 5 -> 6 `upgrade_store` act and the read-only reading of a
+schema-5 coordinator are retired: every opener refuses a coordinator at another
+schema, leaving it exactly as found, and names the move (export, convert,
+import).
 
 `result.managed` is a queue custody kind, so the journal walk behind
 `lease_of`, `entries_of` and `target_of` reads a coordinator carrying managed

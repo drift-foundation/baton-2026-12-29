@@ -19,7 +19,7 @@ from ..contracts.errors import name_value, sample_of
 from . import (attempts, boundaries, custody, intake, manifests, output, schema,
                source_boundary, workspaces)
 from .attempts import assignment_of
-from .store import _recorded, manager_signature, replayed_as_signed
+from .store import _recorded, _set_schema_stamp, manager_signature, replayed_as_signed
 
 __all__ = ["ABANDONED_CORRECTION", "ABANDONED_CORRECTION_SCHEMA",
            "ATTACH_KIND", "DISPOSITIONS", "GRANT_KIND", "LINE_HOME",
@@ -536,11 +536,6 @@ def _admitted_execution(store, operation_id, line, writer, checkpoint, what):
                 f"{what}'s line no longer holds the exclusion this recovery was "
                 f"proved against; a restoration is admitted against the state the "
                 f"store holds now and not the state its caller last read")
-        if _line_object(current_line) != _line_object(line):
-            raise ContractRefusal(
-                "runtime-observation", "identity-mismatch",
-                f"{what}'s line row no longer names the object this admission was "
-                f"proved against")
         claimed = _claimed_episodes(store, operation_id)
         unsettled = _unsettled_episodes(store, operation_id)
         if unsettled:
@@ -601,6 +596,13 @@ def line_of(store, line_id):
     result = boundaries.row(row, "a persisted development line", columns)
     if result.get("run_id") is None:
         result.pop("run_id", None)
+    # Rule B (DB-9, Job 0EI slice 5): the row names the line and its source by their
+    # position inside the instance (`workspaces._instance_relative`), so a moved instance
+    # finds them where they now are. A legacy row's (or an owner's own) absolute path is
+    # read as recorded. A read only (a snapshot answers it): the custody acts prove the
+    # storage before they use it.
+    for member in ("line_path", "source_path"):
+        result[member] = workspaces._instance_place(store, result[member])
     return result
 
 
@@ -700,12 +702,18 @@ def _committed_operands(store, kind, operation_id, what):
             "refused", "precondition",
             f"{what} has no committed {kind} act; a materialized row this "
             f"manager cannot explain is not evidence about anything")
+    return _signed_operands(record, kind, what)
+
+
+def _signed_operands(record, kind, what):
+    """The operands RECORD (an operation row of this module's KIND) was signed with,
+    whatever its state; the one decoder of this module's signatures."""
     document = json.loads(record["signature"])
-    if not isinstance(document, dict) or document.get("kind") != kind \
+    if record["kind"] != kind or not isinstance(document, dict) or document.get("kind") != kind \
             or not isinstance(document.get("operands"), dict):
         raise ContractRefusal(
             "integrity", "schema",
-            f"the committed {kind} act for {what} carries no operands this "
+            f"the recorded {kind} act for {what} carries no operands this "
             f"build can read")
     return document["operands"]
 
@@ -1353,11 +1361,12 @@ def _object(place, what):
 
 
 def _consumable_line(store, line_id):
-    """The line row as it is NOW, with its recorded object proved again.
+    """The line row as it is NOW, with its checkout proved its own directory.
 
-    One function because the two halves are one question: a pathname is only
-    evidence while the object it names is the object the lifecycle recorded,
-    and a row read before an external call is a memory rather than a fact.
+    One function because the two halves are one question: a row read before an
+    external call is a memory rather than a fact. Rule B (DB-9, Job 0EI slice 5):
+    whether it is still the SAME object is the calling act's own comparison of
+    its measurements (`_validate_line_object`), never a recorded device or inode.
     """
     line = line_of(store, line_id)
     _validate_line_object(line)
@@ -1365,11 +1374,16 @@ def _consumable_line(store, line_id):
 
 
 def _validate_line_object(line):
-    held = _object(line["line_path"], "the durable development line")
-    if held != (line["line_device"], line["line_inode"]):
-        raise ContractRefusal(
-            "runtime-observation", "identity-mismatch",
-            "the durable development line pathname now names another object")
+    """The line's checkout, proved ON THE SPOT to be its own directory at its own
+    position, and the `(device, inode)` measured now.
+
+    Rule B (DB-9, Job 0EI slice 5): nothing recorded is compared. The pair answered is
+    for the CALLING ACT alone, which measures again before its effect and refuses a
+    difference -- a swap while the act is live -- and content (checkpoint evidence, Git
+    object names) is what a later act checks. It is never stored, signed or compared
+    by another act, so a line moved to new inodes is the same line.
+    """
+    return _object(line["line_path"], "the durable development line")
 
 
 # THE PREPARATIONS THIS MANAGER IS CURRENTLY PERFORMING, keyed by the store object
@@ -1440,17 +1454,6 @@ def _release_preparation(holding):
         _PREPARING.discard(holding)
 
 
-# The three recorded members that name WHICH object a line row is about. They
-# are written once by `review-line.create` and never updated afterwards, so a
-# proof taken over them outside a transaction can be bound to the row inside one
-# by comparison alone.
-_LINE_OBJECT = ("line_path", "line_device", "line_inode")
-
-
-def _line_object(line):
-    return tuple(line[member] for member in _LINE_OBJECT)
-
-
 def _proved_line_object(store, line):
     """Prove this line's object and access BEFORE any write lock is taken.
 
@@ -1462,11 +1465,9 @@ def _proved_line_object(store, line):
     inside `ControlStore.transact`, and the second reaches
     `check_workspace_group`'s `os.getgroups()` as well.
 
-    SO THE PROOF MOVES OUT AND A PIN COMES BACK. What is returned is the exact
-    recorded object triple the proofs were taken over, and the caller compares it
-    against the row again under the lock. That comparison is pure SQL, so the
-    admission still refuses a row that does not name the object this proof was
-    about, and no filesystem call is left in the callback.
+    SO THE PROOF MOVES OUT. Rule B (DB-9, Job 0EI slice 5): the row names the line by
+    its id alone, so nothing about the object is compared under the lock; the object
+    and its access are proved here, on the spot, against one measurement.
 
     WHY THE WINDOW THIS OPENS IS NOT WHERE THE GUARANTEE LIVED. An admission has
     never held a filesystem lock, so neither the old placement nor this one
@@ -1477,37 +1478,17 @@ def _proved_line_object(store, line):
     current writer grant before any container is given the line. This is an
     admission check; the launch keeps its own.
 
-    AND TWO THINGS PINNED HERE CANNOT DRIFT UNDER THE LOCK. The recorded triple
-    is immutable after creation, per `_LINE_OBJECT`. The configured workspace
-    group cannot change on a live store either: `configure_workspace_group`
+    AND THE GROUP CANNOT DRIFT UNDER THE LOCK. The configured workspace
+    group cannot change on a live store: `configure_workspace_group`
     refuses a different group outright -- "a changed group is a fresh store
     rather than a reconfiguration" -- so a gid proved here is the gid the store
     will still name.
     """
-    _validate_line_object(line)
-    pinned = (line["line_device"], line["line_inode"])
+    pinned = _validate_line_object(line)
     workspaces._prove_line_access(
         line["line_path"], pinned,
         workspaces.configured_workspace_group(store).gid)
-    return _line_object(line)
-
-
-def _proved_restoration_object(store, line, what):
-    """Prove the line object this restoration is about to write, and PIN it.
-
-    W257624, owner ruling 2026-09-26T01:35:02Z. The completing transaction used to
-    call `_validate_line_object` under the write lock; the proof now happens here,
-    outside every transaction and immediately before the profile writes, and the
-    completion compares this pin in pure SQL.
-
-    THE SAME PATTERN THE `grant_writer` CORRECTION ESTABLISHED, for the same
-    reason: the recorded triple is written once at line creation and never
-    updated, so a comparison inside the lock is a fail-closed binding rather than
-    an ordinary transition. What it refuses is a completion whose row no longer
-    describes the object the checkout was actually restored in.
-    """
-    _validate_line_object(line)
-    return _line_object(line)
+    return pinned
 
 
 def _storage(store):
@@ -1758,30 +1739,49 @@ def line_identity(authority_uuid, work_id, *, run_id=None):
     return _id('line', operands)
 
 
-def _upgrade_run_lines(store):
-    """Extend line uniqueness, preserving old rows and every receipt byte.
+def _lines_current(connection):
+    """Whether the line table already has this build's shape: the Run operand, and
+    (rule B, DB-9, Job 0EI slice 5) no required device or inode."""
+    columns = {row[1]: row[3] for row in connection.execute('PRAGMA table_info(review_lines)')}
+    return 'run_id' in columns and not columns.get('source_device')
 
-    Lazy transactional DDL permits old read-only stores to remain readable.
-    The nullable operand is used only for explicitly selected successor Runs.
-    """
-    connection = store._connection
-    if 'run_id' in {row[1] for row in connection.execute('PRAGMA table_info(review_lines)')}:
-        return
-    from .schema import SCHEMA
+
+LINE_RUN_INDEX = "CREATE UNIQUE INDEX review_line_run ON review_lines(authority_uuid,work_id,coalesce(run_id,''))"
+
+
+def _rebuild_lines(connection, definition):
+    """Rebuild `review_lines` as DEFINITION (its CREATE TABLE statement, then each
+    of its CREATE INDEX statements), keeping every row, its rowid and every value
+    of each column the old table has; inside the caller's transaction, foreign
+    keys off."""
+    table, *indexes = definition
+    columns = ','.join(row[1] for row in connection.execute('PRAGMA table_info(review_lines)'))
+    connection.execute(table.replace('CREATE TABLE review_lines (', 'CREATE TABLE review_lines_runs (', 1))
+    connection.execute('INSERT INTO review_lines_runs (rowid,' + columns + ') SELECT rowid,' + columns + ' FROM review_lines ORDER BY rowid')
+    connection.execute('DROP TABLE review_lines')
+    connection.execute('ALTER TABLE review_lines_runs RENAME TO review_lines')
+    for index in indexes:
+        connection.execute(index)
+    if connection.execute('PRAGMA foreign_key_check').fetchone() is not None:
+        raise ContractRefusal('integrity', 'schema', 'Run line upgrade found inconsistent custody references')
+
+
+def upgrade_lines(connection, definition, stamp=None):
+    """THE control store's line-table upgrade (Job 0GB), in one transaction: the
+    table rebuilt as DEFINITION (its CREATE TABLE, then its CREATE INDEX statements)
+    unless it already has the current shape, then, when STAMP is given, the store
+    stamped STAMP. It recognises no schema version: only the converter step
+    (`tools/convert_steps/control_21`, DESIGN Q7) moves a store between versions,
+    passing its own frozen definition and target version on a dump's restored store;
+    the shape repair of a store this build opens (`_upgrade_run_lines`) passes this
+    build's definition and no stamp."""
     connection.execute('PRAGMA foreign_keys=OFF')
     try:
         connection.execute('BEGIN IMMEDIATE')
-        if 'run_id' not in {row[1] for row in connection.execute('PRAGMA table_info(review_lines)')}:
-            definition = SCHEMA[SCHEMA.index('CREATE TABLE review_lines ('):]
-            definition = definition[:definition.index(') STRICT;') + len(') STRICT;')]
-            columns = ','.join(row[1] for row in connection.execute('PRAGMA table_info(review_lines)'))
-            connection.execute(definition.replace('CREATE TABLE review_lines (', 'CREATE TABLE review_lines_runs (', 1))
-            connection.execute('INSERT INTO review_lines_runs (' + columns + ') SELECT ' + columns + ' FROM review_lines ORDER BY rowid')
-            connection.execute('DROP TABLE review_lines')
-            connection.execute('ALTER TABLE review_lines_runs RENAME TO review_lines')
-            connection.execute("CREATE UNIQUE INDEX review_line_run ON review_lines(authority_uuid,work_id,coalesce(run_id,''))")
-            if connection.execute('PRAGMA foreign_key_check').fetchone() is not None:
-                raise ContractRefusal('integrity', 'schema', 'Run line upgrade found inconsistent custody references')
+        if not _lines_current(connection):
+            _rebuild_lines(connection, definition)
+        if stamp is not None:
+            _set_schema_stamp(connection, stamp)
         connection.execute('COMMIT')
     except BaseException:
         if connection.in_transaction:
@@ -1789,6 +1789,23 @@ def _upgrade_run_lines(store):
         raise
     finally:
         connection.execute('PRAGMA foreign_keys=ON')
+
+
+def _upgrade_run_lines(store):
+    """Bring the line table to this build's shape, preserving old rows and every
+    receipt byte: the Run operand extends line uniqueness, and rule B (DB-9, Job 0EI
+    slice 5) relaxes the device and inode a line row no longer records
+    (`upgrade_lines`).
+
+    Lazy transactional DDL permits old read-only stores to remain readable.
+    The nullable operand is used only for explicitly selected successor Runs.
+    """
+    connection = store._connection
+    if _lines_current(connection):
+        return
+    from .schema import SCHEMA
+    definition = SCHEMA[SCHEMA.index('CREATE TABLE review_lines ('):]
+    upgrade_lines(connection, (definition[:definition.index(') STRICT;') + len(') STRICT;')], LINE_RUN_INDEX))
 
 
 def create_line(store, *, source, declared_base, profile,
@@ -1804,7 +1821,6 @@ def create_line(store, *, source, declared_base, profile,
                               "a line source is a manager-nominated source")
     manager_signature("review-line.create.prepare", {
         "storage": storage, "source_path": source.place,
-        "source_device": source.device, "source_inode": source.inode,
         "declared_base": declared_base, "profile_name": profile_name,
         "authority_uuid": authority_uuid, "work_id": work_id})
     if retained_input is not None and run_id is None:
@@ -1820,8 +1836,7 @@ def create_line(store, *, source, declared_base, profile,
     _upgrade_run_lines(store)
     line_id = line_identity(authority_uuid, work_id, run_id=run_id)
     path = _line_place(storage, line_id, source.place)
-    expected = (profile_name, declared_base, source.place, source.device,
-                source.inode, path)
+    expected = (profile_name, declared_base, source.place, path)
     # THE EXCLUSIVE PREPARATION IS TAKEN BEFORE THE FIRST EXTERNAL EFFECT, and
     # `profile.materialize` IS one -- it creates the checkout. W301404 review
     # 2026-09-29T02-49-10Z measured the previous placement: a competitor refused later still
@@ -1831,18 +1846,23 @@ def create_line(store, *, source, declared_base, profile,
     # `finally` below, which is also what keeps recovery after a death possible.
     holding = _hold_preparation(store, line_id)
     try:
-        return _reserved_line(store, line_id=line_id, path=path, expected=expected,
-                              authority_uuid=authority_uuid, work_id=work_id,
-                              profile_name=profile_name, declared_base=declared_base,
-                              source=source, profile=profile, run_id=run_id, retained_input=retained_input)
+        created = _reserved_line(store, line_id=line_id, path=path, expected=expected,
+                                 authority_uuid=authority_uuid, work_id=work_id,
+                                 profile_name=profile_name, declared_base=declared_base,
+                                 source=source, profile=profile, run_id=run_id, retained_input=retained_input)
     finally:
         _release_preparation(holding)
+    # The creation records the line's position (rule B); its caller is answered with the
+    # place it names now, exactly as `line_of` answers.
+    return dict(created, path=line_of(store, line_id)["line_path"])
 
 
 def _reserved_line(store, *, line_id, path, expected, authority_uuid, work_id,
                    profile_name, declared_base, source, profile, run_id=None, retained_input=None):
     """Reserve, materialize and complete one line under a held preparation. W301404."""
     connection = store._connection
+    # Rule B (DB-9, Job 0EI slice 5): the row records positions, never devices or inodes.
+    stored_source, stored_path = (workspaces._instance_relative(store, place) for place in (source.place, path))
     if retained_input is not None:
         kind = 'review-line.run-input'
         operands = dict(line_id=line_id, run_id=run_id, retained=retained_input, declared_base=declared_base)
@@ -1854,12 +1874,11 @@ def _reserved_line(store, *, line_id, path, expected, authority_uuid, work_id,
         if existing is None:
             connection.execute(
                 "INSERT INTO review_lines (line_id, authority_uuid, work_id, "
-                "profile_name, declared_base, source_path, source_device, "
-                "source_inode, line_path, line_device, line_inode, state, "
+                "profile_name, declared_base, source_path, line_path, state, "
                 "revision, current_checkpoint_id, created_at, run_id) VALUES (?, ?, ?, "
-                "?, ?, ?, ?, ?, ?, NULL, NULL, 'materializing', 0, NULL, ?, ?)",
+                "?, ?, ?, ?, 'materializing', 0, NULL, ?, ?)",
                 (line_id, authority_uuid, work_id, profile_name, declared_base,
-                 source.place, source.device, source.inode, path, store._now(), run_id))
+                 stored_source, stored_path, store._now(), run_id))
         connection.execute("COMMIT")
     except BaseException:
         try:
@@ -1869,20 +1888,13 @@ def _reserved_line(store, *, line_id, path, expected, authority_uuid, work_id,
         raise
     held = line_of(store, line_id)
     recorded = (held["profile_name"], held["declared_base"],
-                held["source_path"], held["source_device"],
-                held["source_inode"], held["line_path"])
+                held["source_path"], held["line_path"])
     if recorded != expected:
         raise ContractRefusal(
             "refused", "operation-collision",
             "this Authority and Work already own a line under different immutable operands")
     if held["state"] != "materializing":
-        operands = {member: held[member] for member in (
-            "line_id", "authority_uuid", "work_id", "profile_name",
-            "declared_base", "source_path", "source_device", "source_inode",
-            "line_path", "line_device", "line_inode")}
-        signature = manager_signature("review-line.create", operands)
-        found, result = store.replay("review-line.create:" + line_id,
-                                     signature, kind="review-line.create")
+        found, result = _recorded_creation(store, held)
         if found:
             _validate_line_object(held)
             return result
@@ -1903,6 +1915,8 @@ def _reserved_line(store, *, line_id, path, expected, authority_uuid, work_id,
         raise ContractRefusal("integrity", "schema",
                               "line materialization returned malformed evidence")
     boundaries.text(materialized["head"], "a materialized line head")
+    # ON THE SPOT (rule B, DB-9): measured for this creation's own acts below, which
+    # each compare it, and never recorded.
     device, inode = _object(path, "the materialized development line")
 
     return _completed_line(store, line_id=line_id, path=path,
@@ -1912,7 +1926,7 @@ def _reserved_line(store, *, line_id, path, expected, authority_uuid, work_id,
                            declared_base=declared_base, source=source)
 
 
-def _settled_elsewhere(store, line_id, signature):
+def _settled_elsewhere(store, line_id):
     """The recorded creation IF this line was settled by somebody else, or `None`.
 
     W301404. ONE SHORT TRANSACTION, JOURNAL READS ONLY -- the state and this line's own
@@ -1937,8 +1951,7 @@ def _settled_elsewhere(store, line_id, signature):
         state = None if row is None else row["state"]
         if state == "materializing":
             return None
-        found, result = store.replay("review-line.create:" + line_id, signature,
-                                     kind="review-line.create")
+        found, result = (False, None) if row is None else _recorded_creation(store, line_of(store, line_id))
     finally:
         try:
             connection.execute("COMMIT")
@@ -1956,19 +1969,57 @@ def _settled_elsewhere(store, line_id, signature):
         f"preparation is reconciled rather than completed over")
 
 
+def _creation_signature(store, line):
+    """The `review-line.create` signature of LINE's row (rule B, DB-9, Job 0EI slice 5):
+    its id, Authority and Work, profile, declared base and the source as the instance
+    names it (`workspaces._instance_relative`). Nothing measured enters it."""
+    return manager_signature("review-line.create", {
+        "line_id": line["line_id"], "authority_uuid": line["authority_uuid"],
+        "work_id": line["work_id"], "profile_name": line["profile_name"],
+        "declared_base": line["declared_base"],
+        "source": workspaces._instance_relative(store, line["source_path"])})
+
+
+_LEGACY_CREATION = ("line_device", "line_inode", "source_device", "source_inode")
+
+
+def _recorded_creation(store, line):
+    """`(found, result)` for LINE's committed `review-line.create`, as `store.replay`.
+
+    A creation an earlier build signed carries the devices and inodes it measured (DB-9
+    item 7): that record is kept verbatim and verified against its own signature, and
+    what is compared is its LOGICAL reference -- the same line, Authority, Work, profile,
+    base and source place -- never the measured members, so a moved instance and a row
+    whose device columns a withdrawal cleared both still replay it. Journal reads only.
+    """
+    operation = "review-line.create:" + line["line_id"]
+    record = store.operation_record(operation)
+    # Absent -> `replay` answers not found; a refused record is reproduced by `replay`.
+    signed = None if record is None else _signed_operands(record, "review-line.create", "this line")
+    if signed is not None and any(member in signed for member in _LEGACY_CREATION):
+        logical = ("line_id", "authority_uuid", "work_id", "profile_name", "declared_base")
+        if any(signed.get(member) != line[member] for member in logical) \
+                or type(signed.get("source_path")) is not str \
+                or workspaces._instance_place(store, signed["source_path"]) != line["source_path"]:
+            raise ContractRefusal(
+                "refused", "operation-collision",
+                f"the recorded creation of line {name_value(line['line_id'])} names another "
+                f"line or source; inspect it with `job status` before recovering it")
+        return store.replay(operation, record["signature"], kind="review-line.create")
+    return store.replay(operation, _creation_signature(store, line), kind="review-line.create")
+
+
 def _completed_line(store, *, line_id, path, device, inode, authority_uuid,
                     work_id, profile_name, declared_base, source):
     """Prove, permission and settle one held preparation. W301404.
 
     Split out so the hold above is released on EVERY path out of this work,
     including the refusals, without a `try` around half a function.
+
+    Rule B (DB-9, Job 0EI slice 5): DEVICE and INODE are this creation's own on-the-spot
+    measurement, compared by its own acts below and never recorded or signed.
     """
-    operands = {"line_id": line_id, "authority_uuid": authority_uuid,
-                "work_id": work_id, "profile_name": profile_name,
-                "declared_base": declared_base, "source_path": source.place,
-                "source_device": source.device, "source_inode": source.inode,
-                "line_path": path, "line_device": device, "line_inode": inode}
-    signature = manager_signature("review-line.create", operands)
+    signature = _creation_signature(store, line_of(store, line_id))
 
     # A COMPLETION SOMEBODY ELSE ALREADY RECORDED IS REPLAYED BEFORE ANY OF THE WORK
     # BELOW. W301404: with the filesystem acts moved out of `transact`, they would
@@ -1978,8 +2029,7 @@ def _completed_line(store, *, line_id, path, device, inode, authority_uuid,
     # which counted two `establish_line_access` calls where the property is one. This
     # is the same early-replay branch the non-`materializing` case above already uses,
     # asked one moment earlier, and it keeps a replay free of effects.
-    found, replayed = store.replay("review-line.create:" + line_id, signature,
-                                   kind="review-line.create")
+    found, replayed = _recorded_creation(store, line_of(store, line_id))
     if found:
         # A WITHDRAWN PUBLICATION IS RE-APPLIED FROM THE RECORDED CREATION. W301404: the
         # withdrawal above returns the row to `materializing` with no members, so a
@@ -1987,8 +2037,8 @@ def _completed_line(store, *, line_id, path, device, inode, authority_uuid,
         # it yet. Re-applying the SAME members the operation recorded is idempotent and
         # is not a second creation; the validation below is still what decides whether
         # the object is really there.
-        _published_recorded_line(store, line_id, device, inode)
-        return _validated_publication(store, line_id, replayed)
+        _published_recorded_line(store, line_id)
+        return _validated_publication(store, line_id, replayed, (device, inode))
 
     # -- EVERY FILESYSTEM ACT HAPPENS HERE, OUTSIDE EVERY TRANSACTION -----------
     #
@@ -2039,11 +2089,14 @@ def _completed_line(store, *, line_id, path, device, inode, authority_uuid,
     # should do instead: REPLAY the recorded creation, which is what a protocol-admitted
     # competitor leaves behind, or REFUSE when the line moved with nothing recorded.
     # Neither answer touches the filesystem.
-    settled = _settled_elsewhere(store, line_id, signature)
+    settled = _settled_elsewhere(store, line_id)
     if settled is not None:
-        _validate_line_object(line_of(store, line_id))
+        if _validate_line_object(line_of(store, line_id)) != (device, inode):
+            raise ContractRefusal("runtime-observation", "identity-mismatch",
+                                  "the materialized development line changed while it was proved")
         return settled
     workspaces.establish_line_access(path, (device, inode), identity)
+    published = workspaces._instance_relative(store, path)
     if _object(path, "the materialized development line") != (device, inode):
         raise ContractRefusal("runtime-observation", "identity-mismatch",
                               "the materialized development line changed before publication")
@@ -2058,11 +2111,10 @@ def _completed_line(store, *, line_id, path, device, inode, authority_uuid,
             raise ContractRefusal("integrity", "schema",
                                   "line materialization changed state before completion")
         connection.execute(
-            "UPDATE review_lines SET line_device = ?, line_inode = ?, "
-            "state = 'idle' WHERE line_id = ? AND state = 'materializing'",
-            (device, inode, line_id))
+            "UPDATE review_lines SET state = 'idle' "
+            "WHERE line_id = ? AND state = 'materializing'", (line_id,))
         return {"line_id": line_id, "state": "idle", "revision": 0,
-                "path": path}
+                "path": published}
 
     result = store.transact("review-line.create:" + line_id,
                             "review-line.create", signature, act)
@@ -2079,28 +2131,30 @@ def _completed_line(store, *, line_id, path, device, inode, authority_uuid,
     #   CONDITIONAL, so it can only withdraw the publication THIS call just made: an
     #   `idle` line at revision 0 with no checkpoint. A line a writer has already
     #   advanced is never pulled back, and the refusal still propagates.
-    return _validated_publication(store, line_id, result)
+    return _validated_publication(store, line_id, result, (device, inode))
 
 
-def _validated_publication(store, line_id, result):
-    """`result`, once the published row really names the object it recorded. W301404."""
+def _validated_publication(store, line_id, result, pinned):
+    """`result`, once the published line is still the object this creation proved
+    (PINNED, its own on-the-spot measurement; rule B, DB-9). W301404."""
     try:
-        _validate_line_object(line_of(store, line_id))
+        if _validate_line_object(line_of(store, line_id)) != pinned:
+            raise ContractRefusal("runtime-observation", "identity-mismatch",
+                                  "the materialized development line changed before publication")
     except ContractRefusal:
         _withdraw_publication(store, line_id)
         raise
     return result
 
 
-def _published_recorded_line(store, line_id, device, inode):
-    """Apply a recorded creation's own members to a withdrawn row. DB ONLY. W301404."""
+def _published_recorded_line(store, line_id):
+    """Re-publish a withdrawn row whose creation is recorded. DB ONLY. W301404."""
     connection = store._connection
     connection.execute("BEGIN IMMEDIATE")
     try:
         connection.execute(
-            "UPDATE review_lines SET line_device = ?, line_inode = ?, "
-            "state = 'idle' WHERE line_id = ? AND state = 'materializing'",
-            (device, inode, line_id))
+            "UPDATE review_lines SET state = 'idle' "
+            "WHERE line_id = ? AND state = 'materializing'", (line_id,))
         connection.execute("COMMIT")
     except BaseException:
         try:
@@ -2115,13 +2169,10 @@ def _withdraw_publication(store, line_id):
     connection = store._connection
     connection.execute("BEGIN IMMEDIATE")
     try:
-        # THE OBJECT MEMBERS GO WITH IT, and the SCHEMA is what settles that: the table's
-        # CHECK constraint is `state = 'materializing' AND line_device IS NULL AND
-        # line_inode IS NULL`, so a materializing line with a measurement is a row this
-        # build refuses to hold. Measured, by an `IntegrityError` from the attempt to keep
-        # them. What makes the recovery work is not a retained measurement but
-        # `_published_recorded_line` below, which re-applies the RECORDED creation's own
-        # members when the replay finds a withdrawn row.
+        # A materializing row holds no device or inode (the table's CHECK); this build
+        # records none, and an earlier build's are cleared with the publication. What
+        # makes the recovery work is `_published_recorded_line`, which re-publishes the
+        # row when the replay finds its RECORDED creation.
         connection.execute(
             "UPDATE review_lines SET state = 'materializing', line_device = NULL, "
             "line_inode = NULL WHERE line_id = ? AND state = 'idle' AND "
@@ -2205,8 +2256,7 @@ def grant_writer(store, *, line_id, attempt_id, generation, worker_id, profile,
         if recovered is None:
             profile.validate(line["line_path"], checkpoint["evidence"], current=True)
     else:
-        raise ContractRefusal("refused", "precondition",
-                              f"line state {line['state']!r} does not admit a writer")
+        raise ContractRefusal("refused", "precondition", no_writer(line["state"]))
     # 06R (DESIGN FILE-2): EVERY TURN STARTS FROM BATON'S COMMIT. Whatever an
     # earlier turn, a recovery or a retained failure left in the workspace,
     # the writer is handed exactly the files of Baton's current line head.
@@ -2222,7 +2272,7 @@ def grant_writer(store, *, line_id, attempt_id, generation, worker_id, profile,
     # `_validate_line_object(line)` above runs FIRST on every call including a
     # replay, and this correction neither moved it nor has a mandate to. What a
     # replay skips is this access proof alone.
-    proved = _proved_line_object(store, line)
+    _proved_line_object(store, line)
 
     def act(connection):
         # W270664 F2, review 2026-09-26T08:09:45Z: THE OTHER HALF OF THE REMOVAL EXCLUSION,
@@ -2238,6 +2288,12 @@ def grant_writer(store, *, line_id, attempt_id, generation, worker_id, profile,
                 f"removal {ordinal} of attempt {name_value(attempt_id)}'s roots was admitted "
                 f"and has recorded no completion, so those roots are being deleted and are not "
                 f"granted until it is reconciled")
+        # 0IQ (Drift 039): AN ENDED ATTEMPT IS GRANTED NO WRITER, under the lock its never-started settlement commits
+        # under, so a preparation that reaches a settled (or fenced) attempt leaves no writer for nothing to release.
+        if _ended_before_grant(store, attempt_id):
+            raise ContractRefusal("refused", "precondition",
+                                  f"attempt {name_value(attempt_id)} ended before it started (its never-started settlement, "
+                                  f"pre-attach fence or failed preparation is recorded), so it is granted no writer")
         current = line_of(store, line_id)
         if implementation_recovery.writer_input(store, current, attempt_id) != recovered:
             raise ContractRefusal('refused', 'precondition', 'writer recovery input changed during admission')
@@ -2256,18 +2312,6 @@ def grant_writer(store, *, line_id, attempt_id, generation, worker_id, profile,
                 or current["current_checkpoint_id"] != line["current_checkpoint_id"]):
             raise ContractRefusal("stale-assignment", "generation",
                                   "writer admission changed after its checkpoint validation")
-        # THE PIN, COMPARED RATHER THAN RE-MEASURED. `_proved_line_object` proved
-        # the object and its access outside this lock; this binds the row being
-        # written to the row those proofs were taken over, in pure SQL. The
-        # triple is immutable after line creation, so what this refuses is a row
-        # that was changed out of band rather than an ordinary transition -- and
-        # an admission that could not tell those apart would be carrying a proof
-        # about one object into a grant for another.
-        if _line_object(current) != proved:
-            raise ContractRefusal(
-                "runtime-observation", "identity-mismatch",
-                "the development line row no longer names the object this "
-                "writer admission proved")
         now = store._now()
         connection.execute(
             "INSERT INTO line_writers (writer_id, line_id, runtime_attempt_id, "
@@ -2285,6 +2329,18 @@ def grant_writer(store, *, line_id, attempt_id, generation, worker_id, profile,
 
     return store.transact(operation_id,
                           "review-line.grant-writer", signature, act)
+
+
+def _ended_before_grant(store, attempt_id):
+    """0IQ: whether ATTEMPT_ID's runtime owner already ended it -- its axis moved off `not-started` (fenced, settled)
+    or it is proven never-started (`unstarted`) -- so no writer may be granted to it (`grant_writer`)."""
+    runtime = attempts.attempt_runtime_of(store, attempt_id)
+    return runtime is not None and (runtime["execution_runtime"] != "not-started" or unstarted(store, attempt_id))
+
+
+def no_writer(state):
+    """The refusal of a writer on a line in STATE (`grant_writer`); `held_line_refusal` matches its `writing` form."""
+    return f"line state {state!r} does not admit a writer"
 
 
 # 084C3: the line states a next producer follows: a frozen checkpoint never given to a review, or one its review
@@ -3046,6 +3102,9 @@ def _freeze_checkpoint(store, *, writer_id, generation, profile, port, _recovery
         except Exception:
             pass
         raise
+    # Rule B (DB-9, Job 0EI slice 5): the checkout is measured here, before the fence's
+    # external call, and again before the profile reads it, within this one act.
+    pinned = _validate_line_object(line)
     checkpoint = checkpoint_of(store, checkpoint_id)
     if checkpoint["fence"] is None:
         fenced = (_recovery["release"]["fence"] if _recovery is not None else
@@ -3079,7 +3138,8 @@ def _freeze_checkpoint(store, *, writer_id, generation, profile, port, _recovery
     # and a checkout directory replaced during that fence call reached
     # `profile.freeze` and was frozen as this line's checkpoint. Re-resolving
     # after the early walk cannot protect a read this far downstream, so the
-    # object is proved again against the durable row immediately before the
+    # object is proved again against this act's own measurement taken before the
+    # fence (rule B: never a recorded device or inode) immediately before the
     # profile is handed the path.
     #
     # THE ROW IS RE-READ RATHER THAN REUSED, because `line` was loaded before
@@ -3089,6 +3149,9 @@ def _freeze_checkpoint(store, *, writer_id, generation, profile, port, _recovery
     # object identity and nothing else -- which is also what keeps the
     # preparing/frozen replay paths working exactly as they did.
     line = _consumable_line(store, line["line_id"])
+    if _validate_line_object(line) != pinned:
+        raise ContractRefusal("runtime-observation", "identity-mismatch",
+                              "the durable development line was replaced during its writer's fence")
     # 06O (DESIGN "Worker results are files"): the writer is fenced and its
     # runtime positively stopped, so the workspace is DATA. A file-capturing
     # profile copies it into Baton's own line repository and commits the turn
@@ -4931,7 +4994,10 @@ def restore_abandoned_correction(store, *, attempt_id, generation,
             # not evidence that their executor stopped. Nothing in this build
             # positively settles a dead incarnation's in-flight external act; the
             # bound dossier's PLAN records supplying one as remaining scope.
-            pinned = _proved_restoration_object(store, line, what)
+            # Rule B (DB-9, Job 0EI slice 5): the checkout is measured here, on the
+            # spot, and measured again once the restoration's effects have ended; a
+            # line swapped while this act runs is refused before it is released.
+            pinned = _validate_line_object(line)
             # THE LAUNCH ACCOUNT IS BOUND HERE, to this store, this recovery and this
             # episode, and the runner is built PER INVOCATION so nothing about it lives
             # on the profile -- review 2026-09-26T03:46:49Z [P1]. A deployment with no
@@ -4975,6 +5041,11 @@ def restore_abandoned_correction(store, *, attempt_id, generation,
             # recorded launch of this episode has positively ended, so nothing below is
             # reached while external work is still running.
             accounted = _effects_ended(store, operation_id, episode, cessation, what)
+            if _validate_line_object(line) != pinned:
+                raise ContractRefusal(
+                    "runtime-observation", "identity-mismatch",
+                    f"{what}'s line checkout was replaced while it was being restored; "
+                    f"a restoration releases only the line it was performed in")
 
             def act(connection):
                 """THE RELEASE, AND NOTHING ELSE, IN ONE SHORT TRANSACTION.
@@ -5071,11 +5142,6 @@ def restore_abandoned_correction(store, *, attempt_id, generation,
                         f"was proved against; a restoration does not release a line "
                         f"whose attachment moved while it was being restored")
                 _sole_attachment(store, settled_line, None, what)
-                if _line_object(settled_line) != pinned:
-                    raise ContractRefusal(
-                        "runtime-observation", "identity-mismatch",
-                        f"{what}'s line row no longer names the object this "
-                        f"restoration was performed against")
                 # THE SAME LINE, THE SAME CHECKPOINT AND THE SAME REVISION. Nothing
                 # here freezes anything, and `current_checkpoint_id` is deliberately
                 # not written: it already names this checkpoint, and writing it would
@@ -5318,7 +5384,7 @@ def settle_restoration_execution(store, *, attempt_id, generation, profile,
             f"{what}'s line was materialized by profile "
             f"{name_value(line['profile_name'])} and this settlement offers "
             f"{name_value(profile_name)}")
-    pinned = _proved_restoration_object(store, line, what)
+    pinned = _validate_line_object(line)
     checkpoint = checkpoint_of(store, committed["checkpoint_id"])
     # THE EXECUTOR HALF. The lock is taken NON-BLOCKING and held across both effect
     # observations and the write, so nothing slips between the evidence and the decision
@@ -5386,19 +5452,18 @@ def settle_restoration_execution(store, *, attempt_id, generation, profile,
                     "executor": owner["executor"], "ended": dict(observed),
                     "line_id": line["line_id"],
                     "checkpoint_id": checkpoint["checkpoint_id"],
-                    "checkpoint_digest": checkpoint["checkpoint_digest"],
-                    "line_object": list(pinned)}
+                    "checkpoint_digest": checkpoint["checkpoint_digest"]}
         signature = manager_signature(RESTORE_SETTLED_KIND, document)
+        # Rule B (DB-9, Job 0EI slice 5): the checkout this settlement validated is
+        # measured again within this act; nothing about it is recorded.
+        if _validate_line_object(line) != pinned:
+            raise ContractRefusal(
+                "runtime-observation", "identity-mismatch",
+                f"{what}'s line checkout was replaced while this settlement validated it")
 
         def act(connection):
             # EVERY OBSERVATION REVALIDATED IN PURE SQL, because each was made outside
             # the lock this write holds.
-            current = line_of(store, line["line_id"])
-            if _line_object(current) != pinned:
-                raise ContractRefusal(
-                    "runtime-observation", "identity-mismatch",
-                    f"{what}'s line row no longer names the object this settlement's "
-                    f"validation was performed against")
             if store.operation_record(recovery_id) is not None:
                 raise ContractRefusal(
                     "refused", "precondition",
@@ -5554,8 +5619,12 @@ def _writer_grant(store, writer_id, line_id, generation):
 
 
 def _writer_access(store, writer_id, generation, roots, gid, labels,
-                   preparing=None):
-    """Bind actual launch roots to the current durable writer and assignment."""
+                   preparing=None, *, pinned):
+    """Bind actual launch roots to the current durable writer and assignment.
+
+    PINNED is the line checkout `writer_boundary` measured when it composed this launch
+    (rule B, DB-9, Job 0EI slice 5): the launch is the same act, so the checkout it
+    mounts must still be that object; nothing recorded is compared."""
     writer = writer_of(store, writer_id)
     line = line_of(store, writer["line_id"])
     assignment = assignment_of(store, writer["runtime_attempt_id"])
@@ -5567,7 +5636,9 @@ def _writer_access(store, writer_id, generation, roots, gid, labels,
             or gid != workspaces.configured_workspace_group(store).gid):
         raise ContractRefusal("stale-assignment", "generation",
                               "the launch is not this development line's current writer assignment")
-    _validate_line_object(line)
+    if _validate_line_object(line) != pinned:
+        raise ContractRefusal("runtime-observation", "identity-mismatch",
+                              "the durable development line was replaced after this launch was composed")
     # W275774, review 2026-09-26T23-02-00Z: THE EXPECTED ROOTS ARE A COMPARISON VALUE, AND
     # THEIR ADMISSION ENDS WITH THE COMPARISON.
     #
@@ -5595,16 +5666,14 @@ def _writer_access(store, writer_id, generation, roots, gid, labels,
     # the adoption entry.
     expected = workspaces.line_assignment_workspace(
         _storage(store), writer["runtime_attempt_id"], line["line_path"],
-        (line["line_device"], line["line_inode"]), control=store,
-        preparing=preparing)
+        pinned, control=store, preparing=preparing)
     try:
         if dict(roots) != dict(expected):
             raise ContractRefusal("runtime-observation", "identity-mismatch",
                                   "the actual launch roots differ from the durable writer line")
     finally:
         workspaces.release_adopted_workspace(expected)
-    return workspaces._prove_line_access(
-        roots["workspace"], (line["line_device"], line["line_inode"]), gid)
+    return workspaces._prove_line_access(roots["workspace"], pinned, gid)
 
 
 def consumption_subject(store, *, attempt_id, generation):
@@ -5685,12 +5754,14 @@ def consumption_subject(store, *, attempt_id, generation):
             "the granted writer and this attempt's current assignment name "
             "different participants or principals; consumption follows the "
             "grant rather than the row that happens to share its generation")
-    _validate_line_object(line)
+    # ON THE SPOT (rule B, DB-9): the consumer asks this twice around its walk and
+    # requires the same answer, so a checkout swapped during the walk is refused.
+    pinned = _validate_line_object(line)
     home = os.path.dirname(line["line_path"].rstrip("/"))
     return {"attempt_id": attempt_id, "generation": generation,
             "writer_id": writer["writer_id"], "line_id": line["line_id"],
             "line_path": line["line_path"],
-            "pinned": (line["line_device"], line["line_inode"]),
+            "pinned": pinned,
             "custody_path": os.path.join(home, "custody", attempt_id),
             "storage": _storage(store)}
 
@@ -5705,22 +5776,20 @@ def writer_boundary(store, *, writer_id, generation, preparing=None):
                               "only the active writer generation mounts the line writable")
     assignment = assignment_of(store, writer["runtime_attempt_id"])
     _same_assignment(assignment, line, generation)
-    _validate_line_object(line)
+    # Rule B (DB-9, Job 0EI slice 5): the checkout and the source are measured here, on
+    # the spot, and this launch's own later proofs (`_writer_access`, the runtime storage
+    # boundary's re-nomination) compare against these measurements, never a record.
+    pinned = _validate_line_object(line)
     nominated = source_boundary.nominate_source(line["source_path"])
-    if (nominated.device, nominated.inode) != (line["source_device"],
-                                               line["source_inode"]):
-        raise ContractRefusal("runtime-observation", "identity-mismatch",
-                              "the nominated source pathname now names another object")
     roots = workspaces.line_assignment_workspace(
         _storage(store), writer["runtime_attempt_id"], line["line_path"],
-        (line["line_device"], line["line_inode"]), control=store,
-        preparing=preparing)
+        pinned, control=store, preparing=preparing)
     roots = workspaces._granted_roots(
         roots, lambda: _writer_grant(store, writer_id,
                                      line["line_id"], generation),
         line_proof=lambda actual, gid, labels: _writer_access(
             store, writer_id, generation, actual, gid, labels,
-            preparing=preparing))
+            preparing=preparing, pinned=pinned))
     return {"roots": roots,
             "boundary": source_boundary.compose_runtime_storage_boundary(
                 nominated, roots)}
@@ -5766,6 +5835,19 @@ def review_boundary(store, *, attachment_id, profile, preparing=None):
             or line["current_checkpoint_id"] != checkpoint["checkpoint_id"]:
         raise ContractRefusal("integrity", "schema",
                               "the review mount is not the line's current checkpoint")
+    # Rule B (DB-9, Job 0EI slice 5): the checkout's CONTENT is Baton's checkpoint commit,
+    # refilled from Baton's own line repository (06R, as `grant_writer` does) so a
+    # checkout substituted since the freeze is not what the reviewer reads. Its object is
+    # measured on the spot BEFORE the refill empties it (a line home linked elsewhere is
+    # refused rather than another checkout emptied), again after it, and must be the one
+    # nominated below.
+    pinned = _validate_line_object(line)
+    deliver = getattr(profile, "deliver", None)
+    if deliver is not None and line_git(line["line_path"]) != line["line_path"]:
+        deliver(line["line_path"])
+        if _validate_line_object(line) != pinned:
+            raise ContractRefusal("runtime-observation", "identity-mismatch",
+                                  "the review checkpoint line was replaced while it was refilled")
     profile.validate(line["line_path"], checkpoint["evidence"], current=True)
     roots = workspaces.adopted_assignment_workspace(
         _storage(store), attachment["runtime_attempt_id"], control=store,
@@ -5789,10 +5871,9 @@ def review_boundary(store, *, attachment_id, profile, preparing=None):
             roots, lambda: _review_grant(
                 store, attachment_id, line["line_id"], checkpoint["checkpoint_id"]))
         nominated = source_boundary.nominate_source(line["line_path"])
-        if (nominated.device, nominated.inode) != (line["line_device"],
-                                                   line["line_inode"]):
+        if (nominated.device, nominated.inode) != pinned:
             raise ContractRefusal("runtime-observation", "identity-mismatch",
-                                  "the review checkpoint line is no longer its recorded object")
+                                  "the review checkpoint line was replaced while its mount was composed")
         answer = {"roots": roots,
                   "boundary": source_boundary.compose_runtime_storage_boundary(
                       nominated, roots)}
@@ -5881,13 +5962,18 @@ def unstarted(store, attempt_id):
     return attempts.ended_before_start(store, attempt_id) or attempts.ended_without_start(store, attempt_id)
 
 
+def _work_lines(store, authority_uuid, work_id, line_id):
+    """The development line ids of WORK_ID (LINE_ID alone when given)."""
+    return [row["line_id"] for row in read_rows(store._connection, "review_lines", columns=("line_id",),
+                                                equal=(("authority_uuid", authority_uuid), ("work_id", work_id))).fetchall()
+            if line_id is None or row["line_id"] == line_id]
+
+
 def active_attachments(store, *, authority_uuid, work_id, line_id=None):
     """0H7: the ACTIVE review attachments on the development lines of WORK_ID (LINE_ID alone when given), each
     `{attachment_id, line_id, checkpoint_id, attempt_id}`, in attachment order -- who holds a line's review. Owner
     rows only (`read_rows`), so a detached status snapshot reads it too."""
-    lines = [row["line_id"] for row in read_rows(store._connection, "review_lines", columns=("line_id",),
-                                                 equal=(("authority_uuid", authority_uuid), ("work_id", work_id))).fetchall()
-             if line_id is None or row["line_id"] == line_id]
+    lines = _work_lines(store, authority_uuid, work_id, line_id)
     rows = read_rows(store._connection, "review_attachments", equal=(("state", "active"),), within=(("line_id", lines),),
                      order=("attached_at", "attachment_id")).fetchall() if lines else []
     return [{"attachment_id": row["attachment_id"], "line_id": row["line_id"], "checkpoint_id": row["checkpoint_id"],
@@ -5931,6 +6017,96 @@ def end_released_review(store, *, attempt_id):
     else:
         return False
     return True
+
+
+def active_writers(store, *, authority_uuid, work_id, line_id=None):
+    """0IQ: the ACTIVE writers on the development lines of WORK_ID (LINE_ID alone when given), each
+    `{writer_id, line_id, checkpoint_id, attempt_id}` (`checkpoint_id`: the one it is based on), in grant order -- who
+    holds a line's writing. Owner rows only, like `active_attachments`."""
+    lines = _work_lines(store, authority_uuid, work_id, line_id)
+    rows = read_rows(store._connection, "line_writers", equal=(("state", "active"),), within=(("line_id", lines),),
+                     order=("granted_at", "writer_id")).fetchall() if lines else []
+    return [{"writer_id": row["writer_id"], "line_id": row["line_id"], "checkpoint_id": row["based_checkpoint_id"],
+             "attempt_id": row["runtime_attempt_id"]} for row in rows]
+
+
+def revoke_never_started(store, connection, now, writer_id, line_id):
+    """THE one revocation of a writer whose attempt never started, inside its caller's transaction (Work 030/03Q's
+    settlements, `revoke_unstarted_writer`): nothing executed against the line, so the writer is revoked
+    `never-started` and its `writing` line returns to the state it followed (`_return_line`), with no interruption
+    commit. Answers `{writer_id, line_id, state, checkpoint_id}`."""
+    line = connection.execute("SELECT state, current_checkpoint_id FROM review_lines WHERE line_id=?", (line_id,)).fetchone()
+    if line is None or line["state"] != "writing":
+        raise ContractRefusal("refused", "precondition",
+                              f"the never-started writer {name_value(writer_id)} holds no writing line")
+    connection.execute("UPDATE line_writers SET state='revoked', revoked_at=?, revocation_reason='never-started' "
+                       "WHERE writer_id=? AND state='active'", (now, writer_id))
+    returning = _return_line(store, connection, writer_id, line_id, line["current_checkpoint_id"])
+    return {"writer_id": writer_id, "line_id": line_id, "state": returning, "checkpoint_id": line["current_checkpoint_id"]}
+
+
+def revoke_unstarted_writer(store, *, writer_id):
+    """0IQ (Drift 039): revoke the ACTIVE writer WRITER_ID when its attempt's runtime owner proves it NEVER STARTED
+    (`unstarted`, no runtime attached) -- a writer an earlier release granted to an attempt it had already settled,
+    which no settlement will revisit -- by `revoke_never_started`. Replays by the writer's identity; re-proved under
+    the lock. The attempt of a writer that may still run is refused and left holding."""
+    kind = "review-line.revoke-unstarted-writer"
+    operation, signature = kind + ":" + writer_id, manager_signature(kind, {"writer_id": writer_id})
+    found, result = store.replay(operation, signature, kind=kind)
+    if found:
+        return result
+
+    def act(connection):
+        row = writer_of(store, writer_id)
+        if row["state"] != "active":
+            raise ContractRefusal("refused", "precondition", f"writer {name_value(writer_id)} is not active")
+        runtime = attempts.attempt_runtime_of(store, row["runtime_attempt_id"])
+        if runtime is None or runtime["runtime_id"] is not None or not unstarted(store, row["runtime_attempt_id"]):
+            raise ContractRefusal("refused", "precondition",
+                                  f"writer {name_value(writer_id)}'s attempt {name_value(row['runtime_attempt_id'])} is not "
+                                  f"proven never-started; only its own ending releases it")
+        return dict(revoke_never_started(store, connection, store._now(), writer_id, row["line_id"]),
+                    attempt_id=row["runtime_attempt_id"])
+    return store.transact(operation, kind, signature, act)
+
+
+def release_unstarted_writers(store, *, authority_uuid, work_id, line_id=None):
+    """0IQ (Drift 039): revoke every active writer on WORK_ID's lines whose attempt never started
+    (`revoke_unstarted_writer`), as `end_released_reviews` ends such attachments. Answers the writers still active
+    afterwards (a holder that may still run), for the caller to name."""
+    for held in active_writers(store, authority_uuid=authority_uuid, work_id=work_id, line_id=line_id):
+        try:
+            revoke_unstarted_writer(store, writer_id=held["writer_id"])
+        except ContractRefusal:
+            continue                    # still active: answered below, and named by the caller
+    return active_writers(store, authority_uuid=authority_uuid, work_id=work_id, line_id=line_id)
+
+
+def held_line_refusal(failure):
+    """0IQ: whether a recorded preparation FAILURE (`attempts.attempt_preparation_failure_of`'s `failure`) is exactly
+    `grant_writer`'s refusal of a line another writer holds (`no_writer("writing")`): the one RECOVERABLE preparation
+    refusal -- once that writer is released (`release_unstarted_writers`) the phase is queued again. Any other answer,
+    a near-miss included, is not."""
+    return failure == {"kind": "refusal", "category": "refused", "code": "precondition", "message": no_writer("writing")}
+
+
+def held_line_preparations(store):
+    """0IQ: the attempts whose recorded preparation failure is `held_line_refusal`, each read back through its owner
+    (`attempts.attempt_preparation_failure_of`); one journal read per store change."""
+    from ..records import watermark_memo
+
+    def derive(one):
+        rows = read_rows(one._connection, "operations", columns=("result",),
+                         equal=(("kind", "runtime.preparation-failed"), ("state", "committed")),
+                         glob=(("operation_id", "runtime.preparation-failed:*"),)).fetchall()
+        found = []
+        for row in rows:
+            attempt_id = json.loads(row["result"]).get("attempt_id")
+            owned = attempts.attempt_preparation_failure_of(one, attempt_id) if isinstance(attempt_id, str) else None
+            if owned is not None and held_line_refusal(owned["failure"]):
+                found.append(attempt_id)
+        return sorted(found)
+    return watermark_memo(store, "review_cycles.held_line_preparations", derive)
 
 
 def _end_review_without_verdict(store, attempt_id, kind, authorized):

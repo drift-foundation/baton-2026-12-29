@@ -74,11 +74,12 @@ def withdraw(selector_path, *, job_id, start_operation, operation_id, reason, cl
 
 def answer_requests(jobs, control, *, clock):
     for request in owner.queued(jobs):
+        selector = instance.queued_selector(jobs, request)
         try:
-            selected = instance.read(request['instance'])
+            selected = instance.read(selector)
             if Path(selected['job_store']).resolve() != Path(jobs.database).resolve() or Path(selected['control_store']).resolve() != Path(control.database).resolve():
                 owner.start.refuse('withdrawal request names another serving instance')
-            result = _withdraw(request['instance'], **request['operands'], clock=clock)
+            result = _withdraw(selector, **request['operands'], clock=clock)
         except ContractRefusal as error:
             answer = {'refusal': dict(category=error.category, code=error.code, message=str(error))}
         except Exception as error:

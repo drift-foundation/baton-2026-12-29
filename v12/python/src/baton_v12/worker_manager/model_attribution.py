@@ -39,24 +39,58 @@ def _write(control, kind, attempt, value):
     return control.transact(_id(kind, attempt), kind, manager_signature(kind, value), lambda connection: value)
 
 
+# The selection members naming a place (rule B, DB-9, Job 0EI slice 6): recorded relative to the instance
+# (`workspaces._instance_relative`), joined with the serving one when read (`_placed`); a record an earlier build
+# wrote names them absolutely and is used as recorded (`workspaces._instance_place`).
+_PLACES = ("logs_root", "home_root")
+
+
+def _placed(control, held, change):
+    """HELD with each of its `_PLACES` passed through CHANGE (None stays None)."""
+    return None if held is None else dict(held, **{key: change(control, held[key]) for key in _PLACES
+                                                   if type(held.get(key)) is str})
+
+
+def _named(control, place):
+    from . import workspaces
+    return place if workspaces._instance_anchor(control) is None else workspaces._instance_relative(control, place)
+
+
+def _joined(control, named):
+    from . import workspaces
+    return named if workspaces._instance_anchor(control) is None else workspaces._instance_place(control, named)
+
+
 def select(control, delivery, *, phase, logs_root, home_root=None):
     attempt = delivery["attempt_id"]
+    given = {"delivery": delivery, "phase": phase, "logs_root": logs_root, "home_root": home_root}
+    value = _placed(control, given, _named)
     row = attempts.attempt_runtime_of(control, attempt)
+    recorded = _read(control, "provider.selection", attempt)
     if row is None or row["execution_runtime"] not in ("not-started", "start-requested"):
-        previous = _read(control, "provider.selection", attempt)
-        if previous != {"delivery": delivery, "phase": phase, "logs_root": logs_root, "home_root": home_root}:
+        previous = _placed(control, recorded, _joined)
+        if previous != _placed(control, value, _joined):
             raise ContractRefusal("integrity", "schema", "model selection cannot change after runtime start")
         return previous
-    return _write(control, "provider.selection", attempt,
-                  {"delivery": delivery, "phase": phase, "logs_root": logs_root, "home_root": home_root})
+    # A selection an earlier build recorded names its roots absolutely; its retry is that record, verbatim (DB-9 item 7).
+    return _placed(control, _write(control, "provider.selection", attempt, given if recorded == given else value), _joined)
 
 
 def selection_of(control, attempt):
     """The provider selection recorded for ATTEMPT before its runtime start, its delivery's selection being the one
     the attempt's assignment ran (084B3, `attribution.assigned`): the worker's, with what the attempt's journalled
     assignment context names. So the argv, the attribution judged against the reported identity and the commit
-    trailers read one selection. `None` for an attempt with no recorded selection."""
-    held = _read(control, "provider.selection", attempt)
+    trailers read one selection. `None` for an attempt with no recorded selection.
+
+    0J1 r3: one derivation of the attempt's own records per store change -- in a warm status reader, per change of
+    a record of its Run (`records.watermark_memo(owner=...)`): every ended attempt's attribution and provider home
+    (`home_identity_of`) asks it on every read."""
+    from ..records import watermark_memo
+    return watermark_memo(control, ("model_attribution.selection_of", attempt), lambda store: _selection_of(store, attempt), quiet=True, owner=attempt)
+
+
+def _selection_of(control, attempt):
+    held = _placed(control, _read(control, "provider.selection", attempt), _joined)
     if held is None:
         return None
     from ..job_manager import native_handoffs
@@ -91,11 +125,60 @@ def recorded_turn_attribution(control, attempt):
     one that ended before its runtime start was requested), or a model the
     release catalog does not place (vendor and level)."""
     from ..job_manager.failure_analysis import turn_recap
+    return dict(attempt_attribution(control, attempt), summary=turn_recap(control, attempt))
+
+
+def attempt_attribution(control, attempt):
+    """`turn_attribution` of ATTEMPT from its records alone (`recorded_turn_attribution` without the recap)."""
     delivery = (selection_of(control, attempt) or {}).get("delivery") or {}
     row = attempts._attempt_row(control, attempt) or {}
-    held = turn_attribution((delivery.get("contract") or {}).get("selection"), job=row.get("work_id"),
+    return turn_attribution((delivery.get("contract") or {}).get("selection"), job=row.get("work_id"),
                             run=(delivery.get("home_identity") or {}).get("job_id"))
-    return dict(held, summary=turn_recap(control, attempt))
+
+
+def line_attribution(control, line_id, checkpoint_id):
+    """0F4: who made and who reviewed the candidate CHECKPOINT_ID of line LINE_ID, from Baton's records only:
+    `{"implementers": [...], "reviewers": [...]}`, each an `attempt_attribution` with its `attempt`, in record order.
+    Implementers: the writer of every frozen checkpoint up to that one's revision, each preceded by the failed
+    producer whose retained changes it continued, through every recovery (`implementation_recovery.inputs_of`). Reviewers: the reviewer of
+    every verdict on those checkpoints. Rows are read through their owners' proved readers (`checkpoint_of`,
+    `writer_of`, `verdict_of`, `review_of`). A checkpoint the store does not hold answers empty lists, which the
+    block prints as `unknown`."""
+    from ..records import read_rows
+    from . import implementation_recovery, review_cycles
+    held = {"implementers": [], "reviewers": []}
+    named = [row["checkpoint_id"] for row in read_rows(control._connection, "line_checkpoints", columns=("checkpoint_id",),
+                                                      equal=(("checkpoint_id", checkpoint_id), ("line_id", line_id)))]
+    if not named:
+        return held
+
+    def one(attempt):
+        return dict(attempt_attribution(control, attempt), attempt=attempt)
+
+    accepted = review_cycles.checkpoint_of(control, checkpoint_id)["revision"]
+    continued = {}
+    for record in reversed(implementation_recovery.inputs_of(control, line_id)):
+        continued.setdefault(record["attempt_id"], []).append(record["producer"]["runtime_attempt_id"])
+    checkpoints = [review_cycles.checkpoint_of(control, row["checkpoint_id"]) for row in read_rows(
+        control._connection, "line_checkpoints", columns=("checkpoint_id",), equal=(("line_id", line_id), ("state", "frozen")), order=("revision",))]
+    for checkpoint in (frozen for frozen in checkpoints if frozen["revision"] <= accepted):
+        writer = review_cycles.writer_of(control, checkpoint["writer_id"])["runtime_attempt_id"]
+        held["implementers"] += [one(attempt) for attempt in _continued_chain(continued, writer) + [writer]]
+    verdicts = [review_cycles.verdict_of(control, row["verdict_id"]) for row in read_rows(
+        control._connection, "checkpoint_verdicts", columns=("verdict_id",), equal=(("line_id", line_id),), order=("revision", "recorded_at", "verdict_id"))]
+    held["reviewers"] = [one(review_cycles.review_of(control, verdict["attachment_id"])["runtime_attempt_id"])
+                         for verdict in verdicts if verdict["revision"] <= accepted]
+    return held
+
+
+def _continued_chain(continued, attempt, seen=()):
+    """0F4: every failed producer whose retained changes reached ATTEMPT, earliest first: A failed, B continued it
+    and failed, C continued B -> [A, B] for C. `continued` maps a successor to the producers it continued."""
+    chain = []
+    for producer in continued.get(attempt, []):
+        if producer not in seen and producer != attempt:
+            chain += _continued_chain(continued, producer, (*seen, attempt)) + [producer]
+    return chain
 
 
 def assessment_of(control, attempt):
@@ -821,6 +904,19 @@ def require_recovery(control, binding):
         if cause is not None or receipt != binding.get("launched_image"):
             raise ContractRefusal("integrity", "digest", "original producer launched-image binding changed")
     return binding
+
+
+def home_identity_of(control, attempt):
+    """0J1 r2: the one file state `diagnostic_of` reads, as a key (`provider_home.status_identity` of the provider
+    home `status_of` reads); every other input is a control-store record."""
+    selected = selection_of(control, attempt)
+    if selected is None:
+        return ("no-selection",)
+    from . import provider_home
+    try:
+        return provider_home.status_identity(selected.get("home_root"), selected["delivery"]["home_identity"])
+    except (KeyError, TypeError, provider_home.HomeRefusal) as fault:
+        return ("unreadable", type(fault).__name__)
 
 
 def diagnostic_of(control, attempt):

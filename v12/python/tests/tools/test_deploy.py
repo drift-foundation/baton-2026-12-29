@@ -93,8 +93,6 @@ class ADeployReplacesTheRuntime(DeployFixture):
         self.assertEqual(release_label.stated(release_label.read(place.parent / "distro")), VERSION)
         self.assertEqual(installed["channel"] if "channel" in installed else "dev", "dev")
         self.assertIn("deployed " + VERSION, self.stream.getvalue())
-        # Job 015: upgrade-runtime took the Authority's in-place step.
-        self.assertEqual(self.run.stepped, [instance.layout(str(place.parent))["authority_store"]])
         # The stores are untouched and the retired runtime is kept.
         self.assertTrue(any(p.name.startswith("distro.retired-") for p in place.parent.iterdir()))
 
@@ -1222,7 +1220,7 @@ class TheInstallerPlacesAProjectInItsDestination(unittest.TestCase):
     def test_a_team_name_is_checked_before_anything_is_installed(self):
         """08D (finding D51): `--team` is checked with the placement, before the first effect: a team name follows the
         project-name rule, is no instance directory's own name, and is absent or a link to an installation beside it
-        (the team's earlier instance, which `job load` moves it from). Without --project it is refused."""
+        (the team's earlier instance, which `instance import` moves it from). Without --project it is refused."""
         rows = ((("--project", "fresh", "--team", "plain"), str(self.homes / "plain") + " is a real directory or file, so it is no team name"),
                 (("--project", "fresh", "--team", "other"), str(self.homes / "other") + " is a real directory or file"),
                 (("--project", "fresh", "--team", "fresh"), "the team name 'fresh' is the name of the instance's own directory"),
@@ -1246,7 +1244,7 @@ class TheInstallerPlacesAProjectInItsDestination(unittest.TestCase):
         """08D: `name_instance` is the one move of a team name: made when absent, replaced by renaming a new link over
         it, never a directory; `predecessor` is what a later install records. `team_target` reads what the name
         names through the one validated resolver; every recipe selects through the name
-        by its real path; the installer makes an absent name and leaves the earlier instance's to `job load`."""
+        by its real path; the installer makes an absent name and leaves the earlier instance's to `instance import`."""
         from tools import bootstrap, instance_name
         (self.homes / "newer" / "instance").mkdir(parents=True)
         (self.homes / "newer" / "instance" / instance.FILENAME).write_text("{}")
@@ -1259,9 +1257,10 @@ class TheInstallerPlacesAProjectInItsDestination(unittest.TestCase):
         self.assertEqual(instance_name.team_target(other, "team1"), (str(self.homes / "team1"), str(self.homes / "other")))
         self.assertIsNone(instance_name.predecessor(other, "team1"))
         out = io.StringIO()
-        bootstrap.team_step(newer, "team1", out)                     # a later release: the name stays until the load
+        bootstrap.team_step(newer, "team1", out)                     # a later release: the name stays with its instance
         self.assertEqual(os.readlink(self.homes / "team1"), "other")
-        self.assertIn(" still names other; `job load` on this instance moves it here, once other is stopped", out.getvalue())
+        self.assertIn(" still names other; a team name moves with its instance (`instance export`, `instance import`)",
+                      out.getvalue())
         self.assertEqual(instance_name.predecessor(newer, "team1"), "other", "what a later install records")
         self.assertEqual(instance_name.name_instance(newer, "team1"), "other")
         self.assertEqual(os.readlink(self.homes / "team1"), "newer")
@@ -1472,7 +1471,7 @@ class APrintedRecipeIsItsFixedForm(unittest.TestCase):
     words of every `just` line the release tools print are the module's own: a literal, or a word to fill in.
     The source is read, so a call added later with a variable in it fails here."""
 
-    MAKERS = {"release.py": {"_just", "_form"}, "instance_name.py": {"form", "form_of"}, "instance.py": {"form"}, "bootstrap.py": {"form"},
+    MAKERS = {"release.py": {"_just", "_form", "_recipe"}, "instance_name.py": {"form", "form_of"}, "instance.py": {"form"}, "bootstrap.py": {"form"},
               "manual_job.py": {"form"}, "pool_apply.py": {"form"}}
 
     def calls(self, name):
@@ -1817,26 +1816,34 @@ class ADeployRefusesBeforeStopping(DeployFixture):
         said = self.refused(place, VERSION)
         self.assertIn("status --instance", said)
 
-    def test_a_version_older_than_the_stores_is_refused_naming_the_converter(self):
+    def test_a_version_older_than_the_stores_is_refused_naming_a_newer_deploy(self):
         place = self.instance(schemas=dict(release_fixture.SCHEMAS, job_store=20))
         said = self.refused(place, VERSION)
-        self.assertIn("job_store is at schema 20", said)
-        self.assertIn("tools.job_store_conversion", said)
-        self.assertIn(self.just("build", "<sha>") + " && " + self.just("deploy"), said)
+        self.assertIn("job_store is at schema 20, written by a newer release", said)
+        self.assertIn("deploy a build of a newer commit: build it, then deploy it.", said)
+        self.assertLess(said.index(self.just("build", "'<sha>'")), said.index(self.just("deploy", "'<project>'")), said)
 
     def test_stores_needing_a_forward_conversion_are_not_deployed_in_place_and_no_dead_command_is_printed(self):
         """061 review r3, owner ruling 2026-12-17: this refusal printed the new runtime's `upgrade`, which could
         not reach its own snapshot. No upgrade in place crosses a store conversion: the refusal says so, names
-        the path the owner ruled (job export, job load; Job 06C) and the listing that marks the
-        versions that do deploy, by a line that runs from the repository root."""
+        the path the owner ruled (instance export, convert, import; Job 0DY S5) and the listing that marks the
+        versions that do deploy, by a line that runs from the repository root. Review r1 #10 (Job 0DY S5): the
+        move travels as the shared structured exits (`command_line.move_exits`), each with the target release's command."""
+        from baton_v12 import exits
         place = self.instance(schemas=dict(release_fixture.SCHEMAS, authority_store=9))
-        said = self.refused(place, VERSION)
-        self.assertIn("tools.authority_conversion", said)
+        with self.assertRaises(release.ReleaseRefusal) as raised:
+            self.deploy(place, VERSION)
+        said = self.shown(raised.exception)
+        self.assertIn("serves another schema (authority_store 9 -> 10), and no deploy converts a store in place", said)
         self.assertNotIn("upgrade --instance", said)
         self.assertNotIn("<dir>/distro", said)
-        self.assertIn("no upgrade in place crosses one (owner ruling 2026-12-17). Nothing was stopped or changed.", said)
-        self.assertIn("`job export` and `job load` (INSTALL.md, \"Move to a later release\")", said)
-        self.assertTrue(said.endswith("Those are marked deployable in: " + self.just("releases")), said)
+        self.assertIn("Nothing was stopped or changed.", said)
+        self.assertIn("`instance export`, `instance convert` and `instance import` with " + VERSION, said)
+        found = exits.exits_of(raised.exception)
+        self.assertEqual([one["label"] for one in found], ["1. Export", "2. Convert", "3. Import"])
+        self.assertEqual({one["command"][0] for one in found}, {"<" + VERSION + ">/distro/" + release.COMMAND})
+        self.assertEqual(found[0]["command"][1:4], ["instance", "export", "--instance"])
+        self.assertEqual(found[0]["command"][4], str(place))
 
     def test_a_runtime_older_than_job_015_is_refused_for_a_schema_11_authority(self):
         # Owner ruling 2026-12-15 (b): rolling back to a runtime that serves
@@ -1844,15 +1851,31 @@ class ADeployRefusesBeforeStopping(DeployFixture):
         # a deploy that serves the store.
         place = self.instance(schemas=dict(release_fixture.SCHEMAS, authority_store=11))
         said = self.refused(place, VERSION)
-        self.assertIn("authority_store is at schema 11", said)
-        self.assertIn("in-place upgrade-runtime step", said)
+        self.assertIn("authority_store is at schema 11, written by a newer release", said)
         self.assertIn("no converter goes back", said)
-        self.assertIn(self.just("build", "<sha>") + " && " + self.just("deploy"), said)
+        self.assertIn(self.just("build", "'<sha>'"), said)
+        self.assertIn(self.just("deploy", "'<project>'", "'<version|staged-id>'"), said)
 
-    def test_authority_10_to_11_needs_no_separate_conversion(self):
-        # Forward, `upgrade-runtime` steps it in place, so deploy proceeds.
+    def test_a_too_old_refusal_names_the_release_serving_the_stores_never_one_that_converts(self):
+        """Review r2 (EDGE): the newest certified release is not the fix when it would convert the stores (that is a
+        move, never a deploy); the release serving exactly their schemas is."""
+        place = self.instance(schemas=dict(release_fixture.SCHEMAS, authority_store=11))
+        for version, authority in (("12.99.1", 11), ("12.99.2", 12)):
+            seeded = self.base / "releases" / version
+            seeded.mkdir(parents=True)
+            (seeded / "MANIFEST.json").write_text(json.dumps({
+                "schema": release.MANIFEST_SCHEMA, "version": version, "commit": "0" * 40,
+                "store_schema_versions": dict(release_fixture.SCHEMAS, authority_store=authority)}) + "\n")
+        said = self.refused(place, VERSION)
+        self.assertIn("deploy a version that serves them, which 12.99.1 does", said)
+        self.assertNotIn("12.99.2", said)    # the near miss: newer, but it converts authority_store 11 -> 12
+
+    def test_any_earlier_schema_is_a_move_not_a_deploy(self):
+        # Job 0DY S5 (Q7): no store is stepped in place, so Authority 10 -> 11 is a move like any other.
         serves = dict(release_fixture.SCHEMAS, authority_store=11)
-        self.assertEqual(release.compatibility(dict(release_fixture.SCHEMAS), serves), ("ok", ""))
+        self.assertEqual(release.compatibility(dict(release_fixture.SCHEMAS), serves), ("converts", "authority_store 10 -> 11"))
+        self.assertEqual(release.compatibility(dict(release_fixture.SCHEMAS, control_store=19), release_fixture.SCHEMAS)[0], "converts")
+        self.assertEqual(release.compatibility(dict(release_fixture.SCHEMAS), dict(release_fixture.SCHEMAS)), ("ok", ""))
         self.assertEqual(release.compatibility(dict(release_fixture.SCHEMAS, authority_store=9), serves)[0], "converts")
         self.assertEqual(release.compatibility(dict(release_fixture.SCHEMAS, authority_store=11), release_fixture.SCHEMAS)[0], "too-old")
 
@@ -1868,6 +1891,169 @@ class ADeployRefusesBeforeStopping(DeployFixture):
                          [self.just("deploy", "<project>", "<version|staged-id>"), self.just("releases")])
 
 
+class AReleaseCarriesItsOwnDeploy(DeployFixture):
+    """0HF (Drift 2026-12-28): a team holding only the published release files upgrades in place with the release's
+    own command, `instance deploy --instance SEL --release DIR` (`release.installed`). It is `just deploy`'s one
+    `_deploy`: the same verification, classifier, steps, exits and identity check, and nothing it prints names
+    Baton's source tree or a source recipe."""
+
+    def setUp(self):
+        super().setUp()
+        # The release files as a team downloads them, read-only as published.
+        self.files = self.top / "downloads" / "baton-release"
+        shutil.copytree(self.released, self.files)
+
+    def team(self, place, files=None):
+        return release.installed(str(place), str(files or self.files), stream=self.stream, run=self.run,
+                                 read_image=self.run.read_image)
+
+    def again(self, place, files=None):
+        from tools import command_errors
+        return shlex.join(command_errors.installed_argv(["instance", "deploy", "--instance", str(place),
+                                                         "--release", str(files or self.files)]))
+
+    def team_refused(self, place, files=None):
+        before = (place.read_bytes(), instance.manifest(place.parent / "distro")["digest"])
+        with self.assertRaises(release.ReleaseRefusal) as refused:
+            self.team(place, files)
+        self.assertEqual((place.read_bytes(), instance.manifest(place.parent / "distro")["digest"]), before)
+        self.assertNotIn("stop", self.verbs())
+        said = self.shown(refused.exception)
+        self.assertNotIn("just ", said)
+        self.assertNotIn("--justfile", said)
+        return said
+
+    def listing(self, directory):
+        return sorted((str(p.relative_to(directory)), p.stat().st_mtime_ns) for p in Path(directory).rglob("*"))
+
+    def test_the_release_files_deploy_in_place_by_the_release_s_own_command(self):
+        place = self.instance(channel="release")
+        files = self.listing(self.files)
+        self.run.calls.clear()
+        from tools import cli_renames
+        (row,) = [one for one in cli_renames.RENAMES if one.new == ("instance", "deploy")]
+        self.assertEqual(row.handler, "tools.release:installed_main")
+        self.assertEqual(release.installed_main(["--instance", str(place), "--release", str(self.files)],
+                                                stream=self.stream, run=self.run, read_image=self.run.read_image), 0)
+        # The steps of `just deploy`, in its order: the coming runtime is asked before anything stops.
+        self.assertEqual(self.verbs(), ["status", "identity", "stop", "upgrade-runtime", "start", "identity"])
+        manifest = json.loads((self.files / "MANIFEST.json").read_text())
+        installed = instance.read(place)
+        self.assertEqual(installed["runtime"]["digest"], manifest["runtime"]["digest"])
+        self.assertEqual(installed["identity"]["release"], VERSION)
+        self.assertIn("verified " + VERSION + " runtime " + manifest["runtime"]["digest"][:16], self.stream.getvalue())
+        self.assertIn("deployed " + VERSION, self.stream.getvalue())
+        # Nothing was written into the release files; what it unpacked is gone from beside the instance.
+        self.assertEqual(self.listing(self.files), files)
+        self.assertEqual([p.name for p in place.parent.parent.iterdir() if p.name.startswith("deploy-")], [])
+        # Run again, it changes nothing.
+        self.run.calls.clear()
+        self.assertEqual(self.team(place), 0)
+        self.assertEqual(self.verbs(), [])
+
+    def test_damaged_or_inconsistent_release_files_are_refused_before_anything_stops(self):
+        from tools import command_errors
+        place = self.instance()
+        from baton_v12 import exits
+        other = command_errors.installed_argv(["instance", "deploy", "--instance", str(place), "--release"]) \
+            + ["<release-directory>"]
+        release_fixture.unlock(self.files)
+        archive = self.files / ("baton-" + VERSION + "-linux-x86_64.tar.gz")
+        sound = archive.read_bytes()
+        archive.write_bytes(sound + b"\0")
+        said = self.team_refused(place)
+        self.assertIn("does not match its SHA256SUMS entry; the copy is damaged. Get the release files again into a "
+                      "new directory and deploy from it with the command below.", said)
+        # Review r2: the deploy from a new copy is an exit carried as data, its blank named, never in the prose.
+        with self.assertRaises(release.ReleaseRefusal) as raised:
+            self.team(place)
+        self.assertEqual([(one["command"], one.get("fill")) for one in exits.exits_of(raised.exception)],
+                         [(other, ["<release-directory>"])])
+        self.assertNotIn("<release-directory>", str(raised.exception))
+        # The near miss: every checksum holds, but the manifest does not name the archive's digest.
+        archive.write_bytes(sound)
+        manifest = json.loads((self.files / "MANIFEST.json").read_text())
+        (self.files / "MANIFEST.json").write_text(json.dumps(dict(manifest, archive_sha256="0" * 64)) + "\n")
+        release._sums(self.files, ["MANIFEST.json", "evidence.json", archive.name])
+        said = self.team_refused(place)
+        self.assertIn(str(self.files) + " is not a consistent release; Get the release files again", said)
+        # Review r1 #2: every listed checksum holds, but SHA256SUMS does not cover the manifest and the archive.
+        (self.files / "MANIFEST.json").write_text(json.dumps(manifest) + "\n")
+        release._sums(self.files, ["evidence.json"])
+        said = self.team_refused(place)
+        self.assertIn(str(self.files) + " is not a consistent release; Get the release files again", said)
+        release._sums(self.files, ["MANIFEST.json", "evidence.json"])
+        self.assertIn("is not a consistent release", self.team_refused(place))
+        # A directory holding no release says so.
+        self.assertIn("has no SHA256SUMS", self.team_refused(place, self.top))
+
+    def test_executing_work_is_refused_by_the_same_classifier_with_the_same_exits(self):
+        place = self.instance()
+        self.run.status = {"canonical": True, "jobs": [{"job_id": "job-a", "stages": [
+            {"stage_id": "job-a/implementation", "state": "running", "runtime": {"execution_runtime": "running"}}]}]}
+        said = self.team_refused(place)
+        root = self.refused(place, VERSION)
+        self.assertIn("not settled: to settle: Job job-a implementation (job-a/implementation is running)", said)
+        self.assertIn(self.again(place), said)
+        # Every line but the deploy's own rerun is the root deploy's.
+        self.assertEqual([one for one in said.splitlines() if " deploy " not in one and "deploy again" not in one],
+                         [one for one in root.splitlines() if " deploy " not in one and "deploy again" not in one])
+        self.assertLess(said.index("prepare-stop"), said.index(self.again(place)), said)
+        self.assertLess(said.index(self.again(place)), said.index("resume-execution"), said)
+
+    def test_a_release_older_than_the_stores_names_another_release_s_own_deploy(self):
+        place = self.instance(schemas=dict(release_fixture.SCHEMAS, job_store=20))
+        said = self.team_refused(place)
+        self.assertIn("job_store is at schema 20, written by a newer release", said)
+        self.assertIn("deploy the release this instance runs now, or a later one, with that release's own command.", said)
+        # 0HF review r1 C-c: the remedy is an exit carried as data, its blank named.
+        from baton_v12 import exits
+        with self.assertRaises(release.ReleaseRefusal) as raised:
+            self.team(place)
+        (one,) = exits.exits_of(raised.exception)
+        self.assertEqual(one["command"][-4:], ["--instance", str(place), "--release", "<release-directory>"])
+        self.assertEqual(one["fill"], ["<release-directory>"])
+        self.assertNotIn("<release-directory>", str(raised.exception))
+
+    def test_stores_needing_a_conversion_name_the_move_with_this_release_s_command(self):
+        from baton_v12 import exits
+        from tools import command_errors
+        place = self.instance(schemas=dict(release_fixture.SCHEMAS, authority_store=9))
+        with self.assertRaises(release.ReleaseRefusal) as raised:
+            self.team(place)
+        said = self.shown(raised.exception)
+        self.assertIn("serves another schema (authority_store 9 -> 10), and no deploy converts a store in place", said)
+        self.assertIn("otherwise it stays on a version that serves its stores.", said)
+        self.assertNotIn("just ", said)
+        found = exits.exits_of(raised.exception)
+        self.assertEqual([one["label"] for one in found], ["1. Export", "2. Convert", "3. Import"])
+        self.assertEqual(found[0]["command"], command_errors.installed_argv(
+            ["instance", "export", "--instance", str(place), "--output", "<dump>"]))
+
+    def test_a_failed_start_names_the_instance_s_own_start_and_the_rerun(self):
+        place = self.instance()
+        self.run.fail["start"] = "port in use"
+        with self.assertRaises(release.ReleaseRefusal) as refused:
+            self.team(place)
+        said = str(refused.exception)
+        self.assertIn("start failed (port in use)", said)
+        self.assertIn("start it with " + shlex.join(instance.own_argv(
+            instance.layout(str(place.parent)), ["start"], instance.read(place)["identity"], str(place))), said)
+        self.assertNotIn("rerun", said)
+        self.assertNotIn("just ", said)
+
+    def test_the_command_line_refuses_with_exit_two_and_prints_each_exit(self):
+        place = self.instance()
+        self.run.status = {"canonical": True, "jobs": [{"job_id": "job-a", "stages": [
+            {"stage_id": "job-a/implementation", "state": "running", "runtime": {"execution_runtime": "running"}}]}]}
+        error = io.StringIO()
+        with unittest.mock.patch.object(sys, "stderr", error):
+            self.assertEqual(release.installed_main(["--instance", str(place), "--release", str(self.files)],
+                                                    stream=self.stream, run=self.run), 2)
+        self.assertIn("refused: ", error.getvalue())
+        self.assertIn(self.again(place), error.getvalue())
+
+
 class AFailedStepNamesTheWayOn(DeployFixture):
     def test_a_failed_start_leaves_the_new_runtime_and_names_both_ways_on(self):
         place = self.instance()
@@ -1877,7 +2063,8 @@ class AFailedStepNamesTheWayOn(DeployFixture):
         said = str(refused.exception)
         self.assertIn("start failed (port in use)", said)
         self.assertIn(self.just("start", "<project>"), said)
-        self.assertIn("rerun " + self.just("deploy", "<project>", "<version|staged-id>"), said)
+        # 0HF review r1 C-e: a rerun would find the runtime installed and start nothing, so it is not offered.
+        self.assertNotIn("rerun", said)
 
     def test_a_failed_upgrade_restarts_the_installed_runtime(self):
         place = self.instance()
@@ -1950,7 +2137,8 @@ class AFailedStepNamesTheWayOn(DeployFixture):
             return done
         with self.assertRaises(release.ReleaseRefusal) as refused:
             release.deploy(place.parent.parent.name, VERSION, base=self.base, stream=self.stream, run=lying, environ=self.environ)
-        self.assertIn("roll back by deploying the previous version: " + self.just("deploy", "<project>", "<version|staged-id>"), str(refused.exception))
+        self.assertIn("a deploy of the same runtime again would change nothing. Roll back by deploying the previous "
+                      "version: " + self.just("deploy", "<project>", "<version|staged-id>"), str(refused.exception))
 
 
 class AnInterruptedUpgradeIsFinishedByTheRerun(DeployFixture):
@@ -2139,8 +2327,6 @@ class AnAdapterChangeDeploysTheReleaseImages(DeployFixture):
 
     def kinds(self):
         def kind(call):
-            if call[0] == sys.executable:
-                return "probe"
             if call[0] == "docker":
                 return "docker"
             if "install-images" in call:
@@ -2155,7 +2341,7 @@ class AnAdapterChangeDeploysTheReleaseImages(DeployFixture):
         self.run.calls.clear()
         self.assertEqual(self.deploy(place, VERSION), 0)
         # Asked and built before the stop; one plan for every provider worker.
-        self.assertEqual(self.kinds(), ["status", "identity", "probe", "probe", "install-images", "docker", "docker",
+        self.assertEqual(self.kinds(), ["status", "identity", "install-images", "docker", "docker",
                                         "stop", "upgrade-runtime", "start", "identity"])
         upgrade = [c for c in self.run.calls if "upgrade-runtime" in c][0]
         self.assertIn("--worker-images", upgrade)
@@ -2198,12 +2384,50 @@ class AnAdapterChangeDeploysTheReleaseImages(DeployFixture):
         self.assertNotIn("docker", self.kinds())
         self.assertEqual(len(self.run.plans), 2)
 
+    def test_0HF_the_release_s_own_deploy_builds_its_images_beside_the_instance(self):
+        """0HF: the team path keeps its worker image builds beside the instance directory, never in the release
+        files (read-only as published) or a release root, and passes upgrade-runtime the same plan."""
+        files = self.top / "downloads" / "baton-release"
+        shutil.copytree(self.released, files)
+        place = self.instance()
+        self.workers(place, changed="claude")
+        self.run.calls.clear()
+        self.assertEqual(release.installed(str(place), str(files), stream=self.stream, run=self.run,
+                                           read_image=self.run.read_image), 0)
+        self.assertEqual(self.kinds(), ["status", "identity", "install-images", "docker", "docker",
+                                        "stop", "upgrade-runtime", "start", "identity"])
+        install = [c for c in self.run.calls if "install-images" in c][0]
+        images = place.parent.parent / "worker-images"
+        self.assertTrue(install[install.index("--state") + 1].startswith(str(images) + "/"))
+        (plan,) = self.run.plans
+        self.assertTrue(plan["source"].startswith(str(images) + "/"), plan["source"])
+        self.assertTrue(Path(plan["source"], "CONTEXT.json").is_file())
+        self.assertFalse((self.base / "worker-images").exists())
+        self.assertEqual(instance.read(place)["identity"]["release"], VERSION)
+
+    def test_0HF_a_frozen_deploy_realizes_each_worker_s_adapter_with_no_interpreter(self):
+        """Review r1 #4: frozen, `sys.executable` is the bundle, which refuses `-I`; the target's provider policy is
+        asked in this process from its worker-context, so worker planning completes with no interpreter at all."""
+        from unittest import mock
+        files = self.top / "downloads" / "baton-release"
+        shutil.copytree(self.released, files)
+        place = self.instance()
+        self.workers(place, changed="claude")
+        self.run.calls.clear()
+        with mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(sys, "executable", str(self.top / "bundle" / release.COMMAND)):
+            self.assertEqual(release.installed(str(place), str(files), stream=self.stream, run=self.run,
+                                               read_image=self.run.read_image), 0)
+        self.assertFalse(any(call[0] == str(self.top / "bundle" / release.COMMAND) for call in self.run.calls))
+        self.assertIn("adapters change under " + VERSION + " for claude-worker", self.stream.getvalue())
+        self.assertEqual(len(self.run.plans), 1)
+
     def test_an_unchanged_adapter_adds_no_image_step(self):
         place = self.instance()
         self.workers(place, changed=None)
         self.run.calls.clear()
         self.assertEqual(self.deploy(place, VERSION), 0)
-        self.assertEqual(self.kinds(), ["status", "identity", "probe", "probe", "stop", "upgrade-runtime", "start",
+        self.assertEqual(self.kinds(), ["status", "identity", "stop", "upgrade-runtime", "start",
                                         "identity"])
         self.assertNotIn("--worker-images", [c for c in self.run.calls if "upgrade-runtime" in c][0])
         self.assertEqual(self.run.plans, [])
@@ -2222,7 +2446,7 @@ class AnAdapterChangeDeploysTheReleaseImages(DeployFixture):
         self.run.stale_images.add(self.PIN["claude"])
         self.run.calls.clear()
         self.assertEqual(self.deploy(place, VERSION), 0)
-        self.assertEqual(self.kinds(), ["status", "identity", "probe", "probe", "install-images", "docker", "docker",
+        self.assertEqual(self.kinds(), ["status", "identity", "install-images", "docker", "docker",
                                         "stop", "upgrade-runtime", "start", "identity"])
         said = self.stream.getvalue()
         self.assertIn("stale worker images under " + VERSION + ": claude-worker (image " + self.PIN["claude"]
@@ -2491,10 +2715,13 @@ class AnAdapterChangeDeploysTheReleaseImages(DeployFixture):
 
     def test_a_selection_the_target_cannot_realize_is_refused_before_stopping(self):
         place = self.instance()
-        self.workers(place, changed=True)
-        self.run.fail["probe"] = "PolicyRefusal: selected provider has no supported policy realization"
+        rows = self.workers(place, changed=True)
+        # 0HF: the target's own provider policy refuses for real (an unrealizable service tier), in this process.
+        rows[1]["deployment"]["provider_contract"]["selection"]["service_tier"] = "warp"
+        Path(instance.read(place)["deployment"]).write_text(json.dumps({"workers": rows}))
         said = self.refused(place, VERSION)
-        self.assertIn("no supported policy realization", said)
+        self.assertIn("refuses a stored worker selection", said)
+        self.assertIn("PolicyRefusal: selected service tier has no realization for this provider and CLI build", said)
         self.assertIn("pool upgrade-image", said)
         self.assertIn(self.just("deploy", "<project>", "<version|staged-id>"), said)
 

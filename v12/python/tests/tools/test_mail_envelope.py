@@ -167,6 +167,8 @@ class TheKind(unittest.TestCase):
         self.assertEqual(counted, dict(total=1, new=[ident], waiting=[], owed=[ident]))
         owed = dict(message_id=ident, team="baton", subject="Which format?", created_at=asking["created_at"], number=1)
         self.assertEqual(summary, dict(total=1, new=1, waiting=0, owed=[owed]))
+        # 0G9: ours waiting names whom it waits on.
+        self.assertEqual(self.turns(("out", asking))[1], dict(total=1, new=0, waiting=1, waiting_on={"other": 1}))
         self.assertEqual(mail.owed_line(owed), "reply owed to baton: Which format? (mail #1, since 2026-12-23T10:00:00.000Z)")
         read = mail.read_text(asking["thread_id"], ident)
         self.assertEqual(self.turns(("in", asking), ("mark", read))[0], dict(total=1, new=[ident], waiting=[], owed=[ident]),
@@ -271,6 +273,24 @@ class TheMailbox(unittest.TestCase):
             mail.check_mailbox(os.path.join(self.root, "link"))
         with self.assertRaisesRegex(mail.MailRefusal, "does not exist"):
             mail.check_mailbox(os.path.join(self.root, "absent"))
+
+    def test_a_receipt_is_read_by_name_done_and_bad_before_new(self):
+        """0G9 (review r1 #2): the receiver's done/ or bad/ copy answers, whatever a recovery republished into new/."""
+        box = mail.make_mailbox(os.path.join(self.root, "box"))
+        one = message()
+        ident, payload = one["message_id"], mail.canonical(one)
+        self.assertEqual(mail.receipt(box, ident), mail.RECEIPT_UNKNOWN)
+        mail.publish(box, ident, payload)
+        self.assertEqual(mail.receipt(box, ident), mail.NOT_RECEIVED)
+        self.assertIsNotNone(mail.written_at(box, mail.NEW, ident))
+        mail.settle(box, ident, mail.DONE)
+        self.assertIsNone(mail.written_at(box, mail.NEW, ident))
+        mail.publish(box, ident, payload)
+        self.assertEqual(mail.receipt(box, ident), mail.RECEIVED)
+        other = message()
+        mail.publish(box, other["message_id"], mail.canonical(other))
+        mail.settle(box, other["message_id"], mail.BAD, "unreadable")
+        self.assertEqual(mail.receipt(box, other["message_id"]), mail.REFUSED)
 
     def test_publication_is_once_and_an_existing_name_is_never_replaced(self):
         sender, receiver = (mail.make_mailbox(os.path.join(self.root, name)) for name in ("sender", "receiver"))

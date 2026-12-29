@@ -18,7 +18,8 @@ from baton_v12.authority import Authority
 from baton_v12.contracts import ContractRefusal
 from baton_v12.job_manager import creation, creation_requests
 from baton_v12.worker_manager import ControlStore
-from tools import instance, job_manager, project_catalog
+from tools import instance, job_manager, manual_job, project_catalog
+from tests import another_account
 from tests.tools import test_connected_creation
 
 
@@ -286,7 +287,7 @@ class ProjectJobBinding(test_connected_creation.ConnectedCreationCase):
         self.assertEqual(creation.created_job_rows(store), [])
 
     def test_host_authentication_is_required_on_command_and_serving_paths(self):
-        with mock.patch("tools.manual_job.os.getuid", return_value=os.getuid() + 1):
+        with another_account(manual_job):
             with self.assertRaises(ContractRefusal):
                 self.created()
         store, _ = self.rows()
@@ -296,7 +297,7 @@ class ProjectJobBinding(test_connected_creation.ConnectedCreationCase):
                 self.created()
         taken = SimpleNamespace(authority_uuid=self.owned["authority_uuid"], store=self.owned["job_store"], control=self.owned["control_store"])
         with ControlStore.open_readonly(self.owned["control_store"], incarnation="serving", clock=job_manager._utc_clock()) as control:
-            with mock.patch("tools.manual_job.os.getuid", return_value=os.getuid() + 1):
+            with another_account(manual_job):
                 self.assertIsNone(job_manager._answer_requests(taken, store, control))
         self.assertFalse(self.submitted(test_connected_creation.fixture_job_id("job-cli-first")))
         self.binding(self.answered())
@@ -356,7 +357,7 @@ class ProjectJobBinding(test_connected_creation.ConnectedCreationCase):
                 if cut == 'completed':
                     self.assertEqual(result, original)
                 with Authority.open_readonly(self.owned['authority_store']) as authority:
-                    permits = [p for p in authority.admission_permits(self.state) if p['job_id'] == job]
+                    permits = [p for p in authority.admission_permits(authority.authority_uuid) if p['job_id'] == job]  # rule B
                     self.assertEqual(len(permits), 1 if cut == 'reservation' else 0)
 
     def test_original_unbound_receipt_replays_without_historical_binding(self):

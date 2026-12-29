@@ -351,6 +351,12 @@ def tier_summary(job):
     return said
 
 
+def pin_summary(job):
+    """Owner ruling R1 (rule B): each phase whose pin was relaxed (`relaxed_pins`), for the detail summary."""
+    return "".join("; " + _status_text(one.get("phase")) + ": " + _status_text(one.get("text"))
+                   for one in _rows(job.get("relaxed_pins")))
+
+
 def nomination_facts(job):
     """06K (owner ruling 2026-12-17): a Run with no-progress rounds below a
     placed higher tier: what the owner may do, then each exit's complete
@@ -428,8 +434,7 @@ def decision_actions(job, phases):
             work, run = _operand(review_stage.get("work_id") or "<job>"), _operand(job.get("job_id", "unknown"))
             # J10 (review r1 K): each command its own structured exit (`exit_actions`, the one builder), shown on the
             # failed review's own phase; after a completed cancellation the replacement alone.
-            replace = ("replace", replace_run(work, run, "<instance>", request="<fresh-uuid>", reason="<reason>"),
-                       "then, once the Run has ended, replace it with a new Run of the same Job")
+            replace = ("replace", replace_run(work, run, "<instance>", request="<fresh-uuid>", reason="<reason>"), REPLACE_ENDED)
             if type(job.get("cancellation")) is not dict:
                 exited(failed_review["stage_id"], "Review failed" + why + "; it still holds its review attachment, which no Start replaces; cancel the Run, then replace it",
                        owner_act_exits(dict(exits=[("cancel", cancel_run(work, run, "<instance>", reason="<reason>"), "cancel this Run"), replace])),
@@ -678,6 +683,9 @@ def decision_actions(job, phases):
             # 08Z (review r1): a recorded failed start or preparation's own exits (`recorded_exits`), each its action.
             exited(identity, refused or "the attempt's recorded ending names its exits", _exits.shaped(stage.get("recorded_exits")), recorded, own=True)
         if phase["state"] in TERMINAL_STATES:
+            if phase["state"] == "exceptional" and interrupted(stage) and (owed := held_for_owner(stage, job, phase["live_attempt"])):
+                # 0FB: an interrupted attempt whose phase reads exceptional keeps its exits (resume, replace, cancel).
+                owner_act(owed)
             continue
         impossible = admission_impossible(stage, phase)
         if impossible and type(job.get("cancellation")) is not dict:
@@ -758,6 +766,51 @@ def _leftover(one):
     holds = [ref("hold", hold, row=_status_text(hold).partition(":")[0]) if ":" in _status_text(hold) else _status_text(hold)
              for hold in (one.get("holds") if type(one.get("holds")) is list else [])]
     return said(what[0].upper() + what[1:], ref("attempt", one.get("attempt_id")), " still holds ", said_join(", ", holds))
+
+
+# 0EC: the label of each held attempt's classification fact (`held_attempt_facts`), kept by every Details (`owner_facts`):
+# the attempts a deploy's drain safety counts (a running attempt among them), never called a recovery hold.
+HELD_ATTEMPT = "Deploy safety: attempt "
+
+
+def held_attempt_text(facts):
+    """0EC (Drift 0E4: views never hide information): a held attempt's classification facts
+    (`owner_settlement.held_facts`) in words -- what its runtime owner records and what THE deploy classifier
+    (`records_only`) answers; whether a deploy then refuses also depends on what else the deploy proves, so this
+    never predicts it."""
+    def said_of(value):
+        return "none" if value is None else _status_text(value)
+    runtime = (("runtime id " + said_of(facts.get("runtime_id")) + ", execution " + said_of(facts.get("execution"))
+                + ", cleanup " + said_of(facts.get("cleanup"))) if facts.get("runtime_record") else "no runtime record")
+    return (runtime + ", host preparation " + ("recorded" if facts.get("preparation_recorded") else "not recorded")
+            + ", workspace identity " + ("recorded " + said_of(facts["workspace_identity"]) if facts.get("workspace_identity") else "not recorded")
+            + "; deploy classifier records_only: " + ("yes" if facts.get("records_only") else "no"))
+
+
+def held_attempts(document, job):
+    """0EC: `(stage_id, member phase or None, entry)` of each attempt of the Run JOB the instance's drain safety names
+    (`admission_control.safety.attempts`, the deploy's own reading: open, failed or cancelled Run, pending cleanup or
+    not, a running attempt too), each with its classification facts (`facts`); an integration's preparation worker
+    is the Run's by its membership (`member_of`). [] when the read carries none."""
+    safety = _mapping(_mapping(_mapping(document).get("admission_control")).get("safety"))
+    found = []
+    for one in _rows(safety.get("attempts")):
+        member = _mapping(one.get("member_of"))
+        if type(one.get("facts")) is not dict:
+            continue
+        if one.get("run") is not None and one.get("run") == job.get("job_id"):
+            found.append((one.get("stage_id"), None, one))
+        elif one.get("run") is None and member.get("run") == job.get("job_id"):
+            found.append((member.get("stage_id"), member.get("phase"), one))
+    return found
+
+
+def held_attempt_facts(document, job, stage_id=None):
+    """0EC: THE fact lines of the Run's held attempts (`held_attempts`), of phase STAGE_ID (None: all), as Details,
+    the viewer and `job status J` print them; an index row never does."""
+    return [HELD_ATTEMPT + _status_text(one.get("attempt_id")) + ("" if member is None else " (" + _status_text(member) + " worker)")
+            + ": " + held_attempt_text(one["facts"])
+            for stage, member, one in held_attempts(document, job) if stage_id is None or stage == stage_id]
 
 
 def cleanup_actions(job):
@@ -2358,7 +2411,11 @@ def held_for_owner(stage, job, live, *, instance="<instance>"):
         # An integration being recovered is settled by its own recovery first (the status JSON's integration commands).
         return None
     hold = None if _owner_decision(stage, job) else _owner_hold(stage)
-    if hold:
+    stopped = None if _owner_decision(stage, job) else interrupted(stage)
+    if stopped:
+        # 0FB (DEP-3a first rule): its runtime ended outside Baton; the owner resumes, replaces or cancels.
+        reason, steps = stopped + "; " + INTERRUPTED_ROUTE, ("resume", "replace")
+    elif hold:
         sentence, steps = _hold_route(stage, job)
         reason = hold + "; " + sentence
     elif held_ending(stage):
@@ -2370,6 +2427,24 @@ def held_for_owner(stage, job, live, *, instance="<instance>"):
         steps, reason = ("recover", *steps), reason + "; " + RECOVER_FIRST
     found = act_exits(stage, job, steps, instance=instance)
     return dict(phase=_status_text(stage.get("stage_id")), stage_id=stage.get("stage_id"), reason=reason, exits=found) if found else None
+
+
+# 0FB: what status says of an interrupted attempt's exits.
+INTERRUPTED_ROUTE = ("resume its provider session (start-phase), or cancel the Run and then replace it (a new Run of the "
+                     "Job); execution resumes after the instance's stop epoch is resumed")
+
+# What a replacement of a live Run says: `job replace-run` needs an ended Run, so it follows the cancel (Job 0FE).
+REPLACE_ENDED = "then, once the Run has ended, replace it with a new Run of the same Job"
+
+
+def interrupted(stage):
+    """0FB (DEP-3a first rule): "interrupted by <cause>[: <reason>]" when STAGE's current attempt is recorded
+    interrupted (`worker_manager.interruption`: a force stop, or its container gone at a first start), else ""."""
+    held = _mapping(_mapping(stage.get("runtime")).get("interrupted"))
+    if not held or (held.get("attempt_id") not in (None, stage.get("attempt_id"))):
+        return ""
+    cause = _status_text(held.get("cause", "unknown cause"))
+    return "interrupted by " + cause + (": " + _status_text(held["reason"]) if type(held.get("reason")) is str and held["reason"] else "")
 
 
 # 0BB: what a held attempt whose allocation is held for recovery owes before anything else.
@@ -2405,17 +2480,20 @@ def decision_act(stage, job, *, instance="<instance>"):
 def act_exits(stage, job, steps, *, instance="<instance>"):
     """0BB: THE ONE builder of an owner act's exits on STAGE's current attempt, `(label, words, text)` in order, from its
     STEPS ("recover": the removal preview, `status_words.removal_commands`; "settle", "accept", "start", "decide": settle first when custody is unsettled, answer unless only cleanup is
-    held, mark the Job done; 0BU "start-provider": Start on another provider, "reassign": `run reassign-worker`), then cancelling exactly this Run. Words come from the shared builders
+    held, mark the Job done; 0BU "start-provider": Start on another provider, "reassign": `run reassign-worker`; 0FB "resume": start-phase continuing the session, "replace": `job replace-run`, after the cancel), then cancelling exactly this Run. Words come from the shared builders
     (`status_words.cancel_run`, `MARK_DONE`); a Run whose cancellation was requested gets no Start, answer, mark-done
     or second cancel."""
     cancelling = type(job.get("cancellation")) is dict
     run = _operand(job.get("job_id", "unknown"))
-    common = [run, "--instance", instance, "--phase", _phase_operand(stage, job)]
-    found = []
+    found, ended = [], []
     job_id = _operand(run_work_id(job) or "<job>")
 
     def settle(text, *flags):
         found.append(settle_exit(stage, job, text, *flags, instance=instance))
+
+    def start(**given):
+        # THE ONE spelling of an owner Start's words (`command_line.given_start_words`).
+        return command_line.given_start_words(run, _phase_operand(stage, job), instance, request="<stable-operation-id>", **given)
     for step in steps:
         if step == "recover":
             found.append(_preview_exit(stage, job, instance))
@@ -2425,7 +2503,7 @@ def act_exits(stage, job, steps, *, instance="<instance>"):
             if pending_decision_settlement(stage):
                 settle("settle this attempt's custody first")
             if not cancelling and not _held_code(stage).startswith("cleanup/"):
-                found.append(("Answer", ["run", "start-phase", *common, "--request-id", "<stable-operation-id>", "--body", "<answer>"],
+                found.append(("Answer", start(body="<answer>"),
                               "answer and re-run the phase"))
             if not cancelling:
                 found.append(("Mark done", command_line.filled(MARK_DONE, job=job_id, run=run, instance=instance,
@@ -2438,7 +2516,7 @@ def act_exits(stage, job, steps, *, instance="<instance>"):
         elif step == "start-provider":
             # 0BU: a content refusal's retry on another eligible provider (Start checks eligibility).
             if not cancelling:
-                found.append(("Start", ["run", "start-phase", *common, "--request-id", "<stable-operation-id>", "--provider", "<other-provider>"],
+                found.append(("Start", start(provider="<other-provider>"),
                               "start the phase on another eligible provider"))
         elif step == "raise-memory":
             # 0DF: the phase's memory for its next attempt (`job set-resources`, refused while an attempt of it runs).
@@ -2446,6 +2524,17 @@ def act_exits(stage, job, steps, *, instance="<instance>"):
                 found.append(("Raise memory", set_resources(job_id, instance, memory=[_operand(stage.get("kind")) + "=<size>"], run=run,
                                                             request="<stable-operation-id>"),
                               "raise this phase's memory above " + _caps_memory(stage) + " for its next attempt"))
+        elif step == "resume":
+            # 0FB: an interrupted attempt's phase started again; start-phase continues its provider session.
+            if not cancelling:
+                found.append(("Resume", start(),
+                              "start the phase again, continuing the interrupted attempt's provider session"))
+        elif step == "replace":
+            # 0FB: or a new Run of the Job from its original base (`status_words.replace_run`). Job 0FE: replace-run
+            # needs an ended Run, so it follows the cancel, as a live failed review's replacement does.
+            if not cancelling:
+                ended.append(("Replace", replace_run(job_id, run, instance, request="<stable-operation-id>", reason="<reason>"),
+                              REPLACE_ENDED))
         elif step == "reassign":
             # 0BU: or move the phase's role to another eligible worker (`run reassign-worker`, `--role` the stage key as
             # `scheduler._reassign_fix` prints it), then start it.
@@ -2458,7 +2547,7 @@ def act_exits(stage, job, steps, *, instance="<instance>"):
             found.append(start_exit(stage, job, "start the phase again (a stopped runtime is settled first)", instance=instance))
     if not cancelling:
         found.append(("Cancel", cancel_run(job_id, run, instance, reason="<reason>"), "cancel this Run"))
-    return found
+    return found + ended
 
 
 def _caps_memory(stage):
@@ -2703,8 +2792,11 @@ def worker_states(document):
                  _mapping(stage.get("runtime")).get("execution_runtime") in (None, "uncertain")
                  for row, stage in zip(allocations, attempts)):
             state = "unavailable"
+        elif allocations:
+            state = "held"
         else:
-            state = "held" if allocations else "idle"
+            # Job 0ET: an idle worker that lacks its credential takes no work: unavailable, with its exits.
+            state = "unavailable" if worker.get("no_credential") else "idle"
         classified.append((worker, state))
     return classified
 
@@ -2875,6 +2967,7 @@ def worker_rows(document, observed_at=None):
                          provider=pool.get("provider"), participant=pool.get("participant"),
                          profile=pool.get("profile_name"), state=state,
                          draining=bool(worker.get("closed")), locked=lock_words(worker), paused=pause_words(worker), shared_login=login_words(worker),
+                         no_credential=credential_words(worker),
                          since=since if seconds is not None else None,
                          basis=basis if seconds is not None else None, seconds=seconds,
                          work_display=work_display, job_id=job_id, stage_id=stage_id,
@@ -2885,7 +2978,8 @@ def worker_rows(document, observed_at=None):
 BOUND_WORKER = "bound-worker"  # 095: the cause of a phase waiting for its bound worker (`projection.bound_worker_wait`)
 # The detail position of a WAITING phase, by the kind of its first cause.
 WAIT_LABELS = {"capacity": "worker capacity", "account-paused": "account paused", "account-unresolved": "account paused",
-               "account-changed": "account mapping changed", "login-in-use": "login in use", BOUND_WORKER: "for its bound worker"}
+               "account-changed": "account mapping changed", "login-in-use": "login in use", BOUND_WORKER: "for its bound worker",
+               "worker-unavailable": "worker unavailable"}
 
 
 def _wait_exits(exits):
@@ -3044,6 +3138,21 @@ def pause_words(worker):
             for one in _rows(_mapping(worker).get("paused")) if isinstance(one, dict)]
 
 
+def credential_words(worker):
+    """Job 0ET: ('NO CREDENTIAL: why', [(prose, printed command or None, words to fill)]) per credential this worker
+    lacks (the status document's `no_credential`): its exits (`account add`, `account login`), read by `shown_exits`.
+    Job 0G3: an entry naming its `image` is 'NO IMAGE: why' (`pool install-images`, `pool upgrade-image`)."""
+    return [(("NO IMAGE: " if one.get("image") else "NO CREDENTIAL: ") + _status_text(one.get("why")), _worker_steps(one.get("exits")))
+            for one in _rows(_mapping(worker).get("no_credential")) if isinstance(one, dict)]
+
+
+def _worker_steps(held):
+    """A worker fact's exits as the workers page prints them: (prose, printed command or None, words to fill) each,
+    read by the one status reader of exits (`shown_exits`)."""
+    return [(step["label"] + ": " + step["text"], step["command"], step.get("fill") or [])
+            for step in shown_exits(_exits.shaped(held))]
+
+
 def login_words(worker):
     """Owner ruling 2026-12-24: ('shares login A with workers W, X: they wait for each other at a refresh', steps) per
     broker login this worker shares with another (the status document's `shared_login`). 0CO: `steps` are the
@@ -3053,9 +3162,7 @@ def login_words(worker):
     for one in _rows(_mapping(worker).get("shared_login")):
         if not isinstance(one, dict):
             continue
-        # The one status reader of a list of exits (`shown_exits`).
-        steps = [(step["label"] + ": " + step["text"], step["command"], step.get("fill") or [])
-                 for step in shown_exits(_exits.shaped(one.get("split")))]
+        steps = _worker_steps(one.get("split"))
         found.append(("shares login " + _status_text(one.get("account")) + " with workers "
                       + ", ".join(_status_text(other) for other in (one.get("workers") if type(one.get("workers")) is list else ())
                                   if other != _mapping(worker).get("worker_id"))
@@ -3395,7 +3502,7 @@ def refresh_facts(stage):
 
 
 _IMPOSSIBLE_SHORT = {"provider-diversity": "no other-provider worker",
-                     "profile": "no worker has the frozen profile",
+                     "pin": "no worker its pin names",
                      "independence": "no independent worker",
                      "nominated-provider": "nominated provider has no worker",
                      "deployment-exclusion": "deployment excludes its workers",
@@ -4918,6 +5025,12 @@ def job_view(document, job, *, labels=None, fault_sentence=WORKER_FAULT_SENTENCE
             phase["facts"].extend(action_facts([one for one in actions if one.get("own") and one["phase"] == phase["stage_id"]]))
         phases[0]["facts"].extend(nomination_facts(job))
         phases[0]["facts"].extend(cleanup_facts(job))
+        # 0EC: each held attempt's classification on its own phase (one no phase shows: where detail opens).
+        shown = {phase["stage_id"] for phase in phases}
+        for phase in phases:
+            phase["facts"].extend(held_attempt_facts(document, job, phase["stage_id"]))
+        for stage_id in dict.fromkeys(stage for stage, _member, _one in held_attempts(document, job) if stage not in shown):
+            phases[0]["facts"].extend(held_attempt_facts(document, job, stage_id))
         # 05U: a later phase waiting on a paused account is named where detail opens, with its resume.
         for stage, phase in list(zip(_rows(job.get("stages")), phases))[1:]:
             if waits_now(stage, phase["state"]) and wait_reason(stage) and type(job.get("cancellation")) is not dict:
@@ -4950,7 +5063,7 @@ def job_view(document, job, *, labels=None, fault_sentence=WORKER_FAULT_SENTENCE
         wait_reasons.append(reason or "Waiting for worker capacity")
     label = ""
     progress = run_progress(job)
-    summary = (progress + (" (? = unknown)" if "?" in progress else "") + "; " if progress else "") + str(count) + " admitted attempt(s) in nonterminal phases" + tier_summary(job)
+    summary = (progress + (" (? = unknown)" if "?" in progress else "") + "; " if progress else "") + str(count) + " admitted attempt(s) in nonterminal phases" + tier_summary(job) + pin_summary(job)
     if job.get("mode") == "MANUAL":
         budget = _mapping(job.get("budget"))
         charged, limit = budget.get("charged_seconds"), budget.get("limit_seconds")
@@ -5468,7 +5581,7 @@ _ENDING_WORDS = {
     "superseded-by-correction": "replaced by a correction round",
     "owner-started": "replaced when the owner started the phase again",
     "resume-discarded": "its resumed turn was discarded; a fresh attempt followed",
-    "never-started-settled": "never started (settled by the owner); its phase was queued again",
+    "never-started-settled": "never started and was settled; its phase was queued again",
     "abandoned-after-restart": "abandoned after a restart",
     "abandoned-after-exclusion": "abandoned by the owner",
     "claim-refused": "never started (its claim was refused)",
@@ -5634,12 +5747,13 @@ def phase_caps(job, kind):
 
 def owner_facts(facts):
     """094: the facts a phase owes the owner, in order -- each pending action, each verbatim command and the
-    fact that introduces a command (a no-progress nomination, a paused account's wait) -- for the plain Details."""
+    fact that introduces a command (a no-progress nomination, a paused account's wait) -- for the plain Details.
+    0EC: and each held attempt's classification (`held_attempt_facts`), never hidden there."""
     facts = list(facts)
     # 08Z (owner, round 4): an exit whose command is withheld is still an exit: its notice stands in the command's place.
     command = lambda fact: is_command_fact(fact) or fact == WITHHELD_COMMAND
     return [fact for at, fact in enumerate(facts)
-            if command(fact) or str(fact).startswith(PENDING_ACTION) or (at + 1 < len(facts) and command(facts[at + 1]))]
+            if command(fact) or str(fact).startswith((PENDING_ACTION, HELD_ATTEMPT)) or (at + 1 < len(facts) and command(facts[at + 1]))]
 
 
 def phase_head(phase):

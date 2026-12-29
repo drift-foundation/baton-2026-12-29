@@ -167,7 +167,7 @@ class StatusReadersAgreeOverARealExchange(unittest.TestCase):
     def readers(self):
         """{reader: (word, reason, exchange state, runtime)} for this Run, each read the installed way."""
         from tools import instance, job_status, work_show
-        found = {}
+        found, self.held = {}, {}
         with mock.patch.object(stage_execution, "_checkout", return_value=self.fixture.checkout), \
                 mock.patch.dict(os.environ, {stage_execution.CONFIG_ENV: str(self.configuration)}):
             documents = {"job status J": work_show._read(self.selected, [self.RUN], lambda: NOW),
@@ -184,6 +184,13 @@ class StatusReadersAgreeOverARealExchange(unittest.TestCase):
                 dict(headline=word, reason=reason) for word, reason in job_status.run_words(document, [self.RUN]).values()]
             [run] = [one for one in document["jobs"] if one["job_id"] == self.RUN]
             stage = run["stages"][0]
+            # 0EC: a reader whose document carries the deploy's drain safety (`job status J`) appends each held
+            # attempt's classification facts to the reason, whatever the word; compared apart (`self.held`).
+            from tools import job_observation
+            held = "".join("; " + line for line in job_observation.held_attempt_facts(document, run))
+            self.assertTrue(shown["reason"].endswith(held), (reader, shown["reason"]))
+            self.held[reader] = held
+            shown["reason"] = shown["reason"][:len(shown["reason"]) - len(held)]
             found[reader] = (shown["headline"], shown["reason"], (stage.get("exchange") or {}).get("state"),
                              (stage.get("runtime") or {}).get("execution_runtime"))
         return found
@@ -208,6 +215,8 @@ class StatusReadersAgreeOverARealExchange(unittest.TestCase):
         self.assertEqual(fixture.turn(control, "implementation", attempt, roots, edits={"harness.py": "print('the harness')\n"}), 0)
         self.assertEqual(set(seen), {"job status J", "status --json", "publisher"})
         self.assertEqual(set(seen.values()), {("IN PROGRESS", "", "working", "running")}, seen)
+        # 0EC: `job status J` names the running attempt's classification facts (views never hide them).
+        self.assertIn(", execution running, ", self.held["job status J"])
         # Before the turn, the container is up and its exchange waits for a command: the same word everywhere.
         self.assertEqual(len(set(waiting.values())), 1, waiting)
         self.assertEqual(next(iter(waiting.values()))[2:], ("waiting", "running"))

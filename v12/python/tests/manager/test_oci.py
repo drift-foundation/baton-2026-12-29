@@ -2367,6 +2367,28 @@ class TheAdapterBindsConsumptionToTheResolvedLine(unittest.TestCase):
         self.assertIn("changed while this manager was proving it readable",
                       caught.exception.message)
 
+    def test_0EI_a_line_replaced_during_the_turn_is_refused_by_its_launch_measurement(self):
+        """C-c: the launch's in-memory measurement binds this turn's consumption; a
+        checkout replaced (same bytes, new inode) while the writer ran is refused."""
+        def launched(pin):
+            roots = workspaces.AllocatedRoots(
+                {"workspace": self.line, "inputs": self.line + "-inputs"}, workspaces._MINT, _line=True)
+            object.__setattr__(roots, "_line_pin", pin)
+            adapter = self.adapter()
+            adapter.assignment_roots = roots
+            return adapter
+        # NEAR MISS: the object the launch measured is consumed.
+        self.assertEqual(self.prove(launched(self.subject["pinned"]))["line_id"], "line-1")
+        os.rename(self.line, self.line + "-original")
+        shutil.copytree(self.line + "-original", self.line)
+        found = os.stat(self.line, follow_symlinks=False)
+        now = dict(self.subject, pinned=(found.st_dev, found.st_ino))
+        self.resolved.clear()
+        with self.assertRaises(ContractRefusal) as caught:
+            self.prove(launched(self.subject["pinned"]), answers=[now, now])
+        self.assertEqual(caught.exception.code, "identity-mismatch")
+        self.assertIn("run settle-attempt", caught.exception.message)
+
     def test_an_unreadable_line_refuses_and_is_not_repaired(self):
         private = os.path.join(self.line, "worker-private")
         os.mkdir(private, 0o700)

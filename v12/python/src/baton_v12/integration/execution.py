@@ -929,7 +929,7 @@ def import_authorized_result(store, profile, runner, manager, jobs, authority,
     held = reconciliation.result_of(store, result_id)
     _granted_for(granted, eligibility, integrator_participant, held)
 
-    target_root = held["target_source"]["path"]
+    target_root = reconciliation.storage_location(store, held["target_source"])
     reference = held["target_reference"]
     candidate = account["candidate_digest"]
     reviewed = account["expected_target_revision"]
@@ -940,7 +940,9 @@ def import_authorized_result(store, profile, runner, manager, jobs, authority,
                fence=fence)
     _delivered(runner,
                git_profile.import_vector(target_root,
-                                         held["workspace"]["path"], candidate),
+                                         reconciliation.storage_location(
+                                             store, held["workspace"]),
+                                         candidate),
                "prepared result delivery")
     proved = profile.held(target_root, candidate, "the imported result")
 

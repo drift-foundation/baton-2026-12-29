@@ -32,6 +32,7 @@ reviewed semantics is the port; substituting the authority's would be a redesign
 this cut has no ruling for.
 """
 
+from .. import instance_paths
 from ..records import read_rows
 
 import json
@@ -147,6 +148,16 @@ def replayed_as_signed(store, operation_id, kind, *, what):
             f"its signed operands; a committed record this manager cannot bind to its "
             f"own act is not evidence about it")
     return document
+
+
+def _schema_stamp(connection):
+    """THE control store's recorded schema version (its `meta` row), as text."""
+    return connection.execute("SELECT value FROM meta WHERE key = ?", (_META_SCHEMA_VERSION,)).fetchone()[0]
+
+
+def _set_schema_stamp(connection, version):
+    """Record VERSION as the control store's schema version, inside the caller's transaction."""
+    connection.execute("UPDATE meta SET value = ? WHERE key = ?", (str(version), _META_SCHEMA_VERSION))
 
 
 def _recorded(value):
@@ -777,12 +788,16 @@ class ControlStore:
                 f"a {STORE_KIND} store; this manager opens its own stores and "
                 f"adopts nothing. Nothing was changed")
         version = recorded.get(_META_SCHEMA_VERSION)
-        if version not in ("19", str(SCHEMA_VERSION)):
-            raise ContractRefusal(
+        if version != str(SCHEMA_VERSION):
+            # Job 0DY S5 (DEP-3a, Q7; review r2 #10): no store converts in place; the move travels as exits.
+            from .. import command_line, exits
+            raise exits.refusal(
                 "integrity", "schema",
                 f"the control store at {name_value(path)} is schema "
-                f"{name_value(version)}; this build is {SCHEMA_VERSION} and "
-                f"does not guess across versions. Nothing was changed")
+                f"{name_value(version)}; this build is {SCHEMA_VERSION}, "
+                f"does not guess across versions and converts no store in "
+                f"place: the instance moves by `instance export`, `instance "
+                f"convert` and `instance import`. Nothing was changed", command_line.move_exits())
 
     def close(self):
         self._connection.close()
@@ -1007,7 +1022,7 @@ class ControlStore:
         row = self._operation_row(operation_id)
         if row is None:
             return (False, None)
-        if row["signature"] != signature or (kind is not None
+        if not instance_paths.same_signature(self, row["signature"], signature) or (kind is not None
                                              and row["kind"] != kind):
             raise ContractRefusal(
                 "refused", "operation-collision",

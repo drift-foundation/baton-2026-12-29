@@ -61,7 +61,7 @@ just release                                          # test-all refuses up fron
 > build; a worker on a team image keeps it and, when stale, is held NOT READY until its team image is rebuilt on
 > the release's reference ([Stack guide](STACK.md), [INSTALL.md](../INSTALL.md)). A target without `worker-context/` (a commit from before 04T) is refused
 > for an instance with provider workers, naming the commands to do it by hand. A release that needs a store conversion
-> is not deployed in place: deploy refuses before stopping anything, and the path across it is `job export` and `job load` (Job 06C; owner ruling 2026-12-17). The clean-install gate (a fresh container installing the archive and completing one Job)
+> is not deployed in place: deploy refuses before stopping anything, and the path across it is `instance export`, `instance convert` and `instance import` (DEP-3a, Job 0DY; owner ruling 2026-12-17). The clean-install gate (a fresh container installing the archive and completing one Job)
 > is not yet part of `just release`.
 
 ### What a release is
@@ -74,11 +74,12 @@ A **release** is one such build, certified and stored read-only under a version:
 
 ```
 ~/opt/baton/staged/snapshots/<ts>-baton-<sha8>/      every build; dev instances may deploy these
-    distro/  worker-context/  INSTALL.md  docs/  BUILD.json  build.log  SHA256SUMS
+    distro/  worker-context/  INSTALL.md  docs/  utils/  BUILD.json  build.log  SHA256SUMS
 ~/opt/baton/releases/<version>/                      certified, read-only
     baton-<version>-linux-x86_64.tar.gz              distro/ (with worker-images.json), worker-context/,
-                                                     INSTALL.md, docs/; sorted entries, fixed mtimes
+                                                     INSTALL.md, docs/, utils/; sorted entries, fixed mtimes
                                                      (releases before 04T: distro/ only)
+    utils/                                           the archive's utils/, unpacked (0I7, below)
     MANIFEST.json                                    version, commit, tree, certifying evidence,
                                                      broker contract version, store schema versions,
                                                      worker images and the worker-context digest
@@ -112,6 +113,21 @@ certify nothing. The owner then tags the release.
    `releases/<version>/` read-only.
 4. Prints `git tag -a v<version> <sha>` for the owner. It never tags or pushes.
 
+### Optional host utilities (`utils/`, Job 0I7)
+
+`v12/utils/` holds optional host conveniences, today `tmp-ttl-clean.sh`, the cleaner behind the
+per-team `/tmp/<team>/ttl/<bucket>/` rule ([its README](../utils/README.md)). They are not part of
+the runtime, its installation or any dependency, and nothing in Baton runs them. `just build`
+stages the commit's `utils/` (each file's digest in `BUILD.json`); `just release` packs it into the
+archive and also places it unpacked, read-only and still executable, at
+`releases/<version>/utils/` (digests in `MANIFEST.json`). A host's cron runs a utility from the
+certified release through the `current` link, which every `just release` moves to the highest
+version, never from the source tree or a versioned folder (old ones may be purged):
+
+```
+*/5 * * * * /bin/sh <release root>/releases/current/utils/tmp-ttl-clean.sh
+```
+
 `just batch-evidence <test-all.log> <checkout>` records a manual `test-all` run the same way; it
 is a debugging aid, not a release step.
 
@@ -132,6 +148,7 @@ Deploying to one instance never stops, restarts or upgrades another.
 | `just build <sha>` | Builds the exact commit into `staged/`. |
 | `just release <version> [--retest]` | Refuses unless `main` is clean and committed; runs (or reuses) a green full `just test-all` of that tree, builds it, writes `releases/<version>/` read-only with manifest and checksums, and prints the `git tag` command for the owner to run. |
 | `just deploy <project> <version\|staged-id>` | Upgrades the instance in place, the only upgrade path: verifies the checksum, refuses while anything is executing, then stop → `upgrade-runtime` → start, and checks `identity` against the manifest. Take the snapshot first (below). When the target realizes a different worker adapter, or a worker image carries other worker code than the target's `worker-context/` (0AD), it first builds the target's worker images and passes `upgrade-runtime` the `--worker-images` plan. Refuses a staged build on a `release` instance, and refuses a version older than the stores' schema (naming the converter). |
+| `<unpacked>/distro/baton-v12-stack instance deploy --instance <instance.json> --release <dir>` | **The team path (0HF):** the same deploy, run by the certified release's own unpacked command from the directory holding its published files (archive, `MANIFEST.json`, `SHA256SUMS`), with no checkout and no release root. One implementation with `just deploy` (`tools/release.py` `_deploy`): the same verification, refusals and exits, worker image plan, stop → `upgrade-runtime` → start and identity check; its printed commands are installed commands only. Its worker image builds are kept beside the instance directory (`<instance>/../worker-images/`). |
 | `just releases` | Lists versions, which instance runs which, and compatibility. |
 | `just batch-evidence <log> <checkout>` | Debug: records a `just test-all` run as evidence for the tree it tested. |
 | `just channel <project> dev\|release` | Records an instance's channel. |
@@ -169,6 +186,16 @@ The check comes first: `just instance` validates the instances root and the proj
 refused before the snapshot, and the `&&` chain stops before the deploy when the snapshot fails.
 Both recipes read `BATON_INSTANCES_ROOT` from the environment; set it once with
 `export BATON_INSTANCES_ROOT=/absolute/path` when your instances are not under `~/baton-instances`.
+
+**Release mails give the team path, never a recipe** (0HF, Drift 2026-12-28): a team's copilot stays out of
+Baton's source tree, so a release mail names the release files and the release's own deploy, as
+[INSTALL.md](../INSTALL.md#upgrade-in-place-to-a-later-release) gives it:
+
+```sh
+sha256sum -c SHA256SUMS && mkdir -p "$release_dir" && tar -xzf baton-<version>-linux-x86_64.tar.gz -C "$release_dir" &&
+"$instance_dir/distro/baton-v12-stack" snapshot --instance "$instance_dir/instance.json" &&
+"$release_dir/distro/baton-v12-stack" instance deploy --instance "$instance_dir/instance.json" --release "$PWD"
+```
 
 Rollback is `just deploy <project> <older-version>`, within the store-schema limit above. Past that
 limit the way back is the snapshot taken before the deploy; no command restores one yet, so the

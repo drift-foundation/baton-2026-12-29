@@ -75,8 +75,9 @@ class TheUnpackedBundleServesTheReleaseCommands(unittest.TestCase):
         done = self.ran("instance", "bootstrap", "--inputs", str(self.inputs), "--destination", str(self.root / "instances"), "--project", "team-a",
                         "--channel", "release", "--no-repositories")
         self.assertEqual(done.returncode, 0, done.stderr or done.stdout)
-        selector = json.loads((destination / instance.FILENAME).read_text())
-        self.assertEqual(selector["command"], str(destination / "distro" / stack_command.COMMAND))
+        # 0EI slice 6 (rule B): the selector stores no place; its reader derives them from the directory it lies in.
+        selector = instance.read(destination / instance.FILENAME)
+        self.assertEqual(selector["command"], os.path.realpath(destination / "distro" / stack_command.COMMAND))
         # (b) WHAT WAS INSTALLED IS THE BUNDLE THAT RAN: the same runtime manifest.
         self.assertEqual(selector["runtime"]["digest"], instance.manifest(str(self.unpacked))["digest"])
         self.assertEqual(instance.manifest(str(destination / "distro"))["digest"],
@@ -168,8 +169,8 @@ class TheUnpackedBundleServesTheReleaseCommands(unittest.TestCase):
         done = subprocess.run(["bash", "-c", line], capture_output=True, text=True, timeout=600, cwd="/",
                               env={"HOME": str(self.home), "PATH": "/usr/bin:/bin", "BATON_INSTANCES_ROOT": str(folder)})
         self.assertEqual(done.returncode, 0, done.stderr or done.stdout)
-        selector = json.loads((folder / "team-d" / "instance" / instance.FILENAME).read_text())
-        self.assertEqual(selector["destination"], str(folder / "team-d" / "instance"))
+        selector = instance.read(folder / "team-d" / "instance" / instance.FILENAME)   # 0EI slice 6: places derived
+        self.assertEqual(selector["destination"], os.path.realpath(folder / "team-d" / "instance"))
         self.assertEqual(sorted(one.name for one in folder.iterdir()), ["team-d"])
 
     def test_e_an_empty_runtime_directory_is_refused_in_one_line_and_the_way_on_it_names_installs(self):

@@ -1,4 +1,5 @@
 """Prepare and finish the worker configuration part of a stopped runtime upgrade."""
+from baton_v12 import instance_paths
 import json
 import os
 from pathlib import Path
@@ -10,10 +11,12 @@ import tempfile
 from baton_v12 import provider_policy
 from tools import instance, pool, worker_image_upgrade as images
 from tools.runtime_upgrade import UpgradeRefusal, carried_reader, settle_refusal, unresolved
-from tools.worker_image_upgrade import file_identity
+from tools.worker_image_upgrade import file_identity, stored_identity
 
 
-def selection(path):
+def selection(path, *, host=True):
+    """The worker image selection at `path`, checked. `host=False` is its content part alone (DESIGN DEP-3a: `instance
+    check-dump` on any host): the source is answered as written, not resolved on this host."""
     request = json.loads(Path(path).read_bytes())
     if not isinstance(request, dict) or set(request) != {"source", "workers"} or not isinstance(request["source"], str):
         raise UpgradeRefusal("worker-images requires a source directory and a list of workers")
@@ -27,7 +30,8 @@ def selection(path):
             raise UpgradeRefusal("worker-images requires immutable image IDs and exact CLI versions")
     if len({row["worker"] for row in rows}) != len(rows):
         raise UpgradeRefusal("worker-images repeats a worker")
-    return dict(source=str(Path(request["source"]).resolve()), workers=sorted(rows, key=lambda r: r["worker"]))
+    return dict(source=str(Path(request["source"]).resolve()) if host else request["source"],
+                workers=sorted(rows, key=lambda r: r["worker"]))
 
 
 def prior_status(document, place):
@@ -50,6 +54,12 @@ def paths(document):
     return (Path(document["destination"]) / "install-inputs.json", Path(document["deployment"]))
 
 
+def prepared(document, batch):
+    """The prepared install inputs and deployment of BATCH as the instance uses them: a batch records them as written
+    (`instance_paths.at`, Rule B), so no instance location enters the upgrade intent, its digest or the journal."""
+    return [instance_paths.loaded(one, document["destination"]) for one in batch["after"]]
+
+
 # Run only the image's adapter constructor. No provider, credentials, mounts or network.
 PROBE = """import json, sys
 sys.path.insert(0, %r)
@@ -60,10 +70,35 @@ print(provider_policy.digest(provider_policy.adapter(selection, **options)))
 IMAGE_PROBE = PROBE % "/opt/baton"
 
 
-def probe(root):
-    """IMAGE_PROBE over the `provider_policy` package under `root` (04X: a release's
-    worker-context, `python/src/baton_v12`, holds the one its images install)."""
-    return PROBE % str(root)
+def realized(root, operand):
+    """What the `provider_policy` package under `root` (04X: a release's worker-context, `python/src/baton_v12`,
+    holds the one its images install) realizes for the probe OPERAND (`probe_operand`): PROBE's answer, computed in
+    THIS process. 0HF (review r1 #4): a frozen runtime has no interpreter to run PROBE with (its executable is the
+    bundle), so the target's package is loaded from its files under a name of its own -- never this build's
+    `baton_v12.provider_policy` -- and asked directly. It imports only itself and the standard library. As PROBE's
+    `-B`, nothing is written: a `__pycache__` in a worker-context would fail its own verification."""
+    import hashlib
+    import importlib.util
+    package = Path(root) / "provider_policy"
+    name = "_baton_target_policy_" + hashlib.sha256(str(package).encode()).hexdigest()[:16]
+    selection, options = json.loads(operand)
+    # Held for the call too: the package imports some of its own modules lazily, inside its functions.
+    writes, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        module = sys.modules.get(name)
+        if module is None:
+            spec = importlib.util.spec_from_file_location(name, package / "__init__.py",
+                                                          submodule_search_locations=[str(package)])
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[name] = module
+            try:
+                spec.loader.exec_module(module)
+            except BaseException:
+                del sys.modules[name]
+                raise
+        return module.digest(module.adapter(selection, **options))
+    finally:
+        sys.dont_write_bytecode = writes
 
 
 provider_workers = images.installed_worker.provider_workers
@@ -163,14 +198,14 @@ def prepare(document, place, wanted, *, prior_reader=None, held=(), again=None):
         raise UpgradeRefusal("select every configured provider worker exactly once")
     status = (prior_reader or prior_status)(document, place)
     check_settled(status, wanted, document, again)
-    after = images.prepare_workers(deployment, inputs, images.upgrade_stages(document, status), wanted["workers"])
+    after = images.prepare_workers(deployment, inputs, wanted["workers"])
     evidence = {}
     for row in (row for row in wanted["workers"] if row["worker"] not in held):
         worker = images.worker_in(after[1], row["worker"])
         evidence[row["worker"]] = qualify(worker, wanted["source"], row["cli_build"])
         images.stale_layout(worker["deployment"], row["from_image"])
-    return dict(request=wanted, before=[file_identity(d) for d in (inputs, deployment)],
-                after=after, qualification=evidence, **({"held": sorted(held)} if held else {}),
+    return dict(request=wanted, before=[stored_identity(p, d) for p, d in zip(paths(document), (inputs, deployment))],
+                after=[instance_paths.at(p, d) for p, d in zip(paths(document), after, strict=True)], qualification=evidence, **({"held": sorted(held)} if held else {}),
                 previous_adapters={w["worker_id"]: w["deployment"]["adapter_digest"] for w in deployment["workers"] if w["worker_id"] in workers})
 
 
@@ -194,7 +229,7 @@ def validate(document, batch, reader, again=None):
     # Read original stores through the new runtime with the complete target
     # deployment, without publishing any part of it. Repeat after interruption.
     for p, old, new in zip(paths(document), batch["before"], batch["after"], strict=True):
-        if p.is_symlink() or file_identity(pool.read_configuration(p)) not in (old, file_identity(new)):
+        if p.is_symlink() or stored_identity(p, pool.read_configuration(p)) not in (old, file_identity(new)):
             raise UpgradeRefusal(f"{p.name} differs from both recorded configurations")
     with tempfile.NamedTemporaryFile(dir=document["destination"], mode="w", suffix=".json") as draft:
         json.dump(batch["after"][1], draft)
@@ -206,12 +241,12 @@ def validate(document, batch, reader, again=None):
 
 def publish(document, batch):
     for path, new in zip(paths(document), batch["after"], strict=True):
-        if pool.read_configuration(path) != new:
+        if instance_paths.at(path, pool.read_configuration(path)) != new:
             instance.publish(path, new)
     for row in batch["request"]["workers"]:
         if row["worker"] in batch.get("held", ()):
             continue
-        worker = images.worker_in(batch["after"][1], row["worker"])
+        worker = images.worker_in(prepared(document, batch)[1], row["worker"])
         images.retire_stale_layout(worker["deployment"], row["from_image"])
 
 
@@ -233,7 +268,7 @@ def verify_completed(document, wanted, runtime_digest):
                 continue
             workers = row.get("workers", {})
             if row["to"]["runtime"]["digest"] == runtime_digest and workers.get("request") == wanted:
-                if workers["after"] == [file_identity(pool.read_configuration(p)) for p in paths(document)]:
+                if workers["after"] == [stored_identity(p, pool.read_configuration(p)) for p in paths(document)]:
                     return
                 break
     raise UpgradeRefusal("no completed runtime upgrade matches these worker images and installed configuration")

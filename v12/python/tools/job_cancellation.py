@@ -14,6 +14,7 @@ exactly when an operator needs it. The Job store's own journal serialises the
 request: the same Job and reason replay one committed record, another reason
 collides, and the serving ticks interleave with it by the database's lock.
 """
+from baton_v12 import instance_paths
 from tools import command_errors
 import argparse
 import hashlib
@@ -37,7 +38,7 @@ COMMANDS = ("cancel-job", "cancel-status")
 
 def _document(path):
     try:
-        return json.loads(Path(path).read_text())
+        return instance_paths.load(path)
     except (OSError, ValueError) as fault:
         _refuse("deployment document is unreadable: " + type(fault).__name__)
 

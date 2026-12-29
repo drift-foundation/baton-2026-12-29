@@ -6,8 +6,10 @@ actor document supplied by a command is never an owner capability.
 """
 
 from ..records import read_documents as read_rows
+from .. import instance_paths
 from dataclasses import dataclass
 import json
+import os
 from uuid import UUID
 
 from .errors import Refusal
@@ -61,7 +63,9 @@ def teams(core):
 
 
 def projects(core):
-    return read_rows(core._store._db, 'catalog_project', order=('project_uuid',)).fetchall() if _present(core) else []
+    """Every registered project, its source joined with the serving instance (`logical_source`)."""
+    return [dict(row, source=joined_source(core, row["source"])) for row in
+            read_rows(core._store._db, 'catalog_project', order=('project_uuid',)).fetchall()] if _present(core) else []
 
 
 def project(core, project_uuid):
@@ -71,7 +75,7 @@ def project(core, project_uuid):
         if row is None:
             raise Refusal("unknown catalog project UUID")
         events = core._store.all("SELECT receipt FROM catalog_event WHERE project_uuid=? ORDER BY sequence", project_uuid)
-        return dict(row, history=[json.loads(event["receipt"]) for event in events])
+        return dict(row, source=joined_source(core, row["source"]), history=[json.loads(event["receipt"]) for event in events])
     return core._store.read_snapshot(read)
 
 
@@ -90,6 +94,44 @@ def register_team(core, owner, team_uuid, display_name, operation_id):
     return core._store.replay(operation_id, signature_of("catalog-team-register", operands), act, at=at)
 
 
+NO_INSTALLED_SOURCE = ("this instance has no installed source: neither the deployment's integration_target (the "
+                       "instance's own repository, which an instance with no worker also has) nor a configured worker's "
+                       "nominated_source names an existing directory, and a project registers only against one; restore "
+                       "the deployment's integration_target. Nothing was registered.")
+
+
+def source_refusal(sources, source):
+    """Why SOURCE (as the owner gave it) cannot be registered: the allowed installed sources by name -- the deployment's
+    integration target, which every worker source is cloned from and an instance with no worker also has (DESIGN DEP-0
+    item 5, owner ruling 2026-12-28: workers come later), and each configured worker's nominated_source -- or, with none
+    (`NO_INSTALLED_SOURCE`), what to restore. One wording (0EQ, 0ET); the CLI prints its exits on an exact match."""
+    if not sources:
+        return NO_INSTALLED_SOURCE
+    return ("project source " + repr(source) + " is not a source this instance installed; allowed: "
+            + ", ".join(sources) + ". Nothing was registered.")
+
+
+def logical_source(core, source):
+    """SOURCE as the Authority records, signs and compares it (rule B, DB-9; Job 0EI slice 6): a source inside the
+    instance its store belongs to (that instance's own repository) relative to it, any other exactly as the owner gave
+    it (DB-9 item 5); `project` hands it back joined with the serving instance. A source an earlier build recorded
+    absolutely inside the instance reads as the same relative one (DB-9 item 7)."""
+    root = instance_paths.store_instance(str(core._store.path))
+    if not root or type(source) is not str or os.path.normpath(source) != source:
+        return source   # a spelling that is no canonical place is refused as given
+    return instance_paths.relative(root, source)
+
+
+def joined_source(core, source):
+    """SOURCE (as recorded) where it is for the serving instance: `logical_source` joined with it."""
+    root = instance_paths.store_instance(str(core._store.path))
+    return instance_paths.joined(root, logical_source(core, source)) if root else source
+
+
+def _allowed(core, owner):
+    return {logical_source(core, one) for one in owner.sources}
+
+
 def register_project(core, owner, project_uuid, display_name, team_uuid, source, operation_id):
     actor = _owner(core, owner)
     _uuid(project_uuid)
@@ -97,11 +139,12 @@ def register_project(core, owner, project_uuid, display_name, team_uuid, source,
     _name(display_name)
     if type(source) is not str:
         raise Refusal("project source must explicitly name an allowed installed source")
+    given, source = source, logical_source(core, source)
     at = core._now()
     operands = dict(project_uuid=project_uuid, display_name=display_name, team_uuid=team_uuid, source=source, actor=actor)
     def act():
-        if source not in owner.sources:
-            raise Refusal("project source must explicitly name an allowed installed source")
+        if source not in _allowed(core, owner):
+            raise Refusal(source_refusal(owner.sources, given))
         if not core._store.get("SELECT team_uuid FROM catalog_team WHERE team_uuid=?", team_uuid):
             raise Refusal("unknown registered owning team")
         if core._store.get("SELECT project_uuid FROM catalog_project WHERE project_uuid=?", project_uuid):
@@ -149,7 +192,8 @@ def work_project(core, work_id):
 def select_project(core, owner, project_uuid, source):
     _owner(core, owner)
     row = project(core, project_uuid)
-    if source not in owner.sources or row["source"] != source:
+    source = logical_source(core, source)
+    if source not in _allowed(core, owner) or logical_source(core, row["source"]) != source:
         raise Refusal("selected project is incompatible with the installed Job source")
     if not core._store.get("SELECT team_uuid FROM catalog_team WHERE team_uuid=?", row["team_uuid"]):
         raise Refusal("selected project has no registered owning team")
@@ -162,6 +206,7 @@ def create_project_work(core, owner, *, project_uuid, source, job_id, work_id,
     _uuid(job_id)
     _uuid(project_uuid)
     check_opaque_id(operation_id, "a project Work creation operation")
+    source = logical_source(core, source)
     binding_operation = operation_id + ":project"
     operands = dict(project_uuid=project_uuid, source=source, job_id=job_id,
                     work_id=work_id, request_digest=request_digest, route=route,

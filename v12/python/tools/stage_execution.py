@@ -50,7 +50,7 @@ from types import SimpleNamespace
 
 from baton_v12.records import read_rows
 from baton_v12.worker_manager import source_boundary
-from baton_v12 import checkpoint_profiles, host_git
+from baton_v12 import checkpoint_profiles, host_git, instance_paths
 from baton_v12.authority import MAX_SAFE_INTEGER, Authority, Refusal
 from baton_v12.contracts import ContractRefusal, MESSAGE_LIMIT, digest, job_input_identity
 from baton_v12.contracts.manifest import names_job_input
@@ -563,8 +563,10 @@ def _outside(place, checkout, what):
     tree would make an ordinary status or diff report the manager's own runtime
     as somebody's change -- and a cleanup that removed it would be removing
     repository content. The rule is stated once and applied to every mutable
-    root this deployment names.
+    root this deployment names. No checkout (None: `held_configuration(host=False)`) asks nothing of this host.
     """
+    if checkout is None:
+        return place
     resolved = os.path.realpath(place)
     if resolved == checkout or resolved.startswith(checkout.rstrip("/") + "/"):
         _refuse(f"{what} at {place!r} is inside the checkout at {checkout!r}; "
@@ -598,8 +600,13 @@ def _checkout():
                      "..", "..", ".."))
 
 
-def held_configuration(document, *, checkout=None):
+def held_configuration(document, *, checkout=None, host=True):
     """One closed deployment document, proved before anything is opened.
+
+    `host=False` is its CONTENT part alone (DESIGN DEP-3a: a dump is imported on ANY host, so `instance check-dump`
+    and `instance convert` validate a deployment without consulting the receiving one): every rule of the document
+    and between its members, and no question of this host -- its checkout, uid or home, a nominated source's
+    directory entry, the task document's bytes (`single_worker._held(host=False)`). Every startup path keeps both.
 
     EVERY REFUSAL HERE IS ONE A LATER OPERATION WOULD ALSO MAKE, and that is
     the point rather than a redundancy: the later ones happen after an
@@ -691,7 +698,7 @@ def held_configuration(document, *, checkout=None):
                     f"interoperable integer range and {given[name]} is above "
                     f"{MAX_SAFE_INTEGER}", category="integrity", code="limit")
 
-    here = os.path.realpath(checkout or _checkout())
+    here = os.path.realpath(checkout or _checkout()) if host else None
     for name in ("authority_store", "integration_store", "state_root"):
         _path(given[name], f"the configured {name}")
     for name in ("integration_store", "state_root"):
@@ -718,7 +725,7 @@ def held_configuration(document, *, checkout=None):
         # here exactly as a removed source worker is (W02X), and `live_unproduced` refuses each LIVE Job by name
         # where the store is held (`operations_from`; `bootstrap.held` for an install document).
         empty_ok=given["schema"] == MULTI_CONFIG_SCHEMA)
-    given["job_bindings"] = _held_bindings(given)
+    given["job_bindings"] = _held_bindings(given, host=host)
     given["result_judgment_workers"] = _held_judgments(given, here)
     given["analysis_worker"] = _held_analysis(given, here)
     from baton_v12.worker_manager import provider_home
@@ -726,7 +733,7 @@ def held_configuration(document, *, checkout=None):
     deployments += [one["deployment"] for group in (given["result_judgment_workers"] or {}).values() for one in group.values()]
     if given["analysis_worker"] is not None:
         deployments.append(given["analysis_worker"]["deployment"])
-    excluded = [here]
+    excluded = [here] if host else []
     for one in deployments:
         excluded.extend(one[key] for key in ("workspace_storage", "nominated_source", "launch_home", "credential_home"))
         if one.get("provider_context") is not None:
@@ -793,7 +800,7 @@ def _held_analysis(given, checkout):
                 f"is its own identity and not a stage worker's or a judge's",
                 category="refused", code="precondition")
     deployment = single_worker._held(one["deployment"],
-                                     roles=(ANALYSIS_LAUNCH_ROLE,))
+                                     roles=(ANALYSIS_LAUNCH_ROLE,), host=checkout is not None)
     if deployment["authority_uuid"] != given["authority_uuid"]:
         _refuse(f"the declared analysis worker names Authority "
                 f"{deployment['authority_uuid']!r} and this deployment is "
@@ -900,7 +907,7 @@ def _held_judgments(given, checkout):
                         category="refused", code="precondition")
             identities.add(worker_id)
             deployment = single_worker._held(one["deployment"],
-                                             roles=(JUDGMENT_LAUNCH_ROLE,))
+                                             roles=(JUDGMENT_LAUNCH_ROLE,), host=checkout is not None)
             if deployment["authority_uuid"] != given["authority_uuid"]:
                 _refuse(f"{what} names Authority "
                         f"{deployment['authority_uuid']!r} and this deployment "
@@ -960,7 +967,7 @@ def _producers(given, roles=("implementation",)):
     return [one for one in given["workers"] if one["role"] in roles]
 
 
-def _held_bindings(given):
+def _held_bindings(given, *, host=True):
     """Every Job's own binding, or the one the one-Job document already is.
 
     W119405. THE ONE-JOB DOCUMENT IS NOT ASKED FOR A NEW MEMBER. It already
@@ -1035,7 +1042,7 @@ def _held_bindings(given):
             ordinary_uuid(source["project_uuid"], what="project UUID")
             if source["revision"] != binding["line_declared_base"]:
                 _refuse("project source revision differs from Job starting revision")
-            source_boundary.nominate_source(source["source"])
+            (source_boundary.nominate_source if host else source_boundary.nominated_spelling)(source["source"])
         if "work_selection" in binding:
             _nominated_binding(binding, given.get("authority_uuid"))
         seen.add(job_id)
@@ -1116,7 +1123,7 @@ def _held_workers(workers, checkout, authority_uuid, *, many=False,
         # THE LAUNCH HALF IS `single_worker`'S OWN DOCUMENT, held by its own
         # validator. A second copy of those rules here is a second place for
         # them to drift from the composition that actually uses them.
-        deployment = single_worker._held(named, roles=WORKER_ROLES)
+        deployment = single_worker._held(named, roles=WORKER_ROLES, host=checkout is not None)
         # THE WORKER'S OWN ROLE AND THE STAGE IT IS CONFIGURED FOR ARE ONE
         # FACT. `_SingleWorker` holds every stage it is offered to its
         # configured `launch_role`, so a worker composed under this
@@ -1762,10 +1769,11 @@ class StageComposition:
 
         THE ENDING is existing owners' acts, each replayed from its record:
         the manager's ending record ("resume kept for the next attempt: not
-        started before a restart"), the pre-attach fence and the never-started
-        settlement (the assignment ended at the Authority, the line writer
-        revoked as never-started so the line is back at the checkpoint it
-        held, the gate discharged), the dead writer's window closed, the Run's
+        started before a restart"), the pre-attach fence, the dead writer's
+        window closed, the never-started settlement (the assignment ended at
+        the Authority, the line writer revoked as never-started so the line
+        is back at the checkpoint it held, the room removed, the gate
+        discharged), the Run's
         reservation released (nothing of it was spent; the successor reserves
         its own) and then the episode ended. A cut anywhere re-enters here
         from the ending record.
@@ -1802,11 +1810,19 @@ class StageComposition:
         if attempt_runtime_of(control, attempt_id)["cleanup"] == "pending":
             # Review r1 finding 2: a review's attachment is ended first (the fenced settlement refuses one).
             intake.release_prelaunch_review(control, attempt_id=attempt_id)
-        settled = worker.settle_unstarted_attempt(stage)
+        # 0HB: the dead writer's window is closed BEFORE the settlement, which removes the room (0F6) and is refused
+        # beside a standing window.
         workspaces.release_ceased_preparation(
             control, worker.given["workspace_storage"], attempt_id,
             f"{held['declaration']}: the manager process that was preparing attempt {attempt_id} is proved "
             f"ended and the attempt never started")
+        try:
+            settled = worker.settle_unstarted_attempt(stage)
+        except ContractRefusal as refused:
+            # 0HB (review r1 K): a room whose removal stays owed says the settle that repeats it.
+            from baton_v12.job_manager import owner_settlement
+            raise owner_settlement.with_ordinary_exits(deployment.jobs, refused, {
+                "job_id": stage["job_id"], "phase": stage["kind"], "attempt_id": attempt_id})
         # Released BEFORE the episode ends, so a death between the two never reads the ended episode as consumed.
         _resume_released(deployment.jobs, stage)
         ended = episodes.discard_resumed(deployment.jobs, control, stage_id=stage["stage_id"], attempt_id=attempt_id)
@@ -2371,8 +2387,8 @@ class StageComposition:
             except implementation_recovery.RecoveryRefusal as error:
                 # The installed layout is owned by this composition; custody
                 # must not guess a selector from its store's filesystem path.
-                from tools import instance
-                selector = instance.layout(os.path.dirname(deployment.given['state_root']))['instance']
+                from tools import instance, job_status
+                selector = instance.layout(job_status.instance_of(deployment.given))['instance']
                 raise error.at_instance(selector) from error
         else:
             # W285465: THE REVIEW STAGE FORWARDS THE CAPABILITY TOO. The implementation
@@ -6254,8 +6270,13 @@ class StageDeployment:
                 stream.flush()
                 os.fsync(stream.fileno())
         source = os.path.join(home, "source")
-        origin = (_managed_repository if _managed_repository is not None
-                  else reconciliation.result_of(self.integration, result_id)["workspace"]["path"])
+        recorded = (None if _managed_repository is not None
+                    else reconciliation.result_of(self.integration, result_id)["workspace"])
+        origin = (_managed_repository if recorded is None
+                  else reconciliation.storage_location(self.integration, recorded))
+        # 0EF: a snapshot retained before the instance moved names the
+        # workspace where it was then. It is only checked, never fetched from.
+        origins = [[origin]] + ([[recorded["path"]]] if recorded is not None and recorded["path"] != origin else [])
         pending = os.path.join(home, "source-preparing")
 
         def owned(repository):
@@ -6268,7 +6289,7 @@ class StageDeployment:
                     or os.path.lexists(os.path.join(metadata, "objects", "info", "alternates"))):
                 _refuse("the judgment snapshot must be its own directory and repository")
             observed = _git_run(_snapshot_argv(repository, "remote", "get-url", "--all", "origin"))
-            if observed["returncode"] != 0 or observed["stdout"].splitlines() != [origin]:
+            if observed["returncode"] != 0 or observed["stdout"].splitlines() not in origins:
                 _refuse("the judgment snapshot belongs to another or ambiguous source")
             clean = _git_run(_snapshot_argv(repository, "status", "--porcelain", "--untracked-files=all"))
             if clean["returncode"] != 0 or clean["stdout"]:
@@ -8973,9 +8994,10 @@ def _disagreements(given, stage, job, binding, worker_request=None, record=None)
     supplies them when it is served (`job_task.with_outputs`), so W385331 C1's
     declared-contract operand is retired.
     """
+    # Rule B (DB-9 item 1): the stage is served under the worker's CURRENT profile, read here, never matched: its pin
+    # (worker ids) is the scheduler's one filter pass (`scheduler._eligible_workers`).
     from baton_v12.job_manager import profile_choices
-    if "eligible_profiles" in stage and profile_choices.matches(stage, given["profile_name"], given["profile_digest"]):
-        stage = profile_choices.selected(stage, given)
+    stage = profile_choices.served(stage, given)
     manifest = given["input_manifest"]
     # 084L (owner Round 12): a configured role restricts nothing, so a TEMPLATE stage's (RECORD, its frozen record)
     # kind is not compared here -- THE ONE ELIGIBILITY (`scheduler.eligible`) admitted its worker; an operation's is,
@@ -8985,10 +9007,6 @@ def _disagreements(given, stage, job, binding, worker_request=None, record=None)
     named = {"the stage kind": (given["launch_role"], stage_roles.lane(record)),
              "the Work": (manifest["work_ref"]["work_id"],
                           binding["job_work_id"]),
-             "the workload profile": (given["profile_name"],
-                                      stage.get("profile_name")),
-             "the workload profile digest": (given["profile_digest"],
-                                             stage.get("profile_digest")),
              # W202663: THE JOB-SCOPED PROJECTION. This is the rule that
              # decides WHICH configured workers may serve a Job's stage, so
              # comparing a worker's whole manifest digest here is what actually
@@ -9142,9 +9160,7 @@ def _job_workers(deployment, stage, job=None, worker_request=_ADMITTED):
     # deployment already holds. The document a worker would serve this Job
     # under names this Job's task, so the compatibility derived here is the
     # compatibility of the real delivery rather than of the installed one.
-    # 03K: a replacement successor's stage reads its predecessor's upgrade.
-    from baton_v12.job_manager.run_replacement import inherited_stage_upgrades
-    given = inherited_stage_upgrades(deployment.jobs._connection, deployment.given) if getattr(deployment, "jobs", None) is not None else deployment.given
+    given = deployment.given
     reader = single_worker.job_task_reader(deployment.jobs)
     return binding, servable_workers(
         given, binding, stage, job, reader(job_id=stage["job_id"]),
@@ -9239,22 +9255,16 @@ def servable_workers(given, binding, stage, job, job_task=None, execution_worker
         if stage_roles.is_producer(each):
             pins.setdefault(cost_tier.slot(each), pin)
     template = stage_roles.is_producer(record) or stage_roles.is_review(record)
+    if template and "pin" not in (context or {}):
+        # Rule B: a caller holding no Job store still holds the stage's own pin by worker id.
+        from baton_v12.job_manager import profile_choices
+        context = dict(context or {}, pin=profile_choices.eligibility(None, stage))
     if template:
         # 084L (owner Round 12): THE ONE ELIGIBILITY (`scheduler.eligible`), from the WHOLE Run (RECORDS, its frozen
         # records): a worker takes the stage if every stage can still be served once it does.
         lane, reasons = scheduler.eligible_among(given["workers"], run, record, bound=pins, context=context)
     else:
         lane = [one for one in given["workers"] if one["role"] == stage.get("kind")]
-    change = given.get("stage_image_upgrades", {}).get(stage.get("stage_id"))
-    if change and "worker_ids" in change and change["kind"] == stage.get("kind"):
-        lane = [one for one in lane if scheduler.upgrade_allows(change, one["worker_id"],
-                one["deployment"]["profile_name"], one["deployment"]["profile_digest"])]
-        stage = scheduler.effective_stage(stage, _pool(given, None))
-    elif change and change["kind"] == stage.get("kind"):
-        lane = [one for one in lane if one["worker_id"] == change["worker_id"]]
-        if lane and (stage.get("profile_name"), stage.get("profile_digest")) == (change["original_name"], change["original_digest"]):
-            target = lane[0]["deployment"]
-            stage = dict(stage, profile_name=target["profile_name"], profile_digest=target["profile_digest"])
     # THE DOCUMENT EACH ONE WOULD ACTUALLY SERVE THIS JOB UNDER, which is its
     # configured deployment for every role but integration, and that role's
     # per-Job operand set for integration. `_integration_operations` composes
@@ -9356,7 +9366,9 @@ def _job_eligibility(composed):
                     _refuse('replacement is not the selected acting Run', category='refused', code='precondition')
             elif (selected is None or selected["activation"] is None
                     or admitted_work != _binding["job_work_id"]
-                    or ("work_selection" in _binding and selected["selection"] != _binding["work_selection"])):
+                    or ("work_selection" in _binding and not instance_paths.same(
+                        instance_paths.instance_of(composed.pooled.store), selected["selection"],
+                        _binding["work_selection"], "work_selection"))):
                 _refuse("nominated Work admission incomplete or unrelated Job", category="refused", code="precondition")
         keeping = {one["worker_id"] for one in compatible}
         return dict({"worker_ids": sorted(
@@ -10755,8 +10767,8 @@ def _pool_with(given, resolved, catalog):
             # 084T: AND THE INSTANCE'S TIER MAP (`pool set-tier`), so each
             # assignment's model@level is read from this generation, and a map
             # change mints the next one. A worker carries no tier.
-            "catalog": model_catalog.frozen(catalog, model_catalog.destination_of(given), _tier_map(given)),
-            **({"stage_image_upgrades": given["stage_image_upgrades"]} if given.get("stage_image_upgrades") else {})}
+            # 0FD: a legacy `stage_image_upgrades` member never enters the pool (`legacy_evidence` carries it).
+            "catalog": model_catalog.frozen(catalog, model_catalog.destination_of(given), _tier_map(given))}
 
 
 def operations_from(document, job_store, control_store, *, engine_run=None,
@@ -10806,8 +10818,12 @@ def operations_from(document, job_store, control_store, *, engine_run=None,
     already put in these stores exactly as it found it; this module unwinds
     only the handles it opened itself.
     """
-    given = held_configuration(document, checkout=checkout)
-    if os.path.exists(os.path.join(os.path.dirname(given["state_root"]), "pool-policy-transition.json")):
+    # Rule B (DB-9, Job 0EI slice 6): a deployment names its places relative to the instance its Job store belongs
+    # to (`D/db/`); they are joined with that `D` here (a document already joined passes unchanged).
+    from tools import job_status
+    root = instance_paths.instance_of(job_store)
+    given = held_configuration(instance_paths.loaded(document, root) if root else document, checkout=checkout)
+    if os.path.exists(os.path.join(job_status.instance_of(given), "pool-policy-transition.json")):
         _refuse("retry the pending pool transition-policy before dispatch", category="policy", code="denied")
     held = getattr(job_store, "authority_uuid", None)
     if held != given["authority_uuid"]:
@@ -10937,7 +10953,7 @@ def operations_from(document, job_store, control_store, *, engine_run=None,
         composed.activity = single_worker.activity_ingestion(control_store,
                                                              clock=clock)
         composed.integration = IntegrationStore.open(
-            given["integration_store"],
+            given["integration_store"], home=job_status.instance_of(given),
             incarnation=_incarnation(control_store),
             clock=clock or getattr(control_store, "_now", None) or _now)
         # W103068 review 2026-09-11T02-06-10Z [P1]: THE EFFECTIVE CAPABILITIES,
@@ -11037,8 +11053,7 @@ def operations_from(document, job_store, control_store, *, engine_run=None,
                                                        instance_identity)
                 from tools.publication_ports import HostOutput, PriorAssignment
 
-                identity = instance_identity(
-                    os.path.dirname(given["state_root"]))
+                identity = instance_identity(job_status.instance_of(given))
                 # ONE HELD OPERAND SET PER BOUND RECOVERY (review
                 # 2026-11-23T18-55-03Z R3). The installed worker names the
                 # Work it was installed against; a recovery runs on the
@@ -11112,9 +11127,11 @@ def operations_from(document, job_store, control_store, *, engine_run=None,
                     # shared handle would take the other two down with it.
                     dispose=lambda: None)
             composed.workers.append(dict(one, operations=operations))
+        # 0F3, 0FD (DB-9 rule B): with the legacy evidence the activation records eligibility from
+        # (`profile_choices.record_legacy`).
         generation = (None if empty else
-                      scheduler.activate_pool(job_store, pool,
-                                              resolved, admission_drain.observer(control_store))["generation"])
+                      scheduler.activate_pool(job_store, pool, resolved, admission_drain.observer(control_store),
+                                              **legacy_evidence(given))["generation"])
         if not empty and generation != given["pool_generation"]:
             # THE ACCEPTED OPERATION'S OWN ANSWER, KEPT. `_pool_generation`
             # above predicts this from the same durable state and refuses
@@ -11153,7 +11170,7 @@ def operations_from(document, job_store, control_store, *, engine_run=None,
             from tools.recovery_execution import verification_seam
             composed.recovery_verification = verification_seam(
                 dict(given["recovery_verification"],
-                     instance=os.path.dirname(given["state_root"]),
+                     instance=job_status.instance_of(given),
                      control_handle=control_store,
                      private_verifier=verifier_ports.get("service"),
                      managed_request_for=verifier_ports.get("retained_request_for"),
@@ -11219,6 +11236,17 @@ def _attached_workers(job_store, generation, workers):
     return attached
 
 
+def legacy_evidence(given):
+    """0F3, 0FD (DB-9 rule B): what an activation of configuration GIVEN reads a legacy pin's eligibility from, beside
+    its records (`profile_choices.record_legacy`): the image switches its instance's receipts record (`switches`) and the
+    image-upgrade remap an earlier build's switch left in it (`remaps`, `stage_image_upgrades`), which the owned pool
+    (`_pool_generation`) no longer carries."""
+    from baton_v12.job_manager import model_catalog
+    from tools import worker_image_upgrade
+    return {"switches": worker_image_upgrade.profile_switches(model_catalog.destination_of(given)),
+            "remaps": given.get("stage_image_upgrades")}
+
+
 def _pool_generation(job_store, given, resolved):
     """Which generation `activate_pool` WOULD answer, decided before it acts.
 
@@ -11242,7 +11270,7 @@ def _pool_generation(job_store, given, resolved):
     active = scheduler.active_generation(job_store)
     if active is None:
         would = 1
-    elif active["digest"] == digest(pool):
+    elif scheduler.same_pool(active, pool):
         would = active["generation"]
     else:
         would = active["generation"] + 1
@@ -11357,9 +11385,12 @@ def _read(place):
         _refuse(f"a stage-execution configuration is at most "
                 f"{MAX_CONFIG_BYTES} bytes", code="limit")
     try:
-        return json.loads(raw.decode("utf-8"))
+        document = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         _refuse("the stage-execution configuration is not a readable document")
+    # Rule B (DB-9, Job 0EI slice 6): its places inside the instance are stored relative to it.
+    from baton_v12 import instance_paths
+    return instance_paths.loaded(document, os.path.dirname(os.path.abspath(place)))
 
 
 def _configuration():
@@ -11722,6 +11753,7 @@ class StageObservation:
 
     def for_snapshot(self, jobs, control):
         from copy import copy
+        from tools import job_status
         result = copy(self)
         result.jobs, result.control = jobs, control
         result.readers = {key: reader.for_snapshot(jobs, control) for key, reader in self.readers.items()}
@@ -11732,7 +11764,7 @@ class StageObservation:
             with _authority_read('read-only integration Authority', lambda: Authority.open_readonly(self.given['authority_store'], expected_authority_uuid=self.given['authority_uuid'])) as authority:
                 result.authority = load_authority(authority)
             targets = {self.target_for(stage['job_id']) for stage in stages if stage['kind'] == 'integration'}
-            with IntegrationStore.open_readonly(self.given['integration_store'], incarnation=_incarnation(control), clock=_now) as coordinator:
+            with IntegrationStore.open_readonly(self.given['integration_store'], home=job_status.instance_of(self.given), incarnation=_incarnation(control), clock=_now) as coordinator:
                 result.integration = load_integration(coordinator, targets)
         return result
 
@@ -11767,10 +11799,11 @@ class StageObservation:
         if not scheduler.integration_operation(self.jobs, stage):
             return None
         from contextlib import nullcontext
+        from tools import job_status
         authority = getattr(self, 'authority', None)
         coordinator = getattr(self, 'integration', None)
         with (nullcontext(authority) if authority is not None else _authority_read('read-only integration Authority', lambda: Authority.open_readonly(self.given['authority_store'], expected_authority_uuid=self.given['authority_uuid']))) as authority:
-            with (nullcontext(coordinator) if coordinator is not None else IntegrationStore.open_readonly(self.given['integration_store'], incarnation=_incarnation(self.control), clock=_now)) as coordinator:
+            with (nullcontext(coordinator) if coordinator is not None else IntegrationStore.open_readonly(self.given['integration_store'], home=job_status.instance_of(self.given), incarnation=_incarnation(self.control), clock=_now)) as coordinator:
                 context = SimpleNamespace(given=self.given, control=self.control, jobs=self.jobs,
                     authority=authority, integration=coordinator,
                     binding_for=self.binding_for, works_for=self.works_for,
@@ -11842,7 +11875,10 @@ def judgment_given_up(given, control, result_id, jobs=None):
 
 
 def observation_from(document, job_store, control_store, *, checkout=None):
-    """Build the observation-only surface from one already-read document."""
+    """Build the observation-only surface from one already-read document (its places joined with the instance its
+    Job store belongs to, as `operations_from`)."""
+    root = instance_paths.instance_of(job_store)
+    document = instance_paths.loaded(document, root) if root else document
     return StageObservation(held_configuration(document, checkout=checkout),
                             document["workers"], job_store, control_store)
 

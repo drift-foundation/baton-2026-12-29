@@ -2242,6 +2242,7 @@ class NoHandBuiltCommandText(unittest.TestCase):
         ("tools/bootstrap.py", "prepare"): "a checkout deployment (no selector): the checkout's dev `start`",
         ("tools/environment.py", "_just"): "`setup` and the environment recipes, dev-only",
         ("tools/release.py", "_just"): "`build`/`release`/`deploy`, the dev-only release recipes",
+        ("tools/release.py", "_recipe"): "0HF: `_just`'s dev-only recipes as a Form carried as an exit",
         ("tools/engine_images.py", "_recipe_exit"): "04P: `engine-images`/`test-all`/`release`, dev-only, as argv exits",
     }
     RAW = {
@@ -2430,8 +2431,6 @@ PINNED_COMMAND_TEXT = [
     ('FLAG', 'tools/instance_name.py', '_folder', 'dab34c08c0fb48d5'),
     ('FLAG', 'tools/integration_worker.py', 'ManagedPreparation.clean_up', 'ed6ace25ae1f0c2a'),
     # 08W: the same two strings, moved unchanged from `_candidate` into the shared `_export` (accepted and --draft).
-    ('FLAG', 'tools/job_finish.py', '_export', '6e25cb77bfd29ff8'),
-    ('FLAG', 'tools/job_finish.py', '_export', 'd54f56602bbe6592'),
     ('FLAG', 'tools/job_finish.py', '_finish_open', 'e263ab0b5972a054'),
     ('FLAG', 'tools/job_finish.py', 'repositories', 'c6d360cad28170e9'),
     ('FLAG', 'tools/job_observation.py', 'decision_actions', '63d28bb988b1e456'),
@@ -2797,3 +2796,147 @@ class TheVersionFileIsNamedByTheOneFacility(unittest.TestCase):
             self.assertTrue(self.sites(handle.read()))                  # the facility does name it ...
         self.assertNotIn("tools/build_stamp.py", self.scan())          # ... and the scan allows only it
         self.assertEqual(build_stamp.place("/d"), build_stamp.Path("/d", build_stamp.NAME))
+
+
+class OnlyTheConverterReadsAnEarlierVersion(unittest.TestCase):
+    """Job 0DY S5 (DESIGN DEP-3a, SCH-1c; owner Q7, Q8): version knowledge has one home, the converter
+    (`tools/convert_steps/`); every opener reads its own release's schema only (review r1 #1, #7, #8). A site, in any
+    module under `src/` or `tools/` outside that home, is:
+      * a `readable` parameter or keyword (an opener widened past its own version);
+      * a retired version facility by name (`NAMES`: the Jobs-only move's and every in-place step's);
+      * an earlier version computed from the current one (`SCHEMA_VERSION - N`), or a prior shape named as one
+        (`SCHEMA_<n>`, a converter's `SOURCE_VERSION`);
+      * a store version accepted beside the current one: a tuple, list or set holding `SCHEMA_VERSION` (bare,
+        dotted or `str(...)`) and a version number;
+      * two generations of one versioned document in one module: string literals `NAME/m` and `NAME/n` anywhere in
+        it -- in a tuple, a compared dict, a constant (review r2 #8: `provider_home`'s `/1` receipt beside its `/2`);
+        one site per earlier generation (every version below the newest one there; review r3).
+
+    REMAINING maps each module still holding sites to its EXACT count and reason; it only shrinks."""
+
+    ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    HOME = "tools/convert_steps/"
+    NAMES = {"EXPORT_READABLE", "source_formats", "RETIRED_TEMPLATES", "IN_PLACE_FROM", "IN_PLACE_STEPS",
+             "READABLE_VERSIONS", "MIGRATIONS", "upgrade_in_place", "upgrade_store_in_place", "upgrade_store",
+             "_upgrade_verdicts", "shape_for", "SOURCE_VERSION"}
+    # Every entry below is a reported owner decision (Job 0DY S5 r2), not a ruling of this scan.
+    CONVERTER = "per-store converter, kept as a release record (DEP-3a 'What retires'); retire under Q7 = owner"
+    GENERATIONS = "a wire or record document generation a current component still writes or a carried record holds"
+    REMAINING = {
+        "src/baton_v12/authority/schema.py": 1,             # SCHEMA_10: CONVERTER's target shape
+        "tools/authority_conversion.py": 2,                 # CONVERTER (`admin authority-store convert`, 9 -> 10)
+        "tools/job_store_conversion.py": 11,                # CONVERTER (`admin job-store convert`, SOURCE_VERSION)
+        "tools/instance_maintenance.py": 3,                 # `instance upgrade` orchestrating the CONVERTERs
+        "src/baton_v12/verification_context.py": 3,         # GENERATIONS: dogfood-task /2 /3, dogfood-proposal /2
+        "src/baton_v12/integration/runtime.py": 1,          # GENERATIONS: integration-result /1 and /2
+        "src/baton_v12/provider_policy/attribution.py": 1,  # GENERATIONS: model-attribution /1 and configured /2
+        "src/baton_v12/worker_manager/private_verifier.py": 1,  # GENERATIONS: private-verifier-request
+        "src/baton_v12/worker_manager/launch.py": 5,        # GENERATIONS: worker-launch /1../5 beside /6
+        "src/baton_v12/worker_manager/provider_context.py": 3,  # GENERATIONS: claude-context-profile /1, receipt /1 /2
+        "src/baton_v12/worker_manager/failure_cause.py": 2,  # GENERATIONS: dogfood-proposal /2 /3 beside /4
+        "src/baton_v12/job_manager/documents.py": 4,        # GENERATIONS: job-submission /1../3, job-status /9
+        "src/baton_v12/job_manager/creation.py": 2,         # GENERATIONS: start-work-request, project-job-request
+        "src/baton_v12/job_manager/retained_verification.py": 1,  # GENERATIONS: recovery-verification-context
+        "src/baton_v12/job_manager/verification_profiles.py": 1,  # GENERATIONS: a carried Job's resolution /1
+        "src/baton_v12/job_manager/scheduler.py": 1,        # GENERATIONS: worker-pool /1 and /2
+        "src/baton_v12/job_manager/role_contract.py": 4,    # GENERATIONS: frozen job templates and role contract
+        "tools/authoring_baseline.py": 1,                   # GENERATIONS: single-implementation-packet
+        "tools/next_run_bindings.py": 3,                    # GENERATIONS: single-implementation packet/adapter/profile
+        "tools/single_worker.py": 5,                        # GENERATIONS: single-worker-deployment /4../8 beside /9
+        "tools/stack.py": 1,                                # GENERATIONS: job-status /9 and manual /10
+        "tools/stage_execution.py": 1,                      # GENERATIONS: stage-execution-deployment /1 and /2
+        "tools/bootstrap.py": 1,                            # GENERATIONS: stage-execution-deployment /1 and /2
+    }
+
+    @classmethod
+    def sites(cls, text):
+        import ast
+        import re
+        tree = ast.parse(text)
+        versioned = re.compile(r"^([A-Za-z0-9_.-]+)/([0-9]+)$")
+
+        def word(node):
+            return node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else None
+
+        def current(node):
+            if isinstance(node, ast.Call) and word(node.func) == "str" and len(node.args) == 1:
+                node = node.args[0]
+            return word(node) == "SCHEMA_VERSION"
+
+        found, generations = [], {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.keyword) and node.arg == "readable":
+                found.append((getattr(node.value, "lineno", 0), "readable="))
+            elif isinstance(node, ast.arg) and node.arg == "readable":
+                found.append((node.lineno, "readable parameter"))
+            elif isinstance(node, (ast.Name, ast.Attribute)) and (word(node) in cls.NAMES or re.fullmatch(r"SCHEMA_[0-9]+", word(node))):
+                found.append((node.lineno, word(node)))
+            elif isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in cls.NAMES:
+                found.append((node.lineno, node.name))
+            elif isinstance(node, ast.alias) and node.name.rsplit(".", 1)[-1] in cls.NAMES:
+                found.append((node.lineno, node.name.rsplit(".", 1)[-1]))
+            elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Sub) and isinstance(node.right, ast.Constant) \
+                    and word(node.left) == "SCHEMA_VERSION":
+                found.append((node.lineno, "SCHEMA_VERSION - N"))
+            elif isinstance(node, (ast.Tuple, ast.List, ast.Set)) and any(map(current, node.elts)) and any(
+                    isinstance(one, ast.Constant) and (type(one.value) is int or (type(one.value) is str and one.value.isdigit()))
+                    for one in node.elts):
+                found.append((node.lineno, "SCHEMA_VERSION and another accepted"))
+            elif isinstance(node, ast.Constant) and type(node.value) is str and (match := versioned.match(node.value)):
+                generations.setdefault(match.group(1), {}).setdefault(match.group(2), node.lineno)
+        # One site per earlier GENERATION (review r3): a family's every version below its newest here, so a further
+        # earlier generation in a listed family changes the count.
+        found += [(line, name + "/" + version + " beside /" + newest) for name, held in sorted(generations.items())
+                  if len(held) > 1 for newest in [max(held, key=int)]
+                  for version, line in sorted(held.items(), key=lambda one: int(one[0])) if version != newest]
+        return found
+
+    def scan(self):
+        return {relative: hits for relative, hits in _facility_sites(self.ROOT, set(), self.sites).items()
+                if not relative.startswith(self.HOME)}
+
+    def test_no_module_but_the_converter_reads_an_earlier_version(self):
+        _assert_exact_remaining(self, self.scan(), self.REMAINING, "an earlier store or document version is read by "
+                                "a converter step (tools/convert_steps/) only; an opener reads its own release's",
+                                "reads an earlier version outside the converter")
+
+    def test_the_rule_flags_each_form_and_passes_near_misses(self):
+        for text in ("JobStore.open_readonly(p, readable=(19, 20))", "def read(p, readable=()): pass",
+                     "from x import EXPORT_READABLE", "store.EXPORT_READABLE[0]", "job_export.source_formats()",
+                     "older = schema.SCHEMA_VERSION - 1", "v = SCHEMA_VERSION - 2",
+                     # review r1 #7: the control store's and the integration store's earlier readers
+                     "if version not in ('19', str(SCHEMA_VERSION)): pass", "READABLE = (5, SCHEMA_VERSION)",
+                     "ok = v in {schema.SCHEMA_VERSION, 11}", "model.executescript(schema.SCHEMA_10)",
+                     "def upgrade_store(path): pass", "release.IN_PLACE_STEPS",
+                     # review r1 #8: two generations of one document
+                     "ok = s in ('baton.v12.pool/1', 'baton.v12.pool/2')",
+                     "A = 'baton.v12.pool/1'\nB = 'baton.v12.pool/2'\nBOTH = (A, B)",
+                     # review r2 #8: an earlier receipt compared whole, beside the current one written
+                     "legacy = {'schema': 'baton.home-credential/1'}\nif record == legacy: pass\n"
+                     "receipt = {'schema': 'baton.home-credential/2'}"):
+            self.assertEqual(len(self.sites(text)), 1, text)
+        for text in ("JobStore.open_readonly(p)", "x = unreadable", "def f(unreadable=()): pass",
+                     "v = SCHEMA_VERSION + 1", "v = SCHEMA_VERSION", "x = 'EXPORT_READABLE'", "v = TARGET - 1",
+                     "if version != str(SCHEMA_VERSION): pass", "ok = v in (SCHEMA_VERSION,)", "SCHEMA_SOURCES = 1",
+                     "ok = s in ('baton.v12.pool/2', 'baton.v12.job/2')", "x = ('a/1', 'a/b')",
+                     "receipt = {'schema': 'baton.home-credential/2'}\nif record['schema'] != 'baton.home-credential/2': pass",
+                     "x = 'baton.home-credential/2'  # baton.home-credential/1 retired\ny = 'see baton.home-credential/1'"):
+            self.assertEqual(self.sites(text), [], text)
+
+    def test_each_earlier_generation_is_its_own_site(self):
+        """Review r3: a further earlier generation of a listed family is a new site, never hidden in the family's."""
+        two = "ok = s in ('baton.v12.pool/2', 'baton.v12.pool/3')"
+        three = "ok = s in ('baton.v12.pool/1', 'baton.v12.pool/2', 'baton.v12.pool/3')"
+        self.assertEqual([one[1] for one in self.sites(two)], ["baton.v12.pool/2 beside /3"])
+        self.assertEqual([one[1] for one in self.sites(three)], ["baton.v12.pool/1 beside /3", "baton.v12.pool/2 beside /3"])
+        # Near miss: the newest is chosen as a number, never as text (/10 beside /9).
+        self.assertEqual([one[1] for one in self.sites("x = ('a.b/9', 'a.b/10')")], ["a.b/9 beside /10"])
+
+    def test_the_retired_names_have_no_reference_anywhere(self):
+        """`EXPORT_READABLE` (and the other retired names) has no remaining reference, tests included."""
+        retired = self.NAMES - {"SOURCE_VERSION"}
+        found = {relative: hits for relative, text in _python_sources(self.ROOT, ("src", "tools", "tests"))
+                 if relative != "tests/manager/test_source_boundary.py"
+                 and (hits := [one for one in self.sites(text) if one[1] in retired])}
+        self.assertEqual(found, {})
+

@@ -118,9 +118,13 @@ STORE_KIND = "baton.v12.python.worker-manager"
 # must not open this journal and overlook its new permission-withdrawal record.
 # Fresh development stores only; no migration is selected (W375444).
 # 20 permits immutable verdicts from multiple review attempts of one checkpoint.
-# Schema 19 remains readable; owner Start upgrades only its verdict cardinality
-# under the instance guard, preserving every row and journal receipt.
-SCHEMA_VERSION = 20
+# Its in-place 19 -> 20 step retired with every in-place step (Job 0DY S5, Q7):
+# an instance at 19 moves by export, convert and import.
+# 21 relaxes `review_lines`' source device and inode (rule B, Job 0EI slice 5;
+# Job 0GB). A dump of 20 converts by the registered step
+# (`tools/convert_steps/control_21.py`), keeping every row; the opener reads 21
+# only (Q7), so an instance at 20 moves by export, convert and import.
+SCHEMA_VERSION = 21
 
 TABLES = ("meta", "operations", "offers", "attempts", "observations",
           "profiles", "agent_sessions", "posture_slots", "manifests",
@@ -916,6 +920,11 @@ CREATE INDEX interrogations_by_session
 -- W71918: ONE DURABLE PRIVATE DEVELOPMENT LINE PER AUTHORITY AND WORK.
 -- The checkout is outside every assignment home. Attempts can mount it only
 -- through a generation-fenced writer or review attachment recorded below.
+-- Rule B (DB-9, Job 0EI slice 5): a line is named by its id; `line_path` and
+-- `source_path` are positions relative to the instance directory (or the owner's
+-- own path when outside it; `workspaces._instance_relative`). The
+-- device and inode columns are written only by earlier builds, kept verbatim and
+-- never compared: identity is measured on the spot within one act.
 CREATE TABLE review_lines (
     line_id             TEXT PRIMARY KEY,
     authority_uuid      TEXT NOT NULL,
@@ -923,8 +932,8 @@ CREATE TABLE review_lines (
     profile_name        TEXT NOT NULL,
     declared_base       TEXT NOT NULL,
     source_path         TEXT NOT NULL,
-    source_device       INTEGER NOT NULL CHECK (source_device >= 0),
-    source_inode        INTEGER NOT NULL CHECK (source_inode >= 0),
+    source_device       INTEGER CHECK (source_device >= 0),
+    source_inode        INTEGER CHECK (source_inode >= 0),
     line_path           TEXT NOT NULL UNIQUE,
     line_device         INTEGER CHECK (line_device >= 0),
     line_inode          INTEGER CHECK (line_inode >= 0),
@@ -938,9 +947,9 @@ CREATE TABLE review_lines (
     UNIQUE (authority_uuid, work_id, run_id),
     CHECK ((revision = 0 AND current_checkpoint_id IS NULL)
         OR (revision > 0 AND current_checkpoint_id IS NOT NULL)),
-    CHECK ((state = 'materializing' AND line_device IS NULL AND line_inode IS NULL)
-        OR (state != 'materializing' AND line_device IS NOT NULL
-            AND line_inode IS NOT NULL))
+    CHECK (state != 'materializing' OR (line_device IS NULL AND line_inode IS NULL)),
+    CHECK ((line_device IS NULL) = (line_inode IS NULL)),
+    CHECK ((source_device IS NULL) = (source_inode IS NULL))
 ) STRICT;
 CREATE UNIQUE INDEX review_line_run ON review_lines(authority_uuid,work_id,coalesce(run_id,''));
 
@@ -1373,7 +1382,8 @@ REVIEW_LINE_COLUMNS = {
     "line_id": Column("identity"), "authority_uuid": Column("text"),
     "work_id": Column("identity"), "profile_name": Column("text"),
     "declared_base": Column("text"), "source_path": Column("text"),
-    "source_device": Column("count"), "source_inode": Column("count"),
+    "source_device": Column("count", nullable=True),
+    "source_inode": Column("count", nullable=True),
     "line_path": Column("text"),
     "line_device": Column("count", nullable=True),
     "line_inode": Column("count", nullable=True),

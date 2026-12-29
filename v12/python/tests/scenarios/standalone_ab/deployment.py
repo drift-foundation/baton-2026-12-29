@@ -394,7 +394,7 @@ def admit_submission():
         authority.register_team(owner, team, 'Scenario', operation_id='scenario-team')
         authority.register_project(owner, project, 'A/B source', team, source, operation_id='scenario-project')
         port = object.__new__(ProjectAdmission)
-        port.authority, port.owner, port.instance_id = authority, owner, str(RUN)
+        port.authority, port.owner, port.root, port.instance_id = authority, owner, str(RUN), authority.authority_uuid  # rule B
         port.project_uuid, port.source = project, source
         port.authorization = SimpleNamespace(_route='proof-impl-a', _producers=[ACTORS['impl-a']])
         ownership = InstanceOwnership(control, str(RUN / 'storage'), identity=dict(root=str(RUN)))

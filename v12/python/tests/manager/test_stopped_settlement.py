@@ -2,6 +2,8 @@
 import copy
 import json
 import os
+import shutil
+import stat
 import threading
 import sqlite3
 import unittest
@@ -11,8 +13,45 @@ from baton_v12.contracts import ContractRefusal
 from baton_v12.worker_manager import attempts, tokens, workspaces
 from baton_v12.worker_manager import stopped_settlement as settlement
 from baton_v12.worker_manager.store import ControlStore
-from .test_attempts import AttemptCase, Adapter, Agent, ATTEMPT
+from .test_attempts import AttemptCase, Adapter, Agent, ATTEMPT, NOW
 from .test_exchange import Home
+from . import disk_roots
+
+
+def moved_instance(test, root):
+    """Job 0EI slice 3: the WHOLE instance MOVED for real, in place -- every store (job, control, authority), the
+    workspace storage and everything else under ROOT copied to new inodes and put back at its own path, the old tree
+    renamed away -- with no location reader patched. The caller closes its open store handles first and reopens them
+    after, as a restart does. (A move to a new absolute root needs instance-relative paths: Job 0EI slice 6.)
+    Answers {relative path: (old inode, new inode)} for every entry under ROOT."""
+    def inodes():
+        found = {}
+        for current, directories, files in os.walk(root):
+            for name in directories + files:
+                place = os.path.join(current, name)
+                found[os.path.relpath(place, root)] = os.lstat(place).st_ino
+        return found
+    before = inodes()
+    shutil.copytree(root, root + ".copy", symlinks=True)
+    # A whole-instance copy keeps each entry's group, as `cp -a` does (copytree keeps modes only): with a dedicated
+    # workspace group configured (BATON_V12_WORKSPACE_GROUP) the moved line must still carry it. Mode again after the
+    # chown, which may clear the setgid bit.
+    for current, directories, files in os.walk(root):
+        for name in [""] + directories + files:
+            place = os.path.join(current, name) if name else current
+            held = os.lstat(place)
+            copy = os.path.join(root + ".copy", os.path.relpath(place, root))
+            os.lchown(copy, -1, held.st_gid)
+            if not stat.S_ISLNK(held.st_mode):
+                os.chmod(copy, stat.S_IMODE(held.st_mode))
+    aside = root + ".old-inodes"
+    os.rename(root, aside)
+    test.addCleanup(disk_roots.remove_owned_root, aside)
+    os.rename(root + ".copy", root)
+    after = inodes()
+    test.assertEqual(sorted(after), sorted(before), "the move lost or added an entry")
+    test.assertFalse([one for one in before if before[one] == after[one]], "an entry kept its inode")
+    return {one: (before[one], after[one]) for one in before}
 
 
 class GovernedAdapter(Adapter):
@@ -32,8 +71,8 @@ class StoppedSettlement(AttemptCase, Home):
         attempts.activate_assignment(self.store, self.port, attempt_id=ATTEMPT, expect=self.expect())
         self.roots = workspaces.assignment_workspace(self.group, self.storage, ATTEMPT)
         workspaces.record_preparation(self.store, ATTEMPT, self.roots, ["input.json", "assignment.json"])
-        self.workspace_identity = workspaces.preparation_completed(self.store, ATTEMPT)["workspace"]
-        self.govern = tokens.Governance("workspace", lambda attempt: self.workspace_identity)
+        self.workspace_identity = tokens.workspace_identity(attempts._require_attempt(self.store, ATTEMPT))
+        self.govern = tokens.Governance("workspace", tokens.workspace_identity)
         self.adapter = GovernedAdapter()
         attempts.request_runtime_start(self.store, self.adapter, attempt_id=ATTEMPT, govern=self.govern)
         self.adapter.observation = {"state": "quiescent", "why": "deterministic stopped runtime"}
@@ -64,6 +103,82 @@ class StoppedSettlement(AttemptCase, Home):
         self.assertTrue(os.path.exists(output))
         with mock.patch.object(self.adapter, "observe", side_effect=AssertionError("replayed observation")), mock.patch.object(self.port, "assignment_of", side_effect=AssertionError("replayed authority")):
             self.assertEqual(self.settle(), answer)
+
+    def test_0EI_a_moved_ended_attempt_settles_on_disk_refuses_a_rival_and_replays(self):
+        """Rule B (DB-9, Job 0EI slice 3): after the whole instance moved to new inodes (in place, nothing patched), the
+        attempt's room is found by its position, a rival acquisition in its domain is refused while the generation
+        is outstanding, a governed acquisition names the same domain, the settlement settles keeping the retained
+        output on disk at the moved room, and it replays without observing."""
+        output = os.path.join(self.roots["workspace"], "partial")
+        with open(output, "w") as writing:
+            writing.write("retained partial output")
+        self.store.close()
+        moved = moved_instance(self, self._root.name)
+        self.assertIn("control.sqlite3", moved)
+        self.store = self.control = ControlStore.open(self.path, incarnation="manager-2", clock=lambda: NOW)
+        self.addCleanup(self.store.close)
+        room = self.roots["workspace"]
+        self.assertEqual(self.domain, tokens.domain_of("workspace", ATTEMPT))
+        with self.assertRaises(ContractRefusal):
+            tokens.acquire(self.store, self.domain, operation="start:rival", execution="rival", attempt="rival")
+        governed = tokens.workspace_governance(control=self.store).identity(attempts._require_attempt(self.store, ATTEMPT))
+        self.assertEqual(tokens.domain_of("workspace", governed), self.domain)
+        self.assertEqual(workspaces.settlement_roots(self.store, ATTEMPT)["workspace"], room)
+        answer = self.settle()
+        self.assertEqual(answer["state"], "settled")
+        self.assertTrue(tokens.settlement_fence_of(self.store, self.domain, 1))
+        with open(os.path.join(room, "partial")) as reading:
+            self.assertEqual(reading.read(), "retained partial output")
+        with mock.patch.object(self.adapter, "observe", side_effect=AssertionError("replayed observation")):
+            self.assertEqual(self.settle(), answer)
+
+    def test_0EI_a_root_other_than_the_attempts_own_refuses(self):
+        """The position under the configured storage and the recorded content, not a recorded inode: another
+        attempt's inputs, the same suffix under another root, changed inputs and an unstated layout all refuse."""
+        other = workspaces.assignment_workspace(self.group, self.storage, "attempt-other")
+        elsewhere = os.path.join(self._root.name, "elsewhere", ATTEMPT, "inputs")
+        shutil.copytree(self.roots["inputs"], elsewhere)
+        self.addCleanup(disk_roots.remove_owned_root, os.path.join(self._root.name, "elsewhere"))
+        for inputs in (other["inputs"], elsewhere):
+            with self.subTest(inputs=inputs), self.assertRaises(ContractRefusal) as refused:
+                workspaces.require_prepared(self.store, ATTEMPT, dict(self.roots, inputs=inputs), "a start")
+            self.assertEqual((refused.exception.code, "inputs root" in str(refused.exception)), ("identity-mismatch", True))
+        self.assertEqual(workspaces.require_prepared(self.store, ATTEMPT, self.roots, "a start")["attempt_id"], ATTEMPT)
+        recorded = workspaces.preparation_completed(self.store, ATTEMPT)
+        with mock.patch.object(workspaces, "preparation_completed", return_value={**recorded, "inputs_digest": "sha256:" + "0" * 64}):
+            with self.assertRaises(ContractRefusal) as changed:
+                workspaces.require_prepared(self.store, ATTEMPT, self.roots, "a start")
+        self.assertIn("no longer hold what its preparation wrote", str(changed.exception))
+        unstated = {key: value for key, value in recorded.items() if key != "workspace_layout"}
+        with mock.patch.object(workspaces, "preparation_completed", return_value=unstated):
+            with self.assertRaises(ContractRefusal) as refused:
+                workspaces.settlement_roots(self.store, ATTEMPT)
+        self.assertIn("is not known", str(refused.exception))
+
+    def test_0EI_an_earlier_builds_pinned_row_keeps_its_recorded_domain(self):
+        """The one legacy reader: a row an earlier build pinned names the domain its tokens were acquired under."""
+        row = dict(attempts._require_attempt(self.store, ATTEMPT))
+        self.assertEqual(tokens.workspace_identity(row), ATTEMPT)
+        self.assertEqual(tokens.workspace_identity(dict(row, workspace_device=7, workspace_inode=9)), "7:9")
+        self.assertNotIn("workspace", workspaces.preparation_completed(self.store, ATTEMPT))
+
+    def test_0EI_an_earlier_builds_preparation_record_is_read_and_a_new_one_has_its_own_id(self):
+        """Finding 8: a record an earlier build wrote (device:inode members, under its own id) is read verbatim
+        through the signed reader, and recording the same preparation again with this build's operands commits under this build's
+        id -- never an operation collision."""
+        from baton_v12.worker_manager.store import manager_signature
+        legacy = "attempt-legacy"
+        roots = workspaces.assignment_workspace(self.group, self.storage, legacy)
+        old = {"attempt_id": legacy, "home": "7:1", "inputs": "7:2", "workspace": "7:3",
+               "workspace_layout": "attempt", "published": ["input.json"]}
+        legacy_id = workspaces._prepared_id(legacy, legacy=True)
+        self.assertNotEqual(legacy_id, workspaces._prepared_id(legacy))
+        self.store.transact(legacy_id, workspaces.PREPARED_KIND, manager_signature(workspaces.PREPARED_KIND, old), lambda _c: dict(old))
+        # Read through the shared signed-document reader, verbatim: its host facts are carried, never compared.
+        self.assertEqual(workspaces.preparation_completed(self.store, legacy), old)
+        again = workspaces.record_preparation(self.store, legacy, roots, ["input.json"])
+        self.assertIn("inputs_digest", again)
+        self.assertEqual(workspaces.preparation_completed(self.store, legacy), again)
 
     def test_running_initial_observation_does_not_select_or_fence(self):
         self.adapter.observation["state"] = "running"
@@ -1230,7 +1345,7 @@ class LinuxSocketTrust(unittest.TestCase):
             value = 'unix:///run/docker.sock' if argv[1] == 'context' else [] if argv[-1] == '{{json .SecurityOptions}}' else 'fixture-engine' if argv[-1] == '{{json .ID}}' else '/engine'
             return dict(status=0, stdout='' if 'ps' in argv else json.dumps(value), stderr='')
         adapter = SimpleNamespace(engine='docker', writer_instance='fixture', run=run)
-        with mock.patch.object(self.trust, 'prospective_regions', side_effect=lambda path: [('fixture-device', path)]), mock.patch.object(self.trust, 'root_pins', return_value=[]):
+        with mock.patch.object(self.trust, 'prospective_regions', side_effect=lambda path: [('fixture-device', path)]):
             self.assertEqual(self.trust.Proof(adapter, self.config).observe(['/managed'])['outcome'], 'absent')
 
     def test_runtime_prefix_never_exempts_configured_api(self):
